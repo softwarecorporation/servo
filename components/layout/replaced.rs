@@ -324,6 +324,16 @@ impl ReplacedContents {
             &info.style.get_counters().content &&
             let [GenericContentItem::Image(image)] = items.as_slice()
         {
+            // Replacement skips descendant layout, so old fragments can survive
+            // across independent formatting contexts and leak into geometry queries.
+            let mut pending: Vec<_> = info.node.flat_tree_children().collect();
+            while let Some(child) = pending.pop() {
+                child.with_layout_box_base_including_pseudos(
+                    LayoutBoxBase::clear_fragments_and_dirty_fragment_cache,
+                );
+                pending.extend(child.flat_tree_children());
+            }
+
             // Invalid images are treated as zero-sized.
             return Some(
                 Self::from_image(info.node, context, image)
