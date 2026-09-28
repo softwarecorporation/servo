@@ -744,6 +744,11 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                         true
                     },
                     BlockLevelBox::Independent(independent_formatting_context) => {
+                        if box_style.position.is_absolutely_positioned() ||
+                            box_style.float.is_floating()
+                        {
+                            return false;
+                        }
                         let DisplayGeneratingBox::OutsideInside {
                             outside: DisplayOutside::Block,
                             inside: display_inside,
