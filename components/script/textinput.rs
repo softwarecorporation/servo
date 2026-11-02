@@ -307,6 +307,11 @@ impl<T: ClipboardProvider> TextInput<T> {
         self.was_last_change_by_set_content
     }
 
+    pub(crate) fn clone_content_from(&mut self, other: &Self) {
+        self.set_content(other.get_content());
+        self.was_last_change_by_set_content = other.was_last_change_by_set_content;
+    }
+
     /// None means no edit. An edit undone before blur still establishes user
     /// validity, but does not fire change.
     pub(crate) fn take_user_change(&mut self) -> Option<bool> {

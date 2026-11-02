@@ -780,10 +780,9 @@ impl VirtualMethods for HTMLTextAreaElement {
         }
         let el = copy.downcast::<HTMLTextAreaElement>().unwrap();
         el.value_dirty.set(self.value_dirty.get());
-        {
-            let mut textinput = el.textinput.borrow_mut();
-            textinput.set_content(self.textinput.borrow().get_content());
-        }
+        el.textinput
+            .borrow_mut()
+            .clone_content_from(&self.textinput.borrow());
         el.validity_state(cx)
             .perform_validation_and_update(cx, ValidationFlags::all());
     }

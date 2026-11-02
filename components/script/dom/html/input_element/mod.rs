@@ -2601,7 +2601,7 @@ impl VirtualMethods for HTMLInputElement {
         elem.SetIndeterminate(cx, self.Indeterminate());
         elem.textinput
             .borrow_mut()
-            .set_content(self.textinput.borrow().get_content());
+            .clone_content_from(&self.textinput.borrow());
         elem.value_changed(cx);
     }
 }
