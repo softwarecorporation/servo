@@ -38,4 +38,13 @@ test(() => {
 
 }, "a button's type should stay within the range of valid values");
 
+test(() => {
+
+  const button = document.createElement("button");
+  button.type = "reset";
+  button.removeAttribute("type");
+  assert_equals(button.type, "submit");
+
+}, "removing a button's type should make it return to auto state");
+
 </script>

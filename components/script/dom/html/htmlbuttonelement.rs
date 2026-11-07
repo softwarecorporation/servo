@@ -388,6 +388,7 @@ impl VirtualMethods for HTMLButtonElement {
                 self.validity_state(cx)
                     .perform_validation_and_update(cx, ValidationFlags::all());
             },
+            local_name!("type") if mutation.is_removal() => self.set_type(cx, DOMString::new()),
             local_name!("type") => self.set_type(cx, attr.to_dom_string()),
             local_name!("command") => self.set_type(
                 cx,
