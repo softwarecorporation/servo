@@ -1149461,6 +1149461,15 @@
        }
       ]
      ],
+     "scroll-inside-with-border-radius.html": [
+      "84c0d1df470ef546225af69bd6e847268114986b",
+      [
+       null,
+       {
+        "testdriver": true
+       }
+      ]
+     ],
      "scroll-marker-group-display-none.html": [
       "f59139223faab16ad14816bc37743af97153eb97",
       [
