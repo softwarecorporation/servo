@@ -541,7 +541,7 @@ impl FlexContainer {
             },
             LengthPercentageOrNormal::Normal => Au::zero(),
         };
-        let extra_space_from_main_gap = main_gap * (item_infos.len() as i32 - 1);
+        let extra_space_from_main_gap = gap_sum(main_gap, item_infos.len());
         let mut container_max_content_size = extra_space_from_main_gap;
         let mut container_min_content_size = if self.config.flex_wrap == FlexWrap::Nowrap {
             extra_space_from_main_gap
@@ -722,7 +722,7 @@ impl FlexContainer {
             .iter()
             .map(|layout| layout.line_size.cross)
             .sum::<Au>() +
-            cross_gap * (line_count as i32 - 1);
+            gap_sum(cross_gap, line_count);
         let content_block_size = match self.config.flex_axis {
             FlexAxis::Row => content_cross_size,
             FlexAxis::Column => container_main_size,
@@ -1044,6 +1044,10 @@ impl FlexContainer {
     }
 }
 
+fn gap_sum(gap: Au, count: usize) -> Au {
+    gap * count.saturating_sub(1) as i32
+}
+
 /// Align all flex lines per `align-content` according to
 /// <https://drafts.csswg.org/css-flexbox/#algo-line-align>. Returns the space to add to
 /// each line or the space to add after each line.
@@ -1227,7 +1231,7 @@ impl InitialFlexLineLayout<'_> {
         let (item_used_main_sizes, free_space_in_main_axis) = Self::resolve_flexible_lengths(
             &items,
             outer_hypothetical_main_sizes_sum,
-            container_main_size - main_gap * (item_count as i32 - 1),
+            container_main_size - gap_sum(main_gap, item_count),
         );
 
         // https://drafts.csswg.org/css-flexbox/#algo-cross-item
