@@ -225,9 +225,15 @@ impl BoxFragment {
             let padding = self.padding.to_logical(writing_mode);
             let border = self.border.to_logical(writing_mode);
             let margin = self.margin.to_logical(writing_mode);
-            baselines.last = Some(
-                content_rect_size.block + padding.block_end + border.block_end + margin.block_end,
-            )
+            let block_end_border_edge =
+                content_rect_size.block + padding.block_end + border.block_end;
+            // CSS Align § baseline-export clamps a scroll container's first baseline
+            // to its border box. The legacy last baseline still uses the margin edge.
+            if let Some(ref mut baseline) = baselines.first {
+                let block_start_border_edge = -padding.block_start - border.block_start;
+                *baseline = (*baseline).clamp(block_start_border_edge, block_end_border_edge);
+            }
+            baselines.last = Some(block_end_border_edge + margin.block_end);
         }
         baselines
     }

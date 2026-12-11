@@ -129767,6 +129767,19 @@
        ]
       ]
      },
+     "baseline-of-scrollable-003.html": [
+      "dbc69e267550033a5f0f56134e132086e67cd719",
+      [
+       null,
+       [
+        [
+         "/css/css-align/reference/baseline-of-scrollable-003-ref.html",
+         "=="
+        ]
+       ],
+       {}
+      ]
+     ],
      "baseline-of-scrollable-1a.html": [
       "a55e2318ca40f68500754bfccb582dd06c9f29c3",
       [
@@ -465270,6 +465283,10 @@
       ]
      },
      "reference": {
+      "baseline-of-scrollable-003-ref.html": [
+       "477252241ad5143ed1104134d91b0986c044ac4a",
+       []
+      ],
       "baseline-of-scrollable-1-ref.html": [
        "422660aff6b6b486ce3288469b4769e1497b071e",
        []
