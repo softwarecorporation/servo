@@ -500,7 +500,13 @@ impl VirtualMethods for HTMLDetailsElement {
     fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
         self.super_type().unwrap().children_changed(cx, mutation);
 
-        self.update_shadow_tree_contents(cx);
+        // A text change does not change which children go into which slot.
+        if !matches!(
+            mutation,
+            ChildrenMutation::ChangeText | ChildrenMutation::UnchangedText
+        ) {
+            self.update_shadow_tree_contents(cx);
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-details-element:html-element-insertion-steps>
