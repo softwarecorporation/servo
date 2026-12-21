@@ -435,7 +435,7 @@ pub fn jsid_to_string(cx: &js::context::JSContext, id: HandleId) -> Option<DOMSt
 impl<T: Float + crate::JSTraceable + ToJSValConvertible + 'static> ToJSValConvertible for Finite<T> {
     #[inline]
     unsafe fn to_jsval(&self, cx: *mut JSContext, rval: MutableHandleValue) {
-        (*self).to_jsval(cx, rval);
+        (**self).to_jsval(cx, rval);
     }
 }
 
