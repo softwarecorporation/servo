@@ -400,6 +400,9 @@ fn jsval_to_webdriver_inner(
         Ok(JSValue::Boolean(val.get().to_boolean()))
     } else if val.get().is_number() {
         Ok(JSValue::Number(val.to_number()))
+    } else if val.get().is_private_number() {
+        // A number that is not an exact i32 keeps its f64 bits under the private tag.
+        Ok(JSValue::Number(val.get().to_double()))
     } else if val.get().is_string() {
         let string = NonNull::new(val.to_string()).expect("Should have a non-Null String");
         let string = unsafe { jsstr_to_string(cx, string) };

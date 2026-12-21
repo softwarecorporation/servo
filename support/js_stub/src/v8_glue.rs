@@ -316,6 +316,14 @@ pub(crate) fn register_native(handle: *mut jsapi::JSObject, op: Option<jsapi::Na
     }
 }
 
+/// A Rust string as a script string value. Undefined when no page context exists.
+pub fn string_to_jsval(text: &str) -> jsapi::JSVal {
+    if !isolate_ready() {
+        return jsapi::JSVal::undefined();
+    }
+    with_scope(|hs| jsapi::JSVal::from_string(new_v8_string(hs, text)))
+}
+
 /// Put a property on the V8 object itself, so page scripts can see it. The
 /// side table is kept as well for callers that read through the shim.
 fn write_v8_property(obj: *mut jsapi::JSObject, key: &str, val: jsapi::JSVal) {
@@ -1944,9 +1952,7 @@ fn v8_local_to_jsval(
         {
             jsapi::JSVal::from_int32(n as i32)
         } else {
-            // ponytail: no NaN-box double tag yet; keep printable numeric string.
-            let s = new_v8_string(scope, &n.to_string());
-            jsapi::JSVal::from_string(s)
+            crate::jsval::DoubleValue(n)
         }
     } else if value.is_string() {
         let text = value
@@ -2186,7 +2192,7 @@ pub fn js_type_of_value(val: jsapi::JSVal) -> jsapi::JSType {
         jsapi::JSType::JSTYPE_NULL
     } else if val.is_boolean() {
         jsapi::JSType::JSTYPE_BOOLEAN
-    } else if val.is_number() {
+    } else if val.is_number() || val.is_private_number() {
         jsapi::JSType::JSTYPE_NUMBER
     } else if val.is_string() {
         jsapi::JSType::JSTYPE_STRING

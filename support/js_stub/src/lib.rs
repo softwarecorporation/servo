@@ -932,6 +932,14 @@ pub mod jsapi {
         pub fn is_number(&self) -> bool {
             matches!(self.asBits_ & Self::TAG_MASK, Self::INT32 | Self::UINT32)
         }
+        /// A number that is not an exact `i32`. `DoubleValue` stores its `f64`
+        /// bits under the private tag.
+        pub fn is_private_number(&self) -> bool {
+            (self.asBits_ & Self::TAG_MASK) == Self::PRIVATE
+        }
+        pub fn to_double(&self) -> f64 {
+            crate::jsval::fractional((self.asBits_ & Self::PAYLOAD_MASK) as usize)
+        }
         pub fn is_boolean(&self) -> bool {
             matches!(self.asBits_, Self::TRUE | Self::FALSE)
         }
@@ -7496,35 +7504,22 @@ pub mod conversions {
         }
     }
 
+    #[cfg(not(feature = "v8"))]
     macro_rules! primitive_to_jsval {
         ($($ty:ty),* $(,)?) => {
-            $(
-                impl ToJSValConvertible for $ty {
-                    unsafe fn to_jsval(&self, _cx: *mut jsapi::JSContext, mut rval: jsapi::MutableHandleValue) {
-                        rval.set(jsapi::JSVal::default());
-                    }
+            $( impl ToJSValConvertible for $ty {
+                unsafe fn to_jsval(&self, _cx: *mut jsapi::JSContext, mut rval: jsapi::MutableHandleValue) {
+                    rval.set(jsapi::JSVal::default());
                 }
-            )*
+            } )*
         };
     }
+    #[cfg(not(feature = "v8"))]
     primitive_to_jsval!(
-        (),
-        bool,
-        f32,
-        f64,
-        i8,
-        i16,
-        i32,
-        i64,
-        isize,
-        u8,
-        u16,
-        u32,
-        u64,
-        usize,
-        String
+        (), bool, f32, f64, i8, i16, i32, i64, isize, u8, u16, u32, u64, usize, String
     );
 
+    #[cfg(not(feature = "v8"))]
     macro_rules! primitive_from_jsval {
         ($($ty:ty => $config:ty),* $(,)?) => {
             $(
@@ -7537,6 +7532,7 @@ pub mod conversions {
             )*
         };
     }
+    #[cfg(not(feature = "v8"))]
     primitive_from_jsval!(
         bool => (),
         f32 => (),
@@ -7554,6 +7550,255 @@ pub mod conversions {
         String => (),
     );
 
+    #[cfg(feature = "v8")]
+    mod v8_primitives {
+        //! Numbers, booleans and strings converted between Rust and script.
+        //! Until these existed, every primitive a DOM getter returned was
+        //! `undefined`, and every number or boolean argument arrived as zero or
+        //! false.
+        use super::jsapi;
+        use crate::conversions::{ConversionBehavior, ConversionResult};
+        use super::{FromJSValConvertible, ToJSValConvertible};
+        use crate::v8_glue;
+
+        fn signed(value: i64) -> jsapi::JSVal {
+            match i32::try_from(value) {
+                Ok(small) => jsapi::JSVal::from_int32(small),
+                Err(_) => crate::jsval::NumberValue(value as f64),
+            }
+        }
+
+        fn unsigned(value: u64) -> jsapi::JSVal {
+            match i32::try_from(value) {
+                Ok(small) => jsapi::JSVal::from_int32(small),
+                Err(_) => match u32::try_from(value) {
+                    Ok(medium) => jsapi::JSVal::from_uint32(medium),
+                    Err(_) => crate::jsval::NumberValue(value as f64),
+                },
+            }
+        }
+
+        impl ToJSValConvertible for () {
+            unsafe fn to_jsval(
+                &self,
+                _cx: *mut jsapi::JSContext,
+                mut rval: jsapi::MutableHandleValue,
+            ) {
+                rval.set(jsapi::JSVal::undefined());
+            }
+        }
+
+        macro_rules! to_jsval_with {
+            ($($ty:ty => $convert:expr),* $(,)?) => {
+                $(impl ToJSValConvertible for $ty {
+                    unsafe fn to_jsval(
+                        &self,
+                        _cx: *mut jsapi::JSContext,
+                        mut rval: jsapi::MutableHandleValue,
+                    ) {
+                    #[allow(clippy::redundant_closure_call)]
+                    rval.set($convert(*self));
+                    }
+                })*
+            };
+        }
+        to_jsval_with!(
+            bool => |value: bool| jsapi::JSVal::from_bool(value),
+            f32 => |value: f32| crate::jsval::NumberValue(value as f64),
+            f64 => |value: f64| crate::jsval::NumberValue(value),
+            i8 => |value: i8| jsapi::JSVal::from_int32(value as i32),
+            i16 => |value: i16| jsapi::JSVal::from_int32(value as i32),
+            i32 => |value: i32| jsapi::JSVal::from_int32(value),
+            i64 => |value: i64| signed(value),
+            isize => |value: isize| signed(value as i64),
+            u8 => |value: u8| jsapi::JSVal::from_int32(value as i32),
+            u16 => |value: u16| jsapi::JSVal::from_int32(value as i32),
+            u32 => |value: u32| unsigned(value as u64),
+            u64 => |value: u64| unsigned(value),
+            usize => |value: usize| unsigned(value as u64),
+        );
+
+        impl ToJSValConvertible for String {
+            unsafe fn to_jsval(
+                &self,
+                _cx: *mut jsapi::JSContext,
+                mut rval: jsapi::MutableHandleValue,
+            ) {
+                rval.set(v8_glue::string_to_jsval(self));
+            }
+        }
+
+    impl ToJSValConvertible for &str {
+            unsafe fn to_jsval(
+                &self,
+                _cx: *mut jsapi::JSContext,
+                mut rval: jsapi::MutableHandleValue,
+            ) {
+                rval.set(v8_glue::string_to_jsval(self));
+            }
+        }
+
+        /// A script value as a number, following the conversions that occur for
+        /// WebIDL `double` arguments and results.
+        unsafe fn to_f64(value: jsapi::HandleValue<'_>) -> f64 {
+            let value = value.get();
+            if value.is_undefined() {
+                return f64::NAN;
+            }
+            if value.is_null() {
+                return 0.0;
+            }
+            if value.is_boolean() {
+                return if value.to_boolean() { 1.0 } else { 0.0 };
+            }
+            if value.is_number() {
+                return value.to_number();
+            }
+            if value.is_private_number() {
+                return value.to_double();
+            }
+            if value.is_string() {
+                return v8_glue::string_text(value.to_string())
+                    .and_then(|text| text.trim().parse::<f64>().ok())
+                    .unwrap_or(f64::NAN);
+            }
+            f64::NAN
+        }
+
+        /// A script value as a boolean, following ToBoolean.
+        unsafe fn to_boolean(value: jsapi::HandleValue<'_>) -> bool {
+            let value = value.get();
+            if value.is_undefined() || value.is_null() {
+                return false;
+            }
+            if value.is_boolean() {
+                return value.to_boolean();
+            }
+            if value.is_number() {
+                return value.to_number() != 0.0;
+            }
+            if value.is_private_number() {
+                return value.to_double() != 0.0 && !value.to_double().is_nan();
+            }
+            if value.is_string() {
+                return v8_glue::string_text(value.to_string()).is_some_and(|text| !text.is_empty());
+            }
+            true
+        }
+
+        /// WebIDL's integer conversion, for each of the three conversion
+        /// behaviours. Returns the value as a wide integer, or an error when
+        /// `EnforceRange` rejects it.
+        fn to_integer(value: f64, behavior: ConversionBehavior, bits: u32, signed_type: bool) -> Result<i128, ()> {
+            let span = 1i128 << bits;
+            let min = if signed_type { -(span >> 1) } else { 0 };
+            let max = if signed_type { (span >> 1) - 1 } else { span - 1 };
+            if value.is_nan() {
+                return match behavior {
+                    ConversionBehavior::EnforceRange => Err(()),
+                    _ => Ok(min),
+                };
+            }
+            let truncated = value.trunc();
+            match behavior {
+                ConversionBehavior::EnforceRange => {
+                    if !truncated.is_finite() || truncated < min as f64 || truncated > max as f64 {
+                        Err(())
+                    } else {
+                        Ok(truncated as i128)
+                    }
+                },
+                ConversionBehavior::Clamp => {
+                    if !truncated.is_finite() {
+                        return Ok(if truncated.is_sign_negative() { min } else { max });
+                    }
+                    Ok(truncated.clamp(min as f64, max as f64) as i128)
+                },
+                ConversionBehavior::Default => {
+                    if !truncated.is_finite() {
+                        return Ok(min);
+                    }
+                    let offset = if signed_type { truncated as i128 - min } else { truncated as i128 };
+                    Ok(offset.rem_euclid(span) + min)
+                },
+            }
+        }
+
+        macro_rules! from_jsval_integer {
+            ($($ty:ty),* $(,)?) => {
+                $(impl FromJSValConvertible for $ty {
+                    type Config = ConversionBehavior;
+
+                    unsafe fn from_jsval(
+                        _cx: *mut jsapi::JSContext,
+                        value: jsapi::HandleValue,
+                        option: Self::Config,
+                    ) -> Result<ConversionResult<Self>, ()> {
+                        let number = to_f64(value);
+                        to_integer(number, option, <$ty>::BITS, <$ty>::MIN < 0)
+                            .map(|integer| ConversionResult::Success(integer as $ty))
+                    }
+                })*
+            };
+        }
+        from_jsval_integer!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+        impl FromJSValConvertible for f64 {
+            type Config = ();
+
+            unsafe fn from_jsval(
+                _cx: *mut jsapi::JSContext,
+                value: jsapi::HandleValue,
+                _option: Self::Config,
+            ) -> Result<ConversionResult<Self>, ()> {
+                Ok(ConversionResult::Success(to_f64(value)))
+            }
+        }
+
+        impl FromJSValConvertible for f32 {
+            type Config = ();
+
+            unsafe fn from_jsval(
+                _cx: *mut jsapi::JSContext,
+                value: jsapi::HandleValue,
+                _option: Self::Config,
+            ) -> Result<ConversionResult<Self>, ()> {
+                Ok(ConversionResult::Success(to_f64(value) as f32))
+            }
+        }
+
+        impl FromJSValConvertible for bool {
+            type Config = ();
+
+            unsafe fn from_jsval(
+                _cx: *mut jsapi::JSContext,
+                value: jsapi::HandleValue,
+                _option: Self::Config,
+            ) -> Result<ConversionResult<Self>, ()> {
+                Ok(ConversionResult::Success(to_boolean(value)))
+            }
+        }
+
+        impl FromJSValConvertible for String {
+            type Config = ();
+
+            unsafe fn from_jsval(
+                cx: *mut jsapi::JSContext,
+                value: jsapi::HandleValue,
+                _option: Self::Config,
+            ) -> Result<ConversionResult<Self>, ()> {
+                let string = crate::rust::ToString(&(), value);
+                if string.is_null() {
+                    return Err(());
+                }
+                Ok(ConversionResult::Success(
+                    v8_glue::string_text(string).unwrap_or_default(),
+                ))
+            }
+        }
+    }
+
+    #[cfg(not(feature = "v8"))]
     impl ToJSValConvertible for &str {
         unsafe fn to_jsval(&self, _cx: *mut jsapi::JSContext, mut rval: jsapi::MutableHandleValue) {
             rval.set(jsapi::JSVal::default());
@@ -7741,13 +7986,41 @@ pub mod jsval {
     pub fn BooleanValue(b: bool) -> JSVal {
         JSVal::from_bool(b)
     }
+    thread_local! {
+        /// Distinct numbers that are not exact `i32` values. A script value holds
+        /// one as an index under the private tag, because the tag occupies the
+        /// top byte that a number needs.
+        static FRACTIONAL_NUMBERS: std::cell::RefCell<(
+            std::collections::HashMap<u64, usize>,
+            Vec<f64>,
+        )> = std::cell::RefCell::new((std::collections::HashMap::new(), Vec::new()));
+    }
+
+    /// Store a number that is not an exact `i32` on this thread and return its index.
+    pub(crate) fn store_fractional(d: f64) -> usize {
+        FRACTIONAL_NUMBERS.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if let Some(&index) = pool.0.get(&d.to_bits()) {
+                return index;
+            }
+            let index = pool.1.len();
+            pool.1.push(d);
+            pool.0.insert(d.to_bits(), index);
+            index
+        })
+    }
+
+    /// The number stored at `index` on this thread.
+    pub(crate) fn fractional(index: usize) -> f64 {
+        FRACTIONAL_NUMBERS.with(|pool| pool.borrow().1.get(index).copied().unwrap_or(f64::NAN))
+    }
+
     pub fn DoubleValue(d: f64) -> JSVal {
-        // ponytail: no NaN-box double tag; use int when exact, else private bits of f64.
         if d.is_finite() && d == (d as i32 as f64) && (i32::MIN as f64..=i32::MAX as f64).contains(&d)
         {
             JSVal::from_int32(d as i32)
         } else {
-            JSVal::from_private(d.to_bits() as *const std::ffi::c_void)
+            JSVal::from_private(store_fractional(d) as *const std::ffi::c_void)
         }
     }
     pub fn Int32Value(i: i32) -> JSVal {

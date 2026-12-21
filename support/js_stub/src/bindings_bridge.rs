@@ -136,8 +136,9 @@ pub(crate) fn jsval_to_v8<'s>(
         Some(v8::null(scope).into())
     } else if val.is_boolean() {
         Some(v8::Boolean::new(scope, val.to_boolean()).into())
-    } else if val.is_number() {
-        Some(v8::Number::new(scope, val.to_number()).into())
+    } else if val.is_number() || val.is_private_number() {
+        let number = if val.is_number() { val.to_number() } else { val.to_double() };
+        Some(v8::Number::new(scope, number).into())
     } else if val.is_string() {
         v8_glue::lookup_string(val.to_string())
             .map(|g| v8::Local::new(scope, g))
@@ -264,7 +265,7 @@ fn accessor_function_callback(
         return;
     };
     let index = external.value() as usize;
-    let Some((name, pair)) = ACCESSOR_FUNCTIONS.with(|f| f.borrow().get(index).cloned()) else {
+    let Some((_name, pair)) = ACCESSOR_FUNCTIONS.with(|f| f.borrow().get(index).cloned()) else {
         return;
     };
     let Some(handle) = handle_for_object(scope, args.this()) else {
