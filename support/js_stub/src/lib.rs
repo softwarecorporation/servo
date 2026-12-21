@@ -7,6 +7,9 @@ mod macros;
 #[cfg(feature = "v8")]
 pub mod v8_glue;
 
+#[cfg(feature = "v8")]
+pub(crate) mod bindings_bridge;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ptr;
@@ -435,7 +438,8 @@ pub mod glue {
         argc: u32,
         vp: *mut jsapi::JSVal,
     ) -> bool {
-        crate::v8_glue::call_jit_getter_op(info, unsafe { cx.raw_cx() }, obj, this, argc, vp)
+        // SAFETY: callers pass the vp of a live native call.
+        unsafe { crate::v8_glue::call_jit_getter_op(info, cx.raw_cx(), obj, this, argc, vp) }
     }
 
     #[cfg(not(feature = "v8"))]
@@ -481,7 +485,8 @@ pub mod glue {
         argc: u32,
         vp: *mut jsapi::JSVal,
     ) -> bool {
-        crate::v8_glue::call_jit_setter_op(info, cx, obj, this, argc, vp)
+        // SAFETY: callers pass the vp of a live native call.
+        unsafe { crate::v8_glue::call_jit_setter_op(info, cx, obj, this, argc, vp) }
     }
 
     #[cfg(not(feature = "v8"))]
@@ -677,8 +682,17 @@ pub mod glue {
     pub fn GetProxyHandlerExtra(proxy: *mut jsapi::JSObject) -> *mut std::ffi::c_void {
         crate::v8_glue::get_proxy_handler_extra(proxy)
     }
+    #[cfg(not(feature = "v8"))]
     pub fn RUST_FUNCTION_VALUE_TO_JITINFO<V>(_value: V) -> *const jsapi::JSJitInfo {
         ::std::ptr::null()
+    }
+    #[cfg(feature = "v8")]
+    pub fn RUST_FUNCTION_VALUE_TO_JITINFO(value: jsapi::JSVal) -> *const jsapi::JSJitInfo {
+        let info = crate::bindings_bridge::function_jitinfo(value.to_object());
+        if info.is_null() {
+            crate::bindings_bridge::trace("no call information for the callee");
+        }
+        info
     }
 }
 
@@ -1514,7 +1528,8 @@ pub mod jsapi {
                 argc_: argc,
                 _constructing_: false,
                 _pad_: [0u8; 3],
-                // In this shim, vp[0] is rval, vp[1] is callee, and argv starts at vp[2].
+                // SpiderMonkey layout: vp[0] holds the callee on entry and the return
+                // value on exit, vp[1] is `this`, and arguments start at vp[2].
                 argv_: unsafe { vp.offset(2) },
                 rval_: vp,
             }
@@ -1536,11 +1551,15 @@ pub mod jsapi {
             if self.rval_.is_null() {
                 HandleValue::null()
             } else {
-                unsafe { HandleValue::from_raw(self.rval_.add(1) as *const JSVal) }
+                unsafe { HandleValue::from_raw(self.rval_ as *const JSVal) }
             }
         }
         pub fn thisv(&self) -> HandleValue<'_> {
-            HandleValue::null()
+            if self.rval_.is_null() {
+                HandleValue::null()
+            } else {
+                unsafe { HandleValue::from_raw(self.rval_.add(1) as *const JSVal) }
+            }
         }
         pub fn is_constructing(&self) -> bool {
             false
@@ -1781,8 +1800,9 @@ pub mod jsapi {
         pub _base: *mut JSVal,
     }
     impl JSJitGetterCallArgs {
-        pub fn get(&self, _index: u32) -> HandleValue<'_> {
-            HandleValue::null()
+        pub fn get(&self, index: u32) -> HandleValue<'_> {
+            // Arguments start at vp[2] in the SpiderMonkey call layout.
+            unsafe { HandleValue::from_raw(self._base.add(2 + index as usize) as *const JSVal) }
         }
         pub fn rval(&self) -> MutableHandleValue<'_> {
             unsafe { MutableHandleValue::from_raw(self._base) }
@@ -1795,8 +1815,9 @@ pub mod jsapi {
         pub argc_: u32,
     }
     impl JSJitMethodCallArgs {
-        pub fn get(&self, _index: u32) -> HandleValue<'_> {
-            HandleValue::null()
+        pub fn get(&self, index: u32) -> HandleValue<'_> {
+            // Arguments start at vp[2] in the SpiderMonkey call layout.
+            unsafe { HandleValue::from_raw(self._base.add(2 + index as usize) as *const JSVal) }
         }
         pub fn rval(&self) -> MutableHandleValue<'_> {
             unsafe { MutableHandleValue::from_raw(self._base) }
@@ -1809,8 +1830,9 @@ pub mod jsapi {
         pub argc_: u32,
     }
     impl JSJitSetterCallArgs {
-        pub fn get(&self, _index: u32) -> HandleValue<'_> {
-            HandleValue::null()
+        pub fn get(&self, index: u32) -> HandleValue<'_> {
+            // Arguments start at vp[2] in the SpiderMonkey call layout.
+            unsafe { HandleValue::from_raw(self._base.add(2 + index as usize) as *const JSVal) }
         }
         pub fn rval(&self) -> MutableHandleValue<'_> {
             unsafe { MutableHandleValue::from_raw(self._base) }
@@ -4418,12 +4440,25 @@ pub mod rust {
         {
             crate::v8_glue::get_property_keys(obj.into(), ids.into())
         }
+        #[cfg(not(feature = "v8"))]
         pub unsafe fn JS_CopyOwnPropertiesAndPrivateFields<C: ?Sized, T, O>(
             _cx: &C,
             _target: T,
             _obj: O,
         ) -> bool {
             true
+        }
+        #[cfg(feature = "v8")]
+        pub unsafe fn JS_CopyOwnPropertiesAndPrivateFields<C: ?Sized, T, O>(
+            _cx: &C,
+            target: T,
+            obj: O,
+        ) -> bool
+        where
+            T: Into<*mut jsapi::JSObject>,
+            O: Into<*mut jsapi::JSObject>,
+        {
+            crate::bindings_bridge::copy_own_properties(target.into(), obj.into())
         }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn JS_DefinePropertyById2<C: ?Sized, O, I, V, A>(
@@ -5477,41 +5512,26 @@ pub mod rust {
     where
         O: Into<*mut super::jsapi::JSObject> + Copy,
     {
-        for method in methods {
-            // SAFETY: Servo's JSFunctionSpec method arrays use the string_ name variant.
-            let name = unsafe { method.name.string_ } as *const u8;
-            if name.is_null() {
-                break;
-            }
-            let Some(name_string) = crate::v8_glue::property_name_from_raw(name) else {
-                continue;
-            };
-            let fun = crate::v8_glue::js_new_function(
-                ptr::null_mut(),
-                method.call.op,
-                method.nargs as u32,
-                method.flags as u32,
-                Some(name_string.clone()),
-            );
-            let fun_obj = crate::v8_glue::get_function_object(fun);
-            if fun_obj.is_null()
-                || !crate::v8_glue::set_property(
-                    obj.into(),
-                    &name_string,
-                    super::jsapi::JSVal::from_object(fun_obj),
-                )
-            {
-                return Err(());
-            }
-        }
-        Ok(())
+        crate::bindings_bridge::define_methods(obj.into(), methods)
     }
+    #[cfg(not(feature = "v8"))]
     pub fn define_properties<C: ?Sized, O>(
         _cx: &C,
         _obj: O,
         _props: &[super::jsapi::JSPropertySpec],
     ) -> Result<(), ()> {
         Ok(())
+    }
+    #[cfg(feature = "v8")]
+    pub fn define_properties<C: ?Sized, O>(
+        _cx: &C,
+        obj: O,
+        props: &[super::jsapi::JSPropertySpec],
+    ) -> Result<(), ()>
+    where
+        O: Into<*mut super::jsapi::JSObject> + Copy,
+    {
+        crate::bindings_bridge::define_properties(obj.into(), props)
     }
 
     pub unsafe trait CustomTrace {
@@ -6703,8 +6723,36 @@ pub mod rust {
         }
     }
 
+    #[cfg(not(feature = "v8"))]
     pub unsafe fn ToString<C: ?Sized, V>(_cx: &C, _val: V) -> *mut super::jsapi::JSString {
         std::ptr::null_mut()
+    }
+    #[cfg(feature = "v8")]
+    pub unsafe fn ToString<C: ?Sized, V>(
+        _cx: &C,
+        val: V,
+    ) -> *mut super::jsapi::JSString
+    where
+        V: super::jsapi::ToJsapiPropertyValue,
+    {
+        let value = val.to_jsapi_property_value();
+        if value.is_string() {
+            return value.to_string();
+        }
+        // Convert anything else through V8's own ToString.
+        if !crate::v8_glue::isolate_ready() {
+            return std::ptr::null_mut();
+        }
+        crate::v8_glue::with_scope(|hs| {
+            let Some(v) = crate::bindings_bridge::jsval_to_v8(hs, value) else {
+                return std::ptr::null_mut();
+            };
+            let Some(s) = v.to_string(hs) else {
+                return std::ptr::null_mut();
+            };
+            let text = s.to_rust_string_lossy(hs);
+            crate::v8_glue::new_v8_string(hs, &text)
+        })
     }
     pub unsafe trait Trace {
         unsafe fn trace(&self, _tracer: *mut super::jsapi::JSTracer) {}
@@ -7369,11 +7417,42 @@ pub mod conversions {
         }
     }
 
+    /// A script string handle in any of the forms callers pass.
+    pub trait ToJsStringPtr {
+        fn to_js_string_ptr(self) -> *mut jsapi::JSString;
+    }
+    impl ToJsStringPtr for *mut jsapi::JSString {
+        fn to_js_string_ptr(self) -> *mut jsapi::JSString {
+            self
+        }
+    }
+    impl ToJsStringPtr for *const jsapi::JSString {
+        fn to_js_string_ptr(self) -> *mut jsapi::JSString {
+            self as *mut jsapi::JSString
+        }
+    }
+    impl ToJsStringPtr for std::ptr::NonNull<jsapi::JSString> {
+        fn to_js_string_ptr(self) -> *mut jsapi::JSString {
+            self.as_ptr()
+        }
+    }
+
+    #[cfg(not(feature = "v8"))]
     pub fn jsstr_to_string<C, S>(_cx: C, _s: S) -> String {
         String::new()
     }
+    #[cfg(feature = "v8")]
+    pub fn jsstr_to_string<C, S: ToJsStringPtr>(_cx: C, s: S) -> String {
+        // The shim keeps each script string's text as UTF-8 beside its handle.
+        crate::v8_glue::string_text(s.to_js_string_ptr()).unwrap_or_default()
+    }
+    #[cfg(not(feature = "v8"))]
     pub fn latin1_to_string<C, S>(_cx: C, _s: S) -> String {
         String::new()
+    }
+    #[cfg(feature = "v8")]
+    pub fn latin1_to_string<C, S: ToJsStringPtr>(_cx: C, s: S) -> String {
+        crate::v8_glue::string_text(s.to_js_string_ptr()).unwrap_or_default()
     }
     pub struct Utf8Chars {
         ptr: *const u8,
@@ -7393,8 +7472,14 @@ pub mod conversions {
             self.len
         }
     }
+    #[cfg(not(feature = "v8"))]
     pub unsafe fn ToString(_cx: *mut jsapi::JSContext, _val: jsapi::JSVal) -> String {
         String::new()
+    }
+    #[cfg(feature = "v8")]
+    pub unsafe fn ToString(_cx: *mut jsapi::JSContext, val: jsapi::JSVal) -> String {
+        let string = crate::rust::ToString(&(), val);
+        crate::v8_glue::string_text(string).unwrap_or_default()
     }
 
     pub trait FromJSValConvertibleRc: Sized {
@@ -7988,8 +8073,14 @@ pub const JSCLASS_IS_GLOBAL: u32 = 1 << 5;
 pub const JSCLASS_IS_PROXY: u32 = 1 << 3;
 pub const JSCLASS_RESERVED_SLOTS_MASK: u32 = 0xff << 8;
 pub const JSCLASS_USERBIT1: u32 = 1 << 14;
+#[cfg(not(feature = "v8"))]
 pub fn JS_CALLEE<C>(_cx: C, _vp: *mut jsapi::JSVal) -> jsapi::JSVal {
     jsapi::JSVal::default()
+}
+#[cfg(feature = "v8")]
+pub fn JS_CALLEE<C>(_cx: C, vp: *mut jsapi::JSVal) -> jsapi::JSVal {
+    // vp[0] holds the callee while a native runs.
+    unsafe { *vp }
 }
 
 pub mod js {

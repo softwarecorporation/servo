@@ -211,6 +211,132 @@ pub(crate) fn lookup_object(ptr: *mut jsapi::JSObject) -> Option<v8::Global<v8::
     OBJECT_MAP.with(|m| m.borrow().get(&(ptr as usize)).cloned())
 }
 
+pub(crate) fn lookup_string(ptr: *mut jsapi::JSString) -> Option<v8::Global<v8::String>> {
+    if ptr.is_null() {
+        return None;
+    }
+    STRING_MAP.with(|m| m.borrow().get(&(ptr as usize)).cloned())
+}
+
+thread_local! {
+    /// Set once `create_dom_global` has made the thread's V8 isolate and context.
+    static V8_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// How many `with_scope` calls are active on this thread. The isolate cell
+    /// is borrowed for the whole of the outermost one.
+    static SCOPE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
+    /// The handle scope of the V8 callback that is running on this thread, when
+    /// shim calls arrive from inside a callback.
+    static CALLER_SCOPE: std::cell::Cell<*mut v8::HandleScope<'static>> =
+        const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+/// The V8 context the shim is currently using, as a local in `hs`.
+fn current_context<'s>(hs: &mut v8::HandleScope<'s>) -> v8::Local<'s, v8::Context> {
+    let ctx_id = GLOBAL_ID.with(|g| g.borrow().expect("no global context set"));
+    let ctx_global = crate::V8_CONTEXTS.with(|m| {
+        m.borrow()
+            .get(&ctx_id)
+            .cloned()
+            .expect("global context ID not in context map")
+    });
+    v8::Local::new(hs, ctx_global)
+}
+
+/// Runs `f` with `scope` as the scope that re-entered shim calls nest in.
+pub(crate) fn in_caller_scope<R>(scope: *mut v8::HandleScope<'_>, f: impl FnOnce() -> R) -> R {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CALLER_SCOPE.with(|c| c.set(self.0 as *mut _));
+        }
+    }
+    let _restore = Restore(CALLER_SCOPE.with(|c| c.replace(scope as *mut _ as *mut _)) as usize);
+    f()
+}
+
+/// Releases one `with_scope` level, also when the closure panics.
+struct ScopeDepthGuard;
+
+impl Drop for ScopeDepthGuard {
+    fn drop(&mut self) {
+        SCOPE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+pub(crate) fn isolate_ready() -> bool {
+    V8_READY.with(|ready| ready.get())
+}
+
+/// List the data properties defined on an object through the shim.
+pub(crate) fn properties_of(obj: *mut jsapi::JSObject, out: &mut Vec<(String, jsapi::JSVal)>) {
+    if obj.is_null() {
+        return;
+    }
+    PROPERTIES.with(|props| {
+        out.extend(
+            props
+                .borrow()
+                .iter()
+                .filter(|((handle, _), _)| *handle == obj as usize)
+                .map(|((_, name), value)| (name.clone(), *value)),
+        );
+    });
+}
+
+/// Store a value in the shim's property table only.
+pub(crate) fn set_property_side_table(obj: *mut jsapi::JSObject, name: &str, val: jsapi::JSVal) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    PROPERTIES.with(|props| {
+        props
+            .borrow_mut()
+            .insert((obj as usize, name.to_string()), val);
+    });
+    true
+}
+
+/// Store a V8 object that page script created, using its own creation context.
+pub(crate) fn store_object_in_context<'s>(
+    scope: &mut v8::HandleScope<'s>,
+    obj: v8::Local<v8::Object>,
+) -> *mut jsapi::JSObject {
+    let context = obj.creation_context(scope);
+    let cs = &mut v8::ContextScope::new(scope, context);
+    store_object(cs, obj)
+}
+
+pub(crate) fn register_native(handle: *mut jsapi::JSObject, op: Option<jsapi::NativeCallback>) {
+    if let Some(op) = op {
+        FUNCTION_NATIVES.with(|m| {
+            m.borrow_mut().insert(handle as usize, op);
+        });
+    }
+}
+
+/// Put a property on the V8 object itself, so page scripts can see it. The
+/// side table is kept as well for callers that read through the shim.
+fn write_v8_property(obj: *mut jsapi::JSObject, key: &str, val: jsapi::JSVal) {
+    if !isolate_ready() {
+        return;
+    }
+    with_scope(|hs| {
+        let Some(o) = lookup_object(obj) else {
+            return;
+        };
+        let o = v8::Local::new(hs, o);
+        let Some(k) = v8::String::new(hs, key) else {
+            return;
+        };
+        let Some(v) = crate::bindings_bridge::jsval_to_v8(hs, val) else {
+            return;
+        };
+        let _ = o.set(hs, k.into(), v);
+    });
+}
+
 pub(crate) fn store_string(
     scope: &mut v8::ContextScope<v8::HandleScope>,
     s: v8::Local<v8::String>,
@@ -301,6 +427,7 @@ pub fn create_dom_global(
         }
         global
     });
+    V8_READY.with(|ready| ready.set(true));
     // Bootstrap after isolate RefCell is released (evaluate_script re-enters with_scope).
     let _ = install_console_log_bridge();
     let _ = install_window_event_target_bootstrap();
@@ -878,6 +1005,21 @@ pub fn set_prototype(
             }
         }
     });
+    // Page scripts look methods up through the real prototype chain. The
+    // context's global proxy is left alone: V8 requires its prototype to stay
+    // the global object, and replacing it cuts page scripts off from every
+    // bare identifier.
+    if isolate_ready() {
+        with_scope(|hs| {
+            if let (Some(o), Some(p)) = (lookup_object(obj), lookup_object(proto)) {
+                let o = v8::Local::new(hs, o);
+                let p = v8::Local::new(hs, p);
+                if o != hs.get_current_context().global(hs) {
+                    let _ = o.set_prototype(hs, p.into());
+                }
+            }
+        });
+    }
     obj
 }
 
@@ -929,8 +1071,10 @@ pub fn call_function(
     };
 
     let argc = args.length_.min(u32::MAX as usize) as u32;
+    // SpiderMonkey layout: vp[0] holds the callee and then the return value,
+    // vp[1] is `this`.
     let mut vp = Vec::with_capacity(argc as usize + 2);
-    vp.push(jsapi::JSVal::undefined());
+    vp.push(jsapi::JSVal::from_object(obj));
     vp.push(jsapi::JSVal::from_object(obj));
     if !args.elements_.is_null() {
         for i in 0..argc as usize {
@@ -1039,8 +1183,9 @@ pub fn set_property_by_name(obj: *mut jsapi::JSObject, name: *const u8, val: jsa
         return false;
     };
     PROPERTIES.with(|props| {
-        props.borrow_mut().insert((obj as usize, name), val);
+        props.borrow_mut().insert((obj as usize, name.clone()), val);
     });
+    write_v8_property(obj, &name, val);
     true
 }
 
@@ -1053,6 +1198,7 @@ pub fn set_property(obj: *mut jsapi::JSObject, name: &str, val: jsapi::JSVal) ->
             .borrow_mut()
             .insert((obj as usize, name.to_string()), val);
     });
+    write_v8_property(obj, name, val);
     true
 }
 
@@ -1085,8 +1231,9 @@ pub fn set_property_by_jsid(obj: *mut jsapi::JSObject, id: jsapi::jsid, val: jsa
         return false;
     };
     PROPERTIES.with(|props| {
-        props.borrow_mut().insert((obj as usize, name), val);
+        props.borrow_mut().insert((obj as usize, name.clone()), val);
     });
+    write_v8_property(obj, &name, val);
     true
 }
 
@@ -1398,37 +1545,82 @@ pub fn has_latin1_chars(s: *mut jsapi::JSString) -> bool {
 // ── JIT callbacks ──────────────────────────────────────────────────────────
 
 /// Return false → the caller falls back to the interpreted binding path.
-pub fn call_jit_getter_op(
-    _info: *const jsapi::JSJitInfo,
-    _cx: *mut jsapi::JSContext,
-    _obj: jsapi::HandleObject<'_>,
-    _this: *mut std::ffi::c_void,
+pub unsafe fn call_jit_getter_op(
+    info: *const jsapi::JSJitInfo,
+    cx: *mut jsapi::JSContext,
+    obj: jsapi::HandleObject<'_>,
+    this: *mut std::ffi::c_void,
     _argc: u32,
-    _vp: *mut jsapi::JSVal,
+    vp: *mut jsapi::JSVal,
 ) -> bool {
-    false
+    let Some(info) = (unsafe { info.as_ref() }) else {
+        return false;
+    };
+    let Some(op) = info.__bindgen_anon_1.getter else {
+        return false;
+    };
+    // SAFETY: callers pass the vp of a native call, which stays live for the call.
+    unsafe { op(cx, obj, this, jsapi::JSJitGetterCallArgs { _base: vp }) }
 }
 
-pub fn call_jit_method_op(
-    _info: *const jsapi::JSJitInfo,
-    _cx: *mut jsapi::JSContext,
-    _obj: jsapi::HandleObject<'_>,
-    _this: *mut std::ffi::c_void,
-    _argc: u32,
-    _vp: *mut jsapi::JSVal,
+pub unsafe fn call_jit_method_op(
+    info: *const jsapi::JSJitInfo,
+    cx: *mut jsapi::JSContext,
+    obj: jsapi::HandleObject<'_>,
+    this: *mut std::ffi::c_void,
+    argc: u32,
+    vp: *mut jsapi::JSVal,
 ) -> bool {
-    false
+    let Some(info) = (unsafe { info.as_ref() }) else {
+        return false;
+    };
+    let Some(op) = info.__bindgen_anon_1.method else {
+        return false;
+    };
+    // SAFETY: callers pass the vp of a native call, which stays live for the call.
+    let ok = unsafe {
+        op(
+            cx,
+            obj,
+            this,
+            &jsapi::JSJitMethodCallArgs {
+                _base: vp,
+                argc_: argc,
+            },
+        )
+    };
+    crate::bindings_bridge::trace(&format!("call_jit_method_op: native returned {ok}"));
+    ok
 }
 
-pub fn call_jit_setter_op<O>(
-    _info: *const jsapi::JSJitInfo,
-    _cx: *mut jsapi::JSContext,
+pub unsafe fn call_jit_setter_op<O>(
+    info: *const jsapi::JSJitInfo,
+    cx: *mut jsapi::JSContext,
     _obj: O,
-    _this: *mut std::ffi::c_void,
-    _argc: u32,
-    _vp: *mut jsapi::JSVal,
+    this: *mut std::ffi::c_void,
+    argc: u32,
+    vp: *mut jsapi::JSVal,
 ) -> bool {
-    false
+    let Some(info) = (unsafe { info.as_ref() }) else {
+        return false;
+    };
+    let Some(op) = info.__bindgen_anon_1.setter else {
+        return false;
+    };
+    // Generated setters ignore the object handle and read `this` from vp.
+    let obj = jsapi::HandleObject::null();
+    // SAFETY: callers pass the vp of a native call, which stays live for the call.
+    unsafe {
+        op(
+            cx,
+            obj,
+            this,
+            jsapi::JSJitSetterCallArgs {
+                _base: vp,
+                argc_: argc,
+            },
+        )
+    }
 }
 
 // ── Proxy handler management ──────────────────────────────────────────────
@@ -2080,7 +2272,24 @@ pub fn fire_on_new_global_object(global: *mut jsapi::JSObject) {
 
 /// Helper: creates a HandleScope + ContextScope for the current global realm,
 /// calls `f` with the HandleScope (so V8 handle allocation works).
-fn with_scope<R>(f: impl FnOnce(&mut v8::ContextScope<v8::HandleScope>) -> R) -> R {
+pub(crate) fn with_scope<R>(f: impl FnOnce(&mut v8::ContextScope<v8::HandleScope>) -> R) -> R {
+    if SCOPE_DEPTH.with(|d| d.get()) > 0 {
+        // Re-entered from a V8 callback that runs inside an open scope. The
+        // isolate cell is already borrowed, so open a nested scope on the
+        // callback's handle scope instead.
+        let caller = CALLER_SCOPE.with(|c| c.get());
+        if !caller.is_null() {
+            SCOPE_DEPTH.with(|d| d.set(d.get() + 1));
+            let _depth = ScopeDepthGuard;
+            let caller = unsafe { &mut *caller };
+            let hs = &mut v8::HandleScope::new(caller);
+            let context = current_context(hs);
+            let cs = &mut v8::ContextScope::new(hs, context);
+            return f(cs);
+        }
+    }
+    SCOPE_DEPTH.with(|d| d.set(d.get() + 1));
+    let _depth = ScopeDepthGuard;
     crate::V8_ISOLATE.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let isolate = borrow
