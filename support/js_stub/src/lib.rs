@@ -7895,9 +7895,10 @@ pub mod conversions {
     }
 
     impl<T: ToJSValConvertible> ToJSValConvertible for Option<T> {
-        unsafe fn to_jsval(&self, cx: *mut jsapi::JSContext, rval: jsapi::MutableHandleValue) {
-            if let Some(value) = self {
-                unsafe { value.to_jsval(cx, rval) }
+        unsafe fn to_jsval(&self, cx: *mut jsapi::JSContext, mut rval: jsapi::MutableHandleValue) {
+            match self {
+                Some(value) => unsafe { value.to_jsval(cx, rval) },
+                None => rval.set(jsapi::JSVal::null()),
             }
         }
     }
