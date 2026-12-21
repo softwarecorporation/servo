@@ -1725,11 +1725,14 @@ pub unsafe fn call_jit_setter_op<O>(
 
 // ── Proxy handler management ──────────────────────────────────────────────
 
+/// A proxy handler for `extra`, which for a DOM proxy is its `DOMClass`.
+/// Each call gives a handler of its own: the traps live on the caller's stack,
+/// so their address is shared by every handler made from the same code.
 pub fn create_proxy_handler(
     _traps: &crate::glue::ProxyTraps,
     extra: *const std::ffi::c_void,
 ) -> *mut std::ffi::c_void {
-    let handler = _traps as *const _ as *mut std::ffi::c_void;
+    let handler = Box::into_raw(Box::new(extra as usize)) as *mut std::ffi::c_void;
     if let Ok(mut handlers) = proxy_handler_extras().lock() {
         handlers.insert(handler as usize, extra as usize);
     }
