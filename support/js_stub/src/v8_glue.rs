@@ -635,6 +635,26 @@ pub fn get_non_ccw_object_global(obj: *mut jsapi::JSObject) -> *mut jsapi::JSObj
     obj
 }
 
+/// A script value for a sequence: an array with `values` in order. Without a
+/// V8 isolate, which a thread that runs no script has, the value is an object
+/// that holds them in the shim's tables.
+pub fn sequence_to_jsval(values: Vec<jsapi::JSVal>) -> jsapi::JSVal {
+    if !isolate_ready() {
+        return jsapi::JSVal::from_object(new_array_object(values));
+    }
+    with_scope(|hs| {
+        let mut converted = Vec::with_capacity(values.len());
+        for value in &values {
+            match crate::bindings_bridge::jsval_to_v8(hs, *value) {
+                Some(value) => converted.push(value),
+                None => return jsapi::JSVal::undefined(),
+            }
+        }
+        let array = v8::Array::new_with_elements(hs, &converted);
+        crate::bindings_bridge::v8_to_jsval(hs, array.into())
+    })
+}
+
 pub fn new_array_object(values: Vec<jsapi::JSVal>) -> *mut jsapi::JSObject {
     let obj = js_new_object();
     set_property_by_name(
