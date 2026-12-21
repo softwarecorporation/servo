@@ -355,15 +355,22 @@ pub mod glue {
     #[cfg(not(feature = "v8"))]
     pub fn GetProxyPrivate<O, V>(_proxy: O, _out: V) {}
     #[cfg(feature = "v8")]
-    pub fn GetProxyPrivate<O, V>(_proxy: O, _out: V) {
-        crate::v8_glue::get_proxy_private()
+    pub fn GetProxyPrivate<O: Into<*mut jsapi::JSObject>>(proxy: O, out: *mut jsapi::JSVal) {
+        if !out.is_null() {
+            // SAFETY: the out pointer is checked above.
+            unsafe { *out = crate::v8_glue::get_proxy_private(proxy.into()) };
+        }
     }
 
     #[cfg(not(feature = "v8"))]
     pub fn SetProxyPrivate<O, V>(_proxy: O, _priv: V) {}
     #[cfg(feature = "v8")]
-    pub fn SetProxyPrivate<O, V>(_proxy: O, _priv: V) {
-        crate::v8_glue::set_proxy_private()
+    pub fn SetProxyPrivate<O, V>(proxy: O, value: V)
+    where
+        O: Into<*mut jsapi::JSObject>,
+        V: ToSlotValue,
+    {
+        crate::v8_glue::set_proxy_private(proxy.into(), value.to_slot_value())
     }
 
     #[cfg(not(feature = "v8"))]
@@ -1521,6 +1528,13 @@ pub mod jsapi {
     pub fn UndefinedHandleValue() -> HandleValue<'static> {
         HandleValue::null()
     }
+    /// A handle to an undefined value, for an argument a caller did not pass.
+    fn undefined_argument() -> HandleValue<'static> {
+        static UNDEFINED: std::sync::OnceLock<JSVal> = std::sync::OnceLock::new();
+        // SAFETY: the value is static, so the handle outlives every use of it.
+        unsafe { HandleValue::from_raw(UNDEFINED.get_or_init(JSVal::undefined) as *const JSVal) }
+    }
+
     #[derive(Copy, Clone)]
     #[repr(C)]
     pub struct CallArgs {
@@ -1546,7 +1560,8 @@ pub mod jsapi {
             if (index as usize) < self.argc_ as usize {
                 unsafe { HandleValue::from_raw(self.argv_.offset(index as isize)) }
             } else {
-                HandleValue::null()
+                // An argument the caller did not pass reads as undefined.
+                undefined_argument()
             }
         }
         pub fn rval(&self) -> MutableHandleValue<'_> {
@@ -1808,9 +1823,9 @@ pub mod jsapi {
         pub _base: *mut JSVal,
     }
     impl JSJitGetterCallArgs {
-        pub fn get(&self, index: u32) -> HandleValue<'_> {
-            // Arguments start at vp[2] in the SpiderMonkey call layout.
-            unsafe { HandleValue::from_raw(self._base.add(2 + index as usize) as *const JSVal) }
+        pub fn get(&self, _index: u32) -> HandleValue<'_> {
+            // A getter is called with no arguments.
+            undefined_argument()
         }
         pub fn rval(&self) -> MutableHandleValue<'_> {
             unsafe { MutableHandleValue::from_raw(self._base) }
@@ -1824,6 +1839,9 @@ pub mod jsapi {
     }
     impl JSJitMethodCallArgs {
         pub fn get(&self, index: u32) -> HandleValue<'_> {
+            if index >= self.argc_ {
+                return undefined_argument();
+            }
             // Arguments start at vp[2] in the SpiderMonkey call layout.
             unsafe { HandleValue::from_raw(self._base.add(2 + index as usize) as *const JSVal) }
         }
@@ -1839,6 +1857,9 @@ pub mod jsapi {
     }
     impl JSJitSetterCallArgs {
         pub fn get(&self, index: u32) -> HandleValue<'_> {
+            if index >= self.argc_ {
+                return undefined_argument();
+            }
             // Arguments start at vp[2] in the SpiderMonkey call layout.
             unsafe { HandleValue::from_raw(self._base.add(2 + index as usize) as *const JSVal) }
         }
@@ -2827,7 +2848,8 @@ pub mod jsapi {
         I: Into<jsid>,
         V: SetJsapiValOut,
     {
-        match crate::v8_glue::get_property_by_jsid(obj.into(), id.into()) {
+        let obj = obj.into();
+        match crate::bindings_bridge::get_property(obj, id.into(), JSVal::from_object(obj)) {
             Some(val) => {
                 vp.set_jsapi_val_out(val);
                 true
@@ -2941,7 +2963,7 @@ pub mod jsapi {
         PromiseUserInputEventHandlingState::DontCare
     }
     pub fn GetRealmPrincipals<R>(_realm: R) -> *mut JSPrincipals {
-        ptr::null_mut()
+        crate::v8_glue::current_principals()
     }
     pub fn GetScriptedCallerGlobal<C: ?Sized>(_cx: &C) -> *mut JSObject {
         ptr::null_mut()
@@ -3445,14 +3467,19 @@ pub mod jsapi {
         _cx: C,
         obj: O,
         id: impl Into<jsid>,
-        _receiver: R,
+        receiver: R,
         vp: V,
     ) -> bool
     where
         O: Into<*mut JSObject>,
+        R: ToJsapiPropertyValue,
         V: SetJsapiValOut,
     {
-        match crate::v8_glue::get_property_by_jsid(obj.into(), id.into()) {
+        match crate::bindings_bridge::get_property(
+            obj.into(),
+            id.into(),
+            receiver.to_jsapi_property_value(),
+        ) {
             Some(val) => {
                 vp.set_jsapi_val_out(val);
                 true
@@ -4532,10 +4559,14 @@ pub mod rust {
         }
         pub unsafe fn JS_InitializePropertiesFromCompatibleNativeObject<C: ?Sized, D, S>(
             _cx: &C,
-            _dst: D,
-            _src: S,
-        ) -> bool {
-            true
+            dst: D,
+            src: S,
+        ) -> bool
+        where
+            D: Into<*mut jsapi::JSObject>,
+            S: Into<*mut jsapi::JSObject>,
+        {
+            crate::bindings_bridge::copy_own_properties(dst.into(), src.into())
         }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn JS_NewObjectWithGivenProto<C: ?Sized, P>(
@@ -4819,16 +4850,15 @@ pub mod rust {
             I: Into<jsapi::jsid>,
             V: SetPropertyOut,
         {
-            match crate::v8_glue::get_property_by_jsid(obj.into(), id.into()) {
-                Some(val) => {
-                    vp.set_property_out(val);
-                    true
-                },
-                None => {
-                    vp.set_property_out(jsapi::JSVal::undefined());
-                    true
-                },
-            }
+            let obj = obj.into();
+            let value = crate::bindings_bridge::get_property(
+                obj,
+                id.into(),
+                jsapi::JSVal::from_object(obj),
+            )
+            .unwrap_or_else(jsapi::JSVal::undefined);
+            vp.set_property_out(value);
+            true
         }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn JS_HasProperty<C: ?Sized, O, N>(
@@ -4919,15 +4949,20 @@ pub mod rust {
             _cx: &C,
             obj: O,
             id: I,
-            _receiver: R,
+            receiver: R,
             vp: V,
         ) -> bool
         where
             O: Into<*mut jsapi::JSObject>,
             I: Into<jsapi::jsid>,
+            R: crate::jsapi::ToJsapiPropertyValue,
             V: SetPropertyOut,
         {
-            match crate::v8_glue::get_property_by_jsid(obj.into(), id.into()) {
+            match crate::bindings_bridge::get_property(
+                obj.into(),
+                id.into(),
+                receiver.to_jsapi_property_value(),
+            ) {
                 Some(val) => {
                     vp.set_property_out(val);
                     true
@@ -5369,12 +5404,16 @@ pub mod rust {
             H: Into<*mut jsapi::JSObject>,
             P: crate::glue::ToWrapperProxyHandlerPtr,
         {
-            crate::v8_glue::new_proxy_object(
+            let window = window.into();
+            let proxy = crate::v8_glue::new_proxy_object(
                 cx.to_js_context_ptr(),
                 handler.to_wrapper_proxy_handler_ptr(),
-                window.into(),
+                window,
                 false,
-            )
+            );
+            // The window is the proxy's private value, which its traps read.
+            crate::v8_glue::set_proxy_private(proxy, crate::jsval::ObjectValue(window));
+            proxy
         }
         #[cfg(feature = "v8")]
         pub unsafe fn ObjectIsRegExp<C, O>(_cx: &C, _obj: O, out: *mut bool) -> bool
@@ -6625,10 +6664,14 @@ pub mod rust {
             I: Into<jsapi::jsid>,
             V: super::wrappers::SetPropertyOut,
         {
-            match crate::v8_glue::get_property_by_jsid(obj.into(), id.into()) {
-                Some(val) => vp.set_property_out(val),
-                None => vp.set_property_out(jsapi::JSVal::undefined()),
-            }
+            let obj = obj.into();
+            let value = crate::bindings_bridge::get_property(
+                obj,
+                id.into(),
+                jsapi::JSVal::from_object(obj),
+            )
+            .unwrap_or_else(jsapi::JSVal::undefined);
+            vp.set_property_out(value);
             true
         }
         #[cfg(not(feature = "v8"))]

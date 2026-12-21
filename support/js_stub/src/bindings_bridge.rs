@@ -67,7 +67,7 @@ pub(crate) fn dummy_cx() -> *mut jsapi::JSContext {
 }
 
 /// Run `f` with a context scope for the context V8 is currently in.
-fn with_context<R>(
+pub(crate) fn with_context<R>(
     scope: &mut v8::HandleScope,
     f: impl FnOnce(&mut v8::ContextScope<v8::HandleScope>) -> R,
 ) -> R {
@@ -184,10 +184,40 @@ pub(crate) fn v8_to_jsval<'a, 'b>(
     }
 }
 
+/// Reads `id` from `obj` as page script reads a property of it: the property
+/// is the one the shim keeps for `obj` in its table, else the one on its V8
+/// object, which is read with `receiver` as `this`. Returns `None` when `obj`
+/// has no such property.
+pub(crate) fn get_property(
+    obj: *mut jsapi::JSObject,
+    id: jsapi::jsid,
+    receiver: jsapi::JSVal,
+) -> Option<jsapi::JSVal> {
+    if let Some(value) = v8_glue::get_property_by_jsid(obj, id) {
+        return Some(value);
+    }
+    if !v8_glue::isolate_ready() {
+        return None;
+    }
+    v8_glue::with_scope(|hs| {
+        let target = v8::Local::new(hs, v8_glue::lookup_object(obj)?);
+        let key = v8_glue::property_key(hs, id)?;
+        if target.has(hs, key) != Some(true) {
+            return None;
+        }
+        let receiver = jsval_to_v8(hs, receiver)?;
+        let value = v8_glue::reflect_get(hs, target, key, receiver)?;
+        Some(v8_to_jsval(hs, value))
+    })
+}
+
 /// The handle that a native receives as `this`. Page script reads the window
 /// as the context's global object, which holds the window's properties, while
 /// the class of the window is on the global proxy above it. A native that
 /// checks for the window needs that proxy.
+///
+/// Page script also reads the window as `window`, which is its window proxy.
+/// A native that takes a window receives the window that proxy stands for.
 fn receiver_handle(
     scope: &mut v8::HandleScope,
     this: v8::Local<v8::Object>,
@@ -198,7 +228,7 @@ fn receiver_handle(
     if this != global && global.get_prototype(scope) == Some(this_value) {
         return handle_for_object(scope, global);
     }
-    handle_for_object(scope, this)
+    handle_for_object(scope, this).map(v8_glue::resolve_window_proxy)
 }
 
 // ── Property tables ────────────────────────────────────────────────────────
@@ -465,7 +495,7 @@ fn method_callback(
     })
 }
 
-fn finish_native(
+pub(crate) fn finish_native(
     scope: &mut v8::HandleScope,
     ok: bool,
     vp: &[jsapi::JSVal],
@@ -481,7 +511,7 @@ fn finish_native(
 
 /// Turn a failed native into a V8 exception, using the shim's pending exception
 /// when the native set one.
-fn throw_pending(scope: &mut v8::HandleScope) {
+pub(crate) fn throw_pending(scope: &mut v8::HandleScope) {
     let pending = v8_glue::get_pending_exception();
     if let Some(pending) = pending {
         let text = v8_glue::value_to_source(pending);
