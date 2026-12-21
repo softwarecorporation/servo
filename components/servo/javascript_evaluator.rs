@@ -2,16 +2,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use embedder_traits::{JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId, UrlRequest};
-use log::info;
+use embedder_traits::{JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId};
 use rustc_hash::FxHashMap;
 use servo_base::id::WebViewId;
 use servo_constellation_traits::EmbedderToConstellationMessage;
-use url::Url;
 
 use crate::proxies::ConstellationProxy;
-use crate::soliloquy_bridge::{SoliloquyBridgeMutation, SoliloquyBridgeResult};
-use crate::soliloquy_javascript::SoliloquyJavascriptDispatcher;
 
 struct PendingEvaluation {
     callback: Box<dyn FnOnce(Result<JSValue, JavaScriptEvaluationError>)>,
@@ -43,21 +39,8 @@ impl JavaScriptEvaluator {
         script: String,
         callback: Box<dyn FnOnce(Result<JSValue, JavaScriptEvaluationError>)>,
     ) {
-        if let Some(evaluation) =
-            SoliloquyJavascriptDispatcher::maybe_evaluate_with_mutations(webview_id, &script)
-        {
-            info!(
-                "Soliloquy experimental dispatcher handled JavaScript evaluation locally for webview {:?}",
-                webview_id
-            );
-            if let Some(error) = self.apply_soliloquy_mutations(webview_id, evaluation.mutations) {
-                callback(Ok(error.into_js_value()));
-                return;
-            }
-            callback(evaluation.result);
-            return;
-        }
-
+        // Every script runs in the page. One answered elsewhere, such as in an
+        // isolate of the embedder's own, tells the embedder about no page.
         let evaluation_id = self.generate_id();
         self.constellation_proxy
             .send(EmbedderToConstellationMessage::EvaluateJavaScript(
@@ -80,66 +63,17 @@ impl JavaScriptEvaluator {
             .expect("Received request to finish unknown JavaScript evaluation.")
             .callback)(result)
     }
-
-    fn apply_soliloquy_mutations(
-        &self,
-        webview_id: WebViewId,
-        mutations: Vec<SoliloquyBridgeMutation>,
-    ) -> Option<SoliloquyBridgeResult> {
-        for mutation in mutations {
-            match mutation {
-                SoliloquyBridgeMutation::Navigate { url } => {
-                    let Ok(url) = Url::parse(&url) else {
-                        return Some(SoliloquyBridgeResult::error("invalid location.href"));
-                    };
-                    self.constellation_proxy
-                        .send(EmbedderToConstellationMessage::LoadUrl(
-                            webview_id,
-                            UrlRequest::new(url),
-                        ));
-                },
-            }
-        }
-
-        None
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-    use std::sync::Mutex;
-
-    use crossbeam_channel::TryRecvError;
     use embedder_traits::JSValue;
     use servo_base::id::{BrowsingContextId, WebViewId};
     use servo_constellation_traits::EmbedderToConstellationMessage;
+    use crossbeam_channel::TryRecvError;
 
     use super::JavaScriptEvaluator;
     use crate::proxies::ConstellationProxy;
-    use crate::soliloquy_bridge::{
-        record_webview_history_change, record_webview_page_title, reset_webview_snapshots,
-    };
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-    const SOLILOQUY_JS_ENGINE_ENV: &str = "SOLILOQUY_JS_ENGINE";
-
-    fn set_engine_env(_guard: &std::sync::MutexGuard<'_, ()>, value: &str) {
-        // SAFETY: Tests in this module hold ENV_LOCK while mutating and reading this
-        // process-wide variable, so the dispatcher sees a serialized test value.
-        unsafe {
-            std::env::set_var(SOLILOQUY_JS_ENGINE_ENV, value);
-        }
-    }
-
-    fn clear_engine_env(_guard: &std::sync::MutexGuard<'_, ()>) {
-        // SAFETY: Tests in this module hold ENV_LOCK while mutating and reading this
-        // process-wide variable, so the dispatcher sees a serialized test value.
-        unsafe {
-            std::env::remove_var(SOLILOQUY_JS_ENGINE_ENV);
-        }
-    }
 
     fn test_webview_id(index: u32) -> WebViewId {
         let browsing_context_id =
@@ -149,233 +83,30 @@ mod tests {
     }
 
     #[test]
-    fn experimental_dispatcher_short_circuits_simple_scripts() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        reset_webview_snapshots();
-        set_engine_env(&_guard, "v8-experimental");
+    fn every_script_runs_in_the_page() {
         let (proxy, receiver) = ConstellationProxy::new();
         let mut evaluator = JavaScriptEvaluator::new(proxy);
-        let result = Rc::new(RefCell::new(None));
-        let callback_result = result.clone();
+        let scripts = [
+            "1 + 1",
+            "typeof window",
+            "location.href",
+            "document.title = 'Title'",
+            "window.__soliloquyEval('webview.describe')",
+        ];
+        for (index, script) in scripts.iter().enumerate() {
+            let webview_id = test_webview_id(index as u32 + 41);
+            evaluator.evaluate(webview_id, script.to_string(), Box::new(|_| {}));
 
-        evaluator.evaluate(
-            test_webview_id(7),
-            "1 + 1".to_string(),
-            Box::new(move |value| *callback_result.borrow_mut() = Some(value)),
-        );
-
-        assert_eq!(*result.borrow(), Some(Ok(JSValue::Number(2.0))));
-        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
-        clear_engine_env(&_guard);
-    }
-
-    #[test]
-    fn structured_command_dispatch_stays_local() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        reset_webview_snapshots();
-        set_engine_env(&_guard, "v8-experimental");
-        let (proxy, receiver) = ConstellationProxy::new();
-        let mut evaluator = JavaScriptEvaluator::new(proxy);
-        let result = Rc::new(RefCell::new(None));
-        let callback_result = result.clone();
-
-        evaluator.evaluate(
-            test_webview_id(11),
-            "window.__soliloquyEval('webview.describe')".to_string(),
-            Box::new(move |value| *callback_result.borrow_mut() = Some(value)),
-        );
-
-        assert!(matches!(*result.borrow(), Some(Ok(JSValue::Object(_)))));
-        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
-        clear_engine_env(&_guard);
-    }
-
-    #[test]
-    fn dom_inspection_dispatch_stays_local() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        reset_webview_snapshots();
-        set_engine_env(&_guard, "v8-experimental");
-        record_webview_page_title(test_webview_id(17), Some("Servo Title".to_string()));
-        let (proxy, receiver) = ConstellationProxy::new();
-        let mut evaluator = JavaScriptEvaluator::new(proxy);
-        let result = Rc::new(RefCell::new(None));
-        let callback_result = result.clone();
-
-        evaluator.evaluate(
-            test_webview_id(17),
-            "window.__soliloquyEval('dom.inspect', 'document.title')".to_string(),
-            Box::new(move |value| *callback_result.borrow_mut() = Some(value)),
-        );
-
-        assert!(matches!(*result.borrow(), Some(Ok(JSValue::Object(_)))));
-        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
-        clear_engine_env(&_guard);
-    }
-
-    #[test]
-    fn live_dom_property_dispatch_stays_local() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        reset_webview_snapshots();
-        set_engine_env(&_guard, "v8-experimental");
-        record_webview_history_change(
-            test_webview_id(23),
-            Some("https://soliloquy.test/live".to_string()),
-        );
-        let (proxy, receiver) = ConstellationProxy::new();
-        let mut evaluator = JavaScriptEvaluator::new(proxy);
-        let result = Rc::new(RefCell::new(None));
-        let callback_result = result.clone();
-
-        evaluator.evaluate(
-            test_webview_id(23),
-            "location.href".to_string(),
-            Box::new(move |value| *callback_result.borrow_mut() = Some(value)),
-        );
-
-        assert_eq!(
-            *result.borrow(),
-            Some(Ok(JSValue::String(
-                "https://soliloquy.test/live".to_string()
-            )))
-        );
-        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
-        clear_engine_env(&_guard);
-    }
-
-    #[test]
-    fn live_dom_write_dispatch_stays_local() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        reset_webview_snapshots();
-        set_engine_env(&_guard, "v8-experimental");
-        let (proxy, receiver) = ConstellationProxy::new();
-        let mut evaluator = JavaScriptEvaluator::new(proxy);
-        let result = Rc::new(RefCell::new(None));
-        let callback_result = result.clone();
-
-        evaluator.evaluate(
-            test_webview_id(29),
-            "document.title = 'Bridge Title'".to_string(),
-            Box::new(move |value| *callback_result.borrow_mut() = Some(value)),
-        );
-
-        assert_eq!(
-            *result.borrow(),
-            Some(Ok(JSValue::String("Bridge Title".to_string())))
-        );
-        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
-        clear_engine_env(&_guard);
-    }
-
-    #[test]
-    fn live_location_write_dispatches_navigation_request() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        reset_webview_snapshots();
-        set_engine_env(&_guard, "v8-experimental");
-        let (proxy, receiver) = ConstellationProxy::new();
-        let mut evaluator = JavaScriptEvaluator::new(proxy);
-        let result = Rc::new(RefCell::new(None));
-        let callback_result = result.clone();
-
-        evaluator.evaluate(
-            test_webview_id(31),
-            "location.href = 'https://soliloquy.test/navigate'".to_string(),
-            Box::new(move |value| *callback_result.borrow_mut() = Some(value)),
-        );
-
-        assert_eq!(
-            *result.borrow(),
-            Some(Ok(JSValue::String(
-                "https://soliloquy.test/navigate".to_string()
-            )))
-        );
-
-        match receiver.try_recv() {
-            Ok(EmbedderToConstellationMessage::LoadUrl(webview_id, request)) => {
-                assert_eq!(webview_id, test_webview_id(31));
-                assert_eq!(request.url.to_string(), "https://soliloquy.test/navigate");
-            },
-            _ => panic!("expected LoadUrl message"),
+            match receiver.try_recv() {
+                Ok(EmbedderToConstellationMessage::EvaluateJavaScript(id, evaluation_id, sent)) => {
+                    assert_eq!(id, webview_id);
+                    assert_eq!(sent, *script);
+                    // The caller waits for the page, which answers by the id it was given.
+                    evaluator.finish_evaluation(evaluation_id, Ok(JSValue::Undefined));
+                },
+                _ => panic!("expected EvaluateJavaScript for {script:?}"),
+            }
+            assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
         }
-        clear_engine_env(&_guard);
-    }
-
-    #[test]
-    fn relative_location_write_dispatches_navigation_request() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        reset_webview_snapshots();
-        set_engine_env(&_guard, "v8-experimental");
-        let webview_id = test_webview_id(33);
-        record_webview_history_change(
-            webview_id,
-            Some("https://soliloquy.test/path/page".to_string()),
-        );
-        let (proxy, receiver) = ConstellationProxy::new();
-        let mut evaluator = JavaScriptEvaluator::new(proxy);
-        let result = Rc::new(RefCell::new(None));
-        let callback_result = result.clone();
-
-        evaluator.evaluate(
-            webview_id,
-            "location.href = '../next?x=1'".to_string(),
-            Box::new(move |value| *callback_result.borrow_mut() = Some(value)),
-        );
-
-        assert_eq!(
-            *result.borrow(),
-            Some(Ok(JSValue::String(
-                "https://soliloquy.test/next?x=1".to_string()
-            )))
-        );
-
-        match receiver.try_recv() {
-            Ok(EmbedderToConstellationMessage::LoadUrl(webview_id, request)) => {
-                assert_eq!(webview_id, test_webview_id(33));
-                assert_eq!(request.url.to_string(), "https://soliloquy.test/next?x=1");
-            },
-            _ => panic!("expected LoadUrl message"),
-        }
-        clear_engine_env(&_guard);
-    }
-
-    #[test]
-    fn unsupported_structured_commands_stay_local_with_envelope() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        reset_webview_snapshots();
-        set_engine_env(&_guard, "v8-experimental");
-        let (proxy, receiver) = ConstellationProxy::new();
-        let mut evaluator = JavaScriptEvaluator::new(proxy);
-        let result = Rc::new(RefCell::new(None));
-        let callback_result = result.clone();
-
-        evaluator.evaluate(
-            test_webview_id(19),
-            "window.__soliloquyEval('dom.inspect', 'document.body.innerHTML')".to_string(),
-            Box::new(move |value| *callback_result.borrow_mut() = Some(value)),
-        );
-
-        assert!(matches!(*result.borrow(), Some(Ok(JSValue::Object(_)))));
-        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
-        clear_engine_env(&_guard);
-    }
-
-    #[test]
-    fn unsupported_scripts_fall_back_to_constellation() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        reset_webview_snapshots();
-        set_engine_env(&_guard, "v8-experimental");
-        let (proxy, receiver) = ConstellationProxy::new();
-        let mut evaluator = JavaScriptEvaluator::new(proxy);
-
-        evaluator.evaluate(
-            test_webview_id(9),
-            "document.body".to_string(),
-            Box::new(|_| {}),
-        );
-
-        assert!(matches!(
-            receiver.try_recv(),
-            Ok(EmbedderToConstellationMessage::EvaluateJavaScript(_, _, _))
-        ));
-        clear_engine_env(&_guard);
     }
 }
