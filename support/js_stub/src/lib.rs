@@ -2212,8 +2212,37 @@ pub mod jsapi {
         }
     }
 
-    pub fn IsCallable<T>(_v: T) -> bool {
-        false
+    /// What `IsCallable` accepts: a handle to a value, or an object.
+    pub trait CallableArg {
+        fn callable_object(self) -> Option<*mut JSObject>;
+    }
+
+    impl<'a> CallableArg for Handle<'a, JSVal> {
+        fn callable_object(self) -> Option<*mut JSObject> {
+            // SAFETY: a handle points at a valid value for as long as it lives.
+            let value = unsafe { *self.ptr };
+            if value.is_object() {
+                Some(value.to_object())
+            } else {
+                None
+            }
+        }
+    }
+
+    impl CallableArg for *mut JSObject {
+        fn callable_object(self) -> Option<*mut JSObject> {
+            if self.is_null() {
+                None
+            } else {
+                Some(self)
+            }
+        }
+    }
+
+    pub fn IsCallable<T: CallableArg>(value: T) -> bool {
+        value
+            .callable_object()
+            .is_some_and(crate::v8_glue::is_callable_object)
     }
     pub fn GetWellKnownSymbol<C, W>(_cx: C, _which: W) -> JSVal {
         JSVal::default()
@@ -4411,14 +4440,22 @@ pub mod rust {
             false
         }
         #[cfg(feature = "v8")]
-        pub unsafe fn Call<C, T, F, A, R>(_cx: &C, _this: T, fun: F, args: A, rval: R) -> bool
+        pub unsafe fn Call<C, T, F, A, R>(
+            _cx: &C,
+            this: T,
+            fun: F,
+            args: A,
+            rval: R,
+        ) -> bool
         where
+            T: std::ops::Deref<Target = jsapi::JSVal>,
             F: jsapi::ToFunctionObjectPtr,
             A: jsapi::ToCallArgs,
             R: Into<*mut jsapi::JSVal>,
         {
             crate::v8_glue::call_function(
                 ptr::null_mut(),
+                *this,
                 jsapi::JSVal::from_object(fun.to_function_object_ptr()),
                 args.to_call_args(),
                 rval.into(),
@@ -6349,14 +6386,22 @@ pub mod rust {
             false
         }
         #[cfg(feature = "v8")]
-        pub unsafe fn Call<C, T, F, A, R>(_cx: &C, _this: T, fun: F, args: A, rval: R) -> bool
+        pub unsafe fn Call<C, T, F, A, R>(
+            _cx: &C,
+            this: T,
+            fun: F,
+            args: A,
+            rval: R,
+        ) -> bool
         where
+            T: std::ops::Deref<Target = jsapi::JSVal>,
             F: jsapi::ToFunctionObjectPtr,
             A: jsapi::ToCallArgs,
             R: Into<*mut jsapi::JSVal>,
         {
             crate::v8_glue::call_function(
                 ptr::null_mut(),
+                *this,
                 jsapi::JSVal::from_object(fun.to_function_object_ptr()),
                 args.to_call_args(),
                 rval.into(),

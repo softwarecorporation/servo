@@ -1067,8 +1067,76 @@ pub fn link_constructor_and_prototype(
     )
 }
 
+/// Whether an object is a function that `Call` can invoke: one the shim made
+/// for a native, or one that a page's script defined.
+pub fn is_callable_object(obj: *mut jsapi::JSObject) -> bool {
+    if obj.is_null() || !isolate_ready() {
+        return false;
+    }
+    if FUNCTION_NATIVES.with(|natives| natives.borrow().contains_key(&(obj as usize))) {
+        return true;
+    }
+    with_scope(|hs| {
+        lookup_object(obj)
+            .is_some_and(|global| v8::Local::new(hs, global).is_function())
+    })
+}
+
+/// Calls a function that a page's script defined, with `this` and `args`.
+fn call_page_function(
+    this: jsapi::JSVal,
+    function: *mut jsapi::JSObject,
+    args: jsapi::HandleValueArray,
+    rval: *mut jsapi::JSVal,
+) -> bool {
+    let Some(global) = lookup_object(function) else {
+        return false;
+    };
+    // SAFETY: HandleValueArray promises `elements_` points to `length_` values.
+    let values: Vec<jsapi::JSVal> = if args.elements_.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(args.elements_, args.length_) }.to_vec()
+    };
+    with_scope(|hs| {
+        let local = v8::Local::new(hs, global);
+        let context = local.creation_context(hs);
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let Ok(function) = v8::Local::<v8::Function>::try_from(local) else {
+            return false;
+        };
+        let Some(receiver) = crate::bindings_bridge::jsval_to_v8(cs, this) else {
+            return false;
+        };
+        let mut argv = Vec::with_capacity(values.len());
+        for value in &values {
+            let Some(value) = crate::bindings_bridge::jsval_to_v8(cs, *value) else {
+                return false;
+            };
+            argv.push(value);
+        }
+        // The try-catch takes an exception the function throws, so none stays
+        // pending for the next call into V8.
+        let result = {
+            let mut try_catch = v8::TryCatch::new(cs);
+            function.call(&mut try_catch, receiver, &argv)
+        };
+        match result {
+            Some(result) => {
+                if !rval.is_null() {
+                    // SAFETY: the out-param is a valid `JSVal` or null.
+                    unsafe { *rval = crate::bindings_bridge::v8_to_jsval(cs, result) };
+                }
+                true
+            },
+            None => false,
+        }
+    })
+}
+
 pub fn call_function(
     cx: *mut jsapi::JSContext,
+    this: jsapi::JSVal,
     fun: jsapi::JSVal,
     args: jsapi::HandleValueArray,
     rval: *mut jsapi::JSVal,
@@ -1079,7 +1147,7 @@ pub fn call_function(
     }
     let native = FUNCTION_NATIVES.with(|m| m.borrow().get(&(obj as usize)).copied());
     let Some(native) = native else {
-        return false;
+        return call_page_function(this, obj, args, rval);
     };
 
     let argc = args.length_.min(u32::MAX as usize) as u32;
