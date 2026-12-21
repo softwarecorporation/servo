@@ -17,6 +17,15 @@ fn proxy_handler_extras() -> &'static Mutex<HashMap<usize, usize>> {
     EXTRAS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Proxy object handle pointer → its handler's extra, which for a DOM proxy is
+/// its `DOMClass`. Object handles are never reused, so one table serves every
+/// thread: the style and layout threads read a `Document`'s class, and a
+/// `Document` is a proxy.
+fn proxy_object_extras() -> &'static Mutex<HashMap<usize, usize>> {
+    static EXTRAS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    EXTRAS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn last_proxy_handler_extra() -> &'static Mutex<Option<usize>> {
     static EXTRA: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
     EXTRA.get_or_init(|| Mutex::new(None))
@@ -88,9 +97,6 @@ thread_local! {
 
     /// Object handle pointer → private native pointer.
     pub(crate) static PRIVATE_DATA: RefCell<HashMap<usize, *mut std::ffi::c_void>> =
-        RefCell::new(HashMap::new());
-
-    pub(crate) static PROXY_OBJECT_EXTRA: RefCell<HashMap<usize, *mut std::ffi::c_void>> =
         RefCell::new(HashMap::new());
 
     pub(crate) static REALM_OBJECT_PROTOTYPE: RefCell<Option<usize>> = const { RefCell::new(None) };
@@ -900,11 +906,9 @@ pub fn new_proxy_object(
                 .and_then(|last| *last)
         });
     if let Some(extra) = extra {
-        PROXY_OBJECT_EXTRA.with(|objects| {
-            objects
-                .borrow_mut()
-                .insert(obj as usize, extra as *mut std::ffi::c_void);
-        });
+        if let Ok(mut extras) = proxy_object_extras().lock() {
+            extras.insert(obj as usize, extra);
+        }
     }
     if is_dom_global(proto) {
         set_window_proxy(proto, obj);
@@ -1648,20 +1652,15 @@ pub fn create_proxy_handler(
 }
 
 pub fn get_proxy_handler_extra(proxy: *mut jsapi::JSObject) -> *mut std::ffi::c_void {
-    PROXY_OBJECT_EXTRA.with(|objects| {
-        objects
-            .borrow()
-            .get(&(proxy as usize))
-            .copied()
-            .or_else(|| {
-                last_proxy_handler_extra()
-                    .lock()
-                    .ok()
-                    .and_then(|last| *last)
-                    .map(|extra| extra as *mut std::ffi::c_void)
-            })
-            .unwrap_or(ptr::null_mut())
-    })
+    if proxy.is_null() {
+        return ptr::null_mut();
+    }
+    proxy_object_extras()
+        .lock()
+        .ok()
+        .and_then(|extras| extras.get(&(proxy as usize)).copied())
+        .map(|extra| extra as *mut std::ffi::c_void)
+        .unwrap_or(ptr::null_mut())
 }
 
 pub fn get_reserved_slot(obj: *mut jsapi::JSObject, slot: u32) -> jsapi::JSVal {
