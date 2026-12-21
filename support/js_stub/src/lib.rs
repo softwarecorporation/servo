@@ -7425,9 +7425,71 @@ pub mod realms {
 
 pub mod error {
     use super::jsapi;
+    use std::borrow::Cow;
+    use std::ffi::{CStr, CString};
 
-    pub fn throw_range_error<C, M>(_cx: C, _msg: M) {}
-    pub fn throw_type_error<C, M>(_cx: C, _msg: M) {}
+    /// What `throw_type_error` and `throw_range_error` accept as a message.
+    pub trait ErrorMessage {
+        fn error_message(&self) -> String;
+    }
+
+    impl ErrorMessage for str {
+        fn error_message(&self) -> String {
+            self.to_string()
+        }
+    }
+
+    impl ErrorMessage for String {
+        fn error_message(&self) -> String {
+            self.clone()
+        }
+    }
+
+    impl ErrorMessage for CStr {
+        fn error_message(&self) -> String {
+            self.to_string_lossy().into_owned()
+        }
+    }
+
+    impl ErrorMessage for CString {
+        fn error_message(&self) -> String {
+            self.to_string_lossy().into_owned()
+        }
+    }
+
+    impl ErrorMessage for Cow<'_, CStr> {
+        fn error_message(&self) -> String {
+            self.to_string_lossy().into_owned()
+        }
+    }
+
+    impl ErrorMessage for Cow<'_, str> {
+        fn error_message(&self) -> String {
+            self.to_string()
+        }
+    }
+
+    impl<T: ErrorMessage + ?Sized> ErrorMessage for &T {
+        fn error_message(&self) -> String {
+            (**self).error_message()
+        }
+    }
+
+    /// Makes a `RangeError` with the message the pending exception.
+    pub fn throw_range_error<C, M>(_cx: C, msg: M)
+    where
+        M: ErrorMessage,
+    {
+        crate::v8_glue::throw_error(true, &msg.error_message());
+    }
+
+    /// Makes a `TypeError` with the message the pending exception.
+    pub fn throw_type_error<C, M>(_cx: C, msg: M)
+    where
+        M: ErrorMessage,
+    {
+        crate::v8_glue::throw_error(false, &msg.error_message());
+    }
 }
 
 // ── Panic ───────────────────────────────────────────────────────────────────

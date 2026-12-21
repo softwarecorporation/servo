@@ -1239,6 +1239,26 @@ pub fn get_pending_exception() -> Option<jsapi::JSVal> {
     PENDING_EXCEPTION.with(|pending| *pending.borrow())
 }
 
+/// Sets an error object with `message` as the pending exception: a
+/// `RangeError` when `range` is true, else a `TypeError`.
+pub fn throw_error(range: bool, message: &str) {
+    if !isolate_ready() {
+        return;
+    }
+    let value = with_scope(|hs| {
+        let text = v8::String::new(hs, message)?;
+        let error = if range {
+            v8::Exception::range_error(hs, text)
+        } else {
+            v8::Exception::type_error(hs, text)
+        };
+        Some(crate::bindings_bridge::v8_to_jsval(hs, error.into()))
+    });
+    if let Some(value) = value {
+        set_pending_exception(value);
+    }
+}
+
 pub fn set_pending_exception(val: jsapi::JSVal) {
     PENDING_EXCEPTION.with(|pending| {
         *pending.borrow_mut() = Some(val);
