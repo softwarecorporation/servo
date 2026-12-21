@@ -7807,7 +7807,7 @@ pub mod conversions {
 
     impl ToJSValConvertible for *mut jsapi::JSObject {
         unsafe fn to_jsval(&self, _cx: *mut jsapi::JSContext, mut rval: jsapi::MutableHandleValue) {
-            rval.set(jsapi::JSVal::default());
+            rval.set(jsapi::JSVal::from_object(*self));
         }
     }
 
@@ -7825,7 +7825,7 @@ pub mod conversions {
 
     impl ToJSValConvertible for jsapi::Handle<'_, *mut jsapi::JSObject> {
         unsafe fn to_jsval(&self, _cx: *mut jsapi::JSContext, mut rval: jsapi::MutableHandleValue) {
-            rval.set(jsapi::JSVal::default());
+            rval.set(jsapi::JSVal::from_object(self.get()));
         }
     }
     impl ToJSValConvertible for jsapi::Handle<'_, jsapi::JSVal> {
