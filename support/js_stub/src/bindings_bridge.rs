@@ -184,6 +184,23 @@ pub(crate) fn v8_to_jsval<'a, 'b>(
     }
 }
 
+/// The handle that a native receives as `this`. Page script reads the window
+/// as the context's global object, which holds the window's properties, while
+/// the class of the window is on the global proxy above it. A native that
+/// checks for the window needs that proxy.
+fn receiver_handle(
+    scope: &mut v8::HandleScope,
+    this: v8::Local<v8::Object>,
+) -> Option<*mut jsapi::JSObject> {
+    let context = scope.get_current_context();
+    let global = context.global(scope);
+    let this_value: v8::Local<v8::Value> = this.into();
+    if this != global && global.get_prototype(scope) == Some(this_value) {
+        return handle_for_object(scope, global);
+    }
+    handle_for_object(scope, this)
+}
+
 // ── Property tables ────────────────────────────────────────────────────────
 
 /// Mirror a `JSPropertySpec` table onto an object. Accessors become real V8
@@ -268,7 +285,7 @@ fn accessor_function_callback(
     let Some((_name, pair)) = ACCESSOR_FUNCTIONS.with(|f| f.borrow().get(index).cloned()) else {
         return;
     };
-    let Some(handle) = handle_for_object(scope, args.this()) else {
+    let Some(handle) = receiver_handle(scope, args.this()) else {
         return;
     };
     let argc = args.length().max(0) as usize;
@@ -429,7 +446,7 @@ fn method_callback(
     let Some(op) = op else {
         return;
     };
-    let this = match handle_for_object(scope, args.this()) {
+    let this = match receiver_handle(scope, args.this()) {
         Some(handle) => jsapi::JSVal::from_object(handle),
         None => jsapi::JSVal::undefined(),
     };
