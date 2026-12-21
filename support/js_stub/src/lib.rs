@@ -3924,7 +3924,7 @@ pub mod jsapi {
         R: SetObjectOpResultOut,
     {
         let ok =
-            crate::v8_glue::set_property_by_jsid(obj, id.into(), val.to_jsapi_property_value());
+            crate::v8_glue::define_property_by_jsid(obj, id.into(), val.to_jsapi_property_value());
         if ok {
             result.set_object_op_success();
         }
@@ -4308,7 +4308,7 @@ pub mod rust {
             N: jsapi::ToBytePtr,
             V: ToPropertyValue,
         {
-            crate::v8_glue::set_property_by_name(
+            crate::v8_glue::define_property_by_name(
                 obj.into(),
                 name.to_byte_ptr(),
                 val.to_property_value(),
@@ -4555,7 +4555,7 @@ pub mod rust {
             I: Into<jsapi::jsid>,
             V: ToPropertyValue,
         {
-            crate::v8_glue::set_property_by_jsid(obj.into(), id.into(), val.to_property_value())
+            crate::v8_glue::define_property_by_jsid(obj.into(), id.into(), val.to_property_value())
         }
         pub unsafe fn JS_InitializePropertiesFromCompatibleNativeObject<C: ?Sized, D, S>(
             _cx: &C,
@@ -4739,7 +4739,7 @@ pub mod rust {
             N: jsapi::ToBytePtr,
             V: ToPropertyValue,
         {
-            crate::v8_glue::set_property_by_name(
+            crate::v8_glue::define_property_by_name(
                 obj.into(),
                 name.to_byte_ptr(),
                 val.to_property_value(),
@@ -4757,7 +4757,7 @@ pub mod rust {
             N: jsapi::ToBytePtr,
             V: ToPropertyValue,
         {
-            crate::v8_glue::set_property_by_name(
+            crate::v8_glue::define_property_by_name(
                 obj.into(),
                 name.to_byte_ptr(),
                 val.to_property_value(),
@@ -4775,7 +4775,7 @@ pub mod rust {
             N: jsapi::ToBytePtr,
             V: ToPropertyValue,
         {
-            crate::v8_glue::set_property_by_name(
+            crate::v8_glue::define_property_by_name(
                 obj.into(),
                 name.to_byte_ptr(),
                 val.to_property_value(),
@@ -4804,7 +4804,7 @@ pub mod rust {
             I: Into<jsapi::jsid>,
             V: ToPropertyValue,
         {
-            crate::v8_glue::set_property_by_jsid(obj.into(), id.into(), val.to_property_value())
+            crate::v8_glue::define_property_by_jsid(obj.into(), id.into(), val.to_property_value())
         }
         #[cfg(not(feature = "v8"))]
         pub fn JS_FireOnNewGlobalObject<O>(_cx: *mut jsapi::JSContext, _obj: O) {}
@@ -6558,7 +6558,7 @@ pub mod rust {
             );
             let fun_obj = crate::v8_glue::get_function_object(fun);
             if fun_obj.is_null()
-                || !crate::v8_glue::set_property_by_name(
+                || !crate::v8_glue::define_property_by_name(
                     obj.into(),
                     name_ptr,
                     jsapi::JSVal::from_object(fun_obj),

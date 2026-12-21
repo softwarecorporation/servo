@@ -344,7 +344,10 @@ pub fn string_to_jsval(text: &str) -> jsapi::JSVal {
 
 /// Put a property on the V8 object itself, so page scripts can see it. The
 /// side table is kept as well for callers that read through the shim.
-fn write_v8_property(obj: *mut jsapi::JSObject, key: &str, val: jsapi::JSVal) {
+/// Writes `key` to the V8 object of `obj`. A definition makes the property an
+/// own data property of the object, where an assignment would call a setter of
+/// the same name on its prototype chain.
+fn write_v8_property(obj: *mut jsapi::JSObject, key: &str, val: jsapi::JSVal, define: bool) {
     if !isolate_ready() {
         return;
     }
@@ -359,7 +362,11 @@ fn write_v8_property(obj: *mut jsapi::JSObject, key: &str, val: jsapi::JSVal) {
         let Some(v) = crate::bindings_bridge::jsval_to_v8(hs, val) else {
             return;
         };
-        let _ = o.set(hs, k.into(), v);
+        if define {
+            let _ = o.create_data_property(hs, k.into(), v);
+        } else {
+            let _ = o.set(hs, k.into(), v);
+        }
     });
 }
 
@@ -1737,31 +1744,42 @@ fn property_name_from_ptr(name: *const u8) -> Option<String> {
     property_name_from_raw(name)
 }
 
+/// Assigns `name` to `obj` as page script does, so a setter on its prototype
+/// chain is called.
 pub fn set_property_by_name(obj: *mut jsapi::JSObject, name: *const u8, val: jsapi::JSVal) -> bool {
-    if obj.is_null() {
-        return false;
-    }
     let Some(name) = property_name_from_ptr(name) else {
         return false;
     };
-    PROPERTIES.with(|props| {
-        props.borrow_mut().insert((obj as usize, name.clone()), val);
-    });
-    write_v8_property(obj, &name, val);
-    true
+    write_property_by_name(obj, &name, val, false)
 }
 
-pub fn set_property(obj: *mut jsapi::JSObject, name: &str, val: jsapi::JSVal) -> bool {
+/// Defines `name` on `obj` as a data property.
+pub fn define_property_by_name(obj: *mut jsapi::JSObject, name: *const u8, val: jsapi::JSVal) -> bool {
+    let Some(name) = property_name_from_ptr(name) else {
+        return false;
+    };
+    write_property_by_name(obj, &name, val, true)
+}
+
+fn write_property_by_name(
+    obj: *mut jsapi::JSObject,
+    name: &str,
+    val: jsapi::JSVal,
+    define: bool,
+) -> bool {
     if obj.is_null() {
         return false;
     }
     PROPERTIES.with(|props| {
-        props
-            .borrow_mut()
-            .insert((obj as usize, name.to_string()), val);
+        props.borrow_mut().insert((obj as usize, name.to_string()), val);
     });
-    write_v8_property(obj, name, val);
+    write_v8_property(obj, name, val, define);
     true
+}
+
+/// Defines `name` on `obj` as a data property.
+pub fn set_property(obj: *mut jsapi::JSObject, name: &str, val: jsapi::JSVal) -> bool {
+    write_property_by_name(obj, name, val, true)
 }
 
 pub fn get_property_by_name(obj: *mut jsapi::JSObject, name: *const u8) -> Option<jsapi::JSVal> {
@@ -1795,7 +1813,25 @@ pub fn set_property_by_jsid(obj: *mut jsapi::JSObject, id: jsapi::jsid, val: jsa
     PROPERTIES.with(|props| {
         props.borrow_mut().insert((obj as usize, name.clone()), val);
     });
-    write_v8_property(obj, &name, val);
+    write_v8_property(obj, &name, val, false);
+    true
+}
+
+/// Defines `id` on `obj` as a data property.
+pub fn define_property_by_jsid(obj: *mut jsapi::JSObject, id: jsapi::jsid, val: jsapi::JSVal) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    if id.is_int() {
+        return set_array_element(obj, id.to_int() as u32, val);
+    }
+    let Some(name) = property_name_from_jsid(id) else {
+        return false;
+    };
+    PROPERTIES.with(|props| {
+        props.borrow_mut().insert((obj as usize, name.clone()), val);
+    });
+    write_v8_property(obj, &name, val, true);
     true
 }
 
