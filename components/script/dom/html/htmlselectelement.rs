@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::default::Default;
-use std::iter;
+use std::iter::{self, once};
 
 use crate::dom::activation::Activatable;
 use crate::dom::element::attributes::storage::AttrRef;
@@ -44,6 +44,7 @@ use crate::dom::html::htmloptionscollection::HTMLOptionsCollection;
 use crate::dom::node::{BindContext, ChildrenMutation, Node, NodeTraits,  UnbindContext};
 use crate::dom::nodelist::NodeList;
 use crate::dom::text::Text;
+use crate::dom::keyboardevent::KeyboardEvent;
 use crate::dom::types::FocusEvent;
 use crate::dom::validation::{is_barred_by_datalist_ancestor, Validatable};
 use crate::dom::validitystate::{ValidationFlags, ValidityState};
@@ -53,12 +54,17 @@ use dom_struct::dom_struct;
 use embedder_traits::{EmbedderControlRequest, SelectElementRequest};
 use embedder_traits::{SelectElementOption, SelectElementOptionOrOptgroup};
 use html5ever::{local_name, ns, LocalName, Prefix, QualName};
+use keyboard_types::{Key, Modifiers, NamedKey};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use style::attr::AttrValue;
+use stylo_atoms::Atom;
 use stylo_dom::ElementState;
 
 const DEFAULT_SELECT_SIZE: u32 = 0;
+
+/// How long, in milliseconds, a letter typed adds to the letters typed before it.
+const TYPED_WITHIN: f64 = 1000.0;
 
 const SELECT_BOX_STYLE: &str = "
     display: flex;
@@ -134,6 +140,8 @@ pub(crate) struct HTMLSelectElement {
     labels_node_list: MutNullableDom<NodeList>,
     validity_state: MutNullableDom<ValidityState>,
     shadow_tree: DomRefCell<Option<ShadowTree>>,
+    /// The letters typed to choose an option, and when the last of them came.
+    typed: DomRefCell<Option<(String, f64)>>,
 }
 
 /// Holds handles to all elements in the UA shadow tree
@@ -162,6 +170,7 @@ impl HTMLSelectElement {
             labels_node_list: Default::default(),
             validity_state: Default::default(),
             shadow_tree: Default::default(),
+            typed: DomRefCell::new(None),
         }
     }
 
@@ -529,6 +538,94 @@ impl HTMLSelectElement {
 
             self.update_shadow_tree(cx);
         }
+    }
+
+    /// Chooses an option of a closed choice with the keyboard, as the other
+    /// engines do. A letter chooses the first option after the chosen one
+    /// whose label starts with the letters typed within a second. An arrow
+    /// key, Home or End chooses an enabled option beside the chosen one. The
+    /// page is told of the choice as it is of a choice made with the menu.
+    fn handle_keydown(&self, cx: &mut JSContext, keyboard_event: &KeyboardEvent, event: &Event) {
+        // A page that cancelled the key keeps the choice it had.
+        if !event.IsTrusted() ||
+            event.DefaultPrevented() ||
+            self.upcast::<Element>().disabled_state() ||
+            self.Multiple() ||
+            self.display_size() != 1 ||
+            keyboard_event
+                .modifiers()
+                .intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META)
+        {
+            return;
+        }
+
+        let options: Vec<(DOMString, bool)> = self
+            .list_of_options(cx.no_gc())
+            .map(|option| (option.displayed_label(), option.Disabled()))
+            .collect();
+        if options.is_empty() {
+            return;
+        }
+        let current = self
+            .list_of_options(cx.no_gc())
+            .position(|option| option.Selected())
+            .unwrap_or(0);
+
+        let wanted = match keyboard_event.key() {
+            Key::Named(NamedKey::ArrowDown | NamedKey::ArrowRight) => {
+                (current + 1..options.len())
+                    .chain(0..current)
+                    .find(|index| !options[*index].1)
+            },
+            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowLeft) => (0..current)
+                .rev()
+                .chain((current + 1..options.len()).rev())
+                .find(|index| !options[*index].1),
+            Key::Named(NamedKey::Home) => options.iter().position(|(_, disabled)| !disabled),
+            Key::Named(NamedKey::End) => options.iter().rposition(|(_, disabled)| !disabled),
+            Key::Character(typed) => {
+                let now = *event.TimeStamp();
+                let prefix = {
+                    let mut typed_so_far = self.typed.borrow_mut();
+                    match typed_so_far.as_mut() {
+                        Some((prefix, last)) if now - *last <= TYPED_WITHIN => {
+                            prefix.push_str(&typed);
+                            *last = now;
+                            prefix.clone()
+                        },
+                        _ => {
+                            *typed_so_far = Some((typed.clone(), now));
+                            typed
+                        },
+                    }
+                };
+                let prefix = prefix.to_lowercase();
+                (current + 1..options.len())
+                    .chain(once(current))
+                    .find(|index| {
+                        !options[*index].1 && options[*index].0.to_lowercase().starts_with(&prefix)
+                    })
+            },
+            _ => None,
+        };
+        let Some(wanted) = wanted else {
+            return;
+        };
+        if wanted == current {
+            event.mark_as_handled();
+            return;
+        }
+
+        for (index, option) in self.list_of_options(cx.no_gc()).enumerate() {
+            option.set_selectedness(index == wanted);
+        }
+        self.list_of_options(cx.no_gc())
+            .nth(wanted)
+            .unwrap()
+            .set_dirtiness(true);
+        self.update_shadow_tree(cx);
+        self.send_update_notifications();
+        event.mark_as_handled();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#send-select-update-notifications>
@@ -922,6 +1019,10 @@ impl VirtualMethods for HTMLSelectElement {
             self.owner_document()
                 .embedder_controls()
                 .hide_embedder_control(self.upcast());
+        } else if event.type_() == atom!("keydown") {
+            if let Some(keyboard_event) = event.downcast::<KeyboardEvent>() {
+                self.handle_keydown(cx, keyboard_event, event);
+            }
         }
     }
 }
