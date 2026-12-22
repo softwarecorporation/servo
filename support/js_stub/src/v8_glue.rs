@@ -2990,6 +2990,106 @@ pub fn compile_script_from_source_ptr(source: *const std::ffi::c_void) -> *mut j
     }
 }
 
+/// Compiles an event handler written in a page: the function called `name`
+/// with the parameters `args`, whose body is `source`. The objects of
+/// `scope` are in scope of the body as they are in `with` statements, the
+/// last of them first: the element, then its form, then the document. Returns
+/// the handle of a function whose object is the handler, or null when the
+/// text does not compile.
+pub fn compile_function(
+    scope: &[*mut jsapi::JSObject],
+    name: *const std::ffi::c_char,
+    nargs: u32,
+    args: *const *const std::ffi::c_char,
+    source: *const std::ffi::c_void,
+) -> *mut jsapi::JSFunction {
+    let Some(source) = source_text_from_ptr(source) else {
+        return ptr::null_mut();
+    };
+    // SAFETY: the caller gives strings that end with a zero byte.
+    let word = |text: *const std::ffi::c_char| unsafe {
+        if text.is_null() {
+            String::new()
+        } else {
+            std::ffi::CStr::from_ptr(text).to_string_lossy().into_owned()
+        }
+    };
+    let name = identifier(&word(name));
+    let parameters: Vec<String> = if args.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: the caller gives `nargs` strings that end with a zero byte.
+        let names = unsafe { std::slice::from_raw_parts(args, nargs as usize) };
+        names.iter().map(|name| identifier(&word(*name))).collect()
+    };
+    let parameters = parameters.join(", ");
+    // A function in strict mode cannot hold a `with` statement.
+    let strict = source.trim_start().starts_with("'use strict'")
+        || source.trim_start().starts_with("\"use strict\"");
+    let text = if strict || scope.is_empty() {
+        format!("(function {name}({parameters}) {{\n{source}\n}})")
+    } else {
+        let opens: String = (0..scope.len())
+            .rev()
+            .map(|at| format!("with (__rv8_scope[{at}]) {{ "))
+            .collect();
+        let closes = "}".repeat(scope.len());
+        format!(
+            "(function (__rv8_scope) {{ return function {name}({parameters}) {{ {opens}\n{source}\n{closes} }} }})"
+        )
+    };
+    let made = with_scope(|hs| {
+        let made = {
+            let mut try_catch = v8::TryCatch::new(hs);
+            let made = (|| {
+                let text = v8::String::new(&mut *try_catch, &text)?;
+                let script = v8::Script::compile(&mut *try_catch, text, None)?;
+                let made = script.run(&mut *try_catch)?;
+                if scope.is_empty() {
+                    return made.to_object(&mut *try_catch);
+                }
+                let factory = v8::Local::<v8::Function>::try_from(made).ok()?;
+                let scope_objects = v8::Array::new(&mut *try_catch, scope.len() as i32);
+                for (at, object) in scope.iter().enumerate() {
+                    let global = lookup_object(*object)?;
+                    let object = v8::Local::new(&mut *try_catch, global);
+                    scope_objects.set_index(&mut *try_catch, at as u32, object.into());
+                }
+                let undefined = v8::undefined(&mut *try_catch).into();
+                factory
+                    .call(&mut *try_catch, undefined, &[scope_objects.into()])
+                    .and_then(|handler| handler.to_object(&mut *try_catch))
+            })();
+            made.map(|made| v8::Global::new(&mut *try_catch, made))
+        };
+        made.map(|made| {
+            let local = v8::Local::new(hs, made);
+            store_object(hs, local)
+        })
+    });
+    let Some(made) = made else {
+        return ptr::null_mut();
+    };
+    let fun = allocate_function_handle();
+    FUNCTION_OBJECTS.with(|objects| {
+        objects.borrow_mut().insert(fun as usize, made as usize);
+    });
+    fun
+}
+
+/// `name` when a script may use it as the name of a function or of a
+/// parameter, and nothing when it may not.
+fn identifier(name: &str) -> String {
+    let mut chars = name.chars();
+    if chars.next().is_some_and(|first| first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    {
+        name.to_owned()
+    } else {
+        String::new()
+    }
+}
+
 pub fn set_script_private(script: *mut jsapi::JSScript, value: jsapi::JSVal) {
     if script.is_null() {
         return;

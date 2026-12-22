@@ -5812,14 +5812,21 @@ pub mod rust {
         pub fn set_no_script_rval(&mut self, _no_script_rval: bool) {}
     }
 
-    pub struct EnvironmentChain;
+    /// The objects whose properties a script sees as bare names, in the order
+    /// they were added: the last one added is looked at first.
+    pub struct EnvironmentChain(Vec<*mut super::jsapi::JSObject>);
     impl EnvironmentChain {
         pub fn new<C, S>(_cx: &C, _support_unscopables: S) -> Self {
-            Self
+            Self(Vec::new())
         }
-        pub fn append<O>(&mut self, _object: O) {}
-        pub fn get(&self) -> *const std::ffi::c_void {
-            std::ptr::null()
+        pub fn append<O>(&mut self, object: O)
+        where
+            O: Into<*mut super::jsapi::JSObject>,
+        {
+            self.0.push(object.into());
+        }
+        pub fn get(&self) -> &[*mut super::jsapi::JSObject] {
+            &self.0
         }
     }
     pub struct StructuredCloneBuffer {
@@ -5983,14 +5990,20 @@ pub mod rust {
         }
     }
 
-    pub fn transform_u16_to_source_text<S>(_source: S) -> *const std::ffi::c_void {
-        // UTF-16 path not mirrored yet; empty source still compiles.
+    /// Stores the text of a script the engine gives as UTF-16, such as an
+    /// event handler attribute, and returns the handle of the stored text.
+    pub fn transform_u16_to_source_text<S>(source: S) -> *const std::ffi::c_void
+    where
+        S: AsRef<[u16]>,
+    {
         #[cfg(feature = "v8")]
         {
-            return crate::v8_glue::store_source_text("");
+            let text = String::from_utf16_lossy(source.as_ref());
+            return crate::v8_glue::store_source_text(&text);
         }
         #[cfg(not(feature = "v8"))]
         {
+            let _ = source;
             ptr::null()
         }
     }
@@ -6346,16 +6359,31 @@ pub mod rust {
         pub unsafe fn JS_NewObject<C: ?Sized>(_cx: &C, _clasp: *const jsapi::JSClass) -> *mut jsapi::JSObject {
             ptr::null_mut()
         }
-        pub unsafe fn CompileFunction<C: ?Sized, O, Opt, N, A, S>(
+        /// Compiles the event handler `source` of a page as the function called
+        /// `name` with the parameters `args`. The objects of `scope` are in
+        /// scope of its body. Returns the handle of a function whose object is
+        /// the handler, or null when the text does not compile.
+        pub unsafe fn CompileFunction<C: ?Sized, Opt, S>(
             _cx: &C,
-            _obj: O,
+            scope: &[*mut jsapi::JSObject],
             _options: Opt,
-            _name: N,
-            _nargs: u32,
-            _args: A,
-            _source: S,
-        ) -> *mut jsapi::JSObject {
-            ptr::null_mut()
+            name: *const std::ffi::c_char,
+            nargs: u32,
+            args: *const *const std::ffi::c_char,
+            source: S,
+        ) -> *mut jsapi::JSFunction
+        where
+            S: super::SourceTextPtr,
+        {
+            #[cfg(feature = "v8")]
+            {
+                crate::v8_glue::compile_function(scope, name, nargs, args, source.as_source_ptr())
+            }
+            #[cfg(not(feature = "v8"))]
+            {
+                let _ = (scope, name, nargs, args, source);
+                ptr::null_mut()
+            }
         }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn JS_GetOwnPropertyDescriptorById<C: ?Sized, O, I, D>(
