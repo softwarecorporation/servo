@@ -57,6 +57,11 @@ thread_local! {
     pub(crate) static OBJECT_MAP: RefCell<HashMap<usize, v8::Global<v8::Object>>> =
         RefCell::new(HashMap::new());
 
+    /// The index from a V8 object to the handle it was first stored under: a
+    /// `WeakMap`, its `get` and its `set`. It spares every native call a walk
+    /// through `OBJECT_MAP`.
+    static HANDLE_BY_V8_OBJECT: RefCell<Option<ObjectHandles>> = RefCell::new(None);
+
     pub(crate) static OBJECT_REALMS: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
 
     /// The principals of the realm that is entered.
@@ -97,7 +102,7 @@ thread_local! {
     pub(crate) static STRING_UTF16: RefCell<HashMap<usize, Vec<u16>>> = RefCell::new(HashMap::new());
 
     /// Owned opaque object handle allocations. Pointers are valid, non-null, aligned.
-    pub(crate) static OBJECT_HANDLES: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+    pub(crate) static OBJECT_INDEX: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
 
     /// Owned opaque string handle allocations. Pointers are valid, non-null, aligned.
     pub(crate) static STRING_HANDLES: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
@@ -186,7 +191,7 @@ fn next_handle() -> usize {
 
 fn allocate_object_handle() -> *mut jsapi::JSObject {
     let raw = Box::into_raw(Box::new(0_u8)) as *mut jsapi::JSObject;
-    OBJECT_HANDLES.with(|handles| {
+    OBJECT_INDEX.with(|handles| {
         handles.borrow_mut().insert(raw as usize);
     });
     raw
@@ -208,6 +213,96 @@ fn allocate_function_handle() -> *mut jsapi::JSFunction {
     raw
 }
 
+/// A `WeakMap` from each V8 object the shim stored to its first handle, with
+/// the functions that read it and write it.
+#[derive(Clone)]
+struct ObjectHandles {
+    map: v8::Global<v8::Object>,
+    get: v8::Global<v8::Function>,
+    set: v8::Global<v8::Function>,
+}
+
+/// The handle a V8 object was first stored under, or `None` when none is known.
+pub(crate) fn object_handle(
+    scope: &mut v8::HandleScope,
+    obj: v8::Local<v8::Object>,
+) -> Option<*mut jsapi::JSObject> {
+    let handles = HANDLE_BY_V8_OBJECT.with(|handles| {
+        handles
+            .borrow()
+            .as_ref()
+            .map(|handles| (handles.map.clone(), handles.get.clone()))
+    })?;
+    let map = v8::Local::new(scope, handles.0);
+    let get = v8::Local::new(scope, handles.1);
+    let found = get.call(scope, map.into(), &[obj.into()])?;
+    if found.is_undefined() {
+        return None;
+    }
+    Some(found.number_value(scope)? as usize as *mut jsapi::JSObject)
+}
+
+/// Notes that `obj` is stored under `handle`. An object known under a handle
+/// of a lower address keeps that handle: it is the one `handle_for_object`
+/// takes when it walks the map, and the two must give the same handle. An
+/// element stored under a second handle answered a method with the error
+/// that `this` does not implement its interface.
+fn remember_object(
+    scope: &mut v8::HandleScope,
+    obj: v8::Local<v8::Object>,
+    handle: *mut jsapi::JSObject,
+) {
+    let Some(handles) = handles_for_objects(scope) else {
+        return;
+    };
+    let map = v8::Local::new(scope, handles.map);
+    let get = v8::Local::new(scope, handles.get);
+    let set = v8::Local::new(scope, handles.set);
+    let known = get.call(scope, map.into(), &[obj.into()]);
+    let lower = match known {
+        Some(known) if known.is_undefined() => true,
+        Some(known) => known
+            .number_value(scope)
+            .is_some_and(|known| (handle as usize) < known as usize),
+        None => false,
+    };
+    if !lower {
+        return;
+    }
+    let number = v8::Number::new(scope, handle as usize as f64).into();
+    let _ = set.call(scope, map.into(), &[obj.into(), number]);
+}
+
+/// The index from objects to handles, made the first time it is needed.
+fn handles_for_objects(scope: &mut v8::HandleScope) -> Option<ObjectHandles> {
+    let known = HANDLE_BY_V8_OBJECT.with(|handles| handles.borrow().as_ref().cloned());
+    if known.is_some() {
+        return known;
+    }
+    let source = v8::String::new(scope, "(function () { var map = new WeakMap(); return [map, map.get, map.set]; })()")?;
+    let made = v8::Script::compile(scope, source, None)?.run(scope)?;
+    let made = v8::Local::<v8::Array>::try_from(made).ok()?;
+    let map = made.get_index(scope, 0u32)?;
+    let get = made.get_index(scope, 1u32)?;
+    let set = made.get_index(scope, 2u32)?;
+    let (Ok(map), Ok(get), Ok(set)) = (
+        v8::Local::<v8::Object>::try_from(map),
+        v8::Local::<v8::Function>::try_from(get),
+        v8::Local::<v8::Function>::try_from(set),
+    ) else {
+        return None;
+    };
+    let made = ObjectHandles {
+        map: v8::Global::new(scope, map),
+        get: v8::Global::new(scope, get),
+        set: v8::Global::new(scope, set),
+    };
+    HANDLE_BY_V8_OBJECT.with(|handles| {
+        *handles.borrow_mut() = Some(made.clone());
+    });
+    Some(made)
+}
+
 pub(crate) fn store_object(
     scope: &mut v8::ContextScope<v8::HandleScope>,
     obj: v8::Local<v8::Object>,
@@ -217,6 +312,7 @@ pub(crate) fn store_object(
         m.borrow_mut()
             .insert(handle as usize, v8::Global::new(scope, obj));
     });
+    remember_object(scope, obj, handle);
     CURRENT_GLOBAL_HANDLE.with(|current| {
         if let Some(global) = *current.borrow() {
             let global = resolve_object_global(global as *mut jsapi::JSObject) as usize;
@@ -486,7 +582,6 @@ pub fn create_dom_global(
     V8_READY.with(|ready| ready.set(true));
     // Bootstrap after isolate RefCell is released (evaluate_script re-enters with_scope).
     let _ = install_console_log_bridge();
-    let _ = install_window_event_target_bootstrap();
     let _ = install_console_and_timer_bootstrap();
     global
 }
@@ -638,6 +733,7 @@ pub fn evaluate_in_host_world(page: *mut jsapi::JSObject, script: &str) -> Optio
         return None;
     }
     with_scope(|hs| {
+        complete_window_members(hs);
         let mut try_catch = v8::TryCatch::new(hs);
         let run = (|| {
             let (scope, window) = host_world(&mut try_catch, page)?;
@@ -1238,6 +1334,7 @@ fn make_dom_proxy(obj: *mut jsapi::JSObject, handler: *const DomProxyHandler) {
                 map.borrow_mut()
                     .insert(obj as usize, v8::Global::new(hs, proxy));
             });
+            remember_object(hs, proxy, obj);
         }
     });
 }
@@ -1690,22 +1787,134 @@ pub fn set_prototype(
             }
         }
     });
-    // Page scripts look methods up through the real prototype chain. The
-    // context's global proxy is left alone: V8 requires its prototype to stay
-    // the global object, and replacing it cuts page scripts off from every
-    // bare identifier.
+    // Page scripts look methods up through the real prototype chain. A global
+    // is different: V8 keeps a global proxy between page script and the global
+    // object that holds its properties, the prototype of that proxy has to
+    // stay the global object, and changing the prototype of the global object
+    // makes page script lose what it assigns to `window`. So the members of the
+    // prototypes of the global become own properties of the object that holds
+    // the members of the window. They are copied before the first script of the
+    // page runs, when every prototype is made.
     if isolate_ready() {
         with_scope(|hs| {
             if let (Some(o), Some(p)) = (lookup_object(obj), lookup_object(proto)) {
                 let o = v8::Local::new(hs, o);
                 let p = v8::Local::new(hs, p);
-                if o != hs.get_current_context().global(hs) {
+                if o == hs.get_current_context().global(hs) {
+                    PENDING_WINDOW_PROTOTYPES.with(|pending| {
+                        pending.borrow_mut().insert(obj as usize, proto as usize);
+                    });
+                } else {
                     let _ = o.set_prototype(hs, p.into());
                 }
             }
         });
     }
     obj
+}
+
+thread_local! {
+    /// The prototype of the window of each global whose members have not yet
+    /// been copied to the object that holds the members of the window.
+    static PENDING_WINDOW_PROTOTYPES: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
+}
+
+/// Copies the members of the prototypes of the window to the object that holds
+/// the members of the window of the page, before the first script of the page
+/// runs. Nothing is left to do for a page after its first script.
+fn complete_window_members(hs: &mut v8::ContextScope<v8::HandleScope>) {
+    let Some(global) = CURRENT_REALM.with(|current| *current.borrow()) else {
+        return;
+    };
+    let Some(prototype) =
+        PENDING_WINDOW_PROTOTYPES.with(|pending| pending.borrow_mut().remove(&global))
+    else {
+        return;
+    };
+    let Some(object) = lookup_object(global as *mut jsapi::JSObject) else {
+        return;
+    };
+    let object = v8::Local::new(hs, object);
+    copy_prototype_members(hs, object, prototype as *mut jsapi::JSObject);
+}
+
+/// Gives `object` the methods that `prototype` and the prototypes above it
+/// hold, down to the prototype of plain objects, when `object` has no such
+/// member. The prototypes are followed through the table of the shim, because
+/// V8 reads a prototype chain that holds a proxy of the page in parts.
+///
+/// The methods are the same function objects, so a method called on `object`
+/// runs with `object` as `this`.
+fn copy_prototype_members(
+    hs: &mut v8::ContextScope<v8::HandleScope>,
+    object: v8::Local<v8::Object>,
+    prototype: *mut jsapi::JSObject,
+) {
+    let Some(define) = object_function(hs, "defineProperty") else {
+        return;
+    };
+    let descriptor = v8::Object::new(hs);
+    let yes = v8::Boolean::new(hs, true).into();
+    for field in ["writable", "enumerable", "configurable"] {
+        let Some(field) = v8::String::new(hs, field).map(|field| field.into()) else {
+            return;
+        };
+        if descriptor.set(hs, field, yes).is_none() {
+            return;
+        }
+    }
+    let Some(value_field) = v8::String::new(hs, "value").map(|field| field.into()) else {
+        return;
+    };
+    let object_value: v8::Local<v8::Value> = object.into();
+    let mut current = Some(prototype);
+    while let Some(prototype) = current {
+        let methods: Vec<(String, jsapi::JSVal)> = PROPERTIES.with(|props| {
+            props
+                .borrow()
+                .iter()
+                .filter(|((handle, _), _)| *handle == prototype as usize)
+                .map(|((_, name), value)| (name.clone(), *value))
+                .collect()
+        });
+        for (name, value) in methods {
+            let Some(function) = lookup_object(value.to_object()) else {
+                continue;
+            };
+            let Some(key) = v8::String::new(hs, &name).map(|key| key.into()) else {
+                return;
+            };
+            if object.get_own_property_names(hs).is_some_and(|names| {
+                (0..names.length()).any(|index| {
+                    names
+                        .get_index(hs, index)
+                        .is_some_and(|found| found == key)
+                })
+            }) {
+                continue;
+            }
+            let function: v8::Local<v8::Value> = v8::Local::new(hs, function).into();
+            if descriptor.set(hs, value_field, function).is_none() {
+                return;
+            }
+            let _ = define.call(hs, object_value, &[object_value, key, descriptor.into()]);
+        }
+        let above = get_prototype(prototype);
+        current = (!above.is_null()).then_some(above);
+    }
+}
+
+/// A function of the page's `Object` object.
+fn object_function<'s>(
+    hs: &mut v8::ContextScope<v8::HandleScope<'s>>,
+    name: &str,
+) -> Option<v8::Local<'s, v8::Function>> {
+    let global = hs.get_current_context().global(hs);
+    let object_name = v8::String::new(hs, "Object")?;
+    let object = global.get(hs, object_name.into()).and_then(|value| value.to_object(hs))?;
+    let function_name = v8::String::new(hs, name)?;
+    let function = object.get(hs, function_name.into())?;
+    v8::Local::<v8::Function>::try_from(function).ok()
 }
 
 pub fn get_prototype(obj: *mut jsapi::JSObject) -> *mut jsapi::JSObject {
@@ -2854,6 +3063,7 @@ pub fn evaluate_script(script: &str) -> bool {
 
 pub fn evaluate_script_value(script: &str) -> Option<jsapi::JSVal> {
     with_scope(|hs| {
+        complete_window_members(hs);
         let mut try_catch = v8::TryCatch::new(hs);
         let run = (|| {
             let source = v8::String::new(&mut *try_catch, script)?;
@@ -2897,64 +3107,6 @@ pub fn evaluate_to_string(script: &str) -> Option<String> {
             .run(hs)
             .and_then(|r| r.to_string(hs).map(|s| s.to_rust_string_lossy(hs)))
     })
-}
-
-/// Minimal EventTarget surface so classic scripts can call addEventListener before full DOM bindings land.
-pub fn install_window_event_target_bootstrap() -> bool {
-    evaluate_script(
-        r#"
-        (function (g) {
-          if (typeof g.addEventListener === 'function') return;
-          function EventTarget() {
-            this._listeners = Object.create(null);
-          }
-          EventTarget.prototype.addEventListener = function (type, listener) {
-            if (!type || typeof listener !== 'function') return;
-            var key = String(type);
-            var list = this._listeners[key] || (this._listeners[key] = []);
-            if (list.indexOf(listener) === -1) list.push(listener);
-          };
-          EventTarget.prototype.removeEventListener = function (type, listener) {
-            var key = String(type);
-            var list = this._listeners && this._listeners[key];
-            if (!list) return;
-            var i = list.indexOf(listener);
-            if (i !== -1) list.splice(i, 1);
-          };
-          EventTarget.prototype.dispatchEvent = function (event) {
-            var type = event && event.type ? String(event.type) : '';
-            var list = (this._listeners && this._listeners[type]) ? this._listeners[type].slice() : [];
-            for (var i = 0; i < list.length; i++) {
-              try { list[i].call(this, event); } catch (_) {}
-            }
-            return true;
-          };
-          g.EventTarget = EventTarget;
-          var proto = EventTarget.prototype;
-          g.addEventListener = proto.addEventListener.bind(g);
-          g.removeEventListener = proto.removeEventListener.bind(g);
-          g.dispatchEvent = proto.dispatchEvent.bind(g);
-          if (typeof g._listeners !== 'object' || g._listeners === null) {
-            g._listeners = Object.create(null);
-          }
-          if (typeof g.Event !== 'function') {
-            g.Event = function Event(type, init) {
-              this.type = String(type || '');
-              this.bubbles = !!(init && init.bubbles);
-              this.cancelable = !!(init && init.cancelable);
-              this.defaultPrevented = false;
-              this.target = null;
-              this.currentTarget = null;
-            };
-            g.Event.prototype.preventDefault = function () {
-              if (this.cancelable) this.defaultPrevented = true;
-            };
-            g.Event.prototype.stopPropagation = function () {};
-            g.Event.prototype.stopImmediatePropagation = function () {};
-          }
-        })(globalThis);
-        "#,
-    )
 }
 
 /// Install console methods and timer stubs on the V8 global.

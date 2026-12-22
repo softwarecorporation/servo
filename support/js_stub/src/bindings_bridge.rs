@@ -109,6 +109,10 @@ pub(crate) fn handle_for_object<'a, 'b>(
     scope: &mut v8::HandleScope<'a>,
     obj: v8::Local<'b, v8::Object>,
 ) -> Option<*mut jsapi::JSObject> {
+    if let Some(found) = v8_glue::object_handle(scope, obj) {
+        return Some(found);
+    }
+    // An object stored before the index was made is still found by a walk.
     let mut found: Option<usize> = None;
     v8_glue::OBJECT_MAP.with(|map| {
         for (handle, global) in map.borrow().iter() {
@@ -446,17 +450,27 @@ pub(crate) fn copy_own_properties(
     true
 }
 
-/// A shim object handle carrying `info`, so the generic binding bodies find their
-/// call information through the callee slot.
+thread_local! {
+    /// The shim object that carries the call information of a getter or a
+    /// setter, by the native and the information it was made for. The generic
+    /// binding bodies find that information through the callee of a call.
+    static CALLEES: RefCell<HashMap<(usize, usize), *mut jsapi::JSObject>> = RefCell::new(HashMap::new());
+}
+
 fn callee_for(
     cs: &mut v8::ContextScope<v8::HandleScope>,
     op: Native,
     info: *const jsapi::JSJitInfo,
 ) -> *mut jsapi::JSObject {
+    let key = (op as usize, info as usize);
+    if let Some(callee) = CALLEES.with(|callees| callees.borrow().get(&key).copied()) {
+        return callee;
+    }
     let obj = v8::Object::new(cs);
     let handle = v8_glue::store_object(cs, obj);
     FUNCTIONS.with(|f| f.borrow_mut().insert(handle as usize, (Some(op), info)));
     v8_glue::register_native(handle, Some(op));
+    CALLEES.with(|callees| callees.borrow_mut().insert(key, handle));
     handle
 }
 
