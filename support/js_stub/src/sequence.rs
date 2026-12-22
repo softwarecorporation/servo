@@ -24,9 +24,13 @@ fn checked<R>(operation: impl FnOnce(&v8::PinScope) -> Option<R>) -> Result<Opti
 }
 
 impl IteratorRecord {
-    fn open(scope: &v8::PinScope, value: jsapi::JSVal) -> Option<Self> {
+    fn open(scope: &v8::PinScope, value: jsapi::JSVal) -> Option<Option<Self>> {
         let object = v8::Local::<v8::Object>::try_from(jsval_to_v8(scope, value)?).ok()?;
         let method = object.get(scope, v8::Symbol::get_iterator(scope).into())?;
+        // Only a missing method permits a union to try its record member.
+        if method.is_null_or_undefined() {
+            return Some(None);
+        }
         let method = v8::Local::<v8::Object>::try_from(method).ok()?;
         if !method.is_callable() {
             return None;
@@ -38,10 +42,10 @@ impl IteratorRecord {
         if !next.is_callable() {
             return None;
         }
-        Some(Self {
+        Some(Some(Self {
             iterator: v8::Global::new(scope, iterator),
             next: v8::Global::new(scope, next),
-        })
+        }))
     }
 
     fn step(&self, scope: &v8::PinScope) -> Option<Option<jsapi::JSVal>> {
@@ -73,6 +77,10 @@ where
             return Ok(ConversionResult::Failure(c"Expected an object".into()));
         }
         let Some(record) = checked(|scope| IteratorRecord::open(scope, val.get()))? else {
+            crate::error::throw_type_error(cx, c"Invalid iterator");
+            return Err(());
+        };
+        let Some(record) = record else {
             return Ok(ConversionResult::Failure(
                 c"Expected an iterable object".into(),
             ));
@@ -80,9 +88,8 @@ where
         let mut values = Vec::new();
         loop {
             let Some(item) = checked(|scope| record.step(scope))? else {
-                return Ok(ConversionResult::Failure(
-                    c"Expected an iterator result object".into(),
-                ));
+                crate::error::throw_type_error(cx, c"Expected an iterator result object");
+                return Err(());
             };
             let Some(item) = item else {
                 return Ok(ConversionResult::Success(values));
@@ -91,7 +98,8 @@ where
             match unsafe { T::from_jsval(cx, handle, option.clone()) }? {
                 ConversionResult::Success(value) => values.push(value),
                 ConversionResult::Failure(message) => {
-                    return Ok(ConversionResult::Failure(message));
+                    crate::error::throw_type_error(cx, message);
+                    return Err(());
                 },
             }
         }
@@ -156,9 +164,7 @@ mod tests {
             "null",
             "'abc'",
             "({length: 0})",
-            "({[Symbol.iterator]: 1})",
-            "({[Symbol.iterator]() {return 1}})",
-            "({[Symbol.iterator]() {return {next: () => 1}}})",
+            "({[Symbol.iterator]: null})",
         ] {
             assert!(
                 matches!(
@@ -168,12 +174,16 @@ mod tests {
                 "{input}"
             );
         }
-        let input = "(function*(){ yield []; yield null; throw 42 })()";
-        assert!(matches!(
-            convert::<Vec<String>>(input, ()),
-            Ok(ConversionResult::Failure(_))
-        ));
         assert!(v8_glue::take_pending_exception().is_none());
+        for input in [
+            "({[Symbol.iterator]: 1})",
+            "({[Symbol.iterator]() {return 1}})",
+            "({[Symbol.iterator]() {return {next: () => 1}}})",
+            "(function*(){ yield []; yield null; throw 42 })()",
+        ] {
+            assert!(convert::<Vec<String>>(input, ()).is_err(), "{input}");
+            assert!(v8_glue::take_pending_exception().unwrap().is_object(), "{input}");
+        }
     }
 
     #[test]

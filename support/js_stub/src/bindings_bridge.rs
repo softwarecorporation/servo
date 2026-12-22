@@ -498,7 +498,8 @@ fn native_callback(
     else {
         return;
     };
-    let receiver = if args.is_construct_call() {
+    let constructing = args.is_construct_call();
+    let receiver = if constructing {
         // WebIDL constructors create their own reflector using newTarget. Do not
         // permanently register V8's unused provisional receiver in the DOM map.
         jsapi::JSVal::undefined()
@@ -508,21 +509,30 @@ fn native_callback(
         };
         jsapi::JSVal::from_object(this)
     };
-    let argc = args.length();
-    let mut vp = Vec::with_capacity(2 + argc as usize + usize::from(args.is_construct_call()));
-    vp.push(jsapi::JSVal::from_object(callee));
-    vp.push(receiver);
+    let argc = args.length() as usize;
+    let len = 2 + argc + usize::from(constructing);
+    // Keep getters, setters and short constructor calls on the callback stack.
+    let mut inline = [jsapi::JSVal::undefined(); 5];
+    let mut overflow;
+    let vp = if len <= inline.len() {
+        &mut inline[..len]
+    } else {
+        overflow = vec![jsapi::JSVal::undefined(); len];
+        overflow.as_mut_slice()
+    };
+    vp[0] = jsapi::JSVal::from_object(callee);
+    vp[1] = receiver;
     for i in 0..argc {
-        vp.push(v8_to_jsval(scope, args.get(i)));
+        vp[2 + i] = v8_to_jsval(scope, args.get(i as i32));
     }
-    let op = if args.is_construct_call() {
-        vp.push(v8_to_jsval(scope, args.new_target()));
+    let op = if constructing {
+        vp[2 + argc] = v8_to_jsval(scope, args.new_target());
         construct.expect("V8 rejects new on non-constructors")
     } else {
         op
     };
     let previous = CONSTRUCTING.with(|slot| {
-        slot.replace(if args.is_construct_call() {
+        slot.replace(if constructing {
             vp.as_mut_ptr()
         } else {
             ptr::null_mut()
@@ -534,7 +544,7 @@ fn native_callback(
             unsafe { op(dummy_cx(), argc as u32, vp.as_mut_ptr()) }
         });
         CONSTRUCTING.with(|slot| slot.set(previous));
-        finish_native(scope, ok, &vp, &mut rv);
+        finish_native(scope, ok, vp, &mut rv);
     });
 }
 

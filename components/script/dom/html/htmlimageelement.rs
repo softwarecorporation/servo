@@ -2021,6 +2021,12 @@ impl VirtualMethods for HTMLImageElement {
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
         match attr.local_name() {
+            // A size hint on a new, sourceless image cannot select a resource.
+            // Leave any existing request or pending source removal to the normal path.
+            &local_name!("width") | &local_name!("sizes")
+                if self.generation.get() == 0 &&
+                    !self.upcast::<Element>().has_attribute(&local_name!("src")) &&
+                    !self.uses_srcset_or_picture() => {},
             &local_name!("src") |
             &local_name!("srcset") |
             &local_name!("width") |
