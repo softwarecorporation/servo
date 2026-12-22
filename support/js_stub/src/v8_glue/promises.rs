@@ -1,0 +1,177 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+use super::{enter_realm, in_caller_scope, leave_realm, object_value, store_object, with_scope};
+use crate::bindings_bridge::{jsval_to_v8, v8_to_jsval};
+use crate::jsapi::{JSObject, JSVal, PromiseState};
+use rusty_v8 as v8;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
+thread_local! {
+    static NEEDS_CHECKPOINT: Cell<bool> = const { Cell::new(false) };
+    static RESOLVERS: RefCell<HashMap<*mut JSObject, v8::Global<v8::PromiseResolver>>> =
+        RefCell::new(HashMap::new());
+}
+
+// When Servo enters V8 from a network task, automatic checkpoints can run a
+// reader's release steps while its controller is still closing the stream.
+fn enqueue<R>(operation: impl FnOnce(&mut v8::PinScope) -> R) -> R {
+    if super::SCOPE_DEPTH.get() != 0 {
+        return with_scope(operation);
+    }
+    with_scope(|scope| {
+        let policy = scope.get_microtasks_policy();
+        scope.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+        let result = operation(scope);
+        scope.set_microtasks_policy(policy);
+        NEEDS_CHECKPOINT.set(true);
+        result
+    })
+}
+
+pub fn checkpoint() {
+    if super::SCOPE_DEPTH.get() == 0 && NEEDS_CHECKPOINT.replace(false) {
+        with_scope(|scope| scope.perform_microtask_checkpoint());
+    }
+}
+
+fn promise<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    object: *mut JSObject,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    v8::Local::try_from(object_value(scope, object)?).ok()
+}
+
+pub fn pending() -> *mut JSObject {
+    with_scope(|scope| {
+        let resolver = v8::PromiseResolver::new(scope).expect("create promise resolver");
+        let object = store_object(scope, resolver.get_promise(scope).into());
+        RESOLVERS.with_borrow_mut(|map| map.insert(object, v8::Global::new(scope, resolver)));
+        object
+    })
+}
+
+pub fn settle(object: *mut JSObject, result: Result<JSVal, JSVal>) -> bool {
+    settle_with(object, |scope, resolver| match result {
+        Ok(value) => resolver.resolve(scope, jsval_to_v8(scope, value)?),
+        Err(reason) => resolver.reject(scope, jsval_to_v8(scope, reason)?),
+    })
+}
+
+/// The pipe's private read record must not inherit a page's `Object.prototype.then`.
+pub fn resolve_pipe_read(object: *mut JSObject, chunk: Option<JSVal>) -> bool {
+    settle_with(object, |scope, resolver| {
+        let names = [
+            v8::String::new(scope, "done")?.into(),
+            v8::String::new(scope, "value")?.into(),
+        ];
+        let values = [
+            v8::Boolean::new(scope, chunk.is_none()).into(),
+            jsval_to_v8(scope, chunk.unwrap_or_else(JSVal::undefined))?,
+        ];
+        let record = v8::Object::with_prototype_and_properties(
+            scope,
+            v8::null(scope).into(),
+            &names,
+            &values,
+        );
+        resolver.resolve(scope, record.into())
+    })
+}
+
+fn settle_with(
+    object: *mut JSObject,
+    run: impl FnOnce(&v8::PinScope, v8::Local<v8::PromiseResolver>) -> Option<bool>,
+) -> bool {
+    // A then getter may re-enter Servo before V8 has adopted the thenable.
+    // Consume the capability first, even if the promise stays pending.
+    let Some(resolver) = RESOLVERS.with_borrow_mut(|map| map.remove(&object)) else {
+        return is_promise(object);
+    };
+    enqueue(|scope| {
+        let resolver = v8::Local::new(scope, resolver);
+        run(scope, resolver)
+    }) == Some(true)
+}
+
+pub fn settled(result: Result<JSVal, JSVal>) -> *mut JSObject {
+    let object = pending();
+    if settle(object, result) {
+        object
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+pub fn is_promise(object: *mut JSObject) -> bool {
+    with_scope(|scope| promise(scope, object).is_some())
+}
+
+pub fn state(object: *mut JSObject) -> PromiseState {
+    with_scope(
+        |scope| match promise(scope, object).expect("promise").state() {
+            v8::PromiseState::Pending => PromiseState::Pending,
+            v8::PromiseState::Fulfilled => PromiseState::Fulfilled,
+            v8::PromiseState::Rejected => PromiseState::Rejected,
+        },
+    )
+}
+
+pub fn result(object: *mut JSObject) -> JSVal {
+    with_scope(|scope| {
+        let promise = promise(scope, object).expect("promise");
+        if promise.state() == v8::PromiseState::Pending {
+            return JSVal::undefined();
+        }
+        v8_to_jsval(scope, promise.result(scope))
+    })
+}
+
+pub fn handled(object: *mut JSObject) -> bool {
+    with_scope(|scope| promise(scope, object).is_some_and(|p| p.has_handler()))
+}
+
+pub fn mark_handled(object: *mut JSObject) -> bool {
+    with_scope(|scope| {
+        promise(scope, object)
+            .map(|p| p.mark_as_handled())
+            .is_some()
+    })
+}
+
+pub trait Reaction {
+    fn run(holder: *mut JSObject, result: Result<JSVal, JSVal>);
+}
+
+fn react<H: Reaction, const REJECT: bool>(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _: v8::ReturnValue,
+) {
+    let data = v8::Local::<v8::Object>::try_from(args.data()).expect("reaction data");
+    let holder = super::object_handle(scope, data).expect("reaction holder");
+    let previous = enter_realm(holder);
+    let value = v8_to_jsval(scope, args.get(0));
+    in_caller_scope(scope, || {
+        H::run(holder, if REJECT { Err(value) } else { Ok(value) })
+    });
+    leave_realm(previous);
+}
+
+pub fn observe<H: Reaction>(object: *mut JSObject, holder: *mut JSObject) -> bool {
+    enqueue(|scope| {
+        let promise = promise(scope, object)?;
+        let data = object_value(scope, holder)?;
+        let resolve = v8::Function::builder(react::<H, false>)
+            .data(data)
+            .build(scope)?;
+        let reject = v8::Function::builder(react::<H, true>)
+            .data(data)
+            .build(scope)?;
+        promise.then2(scope, resolve, reject)?;
+        Some(())
+    })
+    .is_some()
+}

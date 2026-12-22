@@ -25,6 +25,11 @@ pub(super) fn from_str(text: &str) -> *mut JSString {
     intern(&text.encode_utf16().collect::<Vec<_>>())
 }
 
+pub fn byte_string(bytes: &[u8]) -> crate::jsapi::JSVal {
+    let units: Vec<_> = bytes.iter().copied().map(u16::from).collect();
+    crate::jsapi::JSVal::from_string(intern(&units))
+}
+
 pub(crate) fn store_string(scope: &v8::PinScope, value: v8::Local<v8::String>) -> *mut JSString {
     let mut stack = [0; 32];
     let mut heap;

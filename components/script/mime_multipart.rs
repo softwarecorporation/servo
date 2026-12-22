@@ -238,6 +238,15 @@ fn inner<R: BufRead>(
         return Err(Error::EofBeforeFirstBoundary);
     }
 
+    // RFC 2046 §5.1.1 allows transport padding before the delimiter's newline.
+    loop {
+        let padding = reader.fill_buf()?.iter().take_while(|&&b| matches!(b, b' ' | b'\t')).count();
+        if padding == 0 {
+            break;
+        }
+        reader.consume(padding);
+    }
+
     // Define the boundary, including the line terminator preceding it.
     // Use their first line terminator to determine whether to use CRLF or LF.
     let (lt, ltlt, lt_boundary) = {

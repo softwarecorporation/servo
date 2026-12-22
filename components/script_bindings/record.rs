@@ -12,25 +12,21 @@ use std::ops::{Deref, DerefMut};
 use indexmap::IndexMap;
 use js::context::{JSContext, RawJSContext};
 use js::conversions::{ConversionResult, FromJSValConvertible, ToJSValConvertible};
-use js::jsapi::{
-    JSITER_HIDDEN, JSITER_OWNONLY, JSITER_SYMBOLS, JSPROP_ENUMERATE, PropertyDescriptor,
-};
+use js::jsapi::JSPROP_ENUMERATE;
 use js::jsval::{ObjectValue, UndefinedValue};
-use js::rust::wrappers2::{
-    GetPropertyKeys, JS_DefineUCProperty2, JS_GetOwnPropertyDescriptorById, JS_GetPropertyById,
-    JS_IdToValue, JS_NewPlainObject,
-};
-use js::rust::{HandleId, HandleValue, IdVector, MutableHandleValue};
+use js::rust::wrappers2::{JS_DefineUCProperty2, JS_NewPlainObject};
+use js::rust::{HandleValue, MutableHandleValue};
+use js::v8_glue::record;
 
-use crate::conversions::jsid_to_string;
+use crate::conversions::StringificationBehavior;
 use crate::str::{ByteString, DOMString, USVString};
 
 pub trait RecordKey: Eq + Hash + Sized {
     fn to_utf16_vec(&self) -> Vec<u16>;
 
-    /// Attempt to extract a key from a JS id.
+    /// Convert an enumerable property name to the declared WebIDL key type.
     #[allow(clippy::result_unit_err)]
-    fn from_id(cx: &mut JSContext, id: HandleId) -> Result<ConversionResult<Self>, ()>;
+    fn from_key(cx: &mut JSContext, key: HandleValue) -> Result<ConversionResult<Self>, ()>;
 }
 
 impl RecordKey for DOMString {
@@ -38,11 +34,8 @@ impl RecordKey for DOMString {
         self.str().encode_utf16().collect::<Vec<_>>()
     }
 
-    fn from_id(cx: &mut JSContext, id: HandleId) -> Result<ConversionResult<Self>, ()> {
-        match jsid_to_string(cx, id) {
-            Some(s) => Ok(ConversionResult::Success(s)),
-            None => Ok(ConversionResult::Failure(c"Failed to get DOMString".into())),
-        }
+    fn from_key(cx: &mut JSContext, key: HandleValue) -> Result<ConversionResult<Self>, ()> {
+        Self::safe_from_jsval(cx, key, StringificationBehavior::Default)
     }
 }
 
@@ -51,11 +44,8 @@ impl RecordKey for USVString {
         self.0.encode_utf16().collect::<Vec<_>>()
     }
 
-    fn from_id(cx: &mut JSContext, id: HandleId) -> Result<ConversionResult<Self>, ()> {
-        rooted!(&in(cx) let mut jsid_value = UndefinedValue());
-        unsafe { JS_IdToValue(cx, id.get(), jsid_value.handle_mut()) };
-
-        USVString::safe_from_jsval(cx, jsid_value.handle(), ())
+    fn from_key(cx: &mut JSContext, key: HandleValue) -> Result<ConversionResult<Self>, ()> {
+        Self::safe_from_jsval(cx, key, ())
     }
 }
 
@@ -64,11 +54,8 @@ impl RecordKey for ByteString {
         self.iter().map(|&x| x as u16).collect::<Vec<u16>>()
     }
 
-    fn from_id(cx: &mut JSContext, id: HandleId) -> Result<ConversionResult<Self>, ()> {
-        rooted!(&in(cx) let mut jsid_value = UndefinedValue());
-        unsafe { JS_IdToValue(cx, id.get(), jsid_value.handle_mut()) };
-
-        ByteString::safe_from_jsval(cx, jsid_value.handle(), ())
+    fn from_key(cx: &mut JSContext, key: HandleValue) -> Result<ConversionResult<Self>, ()> {
+        Self::safe_from_jsval(cx, key, ())
     }
 }
 
@@ -130,55 +117,22 @@ where
             ));
         }
 
-        rooted!(&in(cx) let object = value.to_object());
-        let mut ids = unsafe { IdVector::new(cx) };
-        if unsafe {
-            !GetPropertyKeys(
-                cx,
-                object.handle(),
-                JSITER_OWNONLY | JSITER_HIDDEN | JSITER_SYMBOLS,
-                ids.handle_mut(),
-            )
-        } {
-            return Err(());
-        }
-
+        // https://webidl.spec.whatwg.org/#es-record
+        // Snapshot only the names. A getter or value conversion can change later descriptors.
         let mut map = IndexMap::new();
-        for id in &*ids {
-            rooted!(&in(cx) let id = *id);
-            rooted!(&in(cx) let mut desc = PropertyDescriptor::default());
-
-            let mut is_none = false;
-            if unsafe {
-                !JS_GetOwnPropertyDescriptorById(
-                    cx,
-                    object.handle(),
-                    id.handle(),
-                    desc.handle_mut(),
-                    &mut is_none,
-                )
-            } {
-                return Err(());
-            }
-
-            if !desc.enumerable_() {
+        for name in record::own_keys(value.get())? {
+            if !record::enumerable(value.get(), name)? {
                 continue;
             }
-
-            let key = match K::from_id(cx, id.handle())? {
+            rooted!(&in(cx) let name = name);
+            let key = match K::from_key(cx, name.handle())? {
                 ConversionResult::Success(key) => key,
                 ConversionResult::Failure(message) => {
                     return Ok(ConversionResult::Failure(message));
                 },
             };
 
-            rooted!(&in(cx) let mut property = UndefinedValue());
-            if unsafe {
-                !JS_GetPropertyById(cx, object.handle(), id.handle(), property.handle_mut())
-            } {
-                return Err(());
-            }
-
+            rooted!(&in(cx) let property = record::get(value.get(), name.handle().get())?);
             let property = match V::safe_from_jsval(cx, property.handle(), config.clone())? {
                 ConversionResult::Success(property) => property,
                 ConversionResult::Failure(message) => {

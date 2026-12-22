@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock};
 mod strings;
 pub mod unscopables;
 pub use strings::{
-    has_latin1_chars, latin1_chars_and_len, linear_string_char_at, string_len, string_text,
+    byte_string, has_latin1_chars, latin1_chars_and_len, linear_string_char_at, string_len, string_text,
     two_byte_chars_and_len,
 };
 pub(crate) use strings::{store_string, string_value};
@@ -43,10 +43,12 @@ fn object_classes() -> &'static Mutex<HashMap<usize, usize>> {
     CLASSES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn promise_states() -> &'static Mutex<HashMap<usize, jsapi::PromiseState>> {
-    static STATES: OnceLock<Mutex<HashMap<usize, jsapi::PromiseState>>> = OnceLock::new();
-    STATES.get_or_init(|| Mutex::new(HashMap::new()))
-}
+mod buffers;
+pub use buffers::*;
+pub mod record;
+pub mod stream_buffers;
+pub mod json;
+pub mod promises;
 
 // ── Thread-local handle stores ─────────────────────────────────────────────
 
@@ -131,16 +133,6 @@ thread_local! {
 
     /// Object handle pointer → prototype object handle pointer.
     pub(crate) static PROTOTYPES: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
-
-    /// ArrayBuffer object handle pointer → byte contents.
-    pub(crate) static ARRAY_BUFFERS: RefCell<HashMap<usize, Vec<u8>>> = RefCell::new(HashMap::new());
-
-    /// TypedArray/DataView object handle pointer → (buffer, byte offset, byte length, element type).
-    pub(crate) static ARRAY_VIEWS: RefCell<HashMap<usize, (usize, usize, usize, jsapi::Type)>> =
-        RefCell::new(HashMap::new());
-
-    /// Detached ArrayBuffer object handles.
-    pub(crate) static DETACHED_ARRAY_BUFFERS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
 
     /// Array object handle pointer → elements.
     pub(crate) static ARRAYS: RefCell<HashMap<usize, Vec<jsapi::JSVal>>> = RefCell::new(HashMap::new());
@@ -319,6 +311,15 @@ pub(crate) fn in_caller_scope<R>(scope: *mut v8::PinScope<'_, '_>, f: impl FnOnc
     }
     let _restore = Restore(CALLER_SCOPE.with(|c| c.replace(scope.cast())));
     f()
+}
+
+/// A promise job can enter the DOM after Servo popped its script settings.
+/// Read V8's job context before `with_scope` enters the receiver's realm.
+pub fn caller_global() -> Option<*mut jsapi::JSObject> {
+    // SAFETY: in_caller_scope installs this pointer only for a live callback.
+    let scope = unsafe { CALLER_SCOPE.get().as_ref()? };
+    let context = scope.get_entered_or_microtask_context();
+    object_handle(scope, context.global(scope))
 }
 
 /// Releases one `with_scope` level, also when the closure panics.
@@ -534,10 +535,24 @@ pub fn interface_constructor(
     class: &'static jsapi::JSClass,
     call: jsapi::NativeCallback,
     construct: jsapi::NativeCallback,
+    name: &std::ffi::CStr,
+    prototype: *mut jsapi::JSObject,
     length: i32,
 ) -> *mut jsapi::JSObject {
     let handle = with_scope(|scope| {
-        crate::bindings_bridge::create_function(scope, call, Some(construct), length)
+        use v8::PropertyAttribute as Attr;
+        let handle = crate::bindings_bridge::create_function(scope, call, Some(construct), length)?;
+        let ctor = v8::Local::<v8::Function>::try_from(object_value(scope, handle)?).ok()?;
+        ctor.set_name(v8::String::new(scope, name.to_str().ok()?)?);
+        let proto = v8::Local::new(scope, lookup_object(prototype)?);
+        let key = v8::String::new(scope, "prototype")?;
+        let attrs = Attr::DONT_ENUM | Attr::DONT_DELETE | Attr::READ_ONLY;
+        if !ctor.define_own_property(scope, key.into(), proto.into(), attrs)? {
+            return None;
+        }
+        let key = v8::String::new(scope, "constructor")?;
+        proto.define_own_property(scope, key.into(), ctor.into(), Attr::DONT_ENUM)?
+            .then_some(handle)
     })
     .expect("create WebIDL constructor");
     object_classes()
@@ -1057,198 +1072,6 @@ pub fn set_array_element(obj: *mut jsapi::JSObject, index: u32, val: jsapi::JSVa
     true
 }
 
-pub fn new_array_buffer(len: usize) -> *mut jsapi::JSObject {
-    let obj = js_new_object();
-    ARRAY_BUFFERS.with(|buffers| {
-        buffers.borrow_mut().insert(obj as usize, vec![0; len]);
-    });
-    obj
-}
-
-pub fn new_array_buffer_with_bytes(bytes: &[u8]) -> *mut jsapi::JSObject {
-    let obj = js_new_object();
-    ARRAY_BUFFERS.with(|buffers| {
-        buffers.borrow_mut().insert(obj as usize, bytes.to_vec());
-    });
-    obj
-}
-
-pub fn new_array_buffer_with_contents(len: usize, data: *const u8) -> *mut jsapi::JSObject {
-    if data.is_null() {
-        return new_array_buffer(len);
-    }
-    // SAFETY: JSAPI caller promises `data` points to `len` readable bytes.
-    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-    new_array_buffer_with_bytes(bytes)
-}
-
-pub fn array_buffer_len(obj: *mut jsapi::JSObject) -> usize {
-    if obj.is_null() {
-        return 0;
-    }
-    ARRAY_BUFFERS.with(|buffers| {
-        buffers
-            .borrow()
-            .get(&(obj as usize))
-            .map(Vec::len)
-            .unwrap_or(0)
-    })
-}
-
-pub fn is_array_buffer(obj: *mut jsapi::JSObject) -> bool {
-    !obj.is_null() && ARRAY_BUFFERS.with(|buffers| buffers.borrow().contains_key(&(obj as usize)))
-}
-
-pub fn is_detached_array_buffer(obj: *mut jsapi::JSObject) -> bool {
-    !obj.is_null()
-        && DETACHED_ARRAY_BUFFERS.with(|detached| detached.borrow().contains(&(obj as usize)))
-}
-
-pub fn detach_array_buffer(obj: *mut jsapi::JSObject) -> bool {
-    if !is_array_buffer(obj) {
-        return false;
-    }
-    DETACHED_ARRAY_BUFFERS.with(|detached| {
-        detached.borrow_mut().insert(obj as usize);
-    });
-    true
-}
-
-pub fn clone_array_buffer(
-    obj: *mut jsapi::JSObject,
-    byte_offset: usize,
-    byte_length: usize,
-) -> *mut jsapi::JSObject {
-    if !is_array_buffer(obj) || is_detached_array_buffer(obj) {
-        return ptr::null_mut();
-    }
-    let bytes = ARRAY_BUFFERS.with(|buffers| {
-        buffers.borrow().get(&(obj as usize)).and_then(|bytes| {
-            byte_offset
-                .checked_add(byte_length)
-                .and_then(|end| bytes.get(byte_offset..end))
-                .map(<[u8]>::to_vec)
-        })
-    });
-    match bytes {
-        Some(bytes) => new_array_buffer_with_bytes(&bytes),
-        None => ptr::null_mut(),
-    }
-}
-
-pub fn new_typed_array_with_buffer(
-    buffer: *mut jsapi::JSObject,
-    offset: usize,
-    len: i64,
-    ty: jsapi::Type,
-) -> *mut jsapi::JSObject {
-    if !is_array_buffer(buffer) || is_detached_array_buffer(buffer) {
-        return ptr::null_mut();
-    }
-    let Some(element_size) = ty.byte_size() else {
-        return ptr::null_mut();
-    };
-    let buffer_len = array_buffer_len(buffer);
-    let byte_len = if len < 0 {
-        buffer_len.saturating_sub(offset)
-    } else {
-        (len as usize).saturating_mul(element_size)
-    };
-    if offset
-        .checked_add(byte_len)
-        .is_none_or(|end| end > buffer_len)
-    {
-        return ptr::null_mut();
-    }
-    let view = js_new_object();
-    ARRAY_VIEWS.with(|views| {
-        views
-            .borrow_mut()
-            .insert(view as usize, (buffer as usize, offset, byte_len, ty));
-    });
-    view
-}
-
-pub fn new_typed_array_from_bytes(bytes: &[u8], ty: jsapi::Type) -> *mut jsapi::JSObject {
-    let buffer = new_array_buffer_with_bytes(bytes);
-    new_typed_array_with_buffer(buffer, 0, -1, ty)
-}
-
-pub fn is_array_buffer_view(obj: *mut jsapi::JSObject) -> bool {
-    !obj.is_null() && ARRAY_VIEWS.with(|views| views.borrow().contains_key(&(obj as usize)))
-}
-
-pub fn array_view_buffer(obj: *mut jsapi::JSObject) -> *mut jsapi::JSObject {
-    if obj.is_null() {
-        return ptr::null_mut();
-    }
-    ARRAY_VIEWS.with(|views| {
-        views
-            .borrow()
-            .get(&(obj as usize))
-            .map(|(buffer, _, _, _)| *buffer as *mut jsapi::JSObject)
-            .unwrap_or(ptr::null_mut())
-    })
-}
-
-pub fn array_view_byte_length(obj: *mut jsapi::JSObject) -> usize {
-    ARRAY_VIEWS.with(|views| {
-        views
-            .borrow()
-            .get(&(obj as usize))
-            .map(|(_, _, byte_len, _)| *byte_len)
-            .unwrap_or(0)
-    })
-}
-
-pub fn array_view_byte_offset(obj: *mut jsapi::JSObject) -> usize {
-    ARRAY_VIEWS.with(|views| {
-        views
-            .borrow()
-            .get(&(obj as usize))
-            .map(|(_, offset, _, _)| *offset)
-            .unwrap_or(0)
-    })
-}
-
-pub fn array_view_type(obj: *mut jsapi::JSObject) -> jsapi::Type {
-    ARRAY_VIEWS.with(|views| {
-        views
-            .borrow()
-            .get(&(obj as usize))
-            .map(|(_, _, _, ty)| *ty)
-            .unwrap_or(jsapi::Type::MaxTypedArrayViewType)
-    })
-}
-
-pub fn typed_array_length(obj: *mut jsapi::JSObject) -> usize {
-    let ty = array_view_type(obj);
-    match ty.byte_size() {
-        Some(size) if size != 0 => array_view_byte_length(obj) / size,
-        _ => 0,
-    }
-}
-
-pub fn array_view_bytes(obj: *mut jsapi::JSObject) -> Vec<u8> {
-    let view = ARRAY_VIEWS.with(|views| views.borrow().get(&(obj as usize)).copied());
-    let Some((buffer, offset, byte_len, _)) = view else {
-        return ARRAY_BUFFERS
-            .with(|buffers| buffers.borrow().get(&(obj as usize)).cloned())
-            .unwrap_or_default();
-    };
-    ARRAY_BUFFERS.with(|buffers| {
-        buffers
-            .borrow()
-            .get(&buffer)
-            .and_then(|bytes| {
-                offset
-                    .checked_add(byte_len)
-                    .and_then(|end| bytes.get(offset..end))
-            })
-            .map(<[u8]>::to_vec)
-            .unwrap_or_default()
-    })
-}
 
 pub fn new_proxy_object(
     _cx: *mut jsapi::JSContext,
@@ -1729,39 +1552,6 @@ fn proxy_descriptor(
     });
 }
 
-pub fn new_promise_object(_executor: *mut jsapi::JSObject) -> *mut jsapi::JSObject {
-    let obj = js_new_object();
-    if let Ok(mut states) = promise_states().lock() {
-        states.insert(obj as usize, jsapi::PromiseState::Pending);
-    }
-    obj
-}
-
-pub fn is_promise_object(obj: *mut jsapi::JSObject) -> bool {
-    promise_states()
-        .lock()
-        .ok()
-        .is_some_and(|states| states.contains_key(&(obj as usize)))
-}
-
-pub fn get_promise_state(obj: *mut jsapi::JSObject) -> jsapi::PromiseState {
-    promise_states()
-        .lock()
-        .ok()
-        .and_then(|states| states.get(&(obj as usize)).copied())
-        .unwrap_or(jsapi::PromiseState::Pending)
-}
-
-pub fn set_promise_state(obj: *mut jsapi::JSObject, state: jsapi::PromiseState) -> bool {
-    if obj.is_null() {
-        return false;
-    }
-    if let Ok(mut states) = promise_states().lock() {
-        states.insert(obj as usize, state);
-    }
-    true
-}
-
 pub fn js_new_function(
     cx: *mut jsapi::JSContext,
     native: Option<jsapi::NativeCallback>,
@@ -1932,24 +1722,6 @@ pub fn get_prototype(obj: *mut jsapi::JSObject) -> *mut jsapi::JSObject {
             .map(|proto| proto as *mut jsapi::JSObject)
             .unwrap_or(ptr::null_mut())
     })
-}
-
-pub fn link_constructor_and_prototype(
-    ctor: *mut jsapi::JSObject,
-    proto: *mut jsapi::JSObject,
-) -> bool {
-    if ctor.is_null() || proto.is_null() {
-        return false;
-    }
-    set_property_by_name(
-        ctor,
-        c"prototype".as_ptr() as *const u8,
-        jsapi::JSVal::from_object(proto),
-    ) && set_property_by_name(
-        proto,
-        c"constructor".as_ptr() as *const u8,
-        jsapi::JSVal::from_object(ctor),
-    )
 }
 
 /// Whether an object is a function that `Call` can invoke: one the shim made
@@ -2732,74 +2504,9 @@ pub fn dispatchable_run(_cx: *mut jsapi::JSContext) {
     if SCOPE_DEPTH.with(|depth| depth.get() != 0) {
         return;
     }
-    crate::V8_ISOLATE.with(|cell| {
-        if let Some(ref mut isolate) = *cell.borrow_mut() {
-            isolate.perform_microtask_checkpoint();
-        }
-    })
-}
-
-// ── Promise resolution ───────────────────────────────────────────────────
-
-pub fn resolve_promise(promise: *mut jsapi::JSObject, value: jsapi::JSVal) -> bool {
-    if promise.is_null() {
-        return false;
+    if GLOBAL_ID.with_borrow(Option::is_some) {
+        with_scope(|scope| scope.perform_microtask_checkpoint());
     }
-    if let Ok(mut states) = promise_states().lock() {
-        states.insert(promise as usize, jsapi::PromiseState::Fulfilled);
-    }
-    let _ = value;
-    true
-}
-
-pub fn reject_promise(promise: *mut jsapi::JSObject, value: jsapi::JSVal) -> bool {
-    if promise.is_null() {
-        return false;
-    }
-    if let Ok(mut states) = promise_states().lock() {
-        states.insert(promise as usize, jsapi::PromiseState::Rejected);
-    }
-    let _ = value;
-    true
-}
-
-pub fn get_promise_result(promise: *mut jsapi::JSObject) -> jsapi::JSVal {
-    let _ = promise;
-    jsapi::JSVal::undefined()
-}
-
-pub fn add_promise_reactions(
-    _promise: *mut jsapi::JSObject,
-    _on_fulfilled: jsapi::JSVal,
-    _on_rejected: jsapi::JSVal,
-) -> *mut jsapi::JSObject {
-    // ponytail: reaction tracking not yet bridged; return pending promise.
-    new_promise_object(std::ptr::null_mut())
-}
-
-pub fn call_original_promise_reject(value: jsapi::JSVal) -> *mut jsapi::JSObject {
-    let _ = value;
-    new_promise_object(std::ptr::null_mut())
-}
-
-pub fn call_original_promise_resolve(value: jsapi::JSVal) -> *mut jsapi::JSObject {
-    let _ = value;
-    new_promise_object(std::ptr::null_mut())
-}
-
-pub fn set_any_promise_is_handled(obj: *mut jsapi::JSObject) -> bool {
-    let _ = obj;
-    true
-}
-
-pub fn get_promise_is_handled(obj: *mut jsapi::JSObject) -> bool {
-    if obj.is_null() {
-        return false;
-    }
-    promise_states()
-        .lock()
-        .ok()
-        .is_some_and(|states| states.contains_key(&(obj as usize)))
 }
 
 // ── Module operations ──────────────────────────────────────────────────────
@@ -3402,6 +3109,30 @@ mod tests {
         ext: std::ptr::null(),
         oOps: std::ptr::null(),
     };
+
+    #[test]
+    fn native_promises_adopt_thenables_once_and_preserve_rejection_identity() {
+        let page = create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let pending = promises::pending();
+        assert!(set_property(page, "native", jsapi::JSVal::from_object(pending)));
+        let thenable = evaluate_script_value(
+            "globalThis.seen = []; native.then(x => seen.push(x));
+             ({then(resolve) { resolve('adopted'); resolve('twice'); }})",
+        ).unwrap();
+        assert!(promises::settle(pending, Ok(thenable)));
+        assert!(promises::settle(pending, Err(jsapi::JSVal::undefined())));
+        dispatchable_run(ptr::null_mut());
+        assert_eq!(evaluate_to_string("seen.join(',')").as_deref(), Some("adopted"));
+        assert!(promises::state(pending) == jsapi::PromiseState::Fulfilled);
+
+        let reason = evaluate_script_value("globalThis.reason = new Error('no')").unwrap();
+        let rejected = promises::settled(Err(reason));
+        assert!(set_property(page, "failed", jsapi::JSVal::from_object(rejected)));
+        assert!(evaluate_script("failed.catch(e => seen.push(e === reason))"));
+        assert!(promises::handled(rejected));
+        assert_eq!(promises::result(rejected).to_object(), reason.to_object());
+        assert_eq!(evaluate_to_string("seen.join(',')").as_deref(), Some("adopted,true"));
+    }
 
     #[test]
     fn non_global_objects_resolve_to_creation_global() {

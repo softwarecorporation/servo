@@ -64,13 +64,23 @@ pub(crate) struct Response {
 }
 
 impl Response {
-    pub(crate) fn new_inherited(cx: &mut js::context::JSContext, global: &GlobalScope) -> Response {
-        let stream = ReadableStream::new_with_external_underlying_source(
+    pub(crate) fn new_for_fetch(
+        cx: &mut js::context::JSContext,
+        global: &GlobalScope,
+    ) -> DomRoot<Response> {
+        let response = Self::new(cx, global);
+        let stream = ReadableStream::new_with_external_underlying_byte_source(
             cx,
             global,
             UnderlyingSourceType::FetchResponse,
         )
         .expect("Failed to create ReadableStream with external underlying source");
+        response.body_stream.set(Some(&stream));
+        response.fetch_body_stream.set(Some(&stream));
+        response
+    }
+
+    fn new_inherited() -> Response {
         Response {
             reflector_: Reflector::new(),
             headers_reflector: Default::default(),
@@ -78,8 +88,8 @@ impl Response {
             response_type: DomRefCell::new(DOMResponseType::Default),
             url: DomRefCell::new(None),
             url_list: DomRefCell::new(vec![]),
-            body_stream: MutNullableDom::new(Some(&*stream)),
-            fetch_body_stream: MutNullableDom::new(Some(&*stream)),
+            body_stream: Default::default(),
+            fetch_body_stream: Default::default(),
             stream_consumer: DomRefCell::new(None),
             redirected: Cell::new(false),
         }
@@ -96,7 +106,7 @@ impl Response {
         proto: Option<HandleObject>,
     ) -> DomRoot<Response> {
         reflect_dom_object_with_proto_and_cx(
-            Box::new(Response::new_inherited(cx, global)),
+            Box::new(Response::new_inherited()),
             global,
             proto,
             cx,
@@ -461,9 +471,6 @@ fn initialize_response(
                 ByteString::new(content_type_contents.as_bytes().to_vec()),
             )?;
         };
-    } else {
-        response.body_stream.set(None);
-        response.fetch_body_stream.set(None);
     }
 
     Ok(response)

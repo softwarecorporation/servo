@@ -22,8 +22,8 @@ use js::jsapi::{
 use js::jsval::{JSVal, NullValue, PrivateValue};
 use js::realm::AutoRealm;
 use js::rust::wrappers2::{
-    JS_AtomizeAndPinString, JS_DefineProperty3, JS_DefineProperty4, JS_DefineProperty5,
-    JS_FireOnNewGlobalObject, JS_IterateCompartments, JS_LinkConstructorAndPrototype,
+    JS_AtomizeAndPinString, JS_DefineProperty3, JS_DefineProperty4,
+    JS_FireOnNewGlobalObject, JS_IterateCompartments,
     JS_NewFunction, JS_NewGlobalObject, JS_NewObjectWithGivenProto, JS_SetTrustedPrincipals,
 };
 use js::rust::{
@@ -300,21 +300,14 @@ pub(crate) fn create_noncallback_interface_object<D: DomTypes>(
         class.as_jsclass(),
         ops.call.expect("interface call hook"),
         ops.construct.expect("interface constructor hook"),
+        name,
+        interface_prototype_object.get(),
         i32::try_from(length).expect("constructor arity"),
     );
     rval.set(js::v8_glue::set_prototype(constructor, *proto));
     define_guarded_methods::<D>(cx, rval.handle(), static_methods, global);
     define_guarded_properties::<D>(cx, rval.handle(), static_properties, global);
     define_guarded_constants::<D>(cx, rval.handle(), constants, global);
-    unsafe {
-        assert!(JS_LinkConstructorAndPrototype(
-            cx.raw_cx(),
-            rval.handle(),
-            interface_prototype_object
-        ));
-    }
-    define_name(cx, rval.handle(), name);
-    define_length(cx, rval.handle(), i32::try_from(length).expect("overflow"));
     define_on_global_object(cx, global, name, rval.handle());
 
     if is_exposed_in(global, Globals::WINDOW) {
@@ -490,18 +483,6 @@ fn define_name(cx: &mut js::context::JSContext, obj: HandleObject, name: &CStr) 
             obj,
             c"name".as_ptr(),
             name.handle(),
-            JSPROP_READONLY as u32
-        ));
-    }
-}
-
-fn define_length(cx: &mut js::context::JSContext, obj: HandleObject, length: i32) {
-    unsafe {
-        assert!(JS_DefineProperty5(
-            cx,
-            obj,
-            c"length".as_ptr(),
-            length,
             JSPROP_READONLY as u32
         ));
     }

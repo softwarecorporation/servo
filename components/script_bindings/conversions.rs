@@ -13,9 +13,9 @@ use js::glue::{
     JS_GetReservedSlot, UnwrapObjectDynamic,
 };
 use js::jsapi::{
-    Heap, IsWindowProxy, JS_DeprecatedStringHasLatin1Chars, JS_NewStringCopyN, JSContext, JSObject,
+    Heap, IsWindowProxy, JS_DeprecatedStringHasLatin1Chars, JSContext, JSObject,
 };
-use js::jsval::{ObjectValue, StringValue, UndefinedValue};
+use js::jsval::{ObjectValue, UndefinedValue};
 use js::rust::wrappers2::{
     IsArrayObject, JS_GetLatin1StringCharsAndLength, JS_GetTwoByteStringCharsAndLength,
 };
@@ -139,16 +139,8 @@ impl FromJSValConvertible for USVString {
 
 // http://heycam.github.io/webidl/#es-ByteString
 impl ToJSValConvertible for ByteString {
-    unsafe fn to_jsval(&self, cx: *mut JSContext, mut rval: MutableHandleValue) {
-        let jsstr = JS_NewStringCopyN(
-            cx,
-            self.as_ptr() as *const libc::c_char,
-            self.len() as libc::size_t,
-        );
-        if jsstr.is_null() {
-            panic!("JS_NewStringCopyN failed");
-        }
-        rval.set(StringValue(&*jsstr));
+    unsafe fn to_jsval(&self, _cx: *mut JSContext, mut rval: MutableHandleValue) {
+        rval.set(js::v8_glue::byte_string(self));
     }
 }
 

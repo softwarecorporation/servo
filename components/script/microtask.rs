@@ -110,7 +110,11 @@ impl MicrotaskQueue {
         debug!("Now performing a microtask checkpoint");
 
         // Step 3. While the event loop's microtask queue is not empty:
-        while !self.microtask_queue.borrow().is_empty() {
+        loop {
+            js::v8_glue::promises::checkpoint();
+            if self.microtask_queue.borrow().is_empty() {
+                break;
+            }
             rooted_vec!(let mut pending_queue);
             mem::swap(&mut *pending_queue, &mut *self.microtask_queue.borrow_mut());
 

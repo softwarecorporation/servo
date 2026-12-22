@@ -2574,6 +2574,11 @@ pub mod jsapi {
         _from_offset: usize,
         _len: usize,
     ) -> bool {
+        #[cfg(feature = "v8")]
+        return crate::v8_glue::stream_buffers::copy(
+            _to.get(), _to_offset, _from.get(), _from_offset, _len,
+        );
+        #[cfg(not(feature = "v8"))]
         false
     }
     #[cfg(not(feature = "v8"))]
@@ -2592,8 +2597,13 @@ pub mod jsapi {
         _obj: HandleObject<'_>,
         is_defined: &mut bool,
     ) -> bool {
-        *is_defined = false;
-        false
+        #[cfg(feature = "v8")]
+        {
+            *is_defined = !crate::v8_glue::stream_buffers::transferable(_obj.get());
+            true
+        }
+        #[cfg(not(feature = "v8"))]
+        { false }
     }
     #[cfg(not(feature = "v8"))]
     pub fn IsArrayBufferObject<O>(_obj: O) -> bool {
@@ -2637,7 +2647,7 @@ pub mod jsapi {
     where
         O: Into<*mut JSObject>,
     {
-        crate::v8_glue::is_promise_object(obj.into())
+        crate::v8_glue::promises::is_promise(obj.into())
     }
     pub fn JobQueueMayNotBeEmpty<Q>(_queue: Q) {}
     pub fn JS_AddInterruptCallback<C, F>(_cx: C, _callback: F) -> bool {
@@ -2846,7 +2856,7 @@ pub mod jsapi {
     where
         O: Into<*mut JSObject>,
     {
-        crate::v8_glue::is_array_buffer_view(obj.into())
+        crate::v8_glue::is_typed_array(obj.into())
     }
     #[cfg(not(feature = "v8"))]
     pub fn JS_NewDataView<C>(
@@ -2864,7 +2874,7 @@ pub mod jsapi {
         offset: usize,
         len: usize,
     ) -> *mut JSObject {
-        crate::v8_glue::new_typed_array_with_buffer(obj.get(), offset, len as i64, Type::Uint8)
+        crate::v8_glue::new_data_view(obj.get(), offset, len)
     }
     #[cfg(not(feature = "v8"))]
     pub fn CurrentGlobalOrNull<C: ?Sized>(_cx: &C) -> *mut JSObject {
@@ -2900,9 +2910,6 @@ pub mod jsapi {
     }
     pub fn GetRealmPrincipals<R>(_realm: R) -> *mut JSPrincipals {
         crate::v8_glue::current_principals()
-    }
-    pub fn GetScriptedCallerGlobal<C: ?Sized>(_cx: &C) -> *mut JSObject {
-        ptr::null_mut()
     }
     #[cfg(not(feature = "v8"))]
     pub fn NewFunctionWithReserved<C, N>(
@@ -3015,17 +3022,6 @@ pub mod jsapi {
         crate::v8_glue::new_array_buffer(len)
     }
     #[cfg(not(feature = "v8"))]
-    pub fn NewArrayBufferWithContents<C, P>(_cx: C, _len: usize, _data: P) -> *mut JSObject {
-        ptr::null_mut()
-    }
-    #[cfg(feature = "v8")]
-    pub fn NewArrayBufferWithContents<C, P>(_cx: C, len: usize, data: P) -> *mut JSObject
-    where
-        P: Into<*mut std::ffi::c_void>,
-    {
-        crate::v8_glue::new_array_buffer_with_contents(len, data.into() as *const u8)
-    }
-    #[cfg(not(feature = "v8"))]
     pub unsafe fn NewExternalArrayBuffer(
         _cx: *mut JSContext,
         _len: usize,
@@ -3040,10 +3036,15 @@ pub mod jsapi {
         _cx: *mut JSContext,
         len: usize,
         data: *mut std::ffi::c_void,
-        _free_func: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void)>,
-        _free_user_data: *mut std::ffi::c_void,
+        free_func: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void)>,
+        free_user_data: *mut std::ffi::c_void,
     ) -> *mut JSObject {
-        crate::v8_glue::new_array_buffer_with_contents(len, data as *const u8)
+        let buffer = unsafe { crate::v8_glue::new_array_buffer_with_contents(len, data.cast()) };
+        // V8 owns a copy, so the caller's allocation is no longer needed.
+        if !buffer.is_null() && let Some(free) = free_func {
+            unsafe { free(data, free_user_data) };
+        }
+        buffer
     }
     #[cfg(not(feature = "v8"))]
     pub unsafe fn DetachArrayBuffer<C, O>(_cx: C, _obj: O) -> bool {
@@ -3384,9 +3385,6 @@ pub mod jsapi {
         fn into_script_private_value(self) -> JSVal {
             self.get()
         }
-    }
-    pub fn StealArrayBufferContents<C>(_cx: C, _obj: HandleObject<'_>) -> *mut std::ffi::c_void {
-        ptr::null_mut()
     }
     #[cfg(not(feature = "v8"))]
     pub fn JS_ForwardGetPropertyTo<C, O, R, V>(
@@ -4328,26 +4326,6 @@ pub mod rust {
             crate::v8_glue::get_function_object(fun)
         }
         #[cfg(not(feature = "v8"))]
-        pub unsafe fn JS_LinkConstructorAndPrototype<C, P>(
-            _cx: *mut jsapi::JSContext,
-            _ctor: C,
-            _proto: P,
-        ) -> bool {
-            false
-        }
-        #[cfg(feature = "v8")]
-        pub unsafe fn JS_LinkConstructorAndPrototype<C, P>(
-            _cx: *mut jsapi::JSContext,
-            ctor: C,
-            proto: P,
-        ) -> bool
-        where
-            C: Into<*mut jsapi::JSObject>,
-            P: Into<*mut jsapi::JSObject>,
-        {
-            crate::v8_glue::link_constructor_and_prototype(ctor.into(), proto.into())
-        }
-        #[cfg(not(feature = "v8"))]
         pub unsafe fn JS_NewStringCopyN(
             _cx: *mut jsapi::JSContext,
             _s: *const u8,
@@ -4986,7 +4964,7 @@ pub mod rust {
         where
             V: Into<jsapi::JSVal>,
         {
-            crate::v8_glue::call_original_promise_reject(value.into())
+            crate::v8_glue::promises::settled(Err(value.into()))
         }
         pub unsafe fn JS_DefineUCProperty2<C: ?Sized, O, N, V>(
             _cx: &C,
@@ -4998,6 +4976,7 @@ pub mod rust {
         ) -> bool {
             false
         }
+        #[cfg(not(feature = "v8"))]
         pub unsafe fn ToJSON<C: ?Sized, V, O, T, W, D>(
             _cx: &C,
             _val: V,
@@ -5016,30 +4995,6 @@ pub mod rust {
             _found: *mut bool,
         ) -> bool {
             false
-        }
-        #[cfg(feature = "v8")]
-        pub unsafe fn AddPromiseReactions<C: ?Sized, P, R, J>(
-            _cx: &C,
-            promise: P,
-            resolve: R,
-            reject: J,
-        ) -> bool
-        where
-            P: Into<*mut jsapi::JSObject>,
-            R: jsapi::ToFunctionObjectPtr,
-            J: jsapi::ToFunctionObjectPtr,
-        {
-            let resolve_val = jsapi::JSVal::from_object(resolve.to_function_object_ptr());
-            let reject_val = jsapi::JSVal::from_object(reject.to_function_object_ptr());
-            let _ = crate::v8_glue::add_promise_reactions(promise.into(), resolve_val, reject_val);
-            true
-        }
-        #[cfg(feature = "v8")]
-        pub unsafe fn CallOriginalPromiseResolve<C, V>(_cx: &C, value: V) -> *mut jsapi::JSObject
-        where
-            V: Into<jsapi::JSVal>,
-        {
-            crate::v8_glue::call_original_promise_resolve(value.into())
         }
         #[cfg(feature = "v8")]
         pub unsafe fn CheckRegExpSyntax<C: ?Sized, S, L, R>(
@@ -5125,24 +5080,6 @@ pub mod rust {
             }
             true
         }
-        #[cfg(feature = "v8")]
-        pub unsafe fn GetPromiseIsHandled<O>(obj: O) -> bool
-        where
-            O: Into<*mut jsapi::JSObject>,
-        {
-            crate::v8_glue::get_promise_is_handled(obj.into())
-        }
-        #[cfg(not(feature = "v8"))]
-        pub unsafe fn GetPromiseState<O>(_obj: O) -> jsapi::PromiseState {
-            jsapi::PromiseState::Pending
-        }
-        #[cfg(feature = "v8")]
-        pub unsafe fn GetPromiseState<O>(obj: O) -> jsapi::PromiseState
-        where
-            O: Into<*mut jsapi::JSObject>,
-        {
-            crate::v8_glue::get_promise_state(obj.into())
-        }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn IsPromiseObject<O>(_obj: O) -> bool {
             false
@@ -5152,7 +5089,7 @@ pub mod rust {
         where
             O: Into<*mut jsapi::JSObject>,
         {
-            crate::v8_glue::is_promise_object(obj.into())
+            crate::v8_glue::promises::is_promise(obj.into())
         }
         pub unsafe fn JS_CallFunctionName<C: ?Sized, O, N, A, R>(
             _cx: &C,
@@ -5173,7 +5110,7 @@ pub mod rust {
             O: Into<*mut jsapi::JSObject>,
             R: jsapi::SetJsapiValOut,
         {
-            rval.set_jsapi_val_out(crate::v8_glue::get_promise_result(_obj.into()));
+            rval.set_jsapi_val_out(crate::v8_glue::promises::result(_obj.into()));
         }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn JS_Stringify<
@@ -5216,26 +5153,7 @@ pub mod rust {
             false
         }
         #[cfg(feature = "v8")]
-        pub unsafe fn JS_ParseJSON<C, S, V>(_cx: &C, _chars: S, _len: u32, _vp: V) -> bool
-        where
-            S: jsapi::ToBytePtr,
-            V: jsapi::SetJsapiValOut,
-        {
-            let text = _chars.to_byte_ptr();
-            let text = if text.is_null() {
-                "".to_string()
-            } else {
-                unsafe { std::ffi::CStr::from_ptr(text as *const std::os::raw::c_char) }
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            let result = crate::v8_glue::evaluate_script_value(&text);
-            if let Some(val) = result {
-                _vp.set_jsapi_val_out(val);
-                return true;
-            }
-            false
-        }
+        pub use crate::v8_glue::json::{parse as JS_ParseJSON, to_json as ToJSON};
         #[cfg(not(feature = "v8"))]
         pub unsafe fn JS_TransplantObject<C: ?Sized, O, T>(
             _cx: &C,
@@ -5281,17 +5199,6 @@ pub mod rust {
         {
             crate::v8_glue::value_to_source(value.into())
         }
-        #[cfg(not(feature = "v8"))]
-        pub unsafe fn NewPromiseObject<C, H>(_cx: &C, _executor: H) -> *mut jsapi::JSObject {
-            ptr::null_mut()
-        }
-        #[cfg(feature = "v8")]
-        pub unsafe fn NewPromiseObject<C, H>(_cx: &C, executor: H) -> *mut jsapi::JSObject
-        where
-            H: Into<*mut jsapi::JSObject>,
-        {
-            crate::v8_glue::new_promise_object(executor.into())
-        }
         pub unsafe fn NewWindowProxy<C: ?Sized, H, P>(
             cx: &C,
             window: H,
@@ -5320,45 +5227,9 @@ pub mod rust {
         {
             crate::v8_glue::object_is_regexp(_obj.into(), out)
         }
-        #[cfg(not(feature = "v8"))]
-        #[cfg(feature = "v8")]
-        pub unsafe fn RejectPromise<C, P, V>(_cx: &C, promise: P, value: V) -> bool
-        where
-            P: Into<*mut jsapi::JSObject>,
-            V: Into<jsapi::JSVal>,
-        {
-            crate::v8_glue::reject_promise(promise.into(), value.into())
-        }
-        #[cfg(feature = "v8")]
-        pub unsafe fn RejectPromise<C, P, V>(_cx: &C, promise: P, _value: V) -> bool
-        where
-            P: Into<*mut jsapi::JSObject>,
-        {
-            crate::v8_glue::set_promise_state(promise.into(), jsapi::PromiseState::Rejected)
-        }
-        #[cfg(not(feature = "v8"))]
-        #[cfg(feature = "v8")]
-        pub unsafe fn ResolvePromise<C, P, V>(_cx: &C, promise: P, value: V) -> bool
-        where
-            P: Into<*mut jsapi::JSObject>,
-            V: Into<jsapi::JSVal>,
-        {
-            crate::v8_glue::resolve_promise(promise.into(), value.into())
-        }
-        #[cfg(feature = "v8")]
-        pub unsafe fn ResolvePromise<C, P, V>(_cx: &C, promise: P, _value: V) -> bool
-        where
-            P: Into<*mut jsapi::JSObject>,
-        {
-            crate::v8_glue::set_promise_state(promise.into(), jsapi::PromiseState::Fulfilled)
-        }
         pub unsafe fn SameValue<C, A, B>(_cx: &C, _a: A, _b: B, _same: *mut bool) -> bool {
             false
         }
-        pub unsafe fn SetAnyPromiseIsHandled<C, O>(_cx: &C, _obj: O) -> bool {
-            true
-        }
-        pub unsafe fn SetPromiseUserInputEventHandlingState<O, S>(_obj: O, _state: S) {}
         #[cfg(not(feature = "v8"))]
         pub unsafe fn SetWindowProxy<C, O, W>(_cx: &C, _obj: O, _window_proxy: W) -> bool {
             false
@@ -5934,9 +5805,9 @@ pub mod rust {
             JS_GetTwoByteStringCharsAndLength, JS_NewPlainObject,
         };
         pub use super::wrappers::{
-            AddPromiseReactions, AppendToIdVector, CallOriginalPromiseReject,
-            CallOriginalPromiseResolve, CheckRegExpSyntax, DetachArrayBuffer, ExecuteRegExpNoStatics,
-            GetBuiltinClass, GetPropertyKeys, GetPromiseIsHandled, GetPromiseState, IsPromiseObject,
+            AppendToIdVector, CallOriginalPromiseReject,
+            CheckRegExpSyntax, DetachArrayBuffer, ExecuteRegExpNoStatics,
+            GetBuiltinClass, GetPropertyKeys, IsPromiseObject,
             JS_AlreadyHasOwnPropertyById, JS_CallFunctionName, JS_CopyOwnPropertiesAndPrivateFields,
             JS_DefineProperty, JS_DefineProperty3, JS_DefineProperty4, JS_DefineProperty5,
             JS_DefinePropertyById2,
@@ -5944,12 +5815,12 @@ pub mod rust {
             JS_ErrorFromException, JS_FireOnNewGlobalObject, JS_ForwardGetPropertyTo,
             JS_GetPromiseResult, JS_GetPrototype, JS_HasOwnProperty, JS_HasProperty,
             JS_HasPropertyById, JS_IdToValue, JS_InitializePropertiesFromCompatibleNativeObject,
-            JS_LinkConstructorAndPrototype, JS_NewFunction, JS_NewGlobalObject,
+            JS_NewFunction, JS_NewGlobalObject,
             JS_NewObjectWithoutMetadata, JS_SetImmutablePrototype,
             JS_SetProperty, JS_Stringify, JS_TransplantObject, JS_TypeOfValue, JS_ValueToSource,
-            NewPromiseObject, NewProxyObject, NewWindowProxy, ObjectIsRegExp,
-            RUST_SYMBOL_TO_JSID, RejectPromise, ResolvePromise, SetAnyPromiseIsHandled,
-            SetDataPropertyDescriptor, SetPromiseUserInputEventHandlingState, SetWindowProxy, ToJSON,
+            NewProxyObject, NewWindowProxy, ObjectIsRegExp,
+            RUST_SYMBOL_TO_JSID,
+            SetDataPropertyDescriptor, SetWindowProxy, ToJSON,
             int_to_jsid,
         };
         pub use super::super::jsapi::{
@@ -5962,8 +5833,8 @@ pub mod rust {
             JS_NewInt16ArrayWithBuffer, JS_NewInt32ArrayWithBuffer, JS_NewUint8ArrayWithBuffer,
             JS_NewUint8ClampedArrayWithBuffer, JS_NewUint16ArrayWithBuffer,
             JS_NewUint32ArrayWithBuffer, JS_ValueToFunction, NewArrayBuffer,
-            NewArrayBufferWithContents, NewFunctionWithReserved, NewUCRegExpObject,
-            StealArrayBufferContents, ToPrimitive,
+            NewFunctionWithReserved, NewUCRegExpObject,
+            ToPrimitive,
         };
         pub use crate::glue::{CollectServoSizes, DispatchableRun};
         pub use super::super::jsapi::{
@@ -6041,6 +5912,9 @@ pub mod rust {
         {
             crate::v8_glue::set_pending_exception(val.into());
         }
+        #[cfg(feature = "v8")]
+        pub use super::wrappers::JS_ParseJSON;
+        #[cfg(not(feature = "v8"))]
         pub unsafe fn JS_ParseJSON<C, S, L, V>(_cx: &C, _chars: S, _len: L, _vp: V) -> bool {
             false
         }
@@ -6676,7 +6550,7 @@ pub mod rust {
         where
             R: jsapi::SetJsapiValOut,
         {
-            let promise = crate::v8_glue::new_promise_object(ptr::null_mut());
+            let promise = crate::v8_glue::promises::pending();
             rval.set_jsapi_val_out(jsapi::JSVal::from_object(promise));
             true
         }
@@ -6799,10 +6673,14 @@ pub mod rust {
             return std::ptr::null_mut();
         }
         crate::v8_glue::with_scope(|hs| {
+            rusty_v8::tc_scope!(hs, hs);
             let Some(v) = crate::bindings_bridge::jsval_to_v8(hs, value) else {
                 return std::ptr::null_mut();
             };
             let Some(s) = v.to_string(hs) else {
+                if let Some(error) = hs.exception() {
+                    crate::v8_glue::set_pending_exception(crate::bindings_bridge::v8_to_jsval(hs, error));
+                }
                 return std::ptr::null_mut();
             };
             crate::v8_glue::store_string(hs, s)
@@ -8033,14 +7911,14 @@ pub mod conversions {
             }
         }
     }
-    impl<T> FromJSValConvertible for std::rc::Rc<T> {
+    impl<T: FromJSValConvertibleRc> FromJSValConvertible for std::rc::Rc<T> {
         type Config = ();
         unsafe fn from_jsval(
             _cx: *mut jsapi::JSContext,
             _val: jsapi::HandleValue,
             _option: Self::Config,
         ) -> Result<ConversionResult<Self>, ()> {
-            Ok(ConversionResult::Failure(c"Failed to convert Rc".into()))
+            unsafe { T::from_jsval(_cx, _val) }
         }
     }
     impl FromJSValConvertible for jsapi::JSVal {
@@ -8060,7 +7938,8 @@ pub mod conversions {
     }
     impl ToJSValConvertible for jsapi::Heap<*mut jsapi::JSObject> {
         unsafe fn to_jsval(&self, _cx: *mut jsapi::JSContext, mut rval: jsapi::MutableHandleValue) {
-            rval.set(jsapi::JSVal::default());
+            let object = self.get();
+            rval.set(if object.is_null() { jsapi::JSVal::null() } else { jsapi::JSVal::from_object(object) });
         }
     }
     impl FromJSValConvertible for *mut jsapi::JSObject {
@@ -8285,7 +8164,14 @@ pub mod typedarray {
     typed_array_element!(Float32, f32, jsapi::Type::Float32);
     typed_array_element!(Float64, f64, jsapi::Type::Float64);
     typed_array_element!(ClampedU8, u8, jsapi::Type::Uint8Clamped);
-    typed_array_element!(ArrayBufferU8, u8, jsapi::Type::Uint8);
+    pub struct ArrayBufferU8;
+    impl TypedArrayElement for ArrayBufferU8 {
+        type Element = u8;
+        const IS_BUFFER: bool = true;
+        fn array_type() -> jsapi::Type { jsapi::Type::Uint8 }
+    }
+    impl TypedArrayElementCreator for ArrayBufferU8 {}
+    unsafe impl super::gc::Traceable for ArrayBufferU8 {}
     typed_array_element!(ArrayBufferViewU8, u8, jsapi::Type::Uint8);
 
     macro_rules! array_alias {
@@ -8347,6 +8233,15 @@ pub mod typedarray {
         {
             #[cfg(feature = "v8")]
             {
+                if T::IS_BUFFER {
+                    let object = match with {
+                        CreateWith::Slice(values) => crate::v8_glue::new_array_buffer_with_bytes(elements_to_bytes(values)),
+                        CreateWith::Length(len) => crate::v8_glue::new_array_buffer(len),
+                    };
+                    if object.is_null() { return Err(()); }
+                    rval.set_jsapi_object_out(object);
+                    return Ok(());
+                }
                 if T::array_type() == jsapi::Type::Uint8Clamped {
                     let object = match with {
                         CreateWith::Slice(values) => bytes::new_clamped(values.len(), Some(elements_to_bytes(values)))?,
@@ -8424,6 +8319,7 @@ pub mod typedarray {
     }
     pub trait TypedArrayElement {
         type Element: Copy;
+        const IS_BUFFER: bool = false;
         fn array_type() -> jsapi::Type;
     }
     pub trait TypedArrayElementCreator: TypedArrayElement {}

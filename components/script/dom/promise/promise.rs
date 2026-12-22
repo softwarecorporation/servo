@@ -4,35 +4,24 @@
 
 //! Native representation of JS Promise values.
 //!
-//! This implementation differs from the traditional Rust DOM object, because the reflector
-//! is provided by SpiderMonkey and has no knowledge of an associated native representation
-//! (ie. dom::Promise). This means that native instances use native reference counting (Rc)
-//! to ensure that no memory is leaked, which means that there can be multiple instances of
-//! native Promise values that refer to the same JS value yet are distinct native objects
-//! (ie. address equality for the native objects is meaningless).
+//! The V8 object store holds the promise. Multiple reference-counted DOM wrappers
+//! can refer to that same object and its single settlement capability.
 
 use std::cell::{Cell, RefCell};
 use std::ops::DerefMut;
-use std::ptr;
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::conversions::{ConversionResult, FromJSValConvertibleRc};
 use js::jsapi::{
-    CallArgs, GetFunctionNativeReserved, Heap, JS_GetFunctionObject, JSContext as RawJSContext,
-    JSObject, PromiseState, PromiseUserInputEventHandlingState, RemoveRawValueRoot,
-    SetFunctionNativeReserved,
+    Heap, JSContext as RawJSContext, JSObject, PromiseState,
 };
-use js::jsval::{Int32Value, JSVal, NullValue, ObjectValue, UndefinedValue};
+use js::jsval::{JSVal, NullValue, UndefinedValue};
 use js::realm::{AutoRealm, CurrentRealm};
-use js::rust::wrappers2::{
-    AddPromiseReactions, AddRawValueRoot, CallOriginalPromiseReject, CallOriginalPromiseResolve,
-    GetPromiseIsHandled, GetPromiseState, IsPromiseObject, JS_ClearPendingException,
-    JS_NewFunction, NewFunctionWithReserved, NewPromiseObject, RejectPromise, ResolvePromise,
-    SetAnyPromiseIsHandled, SetPromiseUserInputEventHandlingState,
-};
-use js::rust::{HandleObject, HandleValue, MutableHandleObject, Runtime};
+use js::rust::wrappers2::JS_ClearPendingException;
+use js::rust::{HandleObject, HandleValue};
+use js::v8_glue::promises;
 use script_bindings::conversions::SafeToJSValConvertible;
 use script_bindings::reflector::{DomObject, MutDomObject, Reflector};
 use script_bindings::settings_stack::run_a_script;
@@ -46,54 +35,11 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::microtask::{Microtask, MicrotaskRunnable};
 use crate::realms::enter_auto_realm;
-use crate::script_thread::ScriptThread;
 
 #[dom_struct]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_in_rc)]
 pub(crate) struct Promise {
     reflector: Reflector,
-    /// Since Promise values are natively reference counted without the knowledge of
-    /// the SpiderMonkey GC, an explicit root for the reflector is stored while any
-    /// native instance exists. This ensures that the reflector will never be GCed
-    /// while native code could still interact with its native representation.
-    #[ignore_malloc_size_of = "SM handles JS values"]
-    permanent_js_root: Heap<JSVal>,
-}
-
-/// Private helper to enable adding new methods to `Rc<Promise>`.
-trait PromiseHelper {
-    fn initialize(&self, cx: &mut JSContext);
-}
-
-impl PromiseHelper for Rc<Promise> {
-    #[expect(unsafe_code)]
-    fn initialize(&self, cx: &mut JSContext) {
-        let obj = self.reflector().get_jsobject();
-        self.permanent_js_root.set(ObjectValue(*obj));
-        unsafe {
-            assert!(AddRawValueRoot(
-                cx.raw_cx(),
-                self.permanent_js_root.get_unsafe(),
-                c"Promise::root".as_ptr(),
-            ));
-        }
-    }
-}
-
-// Promise objects are stored inside Rc values, so Drop is run when the last Rc is dropped,
-// rather than when SpiderMonkey runs a GC. This makes it safe to interact with the JS engine unlike
-// Drop implementations for other DOM types.
-impl Drop for Promise {
-    #[expect(unsafe_code)]
-    fn drop(&mut self) {
-        unsafe {
-            let object = self.permanent_js_root.get().to_object();
-            assert!(!object.is_null());
-            if let Some(cx) = Runtime::get() {
-                RemoveRawValueRoot(cx.as_ptr(), self.permanent_js_root.get_unsafe());
-            }
-        }
-    }
 }
 
 impl Promise {
@@ -105,8 +51,7 @@ impl Promise {
 
     pub(crate) fn new_in_realm(current_realm: &mut CurrentRealm) -> Rc<Promise> {
         let cx = current_realm.deref_mut();
-        rooted!(&in(cx) let mut obj = ptr::null_mut::<JSObject>());
-        Promise::create_js_promise(cx, obj.handle_mut());
+        rooted!(&in(cx) let obj = promises::pending());
         Promise::new_with_js_promise(cx, obj.handle())
     }
 
@@ -116,49 +61,18 @@ impl Promise {
 
     #[expect(unsafe_code)]
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-    pub(crate) fn new_with_js_promise(cx: &mut JSContext, obj: HandleObject) -> Rc<Promise> {
-        unsafe {
-            assert!(IsPromiseObject(obj));
-        }
+    pub(crate) fn new_with_js_promise(_cx: &mut JSContext, obj: HandleObject) -> Rc<Promise> {
+        assert!(promises::is_promise(obj.get()));
         let promise = Promise {
             reflector: Reflector::new(),
-            permanent_js_root: Heap::default(),
         };
         let promise = Rc::new(promise);
         unsafe {
             promise.init_reflector_without_associated_memory(obj.get());
         }
-        promise.initialize(cx);
         promise
     }
 
-    #[expect(unsafe_code)]
-    // The apparently-unused CanGc parameter reflects the fact that the JS API calls
-    // like JS_NewFunction can trigger a GC.
-    fn create_js_promise(cx: &mut JSContext, mut obj: MutableHandleObject) {
-        unsafe {
-            let do_nothing_func = JS_NewFunction(
-                cx.raw_cx(),
-                Some(do_nothing_promise_executor),
-                /* nargs = */ 2,
-                /* flags = */ 0,
-                ptr::null::<std::os::raw::c_char>(),
-            );
-            assert!(!do_nothing_func.is_null());
-            rooted!(&in(cx) let do_nothing_obj = JS_GetFunctionObject(do_nothing_func));
-            assert!(!do_nothing_obj.is_null());
-            obj.set(NewPromiseObject(&mut *cx, do_nothing_obj.handle()));
-            assert!(!obj.is_null());
-            let is_user_interacting = if ScriptThread::is_user_interacting() {
-                PromiseUserInputEventHandlingState::HadUserInteractionAtCreation
-            } else {
-                PromiseUserInputEventHandlingState::DidntHaveUserInteractionAtCreation
-            };
-            SetPromiseUserInputEventHandlingState(obj.handle(), is_user_interacting);
-        }
-    }
-
-    #[expect(unsafe_code)]
     pub(crate) fn new_resolved(
         cx: &mut JSContext,
         global: &GlobalScope,
@@ -168,12 +82,11 @@ impl Promise {
         let cx = &mut realm.current_realm();
         rooted!(&in(cx) let mut rval = UndefinedValue());
         value.safe_to_jsval(cx, rval.handle_mut());
-        rooted!(&in(cx) let p = unsafe { CallOriginalPromiseResolve(cx, rval.handle()) });
+        rooted!(&in(cx) let p = promises::settled(Ok(rval.get())));
         assert!(!p.handle().is_null());
         Promise::new_with_js_promise(cx, p.handle())
     }
 
-    #[expect(unsafe_code)]
     pub(crate) fn new_rejected(
         cx: &mut JSContext,
         global: &GlobalScope,
@@ -183,7 +96,7 @@ impl Promise {
         let cx = &mut realm.current_realm();
         rooted!(&in(cx) let mut rval = UndefinedValue());
         value.safe_to_jsval(cx, rval.handle_mut());
-        rooted!(&in(cx) let p = unsafe { CallOriginalPromiseReject(cx, rval.handle()) });
+        rooted!(&in(cx) let p = promises::settled(Err(rval.get())));
         assert!(!p.handle().is_null());
         Promise::new_with_js_promise(cx, p.handle())
     }
@@ -202,7 +115,7 @@ impl Promise {
     #[expect(unsafe_code)]
     pub(crate) fn resolve(&self, cx: &mut JSContext, value: HandleValue) {
         unsafe {
-            if !ResolvePromise(cx, self.promise_obj(), value) {
+            if !promises::settle(self.promise_obj().get(), Ok(value.get())) {
                 JS_ClearPendingException(cx);
             }
         }
@@ -230,162 +143,66 @@ impl Promise {
     #[expect(unsafe_code)]
     pub(crate) fn reject(&self, cx: &mut JSContext, value: HandleValue) {
         unsafe {
-            if !RejectPromise(cx, self.promise_obj(), value) {
+            if !promises::settle(self.promise_obj().get(), Err(value.get())) {
                 JS_ClearPendingException(cx);
             }
         }
     }
 
-    #[expect(unsafe_code)]
     pub(crate) fn is_fulfilled(&self) -> bool {
-        let state = unsafe { GetPromiseState(self.promise_obj()) };
+        let state = promises::state(self.promise_obj().get());
         matches!(state, PromiseState::Rejected | PromiseState::Fulfilled)
     }
 
-    #[expect(unsafe_code)]
     pub(crate) fn is_rejected(&self) -> bool {
-        let state = unsafe { GetPromiseState(self.promise_obj()) };
+        let state = promises::state(self.promise_obj().get());
         matches!(state, PromiseState::Rejected)
     }
 
-    #[expect(unsafe_code)]
     pub(crate) fn is_pending(&self) -> bool {
-        let state = unsafe { GetPromiseState(self.promise_obj()) };
+        let state = promises::state(self.promise_obj().get());
         matches!(state, PromiseState::Pending)
     }
 
-    #[expect(unsafe_code)]
     pub(crate) fn promise_obj(&self) -> HandleObject<'_> {
-        let obj = self.reflector().get_jsobject();
-        unsafe {
-            assert!(IsPromiseObject(obj));
-        }
-        obj
+        self.reflector().get_jsobject()
     }
 
-    #[expect(unsafe_code)]
     pub(crate) fn append_native_handler(
         &self,
         cx: &mut CurrentRealm,
         handler: &PromiseNativeHandler,
     ) {
-        run_a_script::<DomTypeHolder, _, _>(cx, &GlobalScope::from_current_realm(cx), |cx| {
-            rooted!(&in(cx) let resolve_func =
-                create_native_handler_function(cx,
-                                               handler.reflector().get_jsobject(),
-                                               NativeHandlerTask::Resolve));
-
-            rooted!(&in(cx) let reject_func =
-                create_native_handler_function(cx,
-                                               handler.reflector().get_jsobject(),
-                                               NativeHandlerTask::Reject));
-
-            unsafe {
-                let ok = AddPromiseReactions(
-                    cx,
-                    self.promise_obj(),
-                    resolve_func.handle(),
-                    reject_func.handle(),
-                );
-                assert!(ok);
-            }
+        run_a_script::<DomTypeHolder, _, _>(cx, &GlobalScope::from_current_realm(cx), |_| {
+            assert!(promises::observe::<PromiseNativeHandler>(
+                self.promise_obj().get(), handler.reflector().get_jsobject().get(),
+            ));
         })
     }
 
-    #[expect(unsafe_code)]
     pub(crate) fn get_promise_is_handled(&self) -> bool {
-        unsafe { GetPromiseIsHandled(self.reflector().get_jsobject()) }
+        promises::handled(self.promise_obj().get())
     }
 
+    pub(crate) fn set_promise_is_handled(&self, _cx: &mut JSContext) -> bool {
+        promises::mark_handled(self.promise_obj().get())
+    }
+}
+
+impl promises::Reaction for PromiseNativeHandler {
     #[expect(unsafe_code)]
-    pub(crate) fn set_promise_is_handled(&self, cx: &mut JSContext) -> bool {
-        unsafe { SetAnyPromiseIsHandled(cx, self.reflector().get_jsobject()) }
-    }
-}
-
-#[expect(unsafe_code)]
-unsafe extern "C" fn do_nothing_promise_executor(
-    _cx: *mut RawJSContext,
-    argc: u32,
-    vp: *mut JSVal,
-) -> bool {
-    let args = unsafe { CallArgs::from_vp(vp, argc) };
-    args.rval().set(UndefinedValue());
-    true
-}
-
-const SLOT_NATIVEHANDLER: usize = 0;
-const SLOT_NATIVEHANDLER_TASK: usize = 1;
-
-#[derive(PartialEq)]
-enum NativeHandlerTask {
-    Resolve = 0,
-    Reject = 1,
-}
-
-#[expect(unsafe_code)]
-unsafe extern "C" fn native_handler_callback(
-    cx: *mut RawJSContext,
-    argc: u32,
-    vp: *mut JSVal,
-) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
-    let mut cx = CurrentRealm::assert(&mut cx);
-    let cx = &mut cx;
-
-    let args = unsafe { CallArgs::from_vp(vp, argc) };
-    let native_handler_value =
-        unsafe { GetFunctionNativeReserved(args.callee(), SLOT_NATIVEHANDLER).get() };
-    rooted!(&in(cx) let native_handler_value = native_handler_value);
-    assert!(native_handler_value.get().is_object());
-
-    let handler = unsafe {
-        root_from_object::<PromiseNativeHandler>(native_handler_value.to_object(), cx.raw_cx())
-    }
-    .expect("unexpected value for native handler in promise native handler callback");
-
-    let native_handler_task_value =
-        unsafe { GetFunctionNativeReserved(args.callee(), SLOT_NATIVEHANDLER_TASK).get() };
-    rooted!(&in(cx) let native_handler_task_value = native_handler_task_value);
-    match native_handler_task_value.to_int32() {
-        native_handler_task_value
-            if native_handler_task_value == NativeHandlerTask::Resolve as i32 =>
-        {
-            handler.resolved_callback(cx, unsafe { HandleValue::from_raw(args.get(0)) })
-        },
-        native_handler_task_value
-            if native_handler_task_value == NativeHandlerTask::Reject as i32 =>
-        {
-            handler.rejected_callback(cx, unsafe { HandleValue::from_raw(args.get(0)) })
-        },
-        _ => panic!("unexpected native handler task value"),
-    };
-
-    true
-}
-
-#[expect(unsafe_code)]
-fn create_native_handler_function(
-    cx: &mut JSContext,
-    holder: HandleObject,
-    task: NativeHandlerTask,
-) -> *mut JSObject {
-    unsafe {
-        let func = NewFunctionWithReserved(
-            &mut *cx,
-            Some(native_handler_callback),
-            1,
-            0,
-            ptr::null::<std::os::raw::c_char>(),
-        );
-        assert!(!func.is_null());
-
-        rooted!(&in(cx) let obj = JS_GetFunctionObject(func));
-        assert!(!obj.is_null());
-        SetFunctionNativeReserved(obj.get(), SLOT_NATIVEHANDLER, &ObjectValue(*holder));
-        SetFunctionNativeReserved(obj.get(), SLOT_NATIVEHANDLER_TASK, &Int32Value(task as i32));
-        obj.get()
+    fn run(holder: *mut JSObject, result: Result<JSVal, JSVal>) {
+        // V8 calls this in the reaction's realm and keeps its handler alive as callback data.
+        let mut cx = unsafe { script_bindings::script_runtime::temp_cx() };
+        let mut cx = CurrentRealm::assert(&mut cx);
+        let handler = unsafe { root_from_object::<Self>(holder, cx.raw_cx()) }
+            .expect("native promise handler");
+        rooted!(&in(cx) let value = result.unwrap_or_else(|reason| reason));
+        if result.is_ok() {
+            handler.resolved_callback(&mut cx, value.handle());
+        } else {
+            handler.rejected_callback(&mut cx, value.handle());
+        }
     }
 }
 

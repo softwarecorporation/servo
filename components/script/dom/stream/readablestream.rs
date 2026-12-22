@@ -12,7 +12,7 @@ use servo_base::id::{MessagePortId, MessagePortIndex};
 use servo_constellation_traits::MessagePortImpl;
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::conversions::{FromJSValConvertible, ToJSValConvertible};
+use js::conversions::ToJSValConvertible;
 use js::jsapi::{Heap, JSObject};
 use js::jsval::{JSVal, ObjectValue, UndefinedValue};
 use js::realm::CurrentRealm;
@@ -398,7 +398,8 @@ impl PipeTo {
     /// Read a chunk
     fn read_chunk(&self, cx: &mut CurrentRealm, global: &GlobalScope) {
         *self.state.borrow_mut() = PipeToState::PendingRead;
-        let chunk_promise = self.reader.Read(cx);
+        let chunk_promise = Promise::new(cx, global);
+        self.reader.read(cx, &ReadRequest::Pipe(chunk_promise.clone()));
         let handler = PromiseNativeHandler::new(
             cx,
             global,
@@ -2451,18 +2452,13 @@ pub(crate) fn get_read_promise_bytes(
     .ok_or(Error::Type(c"Promise has no value property.".to_owned()))
 }
 
-/// Convert a raw stream `chunk` JS value to `Vec<u8>`.
-/// This mirrors the conversion used inside `get_read_promise_bytes`,
-/// but operates on the raw chunk (no `{ value, done }` wrapper).
+/// Read the Uint8Array's visible bytes without calling a page-defined iterator.
 pub(crate) fn bytes_from_chunk_jsval(
-    cx: &mut JSContext,
+    _cx: &mut JSContext,
     chunk: &RootedTraceableBox<Heap<JSVal>>,
 ) -> Result<Vec<u8>, Error> {
-    match Vec::<u8>::safe_from_jsval(cx, chunk.handle(), ConversionBehavior::EnforceRange) {
-        Ok(ConversionResult::Success(vec)) => Ok(vec),
-        Ok(ConversionResult::Failure(error)) => Err(Error::Type(error.into_owned())),
-        _ => Err(Error::Type(c"Unknown format for bytes read.".to_owned())),
-    }
+    js::v8_glue::stream_buffers::chunk_bytes(chunk.get())
+        .ok_or_else(|| Error::Type(c"Expected a Uint8Array stream chunk".to_owned()))
 }
 
 /// <https://streams.spec.whatwg.org/#rs-transfer>

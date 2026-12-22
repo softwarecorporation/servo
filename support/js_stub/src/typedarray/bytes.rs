@@ -122,6 +122,10 @@ macro_rules! buffer_source {
             pub fn snapshot(&self) -> Vec<u8> {
                 source(self.object, $view, true, true).unwrap_or_default()
             }
+
+            pub(crate) fn into_bytes(self) -> Vec<u8> {
+                self.data
+            }
         }
     };
 }

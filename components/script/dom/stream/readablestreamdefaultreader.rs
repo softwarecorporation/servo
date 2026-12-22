@@ -87,6 +87,7 @@ fn read_loop(
 pub(crate) enum ReadRequest {
     /// <https://streams.spec.whatwg.org/#default-reader-read>
     Read(#[conditional_malloc_size_of] Rc<Promise>),
+    Pipe(#[conditional_malloc_size_of] Rc<Promise>),
     /// <https://streams.spec.whatwg.org/#ref-for-read-request%E2%91%A2>
     DefaultTee {
         tee_read_request: Dom<DefaultTeeReadRequest>,
@@ -118,6 +119,11 @@ impl ReadRequest {
         global: &GlobalScope,
     ) {
         match self {
+            ReadRequest::Pipe(promise) => {
+                assert!(js::v8_glue::promises::resolve_pipe_read(
+                    promise.promise_obj().get(), Some(chunk.get()),
+                ));
+            },
             ReadRequest::Read(promise) => {
                 // chunk steps, given chunk
                 // Resolve promise with «[ "value" → chunk, "done" → false ]».
@@ -185,6 +191,9 @@ impl ReadRequest {
     /// <https://streams.spec.whatwg.org/#read-request-close-steps>
     pub(crate) fn close_steps(&self, cx: &mut js::context::JSContext) {
         match self {
+            ReadRequest::Pipe(promise) => {
+                assert!(js::v8_glue::promises::resolve_pipe_read(promise.promise_obj().get(), None));
+            },
             ReadRequest::Read(promise) => {
                 // close steps
                 // Resolve promise with «[ "value" → undefined, "done" → true ]».
@@ -227,7 +236,7 @@ impl ReadRequest {
     /// <https://streams.spec.whatwg.org/#read-request-error-steps>
     pub(crate) fn error_steps(&self, cx: &mut js::context::JSContext, e: SafeHandleValue) {
         match self {
-            ReadRequest::Read(promise) => {
+            ReadRequest::Read(promise) | ReadRequest::Pipe(promise) => {
                 // error steps, given e
                 // Reject promise with e.
                 promise.reject_native(cx, &e)

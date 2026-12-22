@@ -29,8 +29,7 @@ use js::rust::wrappers2::{
     JS_NewFloat16ArrayWithBuffer, JS_NewFloat32ArrayWithBuffer, JS_NewFloat64ArrayWithBuffer,
     JS_NewInt8ArrayWithBuffer, JS_NewInt16ArrayWithBuffer, JS_NewInt32ArrayWithBuffer,
     JS_NewUint8ArrayWithBuffer, JS_NewUint8ClampedArrayWithBuffer, JS_NewUint16ArrayWithBuffer,
-    JS_NewUint32ArrayWithBuffer, NewArrayBuffer, NewArrayBufferWithContents,
-    StealArrayBufferContents,
+    JS_NewUint32ArrayWithBuffer, NewArrayBuffer,
 };
 use js::rust::{
     CustomAutoRooter, CustomAutoRooterGuard, Handle, MutableHandleObject,
@@ -638,40 +637,14 @@ where
 
         // Assert: ! IsDetachedBuffer(O) is false.
         assert!(!self.is_detached_buffer(cx));
-
-        // Let arrayBufferByteLength be O.[[ArrayBufferByteLength]].
-        // Step 3 (Reordered)
-        let buffer_length = self.byte_length();
-
-        // Let arrayBufferData be O.[[ArrayBufferData]].
-        // Step 2 (Reordered)
-        let buffer_data = match &self.buffer_source {
-            BufferSource::ArrayBufferView(buffer) | BufferSource::ArrayBuffer(buffer) => unsafe {
-                StealArrayBufferContents(&mut *cx, Handle::from_raw(buffer.handle()))
-            },
+        let BufferSource::ArrayBuffer(buffer) = &self.buffer_source else {
+            unreachable!("transfer requires an ArrayBuffer");
         };
-
-        // Perform ? DetachArrayBuffer(O).
-        // This will throw an exception if O has an [[ArrayBufferDetachKey]] that is not undefined,
-        // such as a WebAssembly.Memory’s buffer. [WASM-JS-API-1]
-        if !self.detach_buffer(cx) {
-            rooted!(&in(cx) let mut rval = UndefinedValue());
-            unsafe {
-                assert!(JS_GetPendingException(&mut *cx, rval.handle_mut()));
-                JS_ClearPendingException(&mut *cx)
-            };
-
-            Err(Error::Type(c"can't transfer array buffer".to_owned()))
-        } else {
-            // Return a new ArrayBuffer object, created in the current Realm,
-            // whose [[ArrayBufferData]] internal slot value is arrayBufferData and
-            // whose [[ArrayBufferByteLength]] internal slot value is arrayBufferByteLength.
-            Ok(RootedTraceableBox::new(
-                HeapBufferSource::<ArrayBufferU8>::new(BufferSource::ArrayBuffer(Heap::boxed(
-                    unsafe { NewArrayBufferWithContents(&mut *cx, buffer_length, buffer_data) },
-                ))),
-            ))
-        }
+        let transferred = js::v8_glue::stream_buffers::transfer(buffer.get())
+            .ok_or_else(|| Error::Type(c"can't transfer array buffer".to_owned()))?;
+        Ok(RootedTraceableBox::new(HeapBufferSource::new(
+            BufferSource::ArrayBuffer(Heap::boxed(transferred)),
+        )))
     }
 }
 
