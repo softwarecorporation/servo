@@ -222,14 +222,13 @@ pub(crate) fn object_handle(
     scope: &v8::PinScope,
     obj: v8::Local<v8::Object>,
 ) -> Option<*mut jsapi::JSObject> {
-    let handles = HANDLE_BY_V8_OBJECT.with(|handles| {
-        handles
-            .borrow()
-            .as_ref()
-            .map(|handles| (handles.map.clone(), handles.get.clone()))
+    let (map, get) = HANDLE_BY_V8_OBJECT.with_borrow(|handles| {
+        let handles = handles.as_ref()?;
+        Some((
+            v8::Local::new(scope, &handles.map),
+            v8::Local::new(scope, &handles.get),
+        ))
     })?;
-    let map = v8::Local::new(scope, handles.0);
-    let get = v8::Local::new(scope, handles.1);
     let found = get.call(scope, map.into(), &[obj.into()])?;
     if found.is_undefined() {
         return None;
@@ -514,13 +513,7 @@ pub fn create_dom_global(
 ) -> *mut jsapi::JSObject {
     crate::ensure_v8();
 
-    let global = crate::V8_ISOLATE.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        if borrow.is_none() {
-            *borrow = Some(v8::Isolate::new(v8::CreateParams::default()));
-        }
-        let isolate = borrow.as_mut().unwrap();
-        v8::scope!(hs, isolate);
+    let create = |hs: &mut v8::PinScope<'_, '_, ()>| {
         let context = v8::Context::new(hs, Default::default());
         let ctx_id = next_handle();
         let ctx_global = v8::Global::new(hs, context);
@@ -578,7 +571,19 @@ pub fn create_dom_global(
             );
         });
         global
-    });
+    };
+    let global = if isolate_ready() {
+        // An iframe can create a realm inside a native DOM callback. Reuse
+        // the callback's open scope instead of borrowing the isolate again.
+        with_scope(|scope| create(scope))
+    } else {
+        crate::V8_ISOLATE.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let isolate = borrow.get_or_insert_with(|| v8::Isolate::new(Default::default()));
+            v8::scope!(hs, isolate);
+            create(hs)
+        })
+    };
     // The realm of the new global is the one the thread is in until another is entered.
     switch_realm(global as usize);
     V8_READY.with(|ready| ready.set(true));
@@ -690,12 +695,8 @@ fn switch_realm(obj: usize) -> bool {
 /// Enters the realm of `global`, which may be any object of that realm, for a
 /// caller that leaves no realm.
 pub fn switch_realm_object(global: *mut jsapi::JSObject) {
-    let entered = resolve_object_global(global);
-    if !entered.is_null() {
-        switch_realm(entered as usize);
-    }
-    let global = resolve_window_proxy(global);
-    if !global.is_null() {
+    let global = resolve_object_global(global);
+    if !global.is_null() && switch_realm(global as usize) {
         CURRENT_GLOBAL_HANDLE.with(|current| *current.borrow_mut() = Some(global as usize));
         CURRENT_GLOBAL_PTR.with(|ptr| *ptr.borrow_mut() = global);
     }
@@ -953,6 +954,24 @@ pub(crate) fn resolve_window_proxy(obj: *mut jsapi::JSObject) -> *mut jsapi::JSO
         .with(|proxies| proxies.borrow().get(&(obj as usize)).copied())
         .map(|window| window as *mut jsapi::JSObject)
         .unwrap_or(obj)
+}
+
+/// A value returned to script, not the target for defining native properties.
+/// In this page, both Window and WindowProxy denote V8's global proxy. The
+/// shim's separate proxy would shadow global bindings on assignment. Keep
+/// another page's proxy intact rather than exposing its backing window.
+pub(crate) fn object_value<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    handle: *mut jsapi::JSObject,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let window = resolve_window_proxy(handle);
+    if window != handle {
+        let global = scope.get_current_context().global(scope);
+        if v8::Local::new(scope, lookup_object(window)?) == global {
+            return Some(global.into());
+        }
+    }
+    Some(v8::Local::new(scope, lookup_object(handle)?).into())
 }
 
 fn is_dom_global(obj: *mut jsapi::JSObject) -> bool {
@@ -1449,6 +1468,9 @@ fn array_index(scope: &v8::PinScope, key: v8::Local<v8::Value>) -> Option<u32> {
 /// The identifier that a trap's key stands for: a number for an item of a
 /// collection, else a name.
 fn property_id(scope: &v8::PinScope, key: v8::Local<v8::Value>) -> Option<jsapi::jsid> {
+    if key.is_symbol() {
+        return None;
+    }
     if let Some(index) = array_index(scope, key) {
         return Some(jsapi::jsid::from_int(index as i32));
     }
@@ -1517,7 +1539,7 @@ fn proxy_get(
         }
         // A member that the proxy's prototypes hold, such as a method or an
         // attribute getter, is read from there with the proxy as `this`.
-        if key.is_string() && target.has(scope, key) == Some(true) {
+        if key.is_symbol() || target.has(scope, key) == Some(true) {
             if let Some(value) = reflect_get(scope, target, key, receiver) {
                 rv.set(value);
             }
@@ -1596,11 +1618,13 @@ fn proxy_has(
         let Ok(target) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
             return;
         };
-        if key.is_string() && target.has(scope, key) == Some(true) {
+        if target.has(scope, key) == Some(true) {
             rv.set(v8::Boolean::new(scope, true).into());
             return;
         }
-        let Some(has) = (unsafe { &*handler }).traps.has else {
+        // The target check above already searched the prototype chain.
+        let traps = unsafe { &(*handler).traps };
+        let Some(has) = traps.has.or(traps.hasOwn) else {
             rv.set(v8::Boolean::new(scope, false).into());
             return;
         };
@@ -1643,17 +1667,43 @@ fn proxy_own_keys(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let Ok(target) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
-        return;
-    };
-    let args = v8::GetPropertyNamesArgs {
-        property_filter: v8::PropertyFilter::ALL_PROPERTIES,
-        key_conversion: v8::KeyConversionMode::ConvertToString,
-        ..Default::default()
-    };
-    if let Some(keys) = target.get_own_property_names(scope, args) {
-        rv.set(keys.into());
-    }
+    in_caller_scope(scope, || {
+        let target = v8::Local::<v8::Object>::try_from(args.get(0)).ok()?;
+        let (handle, handler) = proxy_trap_data(&args)?;
+        let mut ids = Vec::new();
+        // SAFETY: make_dom_proxy installs a live handler; the outputs live through the call.
+        if let Some(own_keys) = (unsafe { &*handler }).traps.ownPropertyKeys {
+            let ok = unsafe {
+                own_keys(
+                    crate::bindings_bridge::dummy_cx(),
+                    jsapi::Handle::from_raw(&raw const handle),
+                    &mut ids,
+                )
+            };
+            if !ok {
+                crate::bindings_bridge::throw_pending(scope);
+                return None;
+            }
+        }
+        // Keep WebIDL order, coalescing numeric names with indices and preserving symbols.
+        let keys = v8::Set::new(scope);
+        for id in ids {
+            if let Some(name) = property_name_from_jsid(id) {
+                keys.add(scope, v8::String::new(scope, &name)?.into())?;
+            }
+        }
+        let options = v8::GetPropertyNamesArgs {
+            property_filter: v8::PropertyFilter::ALL_PROPERTIES,
+            key_conversion: v8::KeyConversionMode::ConvertToString,
+            ..Default::default()
+        };
+        let own = target.get_own_property_names(scope, options)?;
+        for index in 0..own.length() {
+            keys.add(scope, own.get_index(scope, index)?)?;
+        }
+        rv.set(keys.as_array(scope).into());
+        Some(())
+    });
 }
 
 fn proxy_descriptor(
@@ -1662,53 +1712,53 @@ fn proxy_descriptor(
     mut rv: v8::ReturnValue,
 ) {
     in_caller_scope(scope, || {
-        let key = args.get(1);
-        // An item of a collection is a property that can be changed.
-        if let Some(index) = array_index(scope, key) {
-            let Some((handle, handler)) = proxy_trap_data(&args) else {
-                return;
-            };
-            let value = match native_get(
-                scope,
-                handle,
-                handler,
-                args.get(0),
-                jsapi::jsid::from_int(index as i32),
+        let target = v8::Local::<v8::Object>::try_from(args.get(0)).ok()?;
+        let key = v8::Local::<v8::Name>::try_from(args.get(1)).ok()?;
+        let own = target.get_own_property_descriptor(scope, key)?;
+        if !own.is_undefined() {
+            rv.set(own);
+            return Some(());
+        }
+        let (handle, handler) = proxy_trap_data(&args)?;
+        let id = property_id(scope, key.into())?;
+        // SAFETY: make_dom_proxy installs a live handler; all handles live through the call.
+        let get_descriptor = (unsafe { &*handler }).traps.getOwnPropertyDescriptor?;
+        let mut desc = jsapi::PropertyDescriptor::default();
+        let mut is_none = true;
+        let ok = unsafe {
+            get_descriptor(
+                crate::bindings_bridge::dummy_cx(),
+                jsapi::Handle::from_raw(&raw const handle),
+                jsapi::Handle::from_raw(&raw const id),
+                jsapi::MutableHandle::from_raw(&raw mut desc),
+                &mut is_none,
             )
-            .and_then(|value| crate::bindings_bridge::jsval_to_v8(scope, value))
-            {
-                Some(value) => value,
-                None => return,
-            };
-            let descriptor = v8::Object::new(scope);
-            let names = ["value", "writable", "enumerable", "configurable"];
-            let (Some(value_key), Some(writable_key), Some(enumerable_key), Some(configurable_key)) = (
-                v8::String::new(scope, names[0]),
-                v8::String::new(scope, names[1]),
-                v8::String::new(scope, names[2]),
-                v8::String::new(scope, names[3]),
-            ) else {
-                return;
-            };
-            let no = v8::Boolean::new(scope, false);
-            let yes = v8::Boolean::new(scope, true);
-            let _ = descriptor.set(scope, value_key.into(), value);
-            let _ = descriptor.set(scope, writable_key.into(), no.into());
-            let _ = descriptor.set(scope, enumerable_key.into(), yes.into());
-            let _ = descriptor.set(scope, configurable_key.into(), yes.into());
-            rv.set(descriptor.into());
-            return;
-        }
-        // Any other property is the target's own.
-        let Ok(target) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
-            return;
         };
-        let Ok(key) = v8::Local::<v8::Name>::try_from(key) else {
-            return;
-        };
-        if let Some(descriptor) = target.get_own_property_descriptor(scope, key) {
-            rv.set(descriptor);
+        if !ok {
+            crate::bindings_bridge::throw_pending(scope);
+            return None;
         }
+        if is_none {
+            return None;
+        }
+        let descriptor = v8::Object::with_prototype_and_properties(
+            scope,
+            v8::null(scope).into(),
+            &[
+                v8::String::new(scope, "value")?.into(),
+                v8::String::new(scope, "writable")?.into(),
+                v8::String::new(scope, "enumerable")?.into(),
+                v8::String::new(scope, "configurable")?.into(),
+            ],
+            &[
+                crate::bindings_bridge::jsval_to_v8(scope, desc.value())?,
+                v8::Boolean::new(scope, desc.writable_()).into(),
+                v8::Boolean::new(scope, desc.enumerable_()).into(),
+                v8::Boolean::new(scope, desc.configurable_()).into(),
+            ],
+        );
+        rv.set(descriptor.into());
+        Some(())
     });
 }
 
@@ -2232,6 +2282,21 @@ pub fn get_property_by_name(obj: *mut jsapi::JSObject, name: *const u8) -> Optio
     }
     let name = property_name_from_ptr(name)?;
     PROPERTIES.with(|props| props.borrow().get(&(obj as usize, name)).copied())
+}
+
+pub fn dictionary_member(obj: *mut jsapi::JSObject, name: &std::ffi::CStr) -> Option<jsapi::JSVal> {
+    with_scope(|hs| {
+        v8::tc_scope!(scope, hs);
+        let target = v8::Local::new(scope, lookup_object(obj)?);
+        let key =
+            v8::String::new_from_one_byte(scope, name.to_bytes(), v8::NewStringType::Internalized)?;
+        let value = target.get(scope, key.into());
+        if let Some(error) = scope.exception() {
+            set_pending_exception(crate::bindings_bridge::v8_to_jsval(scope, error));
+            return None;
+        }
+        Some(crate::bindings_bridge::v8_to_jsval(scope, value?))
+    })
 }
 
 fn property_name_from_jsid(id: jsapi::jsid) -> Option<String> {
@@ -2799,6 +2864,11 @@ pub fn delete_job_queue(queue: *mut jsapi::JobQueue) {
 }
 
 pub fn dispatchable_run(_cx: *mut jsapi::JSContext) {
+    // An iframe can finish initialization on the parent script's stack.
+    // V8 drains its microtasks when that outer invocation returns.
+    if SCOPE_DEPTH.with(|depth| depth.get() != 0) {
+        return;
+    }
     crate::V8_ISOLATE.with(|cell| {
         if let Some(ref mut isolate) = *cell.borrow_mut() {
             isolate.perform_microtask_checkpoint();
@@ -2870,6 +2940,9 @@ pub fn get_promise_is_handled(obj: *mut jsapi::JSObject) -> bool {
 }
 
 // ── Module operations ──────────────────────────────────────────────────────
+
+mod modules;
+pub use modules::BoundModule;
 
 pub fn set_module_dynamic_import_hook(_hook: usize) {}
 pub fn set_module_metadata_hook(_hook: usize) {}
@@ -3392,6 +3465,65 @@ pub fn fire_on_new_global_object(global: *mut jsapi::JSObject) {
 
 // ── Internal: scope helper ─────────────────────────────────────────────────
 
+struct WindowInterfaces {
+    global: usize,
+    define: fn(&mut crate::context::JSContext, jsapi::HandleObject, &[u8]),
+}
+
+fn resolve_interface(
+    scope: &mut v8::PinScope,
+    key: v8::Local<v8::Name>,
+    _: v8::PropertyCallbackArguments,
+    mut result: v8::ReturnValue,
+) {
+    let Some(interfaces) = scope.get_current_context().get_slot::<WindowInterfaces>() else {
+        return;
+    };
+    let name = key.to_rust_string_lossy(scope);
+    let global = interfaces.global as *mut jsapi::JSObject;
+    in_caller_scope(scope, || {
+        let mut realm = crate::realms::AutoRealm::new((), global);
+        (interfaces.define)(&mut realm, current_global_handle(), name.as_bytes());
+    });
+    let value = PROPERTIES.with_borrow(|props| props.get(&(interfaces.global, name)).copied());
+    if let Some(value) = value.and_then(|v| crate::bindings_bridge::jsval_to_v8(scope, v)) {
+        result.set(value);
+    }
+}
+
+/// Expose WebIDL names without constructing every prototype on each navigation.
+pub fn install_window_interfaces(
+    global: *mut jsapi::JSObject,
+    names: &[&[u8]],
+    define: fn(&mut crate::context::JSContext, jsapi::HandleObject, &[u8]),
+) {
+    with_scope(|scope| {
+        let context = scope.get_current_context();
+        context.set_slot(std::rc::Rc::new(WindowInterfaces {
+            global: global as usize,
+            define,
+        }));
+        let window = context.global(scope);
+        for name in names {
+            let Some(key) =
+                v8::String::new_from_one_byte(scope, name, v8::NewStringType::Internalized)
+            else {
+                continue;
+            };
+            if window.has_own_property(scope, key.into()) == Some(false) {
+                // The generated binding replaces this accessor itself. V8's lazy
+                // data property requires the accessor to survive the callback.
+                window.set_accessor_with_configuration(
+                    scope,
+                    key.into(),
+                    v8::AccessorConfiguration::new(resolve_interface)
+                        .property_attribute(v8::PropertyAttribute::DONT_ENUM),
+                );
+            }
+        }
+    });
+}
+
 /// Helper: creates a HandleScope + ContextScope for the current global realm,
 /// calls `f` with the HandleScope (so V8 handle allocation works).
 pub(crate) fn with_scope<R>(f: impl FnOnce(&mut v8::PinScope) -> R) -> R {
@@ -3456,6 +3588,8 @@ mod tests {
         leave_realm(None);
 
         assert_eq!(get_non_ccw_object_global(object), global);
+        let _realm = crate::realms::AutoRealm::new((), object);
+        assert_eq!(current_global_handle().get(), global);
     }
 
     #[test]
@@ -3476,6 +3610,32 @@ mod tests {
         let proxy = new_proxy_object(std::ptr::null_mut(), std::ptr::null(), window, false);
 
         assert_eq!(get_non_ccw_object_global(proxy), window);
+    }
+
+    #[test]
+    fn window_assignments_create_bindings_only_in_the_page() {
+        let page = create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let proxy = new_proxy_object(ptr::null_mut(), ptr::null(), page, false);
+        let window = jsapi::JSVal::from_object(proxy);
+        assert!(set_property(page, "window", window));
+        assert!(set_property(page, "view", jsapi::JSVal::from_object(page)));
+        assert!(evaluate_script("window.pageFn = () => 42"));
+        assert_eq!(
+            evaluate_to_string("window === globalThis && view === window && pageFn()").as_deref(),
+            Some("42")
+        );
+        evaluate_in_host_world(page, "window.hostOnly = 1").expect("host assignment");
+        assert_eq!(
+            evaluate_to_string("typeof hostOnly").as_deref(),
+            Some("undefined")
+        );
+
+        let other = create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        assert!(set_property(other, "foreign", window));
+        assert_eq!(
+            evaluate_to_string("foreign !== globalThis && typeof pageFn").as_deref(),
+            Some("undefined")
+        );
     }
 
     #[test]
@@ -3568,7 +3728,10 @@ mod tests {
         let _global = create_dom_global(std::ptr::null_mut(), &GLOBAL_CLASS, std::ptr::null_mut());
         // servo_v8_linking_smoke exercises dispatch on an actual WebIDL Window.
         assert_eq!(
-            evaluate_to_string("[typeof addEventListener,typeof dispatchEvent,typeof Event].join(',')").as_deref(),
+            evaluate_to_string(
+                "[typeof addEventListener,typeof dispatchEvent,typeof Event].join(',')"
+            )
+            .as_deref(),
             Some("undefined,undefined,undefined")
         );
     }

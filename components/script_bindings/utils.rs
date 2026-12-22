@@ -25,7 +25,7 @@ use js::jsval::{JSVal, UndefinedValue};
 use js::rust::wrappers2::{
     CallJitGetterOp, CallJitMethodOp, CallJitSetterOp, CallOriginalPromiseReject,
     JS_ClearPendingException, JS_DefineProperty, JS_ForwardGetPropertyTo, JS_GetPendingException,
-    JS_GetProperty, JS_GetPrototype, JS_HasOwnProperty, JS_HasProperty, JS_HasPropertyById,
+    JS_GetPrototype, JS_HasOwnProperty, JS_HasPropertyById,
     JS_IsExceptionPending, JS_SetPendingException, JS_SetProperty,
 };
 use js::rust::{
@@ -227,33 +227,20 @@ pub(crate) fn find_enum_value<'a, T>(
     }
 }
 
-/// Get the property with name `property` from `object`.
-/// Returns `Err(())` on JSAPI failure (there is a pending exception), and
-/// `Ok(false)` if there was no property with the given name.
+/// WebIDL dictionaries read each member once, including inherited getters.
+/// An undefined value and a missing property both select the member default.
 pub(crate) fn get_dictionary_property(
-    cx: &mut JSContext,
+    _cx: &mut JSContext,
     object: HandleObject,
     property: &CStr,
-    rval: MutableHandleValue,
+    mut rval: MutableHandleValue,
 ) -> Result<bool, ()> {
     if object.get().is_null() {
         return Ok(false);
     }
-
-    let mut found = false;
-    if unsafe { !JS_HasProperty(cx, object, property.as_ptr(), &mut found) } {
-        return Err(());
-    }
-
-    if !found {
-        return Ok(false);
-    }
-
-    if unsafe { !JS_GetProperty(cx, object, property.as_ptr(), rval) } {
-        return Err(());
-    }
-
-    Ok(true)
+    let value = js::v8_glue::dictionary_member(object.get(), property).ok_or(())?;
+    rval.set(value);
+    Ok(!value.is_undefined())
 }
 
 /// Set the property with name `property` from `object`.

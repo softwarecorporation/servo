@@ -121,6 +121,19 @@ pub(crate) const DOM_CALLBACKS: DOMCallbacks = DOMCallbacks {
     instanceClassIsError: Some(instance_class_is_error),
 };
 
+pub(crate) fn install_window_interfaces(cx: &mut JSContext, global: &GlobalScope) {
+    let window = global.reflector().get_jsobject();
+    let names: Vec<_> = InterfaceObjectMap::MAP
+        .entries()
+        .filter_map(|(name, interface)| (interface.enabled)(cx, window).then_some(*name))
+        .collect();
+    js::v8_glue::install_window_interfaces(window.get(), &names, |cx, obj, name| {
+        if let Some(interface) = InterfaceObjectMap::MAP.get(name) {
+            (interface.define)(cx, obj);
+        }
+    });
+}
+
 /// Eagerly define all relevant WebIDL interface constructors on the
 /// provided global object.
 pub(crate) fn define_all_exposed_interfaces(cx: &mut CurrentRealm, global: &GlobalScope) {

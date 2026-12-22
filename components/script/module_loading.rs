@@ -13,27 +13,20 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use js::context::JSContext;
-use js::conversions::jsstr_to_string;
-use js::jsapi::{HandleValue as RawHandleValue, IsCyclicModule, ModuleType};
+use js::jsapi::{HandleValue as RawHandleValue, ModuleType};
 use js::jsval::{ObjectValue, UndefinedValue};
 use js::realm::{AutoRealm, CurrentRealm};
-use js::rust::wrappers2::{
-    GetModuleNamespace, GetRequestedModuleSpecifier, GetRequestedModuleType,
-    GetRequestedModulesCount, JS_GetModulePrivate, ModuleEvaluate, ModuleLink,
-};
-use js::rust::{HandleValue, IntoHandle};
+use js::rust::wrappers2::{GetModuleNamespace, ModuleEvaluate, ModuleLink};
+use js::rust::HandleValue;
 use net_traits::request::{Destination, Referrer};
 use script_bindings::reflector::DomObject;
-use script_bindings::settings_stack::run_a_callback;
 use servo_url::ServoUrl;
 
-use crate::DomTypeHolder;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
-use crate::realms::enter_auto_realm;
 use crate::script_module::{
     ModuleFetchClient, ModuleHandler, ModuleObject, ModuleTree, RethrowError, ScriptFetchOptions,
     fetch_a_single_module_script, gen_type_error, module_script_from_reference_private,
@@ -69,14 +62,13 @@ pub(crate) struct LoadState {
 
 /// <https://tc39.es/ecma262/#graphloadingstate-record>
 pub(crate) struct GraphLoadingState {
-    /// [[PromiseCapability]]
-    promise: Rc<Promise>,
+    completion: RefCell<Option<(ModuleHandler, ModuleHandler)>>,
     /// [[IsLoading]]
     is_loading: Cell<bool>,
     /// [[PendingModulesCount]]
     pending_modules_count: Cell<u32>,
     /// [[Visited]]
-    visited: RefCell<HashSet<ServoUrl>>,
+    visited: RefCell<HashSet<*const ModuleTree>>,
     /// [[HostDefined]]
     load_state: Option<Rc<LoadState>>,
 }
@@ -86,19 +78,13 @@ pub(crate) fn load_requested_modules(
     cx: &mut CurrentRealm,
     module: Rc<ModuleTree>,
     load_state: Option<Rc<LoadState>>,
-) -> Rc<Promise> {
-    // Step 1. If hostDefined is not present, let hostDefined be empty.
-    //
-    // Not required, since we implement it as an `Option`
-
-    // Step 2. Let pc be ! NewPromiseCapability(%Promise%).
-    let mut realm = CurrentRealm::assert(&mut *cx);
-    let promise = Promise::new_in_realm(&mut realm);
-
+    fulfilled: ModuleHandler,
+    rejected: ModuleHandler,
+) {
     // Step 3. Let state be the GraphLoadingState Record
     // { [[IsLoading]]: true, [[PendingModulesCount]]: 1, [[Visited]]: « », [[PromiseCapability]]: pc, [[HostDefined]]: hostDefined }.
     let state = GraphLoadingState {
-        promise: promise.clone(),
+        completion: RefCell::new(Some((fulfilled, rejected))),
         is_loading: Cell::new(true),
         pending_modules_count: Cell::new(1),
         visited: RefCell::new(HashSet::new()),
@@ -107,9 +93,6 @@ pub(crate) fn load_requested_modules(
 
     // Step 4. Perform InnerModuleLoading(state, module).
     inner_module_loading(cx, &Rc::new(state), module);
-
-    // Step 5. Return pc.[[Promise]].
-    promise
 }
 
 /// <https://tc39.es/ecma262/#sec-InnerModuleLoading>
@@ -121,19 +104,12 @@ fn inner_module_loading(
     // Step 1. Assert: state.[[IsLoading]] is true.
     assert!(state.is_loading.get());
 
-    let module_handle = module.get_record().map(|module| module.handle()).unwrap();
-
-    let module_url = module.get_url();
-    let visited_contains_module = state.visited.borrow().contains(&module_url);
-
-    // Step 2. If module is a Cyclic Module Record, module.[[Status]] is new, and state.[[Visited]] does not contain module, then
-    // Note: mozjs doesn't expose a way to check the ModuleStatus of a ModuleObject.
-    if unsafe { IsCyclicModule(module_handle.get()) } && !visited_contains_module {
-        // a. Append module to state.[[Visited]].
-        state.visited.borrow_mut().insert(module_url);
-
-        // b. Let requestedModulesCount be the number of elements in module.[[RequestedModules]].
-        let requested_modules_count = unsafe { GetRequestedModulesCount(cx, module_handle) };
+    // Inline modules can share a base URL without sharing a record.
+    let first_visit = state.visited.borrow_mut().insert(Rc::as_ptr(&module));
+    if let Some(record) = &module.javascript
+        && first_visit
+    {
+        let requested_modules_count = record.requests().len() as u32;
 
         // c. Set state.[[PendingModulesCount]] to state.[[PendingModulesCount]] + requestedModulesCount.
         let pending_modules_count = state.pending_modules_count.get();
@@ -142,65 +118,36 @@ fn inner_module_loading(
             .set(pending_modules_count + requested_modules_count);
 
         // d. For each ModuleRequest Record request of module.[[RequestedModules]], do
-        for index in 0..requested_modules_count {
-            // i. If AllImportAttributesSupported(request.[[Attributes]]) is false, then
-            // Note: Gecko will call hasFirstUnsupportedAttributeKey on each module request,
-            // GetRequestedModuleSpecifier will do it for us.
-            // In addition it will also check if specifier has an unknown module type.
-            let jsstr =
-                unsafe { GetRequestedModuleSpecifier(&mut *cx, module_handle, index) };
+        for specifier in record.requests() {
+            let module_type = ModuleType::JavaScript;
 
-            if jsstr.is_null() {
-                // 1. Let error be ThrowCompletion(a newly created SyntaxError object).
-                let error = RethrowError::from_pending_exception(cx);
+            let realm = CurrentRealm::assert(&mut *cx);
+            let global = GlobalScope::from_current_realm(&realm);
 
-                // See Step 7. of `host_load_imported_module`.
-                state.load_state.as_ref().inspect(|load_state| {
-                    load_state
-                        .error_to_rethrow
-                        .borrow_mut()
-                        .get_or_insert(error.clone());
-                });
+            // ii. Else if module.[[LoadedModules]] contains a LoadedModuleRequest Record record
+            // such that ModuleRequestsEqual(record, request) is true, then
+            let loaded_module =
+                module.find_descendant_inside_module_map(&global, specifier, module_type);
 
-                // 2. Perform ContinueModuleLoading(state, error).
-                continue_module_loading(cx, state, Err(error));
-            } else {
-                let specifier = unsafe {
-                    jsstr_to_string(&mut *cx, std::ptr::NonNull::new(jsstr).unwrap())
-                };
-                let module_type =
-                    unsafe { GetRequestedModuleType(&mut *cx, module_handle, index) };
+            match loaded_module {
+                // 1. Perform InnerModuleLoading(state, record.[[Module]]).
+                Some(module) => inner_module_loading(cx, state, module),
+                // iii. Else,
+                None => {
+                    rooted!(&in(cx) let referrer = UndefinedValue());
 
-                let realm = CurrentRealm::assert(&mut *cx);
-                let global = GlobalScope::from_current_realm(&realm);
-
-                // ii. Else if module.[[LoadedModules]] contains a LoadedModuleRequest Record record
-                // such that ModuleRequestsEqual(record, request) is true, then
-                let loaded_module =
-                    module.find_descendant_inside_module_map(&global, &specifier, module_type);
-
-                match loaded_module {
-                    // 1. Perform InnerModuleLoading(state, record.[[Module]]).
-                    Some(module) => inner_module_loading(cx, state, module),
-                    // iii. Else,
-                    None => {
-                        rooted!(&in(cx) let mut referrer = UndefinedValue());
-                        referrer.set(unsafe { JS_GetModulePrivate(module_handle.get()) });
-
-                        // 1. Perform HostLoadImportedModule(module, request, state.[[HostDefined]], state).
-                        host_load_imported_module(
-                            cx,
-                            Some(module.clone()),
-                            referrer.handle().into_handle(),
-                            specifier,
-                            module_type,
-                            state.load_state.clone(),
-                            Payload::GraphRecord(state.clone()),
-                        );
-                    },
-                }
+                    // 1. Perform HostLoadImportedModule(module, request, state.[[HostDefined]], state).
+                    host_load_imported_module(
+                        cx,
+                        Some(module.clone()),
+                        referrer.handle().into_handle(),
+                        specifier.clone(),
+                        module_type,
+                        state.load_state.clone(),
+                        Payload::GraphRecord(state.clone()),
+                    );
+                },
             }
-
             // iv. If state.[[IsLoading]] is false, return unused.
             if !state.is_loading.get() {
                 return;
@@ -225,7 +172,9 @@ fn inner_module_loading(
         // Note: mozjs defaults to the unlinked status.
 
         // c. Perform ! Call(state.[[PromiseCapability]].[[Resolve]], undefined, « undefined »).
-        state.promise.resolve_native(cx, &());
+        let (fulfilled, _) = state.completion.take().unwrap();
+        let global = GlobalScope::from_current_realm(cx);
+        fulfilled.enqueue(cx, &global);
     }
 
     // Step 6. Return unused.
@@ -248,12 +197,14 @@ fn continue_module_loading(
         Ok(module) => inner_module_loading(cx, state, module),
 
         // Step 3. Else,
-        Err(exception) => {
+        Err(_exception) => {
             // a. Set state.[[IsLoading]] to false.
             state.is_loading.set(false);
 
             // b. Perform ! Call(state.[[PromiseCapability]].[[Reject]], undefined, « moduleCompletion.[[Value]] »).
-            state.promise.reject(cx, exception.handle());
+            let (_, rejected) = state.completion.take().unwrap();
+            let global = GlobalScope::from_current_realm(cx);
+            rejected.enqueue(cx, &global);
         },
     }
 
@@ -311,10 +262,11 @@ fn continue_dynamic_import(
 
     // Step 2. Let module be moduleCompletion.[[Value]].
     let module = module_completion.unwrap();
-    let record = ModuleObject::new(module.get_record().map(|module| module.handle()).unwrap());
-
-    // Step 3. Let loadPromise be module.LoadRequestedModules().
-    let load_promise = load_requested_modules(cx, module, None);
+    let Some(record) = module.get_record() else {
+        promise.reject_error(cx, Error::Type(c"Dynamic import is unavailable".to_owned()));
+        return;
+    };
+    let record = ModuleObject::new(record.handle());
 
     // Step 4. Let rejectedClosure be a new Abstract Closure with parameters (reason)
     // that captures promiseCapability and performs the following steps when called:
@@ -328,7 +280,7 @@ fn continue_dynamic_import(
     // Step 6. Let linkAndEvaluateClosure be a new Abstract Closure with no parameters that captures
     // module, promiseCapability, and onRejected and performs the following steps when called:
     // Step 7. Let linkAndEvaluate be CreateBuiltinFunction(linkAndEvaluateClosure, 0, "", « »).
-    let link_and_evaluate = ModuleHandler::new_boxed(Box::new(
+    let link_and_evaluate = ModuleHandler::new(Box::new(
         task!(link_and_evaluate: |cx, global_scope: DomRoot<GlobalScope>, inner_promise: Rc<Promise>, record: ModuleObject| {
             let mut realm = AutoRealm::new(
                 cx,
@@ -364,7 +316,7 @@ fn continue_dynamic_import(
             // d. Let fulfilledClosure be a new Abstract Closure with no parameters that captures
             // module and promiseCapability and performs the following steps when called:
             // e. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 0, "", « »).
-            let on_fulfilled = ModuleHandler::new_boxed(Box::new(
+            let on_fulfilled = ModuleHandler::new(Box::new(
                 task!(on_fulfilled: |cx, fulfilled_promise: Rc<Promise>, record: ModuleObject| {
 
                     // i. Let namespace be GetModuleNamespace(module).
@@ -379,7 +331,7 @@ fn continue_dynamic_import(
 
             // f. Perform PerformPromiseThen(evaluatePromise, onFulfilled, onRejected).
             let handler = PromiseNativeHandler::new(cx, &global_scope,
-                Some(on_fulfilled),
+                Some(Box::new(on_fulfilled)),
                 Some(Box::new(OnRejectedHandler { promise: inner_promise })));
             evaluate_promise.append_native_handler(cx, &handler);
 
@@ -387,18 +339,7 @@ fn continue_dynamic_import(
         }),
     ));
 
-    let mut realm = enter_auto_realm(cx, &*global);
-    let cx = &mut realm.current_realm();
-    run_a_callback::<DomTypeHolder, _>(&*global, || {
-        // Step 8. Perform PerformPromiseThen(loadPromise, linkAndEvaluate, onRejected).
-        let handler = PromiseNativeHandler::new(
-            cx,
-            &global,
-            Some(link_and_evaluate),
-            Some(Box::new(OnRejectedHandler { promise })),
-        );
-        load_promise.append_native_handler(cx, &handler);
-    });
+    link_and_evaluate.enqueue(cx, &global);
     // Step 9. Return unused.
 }
 
@@ -420,7 +361,10 @@ pub(crate) fn host_load_imported_module(
 
     // Step 3. Let referencingScript be null.
     // Step 6.1. Set referencingScript to referrer.[[HostDefined]].
-    let referencing_script = unsafe { module_script_from_reference_private(&referrer) };
+    let referencing_script = match &referrer_module {
+        Some(module) => module.metadata.as_ref(),
+        None => unsafe { module_script_from_reference_private(&referrer) },
+    };
 
     // Step 6. If referrer is a Script Record or a Cyclic Module Record, then:
     let (original_fetch_options, fetch_referrer) = match referencing_script {

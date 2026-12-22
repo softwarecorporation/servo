@@ -41,6 +41,7 @@ pub(crate) struct MicrotaskQueue {
 
 #[derive(JSTraceable, MallocSizeOf)]
 pub(crate) enum Microtask {
+    Module(#[no_trace] PipelineId, crate::script_module::ModuleHandler),
     Promise(EnqueuedPromiseCallback),
     User(UserMicrotask),
     MediaElement(MediaElementMicrotask),
@@ -119,6 +120,12 @@ impl MicrotaskQueue {
                 }
 
                 match *job {
+                    Microtask::Module(pipeline, ref task) => {
+                        if let Some(target) = target_provider(pipeline) {
+                            let mut realm = enter_auto_realm(cx, &*target);
+                            task.run(&mut realm);
+                        }
+                    },
                     Microtask::Promise(ref job) => {
                         if let Some(target) = target_provider(job.pipeline) {
                             let _guard = ScriptThread::user_interacting_guard();

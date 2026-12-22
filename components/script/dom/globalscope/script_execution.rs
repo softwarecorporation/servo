@@ -9,7 +9,6 @@ use std::rc::Rc;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use js::context::JSContext;
 use js::jsapi::ExceptionStackBehavior;
-use js::jsval::UndefinedValue;
 use js::panic::maybe_resume_unwind;
 use js::rust::wrappers2::{
     JS_ClearPendingException, JS_IsExceptionPending, JS_SetPendingException,
@@ -103,6 +102,8 @@ impl GlobalScope {
 
         // TODO Step 9. Record classic script creation time given script and sourceURLForWindowScripts.
 
+        let mut realm = enter_auto_realm(cx, self);
+        let cx = &mut *realm;
         let record = BoundScript::compile(
             &script_source.source.str(),
             url.as_str(),
@@ -251,21 +252,11 @@ impl GlobalScope {
                 }
             }
 
-            // Step 7.1. Otherwise: Let record be script's record.
-            let record = module_tree.get_record().map(|record| record.handle());
-
-            if let Some(record) = record {
-                // Step 7.2. Set evaluationPromise to record.Evaluate().
-                rooted!(&in(cx) let mut rval = UndefinedValue());
-                let evaluated = module_tree.execute_module(cx, self, record, rval.handle_mut());
-
-                // Step 8. If preventErrorReporting is false, then upon rejection of evaluationPromise
-                // with reason, report an exception given by reason for script's settings object's
-                // global object.
-                if let Err(exception) = evaluated {
-                    module_tree.set_rethrow_error(exception);
-                    module_tree.report_error(cx, self);
-                }
+            if let Some(record) = &module_tree.javascript
+                && !record.evaluate()
+            {
+                module_tree.set_rethrow_error(RethrowError::from_pending_exception(cx));
+                module_tree.report_error(cx, self);
             }
         });
     }

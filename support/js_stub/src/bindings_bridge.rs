@@ -33,6 +33,11 @@ thread_local! {
     static ACCESSORS: RefCell<HashMap<(usize, String), AccessorPair>> =
         RefCell::new(HashMap::new());
 
+    // Tag and attribute names recur across calls. Compare inside V8 before
+    // copying any text across the binding boundary.
+    static SHORT_STRINGS: RefCell<[Option<*mut jsapi::JSString>; 32]> =
+        const { RefCell::new([None; 32]) };
+
     static FUNCTIONS: RefCell<HashMap<usize, *const jsapi::JSJitInfo>> = RefCell::new(HashMap::new());
     static CALLS: RefCell<Vec<(Native, *mut jsapi::JSObject, Option<Native>)>> = const { RefCell::new(Vec::new()) };
     pub(crate) static CONSTRUCTING: std::cell::Cell<*mut jsapi::JSVal> = const { std::cell::Cell::new(ptr::null_mut()) };
@@ -138,7 +143,7 @@ pub(crate) fn jsval_to_v8<'s>(
             .map(|g| v8::Local::new(scope, g))
             .map(|s| s.into())
     } else if val.is_object() {
-        object_local(scope, val.to_object()).map(|o| o.into())
+        v8_glue::object_value(scope, val.to_object())
     } else {
         None
     }
@@ -160,9 +165,25 @@ pub(crate) fn v8_to_jsval<'a, 'b>(
         jsapi::JSVal::from_uint32(value.uint32_value(scope).unwrap_or(0))
     } else if value.is_number() {
         crate::jsval::DoubleValue(value.number_value(scope).unwrap_or(f64::NAN))
-    } else if value.is_string() {
-        let text = value.to_rust_string_lossy(scope);
-        jsapi::JSVal::from_string(v8_glue::new_v8_string(scope, &text))
+    } else if let Ok(string) = v8::Local::<v8::String>::try_from(value) {
+        let len = string.length();
+        let cached = SHORT_STRINGS.with_borrow(|strings| {
+            let handle = (*strings.get(len)?)?;
+            v8_glue::STRING_MAP.with_borrow(|map| {
+                let previous = v8::Local::new(scope, map.get(&(handle as usize))?);
+                (previous == string).then_some(handle)
+            })
+        });
+        if let Some(handle) = cached {
+            return jsapi::JSVal::from_string(handle);
+        }
+        let handle = v8_glue::store_string(scope, string, &string.to_rust_string_lossy(scope));
+        SHORT_STRINGS.with_borrow_mut(|strings| {
+            if let Some(slot) = strings.get_mut(len) {
+                *slot = Some(handle);
+            }
+        });
+        jsapi::JSVal::from_string(handle)
     } else if value.is_object() {
         match v8::Local::<v8::Object>::try_from(value) {
             Ok(obj) => match handle_for_object(scope, obj) {
@@ -560,6 +581,39 @@ pub(crate) fn throw_pending(scope: &v8::PinScope) {
 
 // ── Method tables ──────────────────────────────────────────────────────────
 
+fn define_array_method(obj: *mut jsapi::JSObject, method: &jsapi::JSFunctionSpec) -> Option<()> {
+    if method.selfHostedName.is_null() {
+        return Some(());
+    }
+    // SAFETY: codegen emits static NUL-terminated self-hosted names.
+    let builtin = match unsafe { std::ffi::CStr::from_ptr(method.selfHostedName) }.to_bytes() {
+        b"$ArrayValues" => "values",
+        b"ArrayKeys" => "keys",
+        b"ArrayEntries" => "entries",
+        b"ArrayForEach" => "forEach",
+        _ => return Some(()),
+    };
+    let attrs = attributes(method.flags.into());
+    v8_glue::with_scope(|cs| {
+        // Use the current realm's Array.prototype, not the global Array binding.
+        let prototype = v8::Array::new(cs, 0).get_prototype(cs)?;
+        let prototype = v8::Local::<v8::Object>::try_from(prototype).ok()?;
+        let value = prototype.get(cs, v8::String::new(cs, builtin)?.into())?;
+        // Codegen encodes well-known symbols as SymbolCode + 1, not C strings.
+        let name = unsafe { method.name.string_ } as *const u8;
+        if name as usize == jsapi::SymbolCode::iterator as usize + 1 {
+            let key = v8::Symbol::get_iterator(cs);
+            object_local(cs, obj)?
+                .define_own_property(cs, key.into(), value, attrs)?
+                .then_some(())
+        } else if let Some(name) = v8_glue::property_name_from_raw(name) {
+            define_data(cs, obj, &name, v8_to_jsval(cs, value), attrs)
+        } else {
+            Some(())
+        }
+    })
+}
+
 /// Mirror a `JSFunctionSpec` table onto an object as callable V8 functions.
 pub(crate) fn define_methods(
     obj: *mut jsapi::JSObject,
@@ -573,13 +627,13 @@ pub(crate) fn define_methods(
         if name_ptr.is_null() {
             break;
         }
+        if method.call.op.is_none() {
+            define_array_method(obj, method).ok_or(())?;
+            continue;
+        }
         let Some(name) = v8_glue::property_name_from_raw(name_ptr) else {
             continue;
         };
-        if method.call.op.is_none() {
-            // SpiderMonkey self-hosted entries do not supply a native operation.
-            continue;
-        }
         v8_glue::with_scope(|cs| {
             let value = native_function(cs, &name, method.call, method.nargs.into())?;
             define_data(cs, obj, &name, value, attributes(method.flags.into()))

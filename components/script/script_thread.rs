@@ -3489,7 +3489,11 @@ impl ScriptThread {
             embedder_chan: self.senders.pipeline_to_embedder_sender.clone(),
         };
 
-        // Create the window and document objects.
+        // Window::new enters the new V8 context before the window's realm guard
+        // exists. Restore the parser's realm when a nested document returns.
+        let _parent_realm = incomplete.parent_info.map(|_| {
+            js::realm::AutoRealm::new((), js::v8_glue::current_global_object())
+        });
         let window = Window::new(
             cx,
             incomplete.webview_id,
@@ -3663,6 +3667,7 @@ impl ScriptThread {
             window_proxy.stop_delaying_load_events_mode();
         }
         window.init_window_proxy(&window_proxy);
+        crate::dom::bindings::utils::install_window_interfaces(cx, window.as_global_scope());
 
         // For any similar-origin iframe, ensure that the contentWindow/contentDocument
         // APIs resolve to the new window/document as soon as parsing starts.

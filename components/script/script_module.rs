@@ -23,19 +23,19 @@ use js::gc::{HandleObject, MutableHandleValue};
 use js::jsapi::{
     CallArgs, ExceptionStackBehavior, GetFunctionNativeReserved, GetModuleResolveHook,
     Handle as RawHandle, HandleValue as RawHandleValue, Heap, JS_GetFunctionObject,
-    JSContext as RawJSContext, JSObject, JSPROP_ENUMERATE, JSRuntime, ModuleErrorBehaviour,
-    ModuleType, SetFunctionNativeReserved, SetModuleDynamicImportHook, SetModuleMetadataHook,
-    SetModulePrivate, SetModuleResolveHook, SetScriptPrivateReferenceHooks, Value,
+    JSContext as RawJSContext, JSObject, JSPROP_ENUMERATE, JSRuntime, ModuleType,
+    SetFunctionNativeReserved, SetModuleDynamicImportHook, SetModuleMetadataHook,
+    SetModuleResolveHook, SetScriptPrivateReferenceHooks, Value,
 };
-use js::jsval::{JSVal, PrivateValue, UndefinedValue};
+use js::jsval::{JSVal, UndefinedValue};
 use js::realm::{AutoRealm, CurrentRealm};
 use js::rust::wrappers2::{
-    CompileJsonModule1, CompileModule1, DefineFunctionWithReserved, GetModuleRequestSpecifier,
+    CompileJsonModule1, DefineFunctionWithReserved, GetModuleRequestSpecifier,
     GetModuleRequestType, JS_ClearPendingException, JS_DefineProperty4, JS_GetPendingException,
-    JS_NewStringCopyN, JS_SetPendingException, ModuleEvaluate, ModuleLink,
-    ThrowOnModuleEvaluationFailure,
+    JS_NewStringCopyN, JS_SetPendingException,
 };
 use js::rust::{Handle, HandleValue, ToString, transform_str_to_source_text};
+use js::v8_glue::BoundModule;
 use mime::Mime;
 use net_traits::http_status::HttpStatus;
 use net_traits::mime_classifier::MimeClassifier;
@@ -50,7 +50,6 @@ use script_bindings::domstring::BytesView;
 use script_bindings::error::Fallible;
 use script_bindings::reflector::DomObject;
 use script_bindings::settings_stack::run_a_callback;
-use script_bindings::trace::CustomTraceable;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use servo_base::id::PipelineId;
 use servo_config::pref;
@@ -62,7 +61,7 @@ use crate::dom::bindings::error::{
     Error, ErrorToJsval, report_pending_exception, throw_dom_exception,
 };
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::RootedTraceableBox;
@@ -72,11 +71,12 @@ use crate::dom::globalscope::script_execution::{ErrorReporting, fill_compile_opt
 use crate::dom::html::htmlscriptelement::{SCRIPT_JS_MIMES, substitute_with_local_script};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::promise::Promise;
-use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
+use crate::dom::promisenativehandler::Callback;
 use crate::dom::types::{
     Console, DedicatedWorkerGlobalScope, SharedWorkerGlobalScope, WorkerGlobalScope,
 };
 use crate::dom::window::Window;
+use crate::microtask::Microtask;
 use crate::module_loading::{
     LoadState, Payload, host_load_imported_module, load_requested_modules,
 };
@@ -168,7 +168,7 @@ pub(crate) type ModuleRequest = (ServoUrl, ModuleType);
 
 #[derive(Clone, JSTraceable)]
 pub(crate) enum ModuleStatus {
-    Fetching(DomRefCell<Option<Rc<Promise>>>),
+    Fetching(Rc<DomRefCell<Vec<ModuleHandler>>>),
     Loaded(Option<Rc<ModuleTree>>),
 }
 
@@ -176,6 +176,12 @@ pub(crate) enum ModuleStatus {
 pub(crate) struct ModuleTree {
     #[no_trace]
     url: ServoUrl,
+    #[no_trace]
+    #[ignore_malloc_size_of = "V8 module record"]
+    pub(crate) javascript: Option<Rc<BoundModule>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "Script fetch metadata"]
+    pub(crate) metadata: Option<ModuleScript>,
     #[ignore_malloc_size_of = "mozjs"]
     record: OnceCell<ModuleObject>,
     #[ignore_malloc_size_of = "mozjs"]
@@ -187,10 +193,6 @@ pub(crate) struct ModuleTree {
 }
 
 impl ModuleTree {
-    pub(crate) fn get_url(&self) -> ServoUrl {
-        self.url.clone()
-    }
-
     pub(crate) fn get_record(&self) -> Option<&ModuleObject> {
         self.record.get()
     }
@@ -229,6 +231,9 @@ impl ModuleTree {
         module_request_specifier: String,
     ) {
         // Store the url which is used to retrieve the module from module map when needed.
+        if let (Some(parent), Some(child)) = (&self.javascript, &module.javascript) {
+            parent.bind(&module_request_specifier, child);
+        }
         let url = module.url.clone();
         match self
             .loaded_modules
@@ -281,7 +286,6 @@ impl crate::unminify::ScriptSource for ModuleSource {
 }
 
 impl ModuleTree {
-    #[expect(unsafe_code)]
     #[expect(clippy::too_many_arguments)]
     /// <https://html.spec.whatwg.org/multipage/#creating-a-javascript-module-script>
     fn create_a_javascript_module_script(
@@ -292,34 +296,13 @@ impl ModuleTree {
         options: ScriptFetchOptions,
         external: bool,
         line_number: u32,
-        introduction_type: Option<&'static CStr>,
+        _introduction_type: Option<&'static CStr>,
     ) -> Self {
         let mut realm = AutoRealm::new(
             cx,
             NonNull::new(global.reflector().get_jsobject().get()).unwrap(),
         );
         let cx = &mut *realm;
-
-        let owner = Trusted::new(global);
-
-        // Step 2. Let script be a new module script that this algorithm will subsequently initialize.
-        // Step 6. Set script's parse error and error to rethrow to null.
-        let module = ModuleTree {
-            url: url.clone(),
-            record: OnceCell::new(),
-            parse_error: OnceCell::new(),
-            rethrow_error: DomRefCell::new(None),
-            loaded_modules: DomRefCell::new(IndexMap::new()),
-        };
-
-        let compile_options = fill_compile_options(
-            cx,
-            url.as_str(),
-            introduction_type,
-            ErrorReporting::Unmuted,
-            true, // noScriptRval
-            line_number,
-        );
 
         let mut module_source = ModuleSource {
             source,
@@ -329,44 +312,21 @@ impl ModuleTree {
         };
         crate::unminify::unminify_js(&mut module_source);
 
-        unsafe {
-            // Step 7. Let result be ParseModule(source, settings's realm, script).
-            rooted!(&in(cx) let mut module_script: *mut JSObject = std::ptr::null_mut());
-            module_script.set(CompileModule1(
-                cx,
-                compile_options.ptr,
-                &mut transform_str_to_source_text(&module_source.source.str()),
-            ));
-
-            // Step 8. If result is a list of errors, then:
-            if module_script.is_null() {
-                warn!("fail to compile module script of {}", url);
-
-                // Step 8.1. Set script's parse error to result[0].
-                let _ = module
-                    .parse_error
-                    .set(RethrowError::from_pending_exception(cx));
-
-                // Step 8.2. Return script.
-                return module;
-            }
-
-            // Step 3. Set script's settings object to settings.
-            // Step 4. Set script's base URL to baseURL.
-            // Step 5. Set script's fetch options to options.
-            let module_script_data = Rc::new(ModuleScript::new(url.clone(), options, Some(owner)));
-
-            SetModulePrivate(
-                module_script.get(),
-                &PrivateValue(Rc::into_raw(module_script_data) as *const _),
-            );
-
-            // Step 9. Set script's record to result.
-            let _ = module.record.set(ModuleObject::new(module_script.handle()));
+        let javascript =
+            BoundModule::compile(&module_source.source.str(), url.as_str(), line_number);
+        let parse_error = OnceCell::new();
+        if javascript.is_none() {
+            let _ = parse_error.set(RethrowError::from_pending_exception(cx));
         }
-
-        // Step 10. Return script.
-        module
+        ModuleTree {
+            url: url.clone(),
+            javascript,
+            metadata: Some(ModuleScript::new(url.clone(), options, None)),
+            record: OnceCell::new(),
+            parse_error,
+            rethrow_error: DomRefCell::new(None),
+            loaded_modules: DomRefCell::new(IndexMap::new()),
+        }
     }
 
     #[expect(unsafe_code)]
@@ -388,6 +348,8 @@ impl ModuleTree {
         // Step 4. Set script's parse error and error to rethrow to null.
         let module = ModuleTree {
             url: url.clone(),
+            javascript: None,
+            metadata: None,
             record: OnceCell::new(),
             parse_error: OnceCell::new(),
             rethrow_error: DomRefCell::new(None),
@@ -433,47 +395,6 @@ impl ModuleTree {
 
         // Step 7. Return script.
         module
-    }
-
-    /// Execute the provided module, storing the evaluation return value in the provided
-    /// mutable handle.
-    #[expect(unsafe_code)]
-    pub(crate) fn execute_module(
-        &self,
-        cx: &mut JSContext,
-        global: &GlobalScope,
-        module_record: HandleObject,
-        mut eval_result: MutableHandleValue,
-    ) -> Result<(), RethrowError> {
-        let mut realm = AutoRealm::new(
-            cx,
-            NonNull::new(global.reflector().get_jsobject().get()).unwrap(),
-        );
-        let cx = &mut *realm;
-
-        unsafe {
-            let ok = ModuleEvaluate(cx, module_record, eval_result.reborrow());
-            assert!(ok, "module evaluation failed");
-
-            rooted!(&in(cx) let mut evaluation_promise = ptr::null_mut::<JSObject>());
-            if eval_result.is_object() {
-                evaluation_promise.set(eval_result.to_object());
-            }
-
-            let throw_result = ThrowOnModuleEvaluationFailure(
-                cx,
-                evaluation_promise.handle(),
-                ModuleErrorBehaviour::ThrowModuleErrorsSync,
-            );
-            if !throw_result {
-                warn!("fail to evaluate module");
-
-                Err(RethrowError::from_pending_exception(cx))
-            } else {
-                debug!("module evaluated successfully");
-                Ok(())
-            }
-        }
     }
 
     #[expect(unsafe_code)]
@@ -612,36 +533,25 @@ pub(crate) struct ModuleHandler {
 }
 
 impl ModuleHandler {
-    pub(crate) fn new_boxed(task: Box<dyn NonSendTaskBox>) -> Box<dyn Callback> {
-        Box::new(Self {
+    pub(crate) fn new(task: Box<dyn NonSendTaskBox>) -> Self {
+        Self {
             task: DomRefCell::new(Some(task)),
-        })
+        }
     }
-}
 
-impl Callback for ModuleHandler {
-    fn callback(&self, cx: &mut CurrentRealm, _v: HandleValue) {
+    pub(crate) fn enqueue(self, cx: &mut JSContext, global: &GlobalScope) {
+        global.enqueue_microtask(cx, Microtask::Module(global.pipeline_id(), self));
+    }
+
+    pub(crate) fn run(&self, cx: &mut JSContext) {
         let task = self.task.borrow_mut().take().unwrap();
         task.run_box(cx);
     }
 }
 
-#[derive(JSTraceable, MallocSizeOf)]
-struct QueueTaskHandler {
-    #[conditional_malloc_size_of]
-    promise: Rc<Promise>,
-}
-
-impl Callback for QueueTaskHandler {
-    fn callback(&self, cx: &mut CurrentRealm, _: HandleValue) {
-        let global = GlobalScope::from_current_realm(cx);
-        let promise = TrustedPromise::new(self.promise.clone());
-
-        global.task_manager().networking_task_source().queue(
-            task!(continue_module_loading: move |cx| {
-                promise.root().resolve_native(cx, &());
-            }),
-        );
+impl Callback for ModuleHandler {
+    fn callback(&self, cx: &mut CurrentRealm, _v: HandleValue) {
+        self.run(cx);
     }
 }
 
@@ -755,17 +665,18 @@ impl FetchResponseListener for ModuleContext {
         else {
             return error!("Processing response for a non pending module request");
         };
-        let promise = pending
-            .borrow_mut()
-            .take()
-            .expect("Need promise to process response");
+        let notify = |cx: &mut JSContext| {
+            for handler in pending.borrow_mut().drain(..) {
+                handler.enqueue(cx, &global);
+            }
+        };
 
         // Step 1. If any of the following are true: bodyBytes is null or failure; or response's status is not an ok status,
         // then set moduleMap[(url, moduleType)] to null, run onComplete given null, and abort these steps.
         if let (Err(error), _) | (_, Err(error)) = (response.as_ref(), self.status.as_ref()) {
             error!("Fetching module script failed {:?}", error);
             global.set_module_map(self.module_request, ModuleStatus::Loaded(None));
-            return promise.resolve_native(cx, &());
+            return notify(cx);
         }
 
         let metadata = self.metadata.take().unwrap();
@@ -846,7 +757,7 @@ impl FetchResponseListener for ModuleContext {
         }
         // Step 8. Set moduleMap[(url, moduleType)] to moduleScript, and run onComplete given moduleScript.
         global.set_module_map(self.module_request, ModuleStatus::Loaded(module_script));
-        promise.resolve_native(cx, &());
+        notify(cx);
     }
 
     fn process_csp_violations(
@@ -1386,7 +1297,6 @@ pub(crate) fn fetch_inline_module_script(
     );
 }
 
-#[expect(unsafe_code)]
 /// <https://html.spec.whatwg.org/multipage/#fetch-the-descendants-of-and-link-a-module-script>
 fn fetch_the_descendants_and_link_module_script(
     cx: &mut JSContext,
@@ -1398,7 +1308,7 @@ fn fetch_the_descendants_and_link_module_script(
 ) {
     // Step 1. Let record be moduleScript's record.
     // Step 2. If record is null, then:
-    if module_script.get_record().is_none() {
+    if module_script.javascript.is_none() && module_script.get_record().is_none() {
         let parse_error = module_script.get_parse_error().cloned();
 
         // Step 2.1. Set moduleScript's error to rethrow to moduleScript's parse error.
@@ -1424,15 +1334,14 @@ fn fetch_the_descendants_and_link_module_script(
     let mut realm = enter_auto_realm(cx, global);
     let cx = &mut realm.current_realm();
 
-    // Step 5. Let loadingPromise be record.LoadRequestedModules(state).
-    let loading_promise = load_requested_modules(cx, module_script.clone(), Some(state.clone()));
-
+    let root = module_script.clone();
+    let loading_state = state.clone();
     let global_scope = DomRoot::from_ref(global);
     let fulfilled_module = module_script.clone();
     let fulfilled_on_complete = on_complete.clone();
 
     // Step 6. Upon fulfillment of loadingPromise, run the following steps:
-    let loading_promise_fulfillment = ModuleHandler::new_boxed(Box::new(
+    let loading_promise_fulfillment = ModuleHandler::new(Box::new(
         task!(fulfilled_steps: |cx, global_scope: DomRoot<GlobalScope>| {
             let mut realm = AutoRealm::new(
                 cx,
@@ -1440,13 +1349,7 @@ fn fetch_the_descendants_and_link_module_script(
             );
             let cx = &mut *realm;
 
-            let handle = fulfilled_module.get_record().map(|module| module.handle()).unwrap();
-
-            // Step 6.1. Perform record.Link().
-            let link = unsafe { ModuleLink(cx, handle) };
-
-            // If this throws an exception, catch it, and set moduleScript's error to rethrow to that exception.
-            if !link {
+            if let Some(record) = &fulfilled_module.javascript && !record.link() {
                 let exception = RethrowError::from_pending_exception(cx);
                 fulfilled_module.set_rethrow_error(exception);
             }
@@ -1458,7 +1361,7 @@ fn fetch_the_descendants_and_link_module_script(
 
     // Step 7. Upon rejection of loadingPromise, run the following steps:
     let loading_promise_rejection =
-        ModuleHandler::new_boxed(Box::new(task!(rejected_steps: |cx, state: Rc<LoadState>| {
+        ModuleHandler::new(Box::new(task!(rejected_steps: |cx, state: Rc<LoadState>| {
             // Step 7.1. If state.[[ErrorToRethrow]] is not null, set moduleScript's error to rethrow to state.[[ErrorToRethrow]]
             // and run onComplete given moduleScript.
             if let Some(error) = state.error_to_rethrow.borrow().as_ref() {
@@ -1470,16 +1373,13 @@ fn fetch_the_descendants_and_link_module_script(
             }
         })));
 
-    let handler = PromiseNativeHandler::new(
+    load_requested_modules(
         cx,
-        global,
-        Some(loading_promise_fulfillment),
-        Some(loading_promise_rejection),
+        root,
+        Some(loading_state),
+        loading_promise_fulfillment,
+        loading_promise_rejection,
     );
-
-    run_a_callback::<DomTypeHolder, _>(global, || {
-        loading_promise.append_native_handler(cx, &handler);
-    });
 }
 
 /// <https://html.spec.whatwg.org/multipage/#fetch-a-single-module-script>
@@ -1516,12 +1416,12 @@ pub(crate) fn fetch_a_single_module_script(
         Some(ModuleStatus::Loaded(module_tree)) => {
             return on_complete(cx, module_tree);
         },
-        None => DomRefCell::new(None),
+        None => Rc::new(DomRefCell::new(Vec::new())),
     };
 
     let global_scope = DomRoot::from_ref(global);
     let module_map_key = module_request.clone();
-    let handler = ModuleHandler::new_boxed(Box::new(
+    let handler = ModuleHandler::new(Box::new(
         task!(fetch_completed: |cx, global_scope: DomRoot<GlobalScope>| {
             let key = module_map_key;
             let module = global_scope.get_module_map_entry(&key);
@@ -1532,43 +1432,11 @@ pub(crate) fn fetch_a_single_module_script(
         }),
     ));
 
-    let handler = PromiseNativeHandler::new(cx, global, Some(handler), None);
-
-    let mut realm = enter_auto_realm(cx, global);
-    let cx = &mut realm.current_realm();
-
     run_a_callback::<DomTypeHolder, _>(global, || {
-        let has_pending_fetch = pending.borrow().is_some();
-
-        let promise = Promise::new_in_realm(cx);
-
-        // Step 5. If moduleMap[(url, moduleType)] is "fetching", wait in parallel until that entry's value changes,
-        // then queue a task on the networking task source to proceed with running the following steps.
-        if has_pending_fetch {
-            promise.append_native_handler(cx, &handler);
-
-            // Append an handler to the existing pending fetch, once resolved it will queue a task
-            // to run onComplete.
-            let continue_loading_handler = PromiseNativeHandler::new(
-                cx,
-                global,
-                Some(Box::new(QueueTaskHandler { promise })),
-                None,
-            );
-
-            // be careful of a borrow hazard here (do not hold a RefCell over a possible GC pause)
-            let pending_promise = pending.borrow_mut().take();
-            if let Some(promise) = pending_promise {
-                promise.append_native_handler(cx, &continue_loading_handler);
-                let _ = pending.borrow_mut().insert(promise);
-            }
+        pending.borrow_mut().push(handler);
+        if pending.borrow().len() > 1 {
             return;
         }
-
-        promise.append_native_handler(cx, &handler);
-
-        let prev = pending.borrow_mut().replace(promise);
-        assert!(prev.is_none());
 
         // Step 7. Set moduleMap[(url, moduleType)] to "fetching".
         global.set_module_map(module_request.clone(), ModuleStatus::Fetching(pending));

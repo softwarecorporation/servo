@@ -4706,8 +4706,10 @@ pub mod rust {
             out.set(id);
             id
         }
-        pub fn int_to_jsid<O>(i: i32, _out: O) -> jsapi::jsid {
-            jsapi::jsid::from_int(i)
+        pub fn int_to_jsid(i: i32, mut out: jsapi::MutableHandleId<'_>) -> jsapi::jsid {
+            let id = jsapi::jsid::from_int(i);
+            out.set(id);
+            id
         }
 
         pub type Handle<'a, T> = jsapi::Handle<'a, T>;
@@ -4855,7 +4857,13 @@ pub mod rust {
             found.set_bool_out(crate::v8_glue::has_property_by_jsid(obj.into(), id.into()));
             true
         }
-        pub fn SetDataPropertyDescriptor<D, V>(_desc: D, _value: V, _attrs: u32) {}
+        pub fn SetDataPropertyDescriptor(
+            mut desc: MutableHandle<'_, jsapi::PropertyDescriptor>,
+            value: HandleValue<'_>,
+            attrs: u32,
+        ) {
+            desc.set_data_descriptor(std::ptr::null_mut(), value.get(), attrs);
+        }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn JS_GetPropertyById<C, O, I, V>(_cx: &C, _obj: O, _id: I, _vp: V) -> bool {
             false
@@ -6185,8 +6193,14 @@ pub mod rust {
         pub unsafe fn GetWellKnownSymbol<C, W>(_cx: &C, _which: W) -> jsapi::JSVal {
             jsapi::JSVal::default()
         }
-        pub unsafe fn RUST_INTERNED_STRING_TO_JSID<C, S, O>(_cx: &C, _s: S, _out: O) -> jsapi::jsid {
-            jsapi::jsid(0)
+        pub unsafe fn RUST_INTERNED_STRING_TO_JSID<C: ?Sized>(
+            _cx: &C,
+            s: *mut jsapi::JSString,
+            mut out: jsapi::MutableHandleId<'_>,
+        ) -> jsapi::jsid {
+            let id = jsapi::jsid::from_string(s);
+            out.set(id);
+            id
         }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn JS_AtomizeAndPinString<C, S>(_cx: &C, _s: S) -> *mut jsapi::JSString {
@@ -7433,7 +7447,13 @@ pub mod realms {
     #[cfg(feature = "v8")]
     pub fn LeaveRealm(_cx: *mut jsapi::JSContext) {}
 
+    fn context_token() -> crate::context::JSContext {
+        // The stub uses this pointer only as a non-null token, never as storage.
+        unsafe { crate::context::JSContext::from_ptr(ptr::NonNull::dangling()) }
+    }
+
     pub struct AutoRealm<'a> {
+        cx: crate::context::JSContext,
         _marker: std::marker::PhantomData<&'a ()>,
         #[cfg(feature = "v8")]
         previous_global: Option<usize>,
@@ -7445,9 +7465,8 @@ pub mod realms {
         {
             #[cfg(feature = "v8")]
             let previous_global = crate::v8_glue::enter_realm(obj.into_js_object());
-            #[cfg(not(feature = "v8"))]
-            let previous_global = None;
             Self {
+                cx: context_token(),
                 _marker: std::marker::PhantomData,
                 #[cfg(feature = "v8")]
                 previous_global,
@@ -7460,44 +7479,36 @@ pub mod realms {
             Self::new(_cx, obj)
         }
         pub fn current_realm(&mut self) -> CurrentRealm<'_> {
-            CurrentRealm(std::marker::PhantomData)
+            CurrentRealm(self.cx, std::marker::PhantomData)
         }
         pub unsafe fn raw_cx(&mut self) -> *mut jsapi::JSContext {
             ptr::null_mut()
         }
         pub fn global_and_reborrow(
             &mut self,
-        ) -> (
-            jsapi::HandleObject<'static>,
-            &'static mut crate::context::JSContext,
-        ) {
-            let cx = unsafe { crate::context::JSContext::from_ptr(std::ptr::NonNull::dangling()) };
-            (jsapi::HandleObject::null(), Box::leak(Box::new(cx)))
+        ) -> (jsapi::HandleObject<'static>, &mut crate::context::JSContext) {
+            (jsapi::HandleObject::null(), &mut self.cx)
         }
     }
     impl<'a> std::ops::Deref for AutoRealm<'a> {
         type Target = crate::context::JSContext;
         fn deref(&self) -> &crate::context::JSContext {
-            Box::leak(Box::new(unsafe {
-                crate::context::JSContext::from_ptr(std::ptr::NonNull::dangling())
-            }))
+            &self.cx
         }
     }
     impl<'a> std::ops::DerefMut for AutoRealm<'a> {
         fn deref_mut(&mut self) -> &mut crate::context::JSContext {
-            Box::leak(Box::new(unsafe {
-                crate::context::JSContext::from_ptr(std::ptr::NonNull::dangling())
-            }))
+            &mut self.cx
         }
     }
 
-    pub struct CurrentRealm<'a>(std::marker::PhantomData<&'a ()>);
+    pub struct CurrentRealm<'a>(crate::context::JSContext, std::marker::PhantomData<&'a ()>);
     impl<'a> CurrentRealm<'a> {
         pub unsafe fn new(_cx: *mut jsapi::JSContext) -> Self {
-            Self(std::marker::PhantomData)
+            Self(context_token(), std::marker::PhantomData)
         }
         pub fn assert<T>(_: T) -> Self {
-            Self(std::marker::PhantomData)
+            Self(context_token(), std::marker::PhantomData)
         }
         pub unsafe fn raw_cx(&mut self) -> *mut jsapi::JSContext {
             ptr::null_mut()
@@ -7528,16 +7539,12 @@ pub mod realms {
     impl<'a> std::ops::Deref for CurrentRealm<'a> {
         type Target = crate::context::JSContext;
         fn deref(&self) -> &crate::context::JSContext {
-            Box::leak(Box::new(unsafe {
-                crate::context::JSContext::from_ptr(std::ptr::NonNull::dangling())
-            }))
+            &self.0
         }
     }
     impl<'a> std::ops::DerefMut for CurrentRealm<'a> {
         fn deref_mut(&mut self) -> &mut crate::context::JSContext {
-            Box::leak(Box::new(unsafe {
-                crate::context::JSContext::from_ptr(std::ptr::NonNull::dangling())
-            }))
+            &mut self.0
         }
     }
     impl<'a> std::convert::AsMut<crate::context::JSContext> for CurrentRealm<'a> {
