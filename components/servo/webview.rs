@@ -486,18 +486,16 @@ impl WebView {
 
     /// Make this [`WebView`] visible within its [`RenderingContext`].
     pub fn show(&self) {
-        self.inner()
-            .servo
-            .paint()
+        let servo = self.inner().servo.clone();
+        servo.paint()
             .show_webview(self.id())
             .expect("BUG: invalid WebView instance");
     }
 
     /// Hide this [`WebView`] within its [`RenderingContext`].
     pub fn hide(&self) {
-        self.inner()
-            .servo
-            .paint()
+        let servo = self.inner().servo.clone();
+        servo.paint()
             .hide_webview(self.id())
             .expect("BUG: invalid WebView instance");
     }

@@ -173,13 +173,11 @@ impl WebViewRenderer {
     }
 
     pub(crate) fn animation_callbacks_running(&self) -> bool {
-        self.pipelines
-            .values()
-            .any(PipelineDetails::animation_callbacks_running)
+        !self.hidden() && self.pipelines.values().any(PipelineDetails::animation_callbacks_running)
     }
 
     pub(crate) fn animating(&self) -> bool {
-        self.animating
+        self.animating && !self.hidden()
     }
 
     pub(crate) fn hidden(&self) -> bool {
@@ -189,8 +187,12 @@ impl WebViewRenderer {
     /// Set whether this [`WebViewRenderer`] is in the hidden state or not. Return `true` if the
     /// value changed or `false` otherwise.
     pub(crate) fn set_hidden(&mut self, new_value: bool) -> bool {
-        let old_value = std::mem::replace(&mut self.hidden, new_value);
-        new_value != old_value
+        if self.hidden == new_value {
+            return false;
+        }
+        self.hidden = new_value;
+        self.update_animation_state();
+        true
     }
 
     /// Returns the [`PipelineDetails`] for the given [`PipelineId`], creating it if needed.

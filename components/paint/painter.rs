@@ -39,7 +39,8 @@ use servo_geometry::DeviceIndependentPixel;
 use smallvec::SmallVec;
 use style_traits::CSSPixel;
 use webrender::{
-    MemoryReport, ONE_TIME_USAGE_HINT, RenderApi, ShaderPrecacheFlags, Transaction, UploadMethod,
+    MemoryReport, ONE_TIME_USAGE_HINT, RenderApi, ResourceUpdate, ShaderPrecacheFlags, Transaction,
+    UploadMethod,
 };
 use webrender_api::units::{
     DevicePixel, DevicePoint, LayoutPoint, LayoutRect, LayoutSize, LayoutTransform, LayoutVector2D,
@@ -1161,8 +1162,11 @@ impl Painter {
         data: Arc<GenericSharedMemory>,
         index: u32,
     ) {
+        let data = Arc::unwrap_or_clone(data).into_arc_vec();
         let mut transaction = Transaction::new();
-        transaction.add_raw_font(font_key, (**data).into(), index);
+        transaction.update_resources(vec![ResourceUpdate::AddFont(webrender::AddFont::Raw(
+            font_key, data, index,
+        ))]);
         self.send_transaction(transaction);
     }
 
@@ -1272,11 +1276,14 @@ impl Painter {
         hidden: bool,
     ) -> Result<(), UnknownWebView> {
         debug!("Setting WebView visiblity for {webview_id:?} to hidden={hidden}");
-        let Some(webview_renderer) = self.webview_renderer_mut(webview_id) else {
+        let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) else {
             return Err(UnknownWebView(webview_id));
         };
         if !webview_renderer.set_hidden(hidden) {
             return Ok(());
+        }
+        if !hidden && self.animation_refresh_driver_observer.notify_animation_state_changed(webview_renderer) {
+            self.refresh_driver.add_observer(self.animation_refresh_driver_observer.clone());
         }
         self.send_root_pipeline_display_list();
         Ok(())
