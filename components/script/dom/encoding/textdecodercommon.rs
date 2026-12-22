@@ -6,7 +6,7 @@ use std::cell::RefCell;
 
 use encoding_rs::{Decoder, DecoderResult, Encoding};
 
-use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
+use crate::dom::bindings::codegen::UnionTypes::MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer as AllowSharedBufferSource;
 use crate::dom::bindings::error::{Error, Fallible};
 
 /// The shared part of `TextDecoder` and `TextDecoderStream`
@@ -90,10 +90,9 @@ impl TextDecoderCommon {
     ///
     /// <https://encoding.spec.whatwg.org/#dom-textdecoder-decode>
     /// <https://encoding.spec.whatwg.org/#decode-and-enqueue-a-chunk>
-    #[expect(unsafe_code)]
     pub(crate) fn decode(
         &self,
-        input: Option<&ArrayBufferViewOrArrayBuffer>,
+        input: Option<&AllowSharedBufferSource>,
         last: bool,
     ) -> Fallible<String> {
         // <https://encoding.spec.whatwg.org/#dom-textdecoder-decode>
@@ -102,27 +101,24 @@ impl TextDecoderCommon {
         // <https://encoding.spec.whatwg.org/#decode-and-enqueue-a-chunk>
         // Step 2. Push a copy of bufferSource to decoder’s I/O queue.
         //
-        // NOTE: try to avoid this copy unless there are bytes left
-        let mut io_queue = self.io_queue.borrow_mut();
-        let input = match &input {
-            Some(ArrayBufferViewOrArrayBuffer::ArrayBufferView(a)) => unsafe {
-                if io_queue.is_empty() {
-                    a.as_slice()
-                } else {
-                    io_queue.extend_from_slice(a.as_slice());
-                    &io_queue[..]
-                }
-            },
-            Some(ArrayBufferViewOrArrayBuffer::ArrayBuffer(a)) => unsafe {
-                if io_queue.is_empty() {
-                    a.as_slice()
-                } else {
-                    io_queue.extend_from_slice(a.as_slice());
-                    &io_queue[..]
-                }
-            },
-            None => &io_queue[..],
+        // Options getters may detach or mutate the buffer after WebIDL conversion.
+        let bytes = match input {
+            Some(AllowSharedBufferSource::ArrayBufferView(a)) => a.snapshot(),
+            Some(AllowSharedBufferSource::ArrayBuffer(a)) => a.snapshot(),
+            None => Vec::new(),
         };
+        let mut io_queue = self.io_queue.borrow_mut();
+        let input = if io_queue.is_empty() {
+            &bytes[..]
+        } else {
+            io_queue.extend_from_slice(&bytes);
+            &io_queue[..]
+        };
+
+        // Empty streaming chunks must preserve any pending multibyte lead byte.
+        if !last && input.is_empty() {
+            return Ok(String::new());
+        }
 
         let mut decoder = self.decoder.borrow_mut();
         let (output, read) = if self.fatal {

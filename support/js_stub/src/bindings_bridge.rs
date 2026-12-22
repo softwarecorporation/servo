@@ -510,12 +510,14 @@ fn native_callback(
             ptr::null_mut()
         })
     });
-    let ok = v8_glue::in_caller_scope(scope, || {
-        // SAFETY: `vp` follows the native call layout and stays live for the call.
-        unsafe { op(dummy_cx(), argc as u32, vp.as_mut_ptr()) }
+    v8_glue::with_return_slot(vp.as_mut_ptr(), || {
+        let ok = v8_glue::in_caller_scope(scope, || {
+            // SAFETY: `vp` follows the native call layout and stays live for the call.
+            unsafe { op(dummy_cx(), argc as u32, vp.as_mut_ptr()) }
+        });
+        CONSTRUCTING.with(|slot| slot.set(previous));
+        finish_native(scope, ok, &vp, &mut rv);
     });
-    CONSTRUCTING.with(|slot| slot.set(previous));
-    finish_native(scope, ok, &vp, &mut rv);
 }
 
 pub(crate) fn finish_native(

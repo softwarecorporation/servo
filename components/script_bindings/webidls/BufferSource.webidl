@@ -4,3 +4,4 @@
 
 // https://webidl.spec.whatwg.org/#BufferSource
 typedef (ArrayBufferView or ArrayBuffer) BufferSource;
+typedef ([AllowShared] ArrayBufferView or [AllowShared] ArrayBuffer) AllowSharedBufferSource;

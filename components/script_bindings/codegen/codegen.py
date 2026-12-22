@@ -1063,6 +1063,12 @@ def getJSToNativeConversionInfo(type: IDLType, descriptorProvider: DescriptorPro
 
         typeName = type.unroll().name  # unroll because it may be nullable
 
+        conversion = "from"
+        if typeName == "Uint8Array" and type.hasAllowShared():
+            typeName = "AllowSharedUint8Array"
+        elif typeName in ("ArrayBuffer", "ArrayBufferView"):
+            conversion = "from_allow_shared" if type.hasAllowShared() else "from_webidl"
+
         # For safety, we want to return types that are already rooted so callers
         # don't have to think about it.
         require_heap_root = (isMember in ["Union", "Dictionary"] or sourceDescription == "return value")
@@ -1075,7 +1081,7 @@ def getJSToNativeConversionInfo(type: IDLType, descriptorProvider: DescriptorPro
 
         templateBody = fill(
             f"""
-            match typedarray::${{ty}}::from($${{val}}.get().to_object()){map_call} {{
+            match typedarray::${{ty}}::{conversion}($${{val}}.get().to_object()){map_call} {{
                 Ok(val) => val,
                 Err(()) => {{
                     $*{{failureCode}}
@@ -7776,7 +7782,7 @@ impl{self.generic} Clone for {self.makeClassName(self.dictionary)}{self.genericS
             "    }\n"
             "\n"
             "    fn safe_to_jsval(&self, cx: &mut JSContext, mut rval: MutableHandleValue) {\n"
-            "        rooted!(&in(cx) let mut obj = unsafe { JS_NewObject(cx, ptr::null()) });\n"
+            "        rooted!(&in(cx) let mut obj = js::v8_glue::new_dictionary(rval.reborrow()));\n"
             "        self.to_jsobject(cx, obj.handle_mut());\n"
             "        rval.set(ObjectOrNullValue(obj.get()))\n"
             "    }\n"

@@ -208,6 +208,51 @@ fn remember_object(scope: &v8::PinScope, obj: v8::Local<v8::Object>, handle: *mu
     map.set(scope, obj.into(), address.into()).expect("register object handle");
 }
 
+thread_local! {
+    // The native's return slot is unique and live through finish_native, even
+    // when an argument getter re-enters a different native on this thread.
+    static RETURN_SLOT: std::cell::Cell<(*mut jsapi::JSVal, bool)> =
+        const { std::cell::Cell::new((ptr::null_mut(), false)) };
+}
+
+pub(crate) fn with_return_slot<R>(slot: *mut jsapi::JSVal, f: impl FnOnce() -> R) -> R {
+    struct Restore((*mut jsapi::JSVal, bool));
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let (slot, used) = RETURN_SLOT.replace(self.0);
+            if used {
+                OBJECT_MAP.with_borrow_mut(|map| map.remove(&(slot as usize)));
+            }
+        }
+    }
+    let _restore = Restore(RETURN_SLOT.replace((slot, false)));
+    f()
+}
+
+/// An output-only object needs a root until V8 takes the return value, not a
+/// permanent identity entry. If script passes it back it gets a normal handle.
+pub(crate) fn store_return_object(
+    scope: &v8::PinScope,
+    obj: v8::Local<v8::Object>,
+) -> *mut jsapi::JSObject {
+    let (slot, used) = RETURN_SLOT.get();
+    if slot.is_null() || used {
+        return store_object(scope, obj);
+    }
+    RETURN_SLOT.set((slot, true));
+    OBJECT_MAP.with_borrow_mut(|map| {
+        map.insert(slot as usize, v8::Global::new(scope, obj));
+    });
+    slot.cast()
+}
+
+pub fn new_dictionary(rval: jsapi::MutableHandleValue) -> *mut jsapi::JSObject {
+    if rval.ptr != RETURN_SLOT.get().0 {
+        return js_new_object();
+    }
+    with_scope(|scope| store_return_object(scope, v8::Object::new(scope)))
+}
+
 pub(crate) fn store_object(
     scope: &v8::PinScope,
     obj: v8::Local<v8::Object>,
@@ -2184,11 +2229,13 @@ fn write_property_by_name(
     if obj.is_null() {
         return false;
     }
-    PROPERTIES.with(|props| {
-        props
-            .borrow_mut()
-            .insert((obj as usize, name.to_string()), val);
-    });
+    if obj != RETURN_SLOT.get().0.cast() {
+        PROPERTIES.with(|props| {
+            props
+                .borrow_mut()
+                .insert((obj as usize, name.to_string()), val);
+        });
+    }
     write_v8_property(obj, name, val, define);
     true
 }

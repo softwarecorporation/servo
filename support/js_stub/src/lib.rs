@@ -8365,6 +8365,11 @@ pub mod typedarray {
     use super::jsapi;
     use std::marker::PhantomData;
 
+    #[cfg(feature = "v8")]
+    mod bytes;
+    #[cfg(feature = "v8")]
+    pub use bytes::AllowSharedUint8Array;
+
     fn elements_to_bytes<T: Copy>(values: &[T]) -> &[u8] {
         let len = std::mem::size_of_val(values);
         // SAFETY: a slice of Copy primitives may be viewed as its initialized byte representation.
@@ -8525,7 +8530,7 @@ pub mod typedarray {
     }
     impl<T: TypedArrayElement, O> ToJSValConvertible for TypedArray<T, O> {
         unsafe fn to_jsval(&self, _cx: *mut jsapi::JSContext, mut rval: jsapi::MutableHandleValue) {
-            rval.set(jsapi::JSVal::default());
+            rval.set(jsapi::JSVal::from_object(self.object));
         }
     }
     pub trait TypedArrayElement {
