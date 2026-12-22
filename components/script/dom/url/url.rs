@@ -122,19 +122,7 @@ impl URLMethods<crate::DomTypeHolder> for URL {
         base: Option<USVString>,
     ) -> Fallible<DomRoot<URL>> {
         // Step 1. Parse url with base.
-        let parsed_base = match base {
-            None => None,
-            Some(base) => {
-                match ServoUrl::parse(&base.0) {
-                    Ok(base) => Some(base),
-                    Err(error) => {
-                        // Step 2. Throw a TypeError if URL parsing fails.
-                        return Err(Error::Type(cformat!("could not parse base: {}", error)));
-                    },
-                }
-            },
-        };
-        let parsed_url = match ServoUrl::parse_with_base(parsed_base.as_ref(), &url.0) {
+        let parsed_url = match run_api_url_parser(url, base) {
             Ok(url) => url,
             Err(error) => {
                 // Step 2. Throw a TypeError if URL parsing fails.
@@ -152,7 +140,7 @@ impl URLMethods<crate::DomTypeHolder> for URL {
         // Step 7. Set this’s query object’s URL object to this.
 
         // Step 4. Set this’s URL to parsedURL.
-        Ok(URL::new(cx, global, proto, parsed_url))
+        Ok(URL::new(cx, global, proto, ServoUrl::from_url(parsed_url)))
     }
 
     /// <https://url.spec.whatwg.org/#dom-url-canparse>
@@ -253,10 +241,14 @@ impl URLMethods<crate::DomTypeHolder> for URL {
 
     /// <https://url.spec.whatwg.org/#dom-url-href>
     fn SetHref(&self, value: USVString) -> ErrorResult {
-        match ServoUrl::parse(&value.0) {
+        match run_api_url_parser(value, None) {
             Ok(url) => {
-                *self.url.borrow_mut() = url;
-                self.search_params.set(None); // To be re-initialized in the SearchParams getter.
+                if let Some(params) = self.search_params.get() &&
+                    self.url.borrow().query() != url.query()
+                {
+                    params.set_list(url.query_pairs().into_owned().collect());
+                }
+                *self.url.borrow_mut() = ServoUrl::from_url(url);
                 Ok(())
             },
             Err(error) => Err(Error::Type(cformat!("could not parse URL: {}", error))),
@@ -352,5 +344,13 @@ fn run_api_url_parser(url: USVString, base: Option<USVString>) -> Result<Url, ur
     let parsed_base = base.map(|base| Url::parse(&base.0)).transpose()?;
 
     // Step 3. Return the result of running the basic URL parser on url with parsedBase.
-    Url::options().base_url(parsed_base.as_ref()).parse(&url.0)
+    let mut parsed = Url::options().base_url(parsed_base.as_ref()).parse(&url.0)?;
+    // url 2.5.8 leaves the last opaque-path space before '?' or '#' literal.
+    // Encode it before a later search/hash mutation can strip the whole run.
+    if parsed.cannot_be_a_base() && (parsed.query().is_some() || parsed.fragment().is_some()) &&
+        let Some(prefix) = parsed.path().strip_suffix(' ')
+    {
+        parsed.set_path(&format!("{prefix}%20"));
+    }
+    Ok(parsed)
 }

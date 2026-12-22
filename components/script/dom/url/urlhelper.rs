@@ -15,6 +15,9 @@ pub(crate) struct UrlHelper;
 #[expect(non_snake_case)]
 impl UrlHelper {
     pub(crate) fn Origin(url: &ServoUrl) -> USVString {
+        if url.scheme() == "blob" {
+            return USVString(url.origin().ascii_serialization());
+        }
         USVString(quirks::origin(url.as_url()))
     }
     pub(crate) fn Href(url: &ServoUrl) -> USVString {

@@ -51,7 +51,18 @@ impl ImmutableOrigin {
             return Self::new_opaque_for_file();
         }
 
-        match url.origin() {
+        // https://url.spec.whatwg.org/#concept-url-origin
+        // A serialized blob URL without a store entry may inherit an HTTP(S)
+        // origin, but must not recursively unwrap another blob URL.
+        let origin = if url.scheme() == "blob" {
+            match Url::parse(url.path()) {
+                Ok(inner) if matches!(inner.scheme(), "http" | "https") => inner.origin(),
+                _ => return Self::new_opaque(),
+            }
+        } else {
+            url.origin()
+        };
+        match origin {
             Origin::Opaque(_) => ImmutableOrigin::new_opaque(),
             Origin::Tuple(scheme, host, port) => ImmutableOrigin::Tuple(scheme, host, port),
         }

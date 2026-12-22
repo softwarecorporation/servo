@@ -22,7 +22,20 @@ fn intern(units: &[u16]) -> *mut JSString {
 }
 
 pub(super) fn from_str(text: &str) -> *mut JSString {
-    intern(&text.encode_utf16().collect::<Vec<_>>())
+    // UTF-8 byte length bounds the number of UTF-16 units. Short getter
+    // results need no temporary allocation, even on an interner hit.
+    if text.len() <= 64 {
+        let mut units = [0; 64];
+        let mut len = 0;
+        for unit in text.encode_utf16() {
+            units[len] = unit;
+            len += 1;
+        }
+        return intern(&units[..len]);
+    }
+    let mut units = Vec::with_capacity(text.len());
+    units.extend(text.encode_utf16());
+    intern(&units)
 }
 
 pub fn byte_string(bytes: &[u8]) -> crate::jsapi::JSVal {
