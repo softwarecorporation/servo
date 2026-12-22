@@ -103,6 +103,12 @@ pub(crate) fn handle_for_object<'a, 'b>(
 
 // ── Values ────────────────────────────────────────────────────────────────
 
+thread_local! {
+    // Keep Symbol identity and arbitrary-width BigInts across WebIDL `any`.
+    static NATIVE_PRIMITIVES: RefCell<indexmap::IndexSet<v8::Global<v8::Value>>> =
+        RefCell::new(indexmap::IndexSet::new());
+}
+
 pub(crate) fn jsval_to_v8<'s>(
     scope: &v8::PinScope<'s, '_>,
     val: jsapi::JSVal,
@@ -124,6 +130,8 @@ pub(crate) fn jsval_to_v8<'s>(
         v8_glue::string_value(scope, val.to_string())
     } else if val.is_object() {
         v8_glue::object_value(scope, val.to_object())
+    } else if let Some(index) = val.native_primitive_index() {
+        NATIVE_PRIMITIVES.with_borrow(|values| Some(v8::Local::new(scope, values.get_index(index)?)))
     } else {
         None
     }
@@ -145,6 +153,11 @@ pub(crate) fn v8_to_jsval<'a, 'b>(
         jsapi::JSVal::from_uint32(value.uint32_value(scope).unwrap_or(0))
     } else if value.is_number() {
         crate::jsval::DoubleValue(value.number_value(scope).unwrap_or(f64::NAN))
+    } else if value.is_big_int() || value.is_symbol() {
+        NATIVE_PRIMITIVES.with_borrow_mut(|values| {
+            let (index, _) = values.insert_full(v8::Global::new(scope, value));
+            jsapi::JSVal::from_native_primitive(index)
+        })
     } else if let Ok(string) = v8::Local::<v8::String>::try_from(value) {
         jsapi::JSVal::from_string(v8_glue::store_string(scope, string))
     } else if value.is_object() {

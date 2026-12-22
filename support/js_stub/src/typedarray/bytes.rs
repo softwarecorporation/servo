@@ -9,6 +9,35 @@ use rusty_v8 as v8;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+pub(super) fn new_clamped(len: usize, bytes: Option<&[u8]>) -> Result<*mut JSObject, ()> {
+    with_scope(|scope| {
+        let buffer = v8::ArrayBuffer::new(scope, len);
+        if let Some(bytes) = bytes {
+            for (cell, &byte) in buffer.get_backing_store().iter().zip(bytes) {
+                cell.set(byte);
+            }
+        }
+        let view = v8::Uint8ClampedArray::new(scope, buffer, 0, len)?;
+        Some(crate::v8_glue::store_object(scope, view.into()))
+    })
+    .ok_or(())
+}
+
+pub(super) fn clamped_length(object: *mut JSObject) -> Option<usize> {
+    with_scope(|scope| {
+        let view =
+            v8::Local::<v8::Uint8ClampedArray>::try_from(object_value(scope, object)?).ok()?;
+        let store = view.get_backing_store()?;
+        (!store.is_shared() && !store.is_resizable_by_user_javascript()).then(|| view.byte_length())
+    })
+}
+
+impl<O> TypedArray<super::ClampedU8, O> {
+    pub fn snapshot(&self) -> Vec<u8> {
+        source(self.object, true, false, true).unwrap_or_default()
+    }
+}
+
 impl HeapUint8Array {
     pub fn from_bytes(data: Vec<u8>) -> Self {
         let object = with_scope(|scope| {

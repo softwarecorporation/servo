@@ -24,7 +24,7 @@ pub use transferable::*;
 /// <https://html.spec.whatwg.org/multipage/#structuredserializewithtransfer>
 #[derive(Debug, Default, Deserialize, MallocSizeOf, Serialize)]
 pub struct StructuredSerializedData {
-    /// Data serialized by SpiderMonkey.
+    /// Structured clone bytes produced by the JavaScript engine.
     pub serialized: Vec<u8>,
     /// Serialized in a structured callback,
     pub blobs: Option<FxHashMap<BlobId, BlobImpl>>,

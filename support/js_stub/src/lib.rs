@@ -13,6 +13,9 @@ pub(crate) mod bindings_bridge;
 #[cfg(feature = "v8")]
 mod sequence;
 
+#[cfg(feature = "v8")]
+pub mod structured_clone;
+
 use std::cell::{RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::ptr;
@@ -630,15 +633,6 @@ pub mod glue {
     pub fn UnwrapObjectStatic<O>(_obj: O) -> *mut jsapi::JSObject {
         ::std::ptr::null_mut()
     }
-    pub fn CopyJSStructuredCloneData<D, B>(_data: D, _dest: B) -> bool {
-        false
-    }
-    pub fn GetLengthOfJSStructuredCloneData<D>(_data: D) -> usize {
-        0
-    }
-    pub fn WriteBytesToJSStructuredCloneData<B, L, D>(_bytes: B, _len: L, _data: D) -> bool {
-        false
-    }
     glue_stub!(pub fn CallScriptTracer(_trc: *mut jsapi::JSTracer, _script: *mut std::ffi::c_void, _name: *const u8));
     glue_stub!(pub fn CallStringTracer(_trc: *mut jsapi::JSTracer, _string: *mut jsapi::JSString, _name: *const u8));
     glue_stub!(pub fn CallValueTracer(_trc: *mut jsapi::JSTracer, _value: *mut jsapi::JSVal, _name: *const u8));
@@ -882,6 +876,15 @@ pub mod jsapi {
         const PRIVATE: u64 = 0x0600_0000_0000_0000;
         const INT32: u64 = 0x0700_0000_0000_0000;
         const UINT32: u64 = 0x0800_0000_0000_0000;
+        const NATIVE_PRIMITIVE: u64 = 0x0900_0000_0000_0000;
+
+        pub(crate) fn from_native_primitive(index: usize) -> Self {
+            Self { asBits_: Self::NATIVE_PRIMITIVE | index as u64 }
+        }
+        pub(crate) fn native_primitive_index(self) -> Option<usize> {
+            (self.asBits_ & Self::TAG_MASK == Self::NATIVE_PRIMITIVE)
+                .then_some((self.asBits_ & Self::PAYLOAD_MASK) as usize)
+        }
 
         pub fn from_object(obj: *const JSObject) -> Self {
             Self {
@@ -2355,10 +2358,6 @@ pub mod jsapi {
         crate::v8_glue::clone_array_buffer(obj.get(), byte_offset, byte_length)
     }
     pub type BuildIdCharVector = std::ffi::c_void;
-    pub struct CloneDataPolicy {
-        pub allowIntraClusterClonableSharedObjects_: bool,
-        pub allowSharedMemoryObjects_: bool,
-    }
     #[derive(Copy, Clone)]
     pub struct ClippedTime {
         pub t: f64,
@@ -2452,78 +2451,6 @@ pub mod jsapi {
         pub subsumes: Option<unsafe extern "C" fn(*mut JSPrincipals, *mut JSPrincipals) -> bool>,
     }
     unsafe impl Sync for JSSecurityCallbacks {}
-    pub struct JSStructuredCloneCallbacks {
-        pub read: Option<
-            unsafe extern "C" fn(
-                *mut JSContext,
-                *mut JSStructuredCloneReader,
-                *const CloneDataPolicy,
-                u32,
-                u32,
-                *mut std::ffi::c_void,
-            ) -> *mut JSObject,
-        >,
-        pub write: Option<
-            unsafe extern "C" fn(
-                *mut JSContext,
-                *mut JSStructuredCloneWriter,
-                HandleObject<'_>,
-                *mut bool,
-                *mut std::ffi::c_void,
-            ) -> bool,
-        >,
-        pub reportError: Option<
-            unsafe extern "C" fn(
-                *mut JSContext,
-                u32,
-                *mut std::ffi::c_void,
-                *const std::os::raw::c_char,
-            ),
-        >,
-        pub readTransfer: Option<
-            unsafe extern "C" fn(
-                *mut JSContext,
-                *mut JSStructuredCloneReader,
-                *const CloneDataPolicy,
-                u32,
-                *mut std::ffi::c_void,
-                u64,
-                *mut std::ffi::c_void,
-                MutableHandleObject<'_>,
-            ) -> bool,
-        >,
-        pub writeTransfer: Option<
-            unsafe extern "C" fn(
-                *mut JSContext,
-                HandleObject<'_>,
-                *mut std::ffi::c_void,
-                *mut u32,
-                *mut TransferableOwnership,
-                *mut *mut std::ffi::c_void,
-                *mut u64,
-            ) -> bool,
-        >,
-        pub freeTransfer: Option<
-            unsafe extern "C" fn(
-                u32,
-                TransferableOwnership,
-                *mut std::ffi::c_void,
-                u64,
-                *mut std::ffi::c_void,
-            ),
-        >,
-        pub canTransfer: Option<
-            unsafe extern "C" fn(
-                *mut JSContext,
-                HandleObject<'_>,
-                *mut bool,
-                *mut std::ffi::c_void,
-            ) -> bool,
-        >,
-        pub sabCloned:
-            Option<unsafe extern "C" fn(*mut JSContext, bool, *mut std::ffi::c_void) -> bool>,
-    }
-    unsafe impl Sync for JSStructuredCloneCallbacks {}
     pub type JSStructuredCloneReader = std::ffi::c_void;
     pub type JSStructuredCloneWriter = std::ffi::c_void;
     pub type JobQueue = std::ffi::c_void;
@@ -2573,16 +2500,6 @@ pub mod jsapi {
     pub type ScriptEnvironmentPreparer_Closure = std::ffi::c_void;
     pub fn SetProcessBuildIdOp<F>(_op: F) {}
     pub type StreamConsumer = std::ffi::c_void;
-    #[derive(Copy, Clone)]
-    #[repr(u32)]
-    pub enum StructuredCloneScope {
-        DifferentProcess = 0,
-    }
-    #[derive(Copy, Clone)]
-    #[repr(u32)]
-    pub enum TransferableOwnership {
-        SCTAG_TMO_CUSTOM = 0,
-    }
     #[derive(Copy, Clone, PartialEq, Eq)]
     pub enum Type {
         Int8,
@@ -2646,7 +2563,6 @@ pub mod jsapi {
     }
     pub type HandleString<'a> = Handle<'a, *mut JSString>;
     pub type MutableHandleString<'a> = MutableHandle<'a, *mut JSString>;
-    pub const JS_STRUCTURED_CLONE_VERSION: u32 = 0;
     pub const JSCLASS_DELAY_METADATA_BUILDER: u32 = 0;
     pub const JSClass_NON_NATIVE: u32 = 0;
     pub const RegExpFlag_UnicodeSets: u32 = 0;
@@ -4741,7 +4657,7 @@ pub mod rust {
             if !out.is_null() {
                 // SAFETY: non-null JSAPI out-param checked above.
                 unsafe {
-                    *out = crate::v8_glue::is_array_object_from_value(val.into());
+                    *out = super::is_array_object(val.into().to_object());
                 }
             }
             true
@@ -5366,49 +5282,6 @@ pub mod rust {
             crate::v8_glue::value_to_source(value.into())
         }
         #[cfg(not(feature = "v8"))]
-        pub unsafe fn JS_ReadStructuredClone<C: ?Sized, D, Ver, S, V, CB, Cl, P>(
-            _cx: &C,
-            _data: D,
-            _version: Ver,
-            _scope: S,
-            _vp: V,
-            _cb: CB,
-            _closure: Cl,
-            _policy: P,
-        ) -> bool {
-            false
-        }
-        #[cfg(feature = "v8")]
-        pub unsafe fn JS_ReadStructuredClone<C: ?Sized, D, Ver, S, V, CB, Cl, P>(
-            _cx: &C,
-            _data: D,
-            _version: Ver,
-            _scope: S,
-            vp: V,
-            _cb: CB,
-            _closure: Cl,
-            _policy: P,
-        ) -> bool
-        where
-            V: jsapi::SetJsapiValOut,
-        {
-            // ponytail: structured clone not fully bridged; return undefined so scripts continue.
-            vp.set_jsapi_val_out(jsapi::JSVal::undefined());
-            true
-        }
-        pub unsafe fn JS_WriteStructuredClone<C: ?Sized, V, D, S, P, CB, Cl, R>(
-            _cx: &C,
-            _value: V,
-            _data: D,
-            _scope: S,
-            _policy: P,
-            _callbacks: CB,
-            _closure: Cl,
-            _transfer: R,
-        ) -> bool {
-            false
-        }
-        #[cfg(not(feature = "v8"))]
         pub unsafe fn NewPromiseObject<C, H>(_cx: &C, _executor: H) -> *mut jsapi::JSObject {
             ptr::null_mut()
         }
@@ -5845,22 +5718,6 @@ pub mod rust {
             &self.0
         }
     }
-    pub struct StructuredCloneBuffer {
-        pub data_: Vec<u8>,
-    }
-    pub struct JSAutoStructuredCloneBufferWrapper {
-        buffer: StructuredCloneBuffer,
-    }
-    impl JSAutoStructuredCloneBufferWrapper {
-        pub fn new<S, C>(_scope: S, _callbacks: C) -> Self {
-            Self {
-                buffer: StructuredCloneBuffer { data_: Vec::new() },
-            }
-        }
-        pub fn as_raw_ptr(&self) -> *mut StructuredCloneBuffer {
-            &self.buffer as *const StructuredCloneBuffer as *mut StructuredCloneBuffer
-        }
-    }
     pub struct JSEngine;
     pub struct JSEngineHandle;
     pub struct ParentRuntime;
@@ -6059,6 +5916,15 @@ pub mod rust {
             self.get()
         }
     }
+    #[cfg(feature = "v8")]
+    fn is_array_object(obj: *mut super::jsapi::JSObject) -> bool {
+        // Page-created arrays have V8 handles but no entry in the shim's array table.
+        crate::v8_glue::is_array_object(obj)
+            || crate::v8_glue::lookup_object(obj).is_some_and(|object| {
+                crate::v8_glue::with_scope(|scope| crate::v8::Local::new(scope, object).is_array())
+            })
+    }
+
     pub mod wrappers2 {
         use super::super::jsapi;
         use std::ptr;
@@ -6079,9 +5945,9 @@ pub mod rust {
             JS_GetPromiseResult, JS_GetPrototype, JS_HasOwnProperty, JS_HasProperty,
             JS_HasPropertyById, JS_IdToValue, JS_InitializePropertiesFromCompatibleNativeObject,
             JS_LinkConstructorAndPrototype, JS_NewFunction, JS_NewGlobalObject,
-            JS_NewObjectWithoutMetadata, JS_ReadStructuredClone, JS_SetImmutablePrototype,
+            JS_NewObjectWithoutMetadata, JS_SetImmutablePrototype,
             JS_SetProperty, JS_Stringify, JS_TransplantObject, JS_TypeOfValue, JS_ValueToSource,
-            JS_WriteStructuredClone, NewPromiseObject, NewProxyObject, NewWindowProxy, ObjectIsRegExp,
+            NewPromiseObject, NewProxyObject, NewWindowProxy, ObjectIsRegExp,
             RUST_SYMBOL_TO_JSID, RejectPromise, ResolvePromise, SetAnyPromiseIsHandled,
             SetDataPropertyDescriptor, SetPromiseUserInputEventHandlingState, SetWindowProxy, ToJSON,
             int_to_jsid,
@@ -6327,7 +6193,7 @@ pub mod rust {
             if !is_array.is_null() {
                 // SAFETY: non-null JSAPI out-param checked above.
                 unsafe {
-                    *is_array = crate::v8_glue::is_array_object(obj.to_function_object_ptr())
+                    *is_array = super::is_array_object(obj.to_function_object_ptr())
                 };
             }
             true
@@ -8201,10 +8067,15 @@ pub mod conversions {
         type Config = ();
         unsafe fn from_jsval(
             _cx: *mut jsapi::JSContext,
-            _val: jsapi::HandleValue,
+            val: jsapi::HandleValue,
             _option: (),
         ) -> Result<ConversionResult<Self>, ()> {
-            Ok(ConversionResult::Success(std::ptr::null_mut()))
+            let value = val.get();
+            Ok(if value.is_object() {
+                ConversionResult::Success(value.to_object())
+            } else {
+                ConversionResult::Failure(c"Expected an object".into())
+            })
         }
     }
     impl<T, O> FromJSValConvertible for super::typedarray::TypedArray<T, O>
@@ -8214,12 +8085,13 @@ pub mod conversions {
         type Config = ();
         unsafe fn from_jsval(
             _cx: *mut jsapi::JSContext,
-            _val: jsapi::HandleValue,
+            val: jsapi::HandleValue,
             _option: (),
         ) -> Result<ConversionResult<Self>, ()> {
-            Ok(ConversionResult::Success(
-                super::typedarray::TypedArray::from(std::ptr::null_mut()).unwrap(),
-            ))
+            Ok(match Self::from(val.get().to_object()) {
+                Ok(array) => ConversionResult::Success(array),
+                Err(()) => ConversionResult::Failure(c"Expected a typed array".into()),
+            })
         }
     }
 }
@@ -8283,7 +8155,7 @@ pub mod jsval {
     }
 
     pub fn DoubleValue(d: f64) -> JSVal {
-        if d.is_finite() && d == (d as i32 as f64) && (i32::MIN as f64..=i32::MAX as f64).contains(&d)
+        if d.to_bits() != (-0.0f64).to_bits() && d == (d as i32 as f64)
         {
             JSVal::from_int32(d as i32)
         } else {
@@ -8455,7 +8327,12 @@ pub mod typedarray {
     impl<T: TypedArrayElement, O> TypedArray<T, O> {
         pub fn from(obj: *mut jsapi::JSObject) -> Result<Self, ()> {
             #[cfg(feature = "v8")]
-            let data = bytes_to_elements(&crate::v8_glue::array_view_bytes(obj));
+            let data = if T::array_type() == jsapi::Type::Uint8Clamped {
+                bytes::clamped_length(obj).ok_or(())?;
+                Vec::new()
+            } else {
+                bytes_to_elements(&crate::v8_glue::array_view_bytes(obj))
+            };
             #[cfg(not(feature = "v8"))]
             let data = Vec::new();
             Ok(Self {
@@ -8470,6 +8347,14 @@ pub mod typedarray {
         {
             #[cfg(feature = "v8")]
             {
+                if T::array_type() == jsapi::Type::Uint8Clamped {
+                    let object = match with {
+                        CreateWith::Slice(values) => bytes::new_clamped(values.len(), Some(elements_to_bytes(values)))?,
+                        CreateWith::Length(len) => bytes::new_clamped(len, None)?,
+                    };
+                    rval.set_jsapi_object_out(object);
+                    return Ok(());
+                }
                 let obj = match with {
                     CreateWith::Slice(values) => crate::v8_glue::new_typed_array_from_bytes(
                         elements_to_bytes(values),
@@ -8506,6 +8391,10 @@ pub mod typedarray {
             self.object
         }
         pub fn len(&self) -> usize {
+            #[cfg(feature = "v8")]
+            if T::array_type() == jsapi::Type::Uint8Clamped {
+                return bytes::clamped_length(self.object).unwrap_or(0);
+            }
             self.data.len()
         }
         pub fn as_slice(&self) -> &[T::Element] {

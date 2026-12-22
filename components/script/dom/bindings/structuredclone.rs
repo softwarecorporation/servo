@@ -4,29 +4,15 @@
 
 //! This module implements structured cloning, as defined by [HTML](https://html.spec.whatwg.org/multipage/#safe-passing-of-structured-data).
 
-use std::ffi::CStr;
-use std::os::raw;
-use std::ptr::{self, NonNull};
-
 use js::context::JSContext;
 use js::gc::RootedVec;
-use js::glue::{
-    CopyJSStructuredCloneData, GetLengthOfJSStructuredCloneData, WriteBytesToJSStructuredCloneData,
-};
-use js::jsapi::{
-    CloneDataPolicy, HandleObject as RawHandleObject, Heap, JS_ReadUint32Pair,
-    JS_STRUCTURED_CLONE_VERSION, JS_WriteUint32Pair, JSContext as RawJSContext, JSObject,
-    JSStructuredCloneCallbacks, JSStructuredCloneReader, JSStructuredCloneWriter,
-    MutableHandleObject as RawMutableHandleObject, StructuredCloneScope, TransferableOwnership,
-};
-use js::jsval::UndefinedValue;
+use js::jsapi::{Heap, JSObject};
 use js::realm::CurrentRealm;
-use js::rust::wrappers2::{JS_IsExceptionPending, JS_ReadStructuredClone, JS_WriteStructuredClone};
-use js::rust::{
-    CustomAutoRooterGuard, HandleValue, JSAutoStructuredCloneBufferWrapper, MutableHandleValue,
-};
+use js::rust::wrappers2::JS_IsExceptionPending;
+use js::rust::{CustomAutoRooterGuard, HandleValue, MutableHandleValue};
+use js::structured_clone::{self, HostReader, HostWriter};
 use rustc_hash::FxHashMap;
-use script_bindings::conversions::{IDLInterface, SafeToJSValConvertible};
+use script_bindings::conversions::IDLInterface;
 use servo_base::id::{
     BlobId, CryptoKeyId, DomExceptionId, DomMatrixId, DomPointId, DomQuadId, DomRectId, FileId,
     FileListId, ImageBitmapId, ImageDataId, Index, MessagePortId, NamespaceIndex,
@@ -65,14 +51,8 @@ use crate::dom::types::{
 };
 use crate::realms::enter_auto_realm;
 
-// TODO: Should we add Min and Max const to https://github.com/servo/rust-mozjs/blob/master/src/consts.rs?
-// TODO: Determine for sure which value Min and Max should have.
-// NOTE: Current values found at https://dxr.mozilla.org/mozilla-central/
-// rev/ff04d410e74b69acfab17ef7e73e7397602d5a68/js/public/StructuredClone.h#323
 #[repr(u32)]
 pub(super) enum StructuredCloneTags {
-    /// To support additional types, add new tags with values incremented from the last one before Max.
-    Min = 0xFFFF8000,
     DomBlob = 0xFFFF8001,
     DomFile = 0xFFFF8002,
     DomFileList = 0xFFFF8003,
@@ -94,7 +74,6 @@ pub(super) enum StructuredCloneTags {
     DomMatrixReadOnly = 0xFFFF8013,
     ImageData = 0xFFFF8014,
     CryptoKey = 0xFFFF8015,
-    Max = 0xFFFFFFFF,
 }
 
 impl From<SerializableInterface> for StructuredCloneTags {
@@ -132,14 +111,78 @@ impl From<TransferrableInterface> for StructuredCloneTags {
     }
 }
 
+struct Reader<'a, 'b> {
+    cx: &'a mut JSContext,
+    global: &'a GlobalScope,
+    data: &'a mut StructuredDataReader<'b>,
+    ports: Vec<DomRoot<MessagePort>>,
+}
+
+impl HostReader for Reader<'_, '_> {
+    fn receive(&mut self, tag: u32, extra_data: u64) -> Option<*mut JSObject> {
+        let interface = TransferrableInterface::iter()
+            .find(|&interface| StructuredCloneTags::from(interface) as u32 == tag)?;
+        let receive = receiver_for_type(interface);
+        let object = receive(self.cx, self.global, self.data, extra_data)?;
+        if matches!(interface, TransferrableInterface::MessagePort) {
+            // The receiver rooted this reflector. Keep ports in transfer-list order.
+            let port = unsafe { root_from_object::<MessagePort>(object, self.cx.raw_cx()) }.ok()?;
+            self.ports.push(port);
+        }
+        Some(object)
+    }
+
+    fn deserialize(&mut self, tag: u32, namespace: u32, index: u32) -> Option<*mut JSObject> {
+        let interface = SerializableInterface::iter()
+            .find(|&interface| StructuredCloneTags::from(interface) as u32 == tag)?;
+        let key = StorageKey {
+            name_space: namespace,
+            index,
+        };
+        reader_for_type(interface)(self.cx, self.global, key, self.data)
+    }
+}
+
+fn take_stored<K: Eq + std::hash::Hash, V>(
+    storage: &mut Option<FxHashMap<K, V>>,
+    id: &K,
+) -> Option<V> {
+    let objects = storage.as_mut()?;
+    let serialized = objects.remove(id)?;
+    if objects.is_empty() {
+        *storage = None;
+    }
+    Some(serialized)
+}
+
+fn read_object<T: Serializable>(
+    cx: &mut JSContext,
+    owner: &GlobalScope,
+    key: StorageKey,
+    reader: &mut StructuredDataReader<'_>,
+) -> Option<*mut JSObject> {
+    let id = NamespaceIndex {
+        namespace_id: PipelineNamespaceId(key.name_space),
+        index: Index::new(key.index).ok()?,
+    };
+    let serialized = take_stored(T::serialized_storage(StructuredData::Reader(reader)), &id)?;
+    let Ok(obj) = T::deserialize(cx, owner, serialized) else {
+        warn!("Reading structured data failed in {:?}.", owner.get_url());
+        return None;
+    };
+    let reflector = obj.reflector().get_jsobject().get();
+    reader.roots.push(Heap::boxed(reflector));
+    Some(reflector)
+}
+
 fn reader_for_type(
     val: SerializableInterface,
-) -> unsafe fn(
+) -> fn(
     cx: &mut JSContext,
     &GlobalScope,
-    *mut JSStructuredCloneReader,
+    StorageKey,
     &mut StructuredDataReader<'_>,
-) -> *mut JSObject {
+) -> Option<*mut JSObject> {
     match val {
         SerializableInterface::File => read_object::<File>,
         SerializableInterface::FileList => read_object::<FileList>,
@@ -159,143 +202,75 @@ fn reader_for_type(
     }
 }
 
-unsafe fn read_object<T: Serializable>(
-    cx: &mut JSContext,
-    owner: &GlobalScope,
-    r: *mut JSStructuredCloneReader,
-    sc_reader: &mut StructuredDataReader<'_>,
-) -> *mut JSObject {
-    let mut name_space: u32 = 0;
-    let mut index: u32 = 0;
-    unsafe {
-        assert!(JS_ReadUint32Pair(
-            r,
-            &mut name_space as *mut u32,
-            &mut index as *mut u32
-        ));
-    }
-    let storage_key = StorageKey { index, name_space };
-
-    // 1. Re-build the key for the storage location
-    // of the serialized object.
-    let id: NamespaceIndex<T::Index> = storage_key.into();
-
-    // 2. Get the transferred object from its storage, using the key.
-    let objects = T::serialized_storage(StructuredData::Reader(sc_reader));
-    let objects_map = objects
-        .as_mut()
-        .expect("The SC holder does not have any relevant objects");
-    let serialized = objects_map
-        .remove(&id)
-        .expect("No object to be deserialized found.");
-    if objects_map.is_empty() {
-        *objects = None;
-    }
-
-    if let Ok(obj) = T::deserialize(cx, owner, serialized) {
-        let reflector = obj.reflector().get_jsobject().get();
-        sc_reader.roots.push(Heap::boxed(reflector));
-        return reflector;
-    }
-    warn!("Reading structured data failed in {:?}.", owner.get_url());
-    ptr::null_mut()
+struct Writer<'a> {
+    cx: &'a mut JSContext,
+    data: &'a mut StructuredDataWriter,
 }
 
-unsafe fn write_object<T: Serializable>(
-    interface: SerializableInterface,
-    owner: &GlobalScope,
-    object: &T,
-    w: *mut JSStructuredCloneWriter,
-    sc_writer: &mut StructuredDataWriter,
-) -> bool {
-    if let Ok((new_id, serialized)) = object.serialize() {
-        let objects = T::serialized_storage(StructuredData::Writer(sc_writer))
-            .get_or_insert(FxHashMap::default());
-        objects.insert(new_id, serialized);
-        let storage_key = StorageKey::new(new_id);
+// The engine calls these methods synchronously with validated, live DOM handles.
+impl HostWriter for Writer<'_> {
+    fn can_transfer(&self, object: *mut JSObject) -> bool {
+        TransferrableInterface::iter()
+            .find_map(|interface| unsafe { can_transfer_for_type(self.cx, interface, object).ok() })
+            .unwrap_or(false)
+    }
 
-        unsafe {
-            assert!(JS_WriteUint32Pair(
-                w,
+    fn transfer(&mut self, object: *mut JSObject) -> Option<(u32, u64)> {
+        for interface in TransferrableInterface::iter() {
+            let transfer = transfer_for_type(interface);
+            match unsafe { transfer(self.cx, object, self.data) } {
+                None => continue,
+                Some(Ok(key)) => return Some((StructuredCloneTags::from(interface) as u32, key)),
+                Some(Err(error)) => {
+                    self.data.error = Some(error);
+                    return None;
+                },
+            }
+        }
+        None
+    }
+
+    fn serialize(&mut self, object: *mut JSObject) -> Option<(u32, u32, u32)> {
+        for interface in SerializableInterface::iter() {
+            let serialize = serialize_for_type(interface);
+            let Some(result) = (unsafe { serialize(self.cx, object, self.data) }) else {
+                continue;
+            };
+            let Ok(key) = result else {
+                let global = GlobalScope::from_current_realm(&CurrentRealm::assert(&mut *self.cx));
+                warn!("Writing structured data failed in {:?}.", global.get_url());
+                return None;
+            };
+            return Some((
                 StructuredCloneTags::from(interface) as u32,
-                0
-            ));
-            assert!(JS_WriteUint32Pair(
-                w,
-                storage_key.name_space,
-                storage_key.index
+                key.name_space,
+                key.index,
             ));
         }
-        return true;
+        None
     }
-    warn!("Writing structured data failed in {:?}.", owner.get_url());
-    false
 }
 
-unsafe extern "C" fn read_callback(
-    cx: *mut RawJSContext,
-    r: *mut JSStructuredCloneReader,
-    _policy: *const CloneDataPolicy,
-    tag: u32,
-    _data: u32,
-    closure: *mut raw::c_void,
-) -> *mut JSObject {
-    assert!(
-        tag < StructuredCloneTags::Max as u32,
-        "tag should be lower than StructuredCloneTags::Max"
-    );
-    assert!(
-        tag > StructuredCloneTags::Min as u32,
-        "tag should be higher than StructuredCloneTags::Min"
-    );
-
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let cx = &mut cx;
-
-    let sc_reader = unsafe { &mut *(closure as *mut StructuredDataReader<'_>) };
-
-    let realm = CurrentRealm::assert(&mut *cx);
-    let global = GlobalScope::from_current_realm(&realm);
-
-    for serializable in SerializableInterface::iter() {
-        if tag == StructuredCloneTags::from(serializable) as u32 {
-            let reader = reader_for_type(serializable);
-            return unsafe { reader(cx, &global, r, sc_reader) };
-        }
-    }
-
-    ptr::null_mut()
-}
-
-enum OperationError {
-    InterfaceDoesNotMatch,
-    Exception(Error),
-}
+// Only an interface mismatch permits trying the next (possibly parent) interface.
+type SerializeOperation = unsafe fn(
+    &mut JSContext,
+    *mut JSObject,
+    &mut StructuredDataWriter,
+) -> Option<Result<StorageKey, ()>>;
 
 unsafe fn try_serialize<T: Serializable + IDLInterface>(
     cx: &mut JSContext,
-    val: SerializableInterface,
-    object: RawHandleObject,
-    global: &GlobalScope,
-    w: *mut JSStructuredCloneWriter,
+    object: *mut JSObject,
     writer: &mut StructuredDataWriter,
-) -> Result<bool, OperationError> {
-    let object = unsafe { root_from_object::<T>(*object, cx.raw_cx()) };
-    if let Ok(obj) = object {
-        return unsafe { Ok(write_object(val, global, &*obj, w, writer)) };
-    }
-    Err(OperationError::InterfaceDoesNotMatch)
+) -> Option<Result<StorageKey, ()>> {
+    let object = unsafe { root_from_object::<T>(object, cx.raw_cx()) }.ok()?;
+    Some(object.serialize().map(|(id, serialized)| {
+        T::serialized_storage(StructuredData::Writer(writer))
+            .get_or_insert_with(FxHashMap::default)
+            .insert(id, serialized);
+        StorageKey::new(id)
+    }))
 }
-
-type SerializeOperation = unsafe fn(
-    &mut JSContext,
-    SerializableInterface,
-    RawHandleObject,
-    &GlobalScope,
-    *mut JSStructuredCloneWriter,
-    &mut StructuredDataWriter,
-) -> Result<bool, OperationError>;
 
 fn serialize_for_type(val: SerializableInterface) -> SerializeOperation {
     match val {
@@ -317,40 +292,28 @@ fn serialize_for_type(val: SerializableInterface) -> SerializeOperation {
     }
 }
 
-unsafe extern "C" fn write_callback(
-    cx: *mut RawJSContext,
-    w: *mut JSStructuredCloneWriter,
-    obj: RawHandleObject,
-    _same_process_scope_required: *mut bool,
-    closure: *mut raw::c_void,
-) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let cx = &mut cx;
-
-    let sc_writer = unsafe { &mut *(closure as *mut StructuredDataWriter) };
-
-    let realm = CurrentRealm::assert(&mut *cx);
-    let global = GlobalScope::from_current_realm(&realm);
-
-    for serializable in SerializableInterface::iter() {
-        let serializer = serialize_for_type(serializable);
-        if let Ok(result) = unsafe { serializer(cx, serializable, obj, &global, w, sc_writer) } {
-            return result;
-        }
-    }
-    false
+fn receive_object<T: Transferable>(
+    cx: &mut JSContext,
+    owner: &GlobalScope,
+    reader: &mut StructuredDataReader<'_>,
+    extra_data: u64,
+) -> Option<*mut JSObject> {
+    let bytes = extra_data.to_ne_bytes();
+    let (namespace, index) = bytes.split_at(4);
+    let id = NamespaceIndex {
+        namespace_id: PipelineNamespaceId(u32::from_ne_bytes(namespace.try_into().ok()?)),
+        index: Index::new(u32::from_ne_bytes(index.try_into().ok()?)).ok()?,
+    };
+    let serialized = take_stored(T::serialized_storage(StructuredData::Reader(reader)), &id)?;
+    let received = T::transfer_receive(cx, owner, id, serialized).ok()?;
+    let reflector = received.reflector().rootable().get();
+    reader.roots.push(Heap::boxed(reflector));
+    Some(reflector)
 }
 
 fn receiver_for_type(
     val: TransferrableInterface,
-) -> fn(
-    &mut JSContext,
-    &GlobalScope,
-    &mut StructuredDataReader<'_>,
-    u64,
-    RawMutableHandleObject,
-) -> Result<(), ()> {
+) -> fn(&mut JSContext, &GlobalScope, &mut StructuredDataReader<'_>, u64) -> Option<*mut JSObject> {
     match val {
         TransferrableInterface::ImageBitmap => receive_object::<ImageBitmap>,
         TransferrableInterface::MessagePort => receive_object::<MessagePort>,
@@ -361,132 +324,25 @@ fn receiver_for_type(
     }
 }
 
-fn receive_object<T: Transferable>(
-    cx: &mut JSContext,
-    owner: &GlobalScope,
-    sc_reader: &mut StructuredDataReader<'_>,
-    extra_data: u64,
-    mut return_object: RawMutableHandleObject,
-) -> Result<(), ()> {
-    // 1. Re-build the key for the storage location
-    // of the transferred object.
-    let big: [u8; 8] = extra_data.to_ne_bytes();
-    let (name_space, index) = big.split_at(4);
-
-    let namespace_id = PipelineNamespaceId(u32::from_ne_bytes(
-        name_space
-            .try_into()
-            .expect("name_space to be a slice of four."),
-    ));
-    let id: NamespaceIndex<T::Index> = NamespaceIndex {
-        namespace_id,
-        index: Index::new(u32::from_ne_bytes(
-            index.try_into().expect("index to be a slice of four."),
-        ))
-        .expect("Index to be non-zero"),
-    };
-
-    // 2. Get the transferred object from its storage, using the key.
-    let storage = T::serialized_storage(StructuredData::Reader(sc_reader));
-    let serialized = if let Some(objects) = storage.as_mut() {
-        let object = objects.remove(&id).expect("Transferred port to be stored");
-        if objects.is_empty() {
-            *storage = None;
-        }
-        object
-    } else {
-        panic!(
-            "An interface was transfer-received, yet the SC holder does not have any serialized objects"
-        );
-    };
-
-    let Ok(received) = T::transfer_receive(cx, owner, id, serialized) else {
-        return Err(());
-    };
-    return_object.set(received.reflector().rootable().get());
-    sc_reader.roots.push(Heap::boxed(return_object.get()));
-    Ok(())
-}
-
-unsafe extern "C" fn read_transfer_callback(
-    cx: *mut RawJSContext,
-    _r: *mut JSStructuredCloneReader,
-    _policy: *const CloneDataPolicy,
-    tag: u32,
-    _content: *mut raw::c_void,
-    extra_data: u64,
-    closure: *mut raw::c_void,
-    return_object: RawMutableHandleObject,
-) -> bool {
-    let sc_reader = unsafe { &mut *(closure as *mut StructuredDataReader<'_>) };
-    let mut cx = unsafe {
-        // This is safe because we are in SM hook
-        JSContext::from_ptr(
-            NonNull::new(cx).expect("JSContext pointer should not be null in SM hook"),
-        )
-    };
-    let mut cx = CurrentRealm::assert(&mut cx);
-    let owner = GlobalScope::from_current_realm(&cx);
-
-    for transferrable in TransferrableInterface::iter() {
-        if tag == StructuredCloneTags::from(transferrable) as u32 {
-            let transfer_receiver = receiver_for_type(transferrable);
-            if transfer_receiver(&mut cx, &owner, sc_reader, extra_data, return_object).is_ok() {
-                return true;
-            }
-        }
-    }
-    false
-}
+type TransferOperation =
+    unsafe fn(&mut JSContext, *mut JSObject, &mut StructuredDataWriter) -> Option<Fallible<u64>>;
 
 unsafe fn try_transfer<T: Transferable + IDLInterface>(
-    interface: TransferrableInterface,
-    obj: RawHandleObject,
     cx: &mut JSContext,
-    sc_writer: &mut StructuredDataWriter,
-    tag: *mut u32,
-    ownership: *mut TransferableOwnership,
-    extra_data: *mut u64,
-) -> Result<(), OperationError> {
-    let object = unsafe { root_from_object::<T>(*obj, cx.raw_cx()) };
-    let Ok(object) = object else {
-        return Err(OperationError::InterfaceDoesNotMatch);
-    };
-
-    unsafe { *tag = StructuredCloneTags::from(interface) as u32 };
-    unsafe { *ownership = TransferableOwnership::SCTAG_TMO_CUSTOM };
-
-    let (id, object) = object.transfer(cx).map_err(OperationError::Exception)?;
-
-    // 2. Store the transferred object at a given key.
-    let objects = T::serialized_storage(StructuredData::Writer(sc_writer))
-        .get_or_insert(FxHashMap::default());
-    objects.insert(id, object);
-
-    let index = id.index.0.get();
-
-    let mut big: [u8; 8] = [0; 8];
-    let name_space = id.namespace_id.0.to_ne_bytes();
-    let index = index.to_ne_bytes();
-
-    let (left, right) = big.split_at_mut(4);
-    left.copy_from_slice(&name_space);
-    right.copy_from_slice(&index);
-
-    // 3. Return a u64 representation of the key where the object is stored.
-    unsafe { *extra_data = u64::from_ne_bytes(big) };
-    Ok(())
+    object: *mut JSObject,
+    writer: &mut StructuredDataWriter,
+) -> Option<Fallible<u64>> {
+    let object = unsafe { root_from_object::<T>(object, cx.raw_cx()) }.ok()?;
+    Some(object.transfer(cx).map(|(id, serialized)| {
+        T::serialized_storage(StructuredData::Writer(writer))
+            .get_or_insert_with(FxHashMap::default)
+            .insert(id, serialized);
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&id.namespace_id.0.to_ne_bytes());
+        bytes[4..].copy_from_slice(&id.index.0.get().to_ne_bytes());
+        u64::from_ne_bytes(bytes)
+    }))
 }
-
-type TransferOperation = unsafe fn(
-    TransferrableInterface,
-    RawHandleObject,
-    &mut JSContext,
-    &mut StructuredDataWriter,
-    *mut u32,
-    *mut TransferableOwnership,
-    *mut u64,
-) -> Result<(), OperationError>;
 
 fn transfer_for_type(val: TransferrableInterface) -> TransferOperation {
     match val {
@@ -499,71 +355,18 @@ fn transfer_for_type(val: TransferrableInterface) -> TransferOperation {
     }
 }
 
-/// <https://html.spec.whatwg.org/multipage/#structuredserializewithtransfer>
-unsafe extern "C" fn write_transfer_callback(
-    cx: *mut RawJSContext,
-    obj: RawHandleObject,
-    closure: *mut raw::c_void,
-    tag: *mut u32,
-    ownership: *mut TransferableOwnership,
-    _content: *mut *mut raw::c_void,
-    extra_data: *mut u64,
-) -> bool {
-    let sc_writer = unsafe { &mut *(closure as *mut StructuredDataWriter) };
-    let mut cx = unsafe {
-        // This is safe because we are in SM hook
-        JSContext::from_ptr(
-            NonNull::new(cx).expect("JSContext pointer should not be null in SM hook"),
-        )
-    };
-    for transferable in TransferrableInterface::iter() {
-        let try_transfer = transfer_for_type(transferable);
-
-        let transfer_result = unsafe {
-            try_transfer(
-                transferable,
-                obj,
-                &mut cx,
-                sc_writer,
-                tag,
-                ownership,
-                extra_data,
-            )
-        };
-        match transfer_result {
-            Err(error) => match error {
-                OperationError::InterfaceDoesNotMatch => {},
-                OperationError::Exception(error) => {
-                    sc_writer.error = Some(error);
-                    return false;
-                },
-            },
-            Ok(..) => return true,
-        }
-    }
-
-    false
-}
-
-unsafe extern "C" fn free_transfer_callback(
-    _tag: u32,
-    _ownership: TransferableOwnership,
-    _content: *mut raw::c_void,
-    _extra_data: u64,
-    _closure: *mut raw::c_void,
-) {
-}
-
 unsafe fn can_transfer_for_type(
-    cx: &mut JSContext,
+    cx: &JSContext,
     transferable: TransferrableInterface,
-    obj: RawHandleObject,
+    obj: *mut JSObject,
 ) -> Result<bool, ()> {
     unsafe fn can_transfer<T: Transferable + IDLInterface>(
-        cx: &mut JSContext,
-        obj: RawHandleObject,
+        cx: &JSContext,
+        obj: *mut JSObject,
     ) -> Result<bool, ()> {
-        unsafe { root_from_object::<T>(*obj, cx.raw_cx()).map(|o| Transferable::can_transfer(&*o)) }
+        unsafe {
+            root_from_object::<T>(obj, cx.raw_cx_no_gc()).map(|o| Transferable::can_transfer(&*o))
+        }
     }
 
     unsafe {
@@ -578,61 +381,6 @@ unsafe fn can_transfer_for_type(
     }
 }
 
-unsafe extern "C" fn can_transfer_callback(
-    cx: *mut RawJSContext,
-    obj: RawHandleObject,
-    _same_process_scope_required: *mut bool,
-    _closure: *mut raw::c_void,
-) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let cx = &mut cx;
-
-    for transferable in TransferrableInterface::iter() {
-        let can_transfer = unsafe { can_transfer_for_type(cx, transferable, obj) };
-        if let Ok(can_transfer) = can_transfer {
-            return can_transfer;
-        }
-    }
-    false
-}
-
-unsafe extern "C" fn report_error_callback(
-    _cx: *mut RawJSContext,
-    _errorid: u32,
-    closure: *mut raw::c_void,
-    error_message: *const ::std::os::raw::c_char,
-) {
-    let msg_result = unsafe { CStr::from_ptr(error_message).to_str().map(str::to_string) };
-
-    if let Ok(msg) = msg_result {
-        let error = unsafe { &mut *(closure as *mut Option<Error>) };
-
-        if error.is_none() {
-            *error = Some(Error::DataClone(Some(msg)));
-        }
-    }
-}
-
-unsafe extern "C" fn sab_cloned_callback(
-    _cx: *mut RawJSContext,
-    _receiving: bool,
-    _closure: *mut ::std::os::raw::c_void,
-) -> bool {
-    false
-}
-
-static STRUCTURED_CLONE_CALLBACKS: JSStructuredCloneCallbacks = JSStructuredCloneCallbacks {
-    read: Some(read_callback),
-    write: Some(write_callback),
-    reportError: Some(report_error_callback),
-    readTransfer: Some(read_transfer_callback),
-    writeTransfer: Some(write_transfer_callback),
-    freeTransfer: Some(free_transfer_callback),
-    canTransfer: Some(can_transfer_callback),
-    sabCloned: Some(sab_cloned_callback),
-};
-
 pub(crate) enum StructuredData<'a, 'b> {
     Reader(&'a mut StructuredDataReader<'b>),
     Writer(&'a mut StructuredDataWriter),
@@ -640,10 +388,7 @@ pub(crate) enum StructuredData<'a, 'b> {
 
 /// Reader and writer structs for results from, and inputs to, structured-data read/write operations.
 /// <https://html.spec.whatwg.org/multipage/#safe-passing-of-structured-data>
-#[repr(C)]
 pub(crate) struct StructuredDataReader<'a> {
-    /// A error record.
-    error: Option<Error>,
     /// Rooted copies of every deserialized object to ensure they are not garbage collected.
     roots: RootedVec<'a, Box<Heap<*mut JSObject>>>,
     /// A map of port implementations,
@@ -688,7 +433,6 @@ pub(crate) struct StructuredDataReader<'a> {
 
 /// A data holder for transferred and serialized objects.
 #[derive(Default)]
-#[repr(C)]
 pub(crate) struct StructuredDataWriter {
     /// Error record.
     pub(crate) error: Option<Error>,
@@ -734,70 +478,40 @@ pub(crate) fn write(
     message: HandleValue,
     transfer: Option<CustomAutoRooterGuard<Vec<*mut JSObject>>>,
 ) -> Fallible<StructuredSerializedData> {
-    unsafe {
-        rooted!(&in(cx) let mut val = UndefinedValue());
-        if let Some(transfer) = transfer {
-            transfer.safe_to_jsval(cx, val.handle_mut());
-        }
-        let mut sc_writer = StructuredDataWriter::default();
-        let sc_writer_ptr = &mut sc_writer as *mut _;
+    let mut sc_writer = StructuredDataWriter::default();
+    let transfers = transfer.as_deref().map(Vec::as_slice).unwrap_or_default();
+    let mut host = Writer {
+        cx,
+        data: &mut sc_writer,
+    };
+    let Some(data) = structured_clone::write(message.get(), transfers, &mut host) else {
+        return Err(if unsafe { JS_IsExceptionPending(cx) } {
+            Error::JSFailed
+        } else {
+            sc_writer.error.unwrap_or(Error::DataClone(None))
+        });
+    };
+    let data = StructuredSerializedData {
+        serialized: data,
+        ports: sc_writer.ports.take(),
+        transform_streams: sc_writer.transform_streams_port.take(),
+        points: sc_writer.points.take(),
+        rects: sc_writer.rects.take(),
+        quads: sc_writer.quads.take(),
+        matrices: sc_writer.matrices.take(),
+        exceptions: sc_writer.exceptions.take(),
+        quota_exceeded_errors: sc_writer.quota_exceeded_errors.take(),
+        blobs: sc_writer.blobs.take(),
+        files: sc_writer.files.take(),
+        file_lists: sc_writer.file_lists.take(),
+        image_bitmaps: sc_writer.image_bitmaps.take(),
+        transferred_image_bitmaps: sc_writer.transferred_image_bitmaps.take(),
+        offscreen_canvases: sc_writer.offscreen_canvases.take(),
+        image_data: sc_writer.image_data.take(),
+        crypto_keys: sc_writer.crypto_keys.take(),
+    };
 
-        let scbuf = JSAutoStructuredCloneBufferWrapper::new(
-            StructuredCloneScope::DifferentProcess,
-            &STRUCTURED_CLONE_CALLBACKS,
-        );
-        let scdata = &mut ((*scbuf.as_raw_ptr()).data_);
-        let policy = CloneDataPolicy {
-            allowIntraClusterClonableSharedObjects_: false,
-            allowSharedMemoryObjects_: false,
-        };
-        let result = JS_WriteStructuredClone(
-            cx,
-            message,
-            &mut *scdata,
-            StructuredCloneScope::DifferentProcess,
-            &policy,
-            &STRUCTURED_CLONE_CALLBACKS,
-            sc_writer_ptr as *mut raw::c_void,
-            val.handle(),
-        );
-        if !result {
-            let error = if JS_IsExceptionPending(cx) {
-                Error::JSFailed
-            } else {
-                sc_writer.error.unwrap_or(Error::DataClone(None))
-            };
-
-            return Err(error);
-        }
-
-        let nbytes = GetLengthOfJSStructuredCloneData(&mut *scdata);
-        let mut data = Vec::with_capacity(nbytes);
-        CopyJSStructuredCloneData(&mut *scdata, data.as_mut_ptr());
-        data.set_len(nbytes);
-
-        let data = StructuredSerializedData {
-            serialized: data,
-            ports: sc_writer.ports.take(),
-            transform_streams: sc_writer.transform_streams_port.take(),
-            points: sc_writer.points.take(),
-            rects: sc_writer.rects.take(),
-            quads: sc_writer.quads.take(),
-            matrices: sc_writer.matrices.take(),
-            exceptions: sc_writer.exceptions.take(),
-            quota_exceeded_errors: sc_writer.quota_exceeded_errors.take(),
-            blobs: sc_writer.blobs.take(),
-            files: sc_writer.files.take(),
-            file_lists: sc_writer.file_lists.take(),
-            image_bitmaps: sc_writer.image_bitmaps.take(),
-            transferred_image_bitmaps: sc_writer.transferred_image_bitmaps.take(),
-            offscreen_canvases: sc_writer.offscreen_canvases.take(),
-            image_data: sc_writer.image_data.take(),
-            crypto_keys: sc_writer.crypto_keys.take(),
-        };
-
-        Ok(data)
-    }
+    Ok(data)
 }
 
 /// Read structured serialized data, possibly containing transferred objects.
@@ -805,15 +519,25 @@ pub(crate) fn write(
 pub(crate) fn read(
     cx: &mut JSContext,
     global: &GlobalScope,
-    mut data: StructuredSerializedData,
+    data: StructuredSerializedData,
     rval: MutableHandleValue,
 ) -> Fallible<Vec<DomRoot<MessagePort>>> {
-    let mut realm = enter_auto_realm(cx, global);
-    let cx = &mut realm.current_realm();
+    read_into(cx, global, data, rval, structured_clone::Destination::Stored)
+}
+
+pub(crate) fn read_into(
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    mut data: StructuredSerializedData,
+    mut rval: MutableHandleValue,
+    destination: structured_clone::Destination,
+) -> Fallible<Vec<DomRoot<MessagePort>>> {
+    // AutoRealm switches globals, but its context token is not the caller's context.
+    let mut context = *cx;
+    let _realm = enter_auto_realm(cx, global);
 
     rooted_vec!(let mut roots);
     let mut sc_reader = StructuredDataReader {
-        error: None,
         roots,
         port_impls: data.ports.take(),
         transform_streams_port_impls: data.transform_streams.take(),
@@ -832,53 +556,22 @@ pub(crate) fn read(
         image_data: data.image_data.take(),
         crypto_keys: data.crypto_keys.take(),
     };
-    let sc_reader_ptr = &mut sc_reader as *mut _;
-    unsafe {
-        let scbuf = JSAutoStructuredCloneBufferWrapper::new(
-            StructuredCloneScope::DifferentProcess,
-            &STRUCTURED_CLONE_CALLBACKS,
-        );
-        let scdata = &mut ((*scbuf.as_raw_ptr()).data_);
-
-        WriteBytesToJSStructuredCloneData(
-            data.serialized.as_mut_ptr() as *const u8,
-            data.serialized.len(),
-            &mut *scdata,
-        );
-
-        let result = JS_ReadStructuredClone(
-            cx,
-            &mut *scdata,
-            JS_STRUCTURED_CLONE_VERSION,
-            StructuredCloneScope::DifferentProcess,
-            rval,
-            &CloneDataPolicy {
-                allowIntraClusterClonableSharedObjects_: false,
-                allowSharedMemoryObjects_: false,
-            },
-            &STRUCTURED_CLONE_CALLBACKS,
-            sc_reader_ptr as *mut raw::c_void,
-        );
-        if !result {
-            let error = if JS_IsExceptionPending(cx) {
-                Error::JSFailed
-            } else {
-                sc_reader.error.unwrap_or(Error::DataClone(None))
-            };
-
-            return Err(error);
-        }
-
-        let mut message_ports = vec![];
-        for reflector in sc_reader.roots.iter() {
-            let Ok(message_port) = root_from_object::<MessagePort>(reflector.get(), cx.raw_cx())
-            else {
-                continue;
-            };
-            message_ports.push(message_port);
-        }
-        // Any transfer-received port-impls should have been taken out.
-        assert!(sc_reader.port_impls.is_none());
-        Ok(message_ports)
+    let mut host = Reader {
+        cx: &mut context,
+        global,
+        data: &mut sc_reader,
+        ports: Vec::new(),
+    };
+    let Some(value) = structured_clone::read(&data.serialized, &mut host, destination) else {
+        return Err(if unsafe { JS_IsExceptionPending(host.cx) } {
+            Error::JSFailed
+        } else {
+            Error::DataClone(None)
+        });
+    };
+    if host.data.port_impls.is_some() {
+        return Err(Error::DataClone(None));
     }
+    rval.set(value);
+    Ok(host.ports)
 }

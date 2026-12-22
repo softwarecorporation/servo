@@ -1,0 +1,276 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+//! V8 owns the object graph. Servo owns the platform objects and their IPC storage.
+
+use crate::bindings_bridge::{jsval_to_v8, v8_to_jsval};
+use crate::jsapi::{JSObject, JSVal};
+use crate::v8_glue::{object_handle, object_value, set_pending_exception, with_scope};
+use rusty_v8::{self as v8, ValueDeserializerHelper, ValueSerializerHelper};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
+pub trait HostWriter {
+    fn can_transfer(&self, object: *mut JSObject) -> bool;
+    fn transfer(&mut self, object: *mut JSObject) -> Option<(u32, u64)>;
+    fn serialize(&mut self, object: *mut JSObject) -> Option<(u32, u32, u32)>;
+}
+
+pub trait HostReader {
+    fn receive(&mut self, tag: u32, extra_data: u64) -> Option<*mut JSObject>;
+    fn deserialize(&mut self, tag: u32, namespace: u32, index: u32) -> Option<*mut JSObject>;
+}
+
+struct Writer<'a> {
+    host: RefCell<&'a mut dyn HostWriter>,
+    transferred: &'a HashMap<*mut JSObject, u32>,
+    records: &'a RefCell<Vec<(u32, u32, u32)>>,
+    clone_error: &'a Cell<bool>,
+}
+
+impl Writer<'_> {
+    fn reject(&self, scope: &mut v8::PinScope) {
+        self.clone_error.set(true);
+        scope.throw_exception(v8::undefined(scope).into());
+    }
+}
+
+impl v8::ValueSerializerImpl for Writer<'_> {
+    fn throw_data_clone_error<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        _: v8::Local<'s, v8::String>,
+    ) {
+        self.reject(scope);
+    }
+
+    fn has_custom_host_object(&self, _: &v8::Isolate) -> bool {
+        true
+    }
+
+    fn is_host_object<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        object: v8::Local<'s, v8::Object>,
+    ) -> Option<bool> {
+        Some(object_handle(scope, object).is_some_and(crate::rust::is_dom_object))
+    }
+
+    fn write_host_object<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        object: v8::Local<'s, v8::Object>,
+        out: &dyn ValueSerializerHelper,
+    ) -> Option<bool> {
+        let handle = object_handle(scope, object)?;
+        if let Some(&id) = self.transferred.get(&handle) {
+            out.write_uint32(id);
+        } else if let Some((tag, namespace, index)) = self.host.borrow_mut().serialize(handle) {
+            let mut records = self.records.borrow_mut();
+            out.write_uint32(u32::try_from(self.transferred.len() + records.len()).ok()?);
+            records.push((tag, namespace, index));
+        } else {
+            self.reject(scope);
+            return None;
+        }
+        Some(true)
+    }
+
+    fn get_shared_array_buffer_id<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        _: v8::Local<'s, v8::SharedArrayBuffer>,
+    ) -> Option<u32> {
+        self.reject(scope);
+        None
+    }
+}
+
+/// Serialize getters before transferring anything. A second V8 stream records
+/// the final contents and resizable limits of buffers, in transfer-list order.
+/// Only that stream contains buffer bytes; the graph holds transfer IDs.
+pub fn write(
+    value: JSVal,
+    transfers: &[*mut JSObject],
+    host: &mut impl HostWriter,
+) -> Option<Vec<u8>> {
+    with_scope(|hs| {
+        v8::tc_scope!(scope, hs);
+        let context = scope.get_current_context();
+        let value = jsval_to_v8(scope, value)?;
+        let mut ids = HashMap::new();
+        let mut buffers = Vec::with_capacity(transfers.len());
+        for (id, &handle) in transfers.iter().enumerate() {
+            if ids.insert(handle, u32::try_from(id).ok()?).is_some() {
+                return None;
+            }
+            let buffer = v8::Local::<v8::ArrayBuffer>::try_from(object_value(scope, handle)?).ok();
+            if buffer.is_none()
+                && !(crate::rust::is_dom_object(handle) && host.can_transfer(handle))
+            {
+                return None;
+            }
+            buffers.push(buffer);
+        }
+        let clone_error = Cell::new(false);
+        let records = RefCell::new(Vec::new());
+        let graph = v8::ValueSerializer::new(
+            scope,
+            Box::new(Writer {
+                host: RefCell::new(host),
+                transferred: &ids,
+                records: &records,
+                clone_error: &clone_error,
+            }),
+        );
+        graph.write_header();
+        for (id, buffer) in buffers.iter().enumerate() {
+            if let Some(buffer) = buffer {
+                graph.transfer_array_buffer(id as u32, *buffer);
+            }
+        }
+        if graph.write_value(context, value) != Some(true) {
+            if !clone_error.get()
+                && let Some(error) = scope.exception()
+            {
+                set_pending_exception(v8_to_jsval(scope, error));
+            }
+            return None;
+        }
+        let mut bytes = graph.release();
+        drop(graph);
+        let graph_len = bytes.len() as u64;
+        for (&handle, buffer) in transfers.iter().zip(buffers) {
+            if let Some(buffer) = buffer {
+                if buffer.was_detached() || !buffer.is_detachable() || buffer.is_immutable() {
+                    return None;
+                }
+                let stream = v8::ValueSerializer::new(
+                    scope,
+                    Box::new(Writer {
+                        host: RefCell::new(host),
+                        transferred: &ids,
+                        records: &records,
+                        clone_error: &clone_error,
+                    }),
+                );
+                stream.write_header();
+                if stream.write_value(context, buffer.into()) != Some(true)
+                    || buffer.detach(None) != Some(true)
+                {
+                    return None;
+                }
+                let data = stream.release();
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+                bytes.extend_from_slice(&(data.len() as u64).to_le_bytes());
+                bytes.extend_from_slice(&data);
+            } else {
+                let (tag, key) = host.transfer(handle)?;
+                bytes.extend_from_slice(&tag.to_le_bytes());
+                bytes.extend_from_slice(&key.to_le_bytes());
+            }
+        }
+        for (tag, namespace, index) in records.into_inner() {
+            bytes.extend_from_slice(&tag.to_le_bytes());
+            bytes.extend_from_slice(&namespace.to_le_bytes());
+            bytes.extend_from_slice(&index.to_le_bytes());
+        }
+        bytes.extend_from_slice(&u32::try_from(transfers.len()).ok()?.to_le_bytes());
+        bytes.extend_from_slice(&graph_len.to_le_bytes());
+        Some(bytes)
+    })
+}
+
+struct Reader(Vec<*mut JSObject>);
+
+impl v8::ValueDeserializerImpl for Reader {
+    fn read_host_object<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        input: &dyn ValueDeserializerHelper,
+    ) -> Option<v8::Local<'s, v8::Object>> {
+        let mut id = 0;
+        if !input.read_uint32(&mut id) {
+            return None;
+        }
+        v8::Local::try_from(object_value(scope, *self.0.get(id as usize)?)?).ok()
+    }
+}
+
+struct BufferReader;
+impl v8::ValueDeserializerImpl for BufferReader {}
+
+pub enum Destination {
+    Stored,
+    NativeReturn,
+}
+
+pub fn read(
+    data: &[u8],
+    host: &mut impl HostReader,
+    destination: Destination,
+) -> Option<JSVal> {
+    // V8 forbids even Map builtins during ReadHostObject. Construct reflectors
+    // before borrowing the isolate, including for asynchronous message delivery.
+    let (body, len) = data.split_last_chunk::<8>()?;
+    let (body, count) = body.split_last_chunk::<4>()?;
+    let count = u32::from_le_bytes(*count);
+    let (graph_bytes, mut extra) =
+        body.split_at_checked(usize::try_from(u64::from_le_bytes(*len)).ok()?)?;
+    let mut objects = Vec::new();
+    let mut buffers = Vec::new();
+    for id in 0..count {
+        let (tag, rest) = extra.split_first_chunk::<4>()?;
+        let (key, rest) = rest.split_first_chunk::<8>()?;
+        let tag = u32::from_le_bytes(*tag);
+        let key = u64::from_le_bytes(*key);
+        extra = rest;
+        if tag == 0 {
+            let (bytes, rest) = extra.split_at_checked(usize::try_from(key).ok()?)?;
+            extra = rest;
+            buffers.push((id, bytes));
+            objects.push(std::ptr::null_mut());
+        } else {
+            objects.push(host.receive(tag, key)?);
+        }
+    }
+    while !extra.is_empty() {
+        let (tag, rest) = extra.split_first_chunk::<4>()?;
+        let (namespace, rest) = rest.split_first_chunk::<4>()?;
+        let (index, rest) = rest.split_first_chunk::<4>()?;
+        objects.push(host.deserialize(
+            u32::from_le_bytes(*tag),
+            u32::from_le_bytes(*namespace),
+            u32::from_le_bytes(*index),
+        )?);
+        extra = rest;
+    }
+    with_scope(|hs| {
+        v8::tc_scope!(scope, hs);
+        let context = scope.get_current_context();
+        let graph = v8::ValueDeserializer::new(scope, Box::new(Reader(objects)), graph_bytes);
+        if graph.read_header(context) != Some(true) {
+            return None;
+        }
+        for (id, bytes) in buffers {
+            let stream = v8::ValueDeserializer::new(scope, Box::new(BufferReader), bytes);
+            if stream.read_header(context) != Some(true) {
+                return None;
+            }
+            let buffer =
+                v8::Local::<v8::ArrayBuffer>::try_from(stream.read_value(context)?).ok()?;
+            graph.transfer_array_buffer(id, buffer);
+        }
+        let value = graph.read_value(context)?;
+        if matches!(destination, Destination::NativeReturn)
+            && let Ok(object) = v8::Local::<v8::Object>::try_from(value)
+            && object_handle(scope, object).is_none()
+        {
+            return Some(JSVal::from_object(crate::v8_glue::store_return_object(
+                scope, object,
+            )));
+        }
+        Some(v8_to_jsval(scope, value))
+    })
+}
