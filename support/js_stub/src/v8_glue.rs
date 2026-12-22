@@ -163,12 +163,7 @@ thread_local! {
     /// SourceText pointer ids → script source text.
     pub(crate) static SOURCE_TEXTS: RefCell<HashMap<usize, String>> = RefCell::new(HashMap::new());
 
-    /// Compiled JSScript handle → source text for execute.
-    pub(crate) static SCRIPT_SOURCES: RefCell<HashMap<usize, String>> = RefCell::new(HashMap::new());
-
-    /// Compiled JSScript handle → private JS value (module/script metadata).
-    pub(crate) static SCRIPT_PRIVATES: RefCell<HashMap<usize, jsapi::JSVal>> =
-        RefCell::new(HashMap::new());
+    static SCRIPTS: RefCell<HashMap<usize, CompiledScript>> = RefCell::new(HashMap::new());
 
     /// Module object handle → private JS value.
     pub(crate) static MODULE_PRIVATES: RefCell<HashMap<usize, jsapi::JSVal>> =
@@ -224,7 +219,7 @@ struct ObjectHandles {
 
 /// The handle a V8 object was first stored under, or `None` when none is known.
 pub(crate) fn object_handle(
-    scope: &mut v8::HandleScope,
+    scope: &v8::PinScope,
     obj: v8::Local<v8::Object>,
 ) -> Option<*mut jsapi::JSObject> {
     let handles = HANDLE_BY_V8_OBJECT.with(|handles| {
@@ -247,11 +242,7 @@ pub(crate) fn object_handle(
 /// takes when it walks the map, and the two must give the same handle. An
 /// element stored under a second handle answered a method with the error
 /// that `this` does not implement its interface.
-fn remember_object(
-    scope: &mut v8::HandleScope,
-    obj: v8::Local<v8::Object>,
-    handle: *mut jsapi::JSObject,
-) {
+fn remember_object(scope: &v8::PinScope, obj: v8::Local<v8::Object>, handle: *mut jsapi::JSObject) {
     let Some(handles) = handles_for_objects(scope) else {
         return;
     };
@@ -274,12 +265,15 @@ fn remember_object(
 }
 
 /// The index from objects to handles, made the first time it is needed.
-fn handles_for_objects(scope: &mut v8::HandleScope) -> Option<ObjectHandles> {
+fn handles_for_objects(scope: &v8::PinScope) -> Option<ObjectHandles> {
     let known = HANDLE_BY_V8_OBJECT.with(|handles| handles.borrow().as_ref().cloned());
     if known.is_some() {
         return known;
     }
-    let source = v8::String::new(scope, "(function () { var map = new WeakMap(); return [map, map.get, map.set]; })()")?;
+    let source = v8::String::new(
+        scope,
+        "(function () { var map = new WeakMap(); return [map, map.get, map.set]; })()",
+    )?;
     let made = v8::Script::compile(scope, source, None)?.run(scope)?;
     let made = v8::Local::<v8::Array>::try_from(made).ok()?;
     let map = made.get_index(scope, 0u32)?;
@@ -304,7 +298,7 @@ fn handles_for_objects(scope: &mut v8::HandleScope) -> Option<ObjectHandles> {
 }
 
 pub(crate) fn store_object(
-    scope: &mut v8::ContextScope<v8::HandleScope>,
+    scope: &v8::PinScope,
     obj: v8::Local<v8::Object>,
 ) -> *mut jsapi::JSObject {
     let handle = allocate_object_handle();
@@ -350,31 +344,31 @@ thread_local! {
 
     /// The handle scope of the V8 callback that is running on this thread, when
     /// shim calls arrive from inside a callback.
-    static CALLER_SCOPE: std::cell::Cell<*mut v8::HandleScope<'static>> =
+    static CALLER_SCOPE: std::cell::Cell<*mut v8::PinScope<'static, 'static>> =
         const { std::cell::Cell::new(std::ptr::null_mut()) };
 }
 
 /// The V8 context the shim is currently using, as a local in `hs`.
-fn current_context<'s>(hs: &mut v8::HandleScope<'s>) -> v8::Local<'s, v8::Context> {
+fn current_context<'s>(hs: &v8::PinScope<'s, '_, ()>) -> v8::Local<'s, v8::Context> {
     let ctx_id = GLOBAL_ID.with(|g| g.borrow().expect("no global context set"));
-    let ctx_global = crate::V8_CONTEXTS.with(|m| {
-        m.borrow()
+    crate::V8_CONTEXTS.with(|m| {
+        let contexts = m.borrow();
+        let context = contexts
             .get(&ctx_id)
-            .cloned()
-            .expect("global context ID not in context map")
-    });
-    v8::Local::new(hs, ctx_global)
+            .expect("global context ID not in context map");
+        v8::Local::new(hs, context)
+    })
 }
 
 /// Runs `f` with `scope` as the scope that re-entered shim calls nest in.
-pub(crate) fn in_caller_scope<R>(scope: *mut v8::HandleScope<'_>, f: impl FnOnce() -> R) -> R {
-    struct Restore(usize);
+pub(crate) fn in_caller_scope<R>(scope: *mut v8::PinScope<'_, '_>, f: impl FnOnce() -> R) -> R {
+    struct Restore(*mut v8::PinScope<'static, 'static>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            CALLER_SCOPE.with(|c| c.set(self.0 as *mut _));
+            CALLER_SCOPE.with(|c| c.set(self.0));
         }
     }
-    let _restore = Restore(CALLER_SCOPE.with(|c| c.replace(scope as *mut _ as *mut _)) as usize);
+    let _restore = Restore(CALLER_SCOPE.with(|c| c.replace(scope.cast())));
     f()
 }
 
@@ -408,7 +402,11 @@ pub(crate) fn properties_of(obj: *mut jsapi::JSObject, out: &mut Vec<(String, js
 }
 
 /// Store a value in the shim's property table only.
-pub(crate) fn set_property_side_table(obj: *mut jsapi::JSObject, name: &str, val: jsapi::JSVal) -> bool {
+pub(crate) fn set_property_side_table(
+    obj: *mut jsapi::JSObject,
+    name: &str,
+    val: jsapi::JSVal,
+) -> bool {
     if obj.is_null() {
         return false;
     }
@@ -420,14 +418,22 @@ pub(crate) fn set_property_side_table(obj: *mut jsapi::JSObject, name: &str, val
     true
 }
 
-/// Store a V8 object that page script created, using its own creation context.
-pub(crate) fn store_object_in_context<'s>(
-    scope: &mut v8::HandleScope<'s>,
+/// A new object returned by page code can belong to another realm.
+pub(crate) fn store_object_in_context(
+    scope: &v8::PinScope,
     obj: v8::Local<v8::Object>,
 ) -> *mut jsapi::JSObject {
-    let context = obj.creation_context(scope);
-    let cs = &mut v8::ContextScope::new(scope, context);
-    store_object(cs, obj)
+    let handle = store_object(scope, obj);
+    if let Some(context) = obj.get_creation_context(scope) {
+        if context != scope.get_current_context() {
+            if let Some(global) = object_handle(scope, context.global(scope)) {
+                OBJECT_REALMS.with(|realms| {
+                    realms.borrow_mut().insert(handle as usize, global as usize);
+                });
+            }
+        }
+    }
+    handle
 }
 
 pub(crate) fn register_native(handle: *mut jsapi::JSObject, op: Option<jsapi::NativeCallback>) {
@@ -475,7 +481,7 @@ fn write_v8_property(obj: *mut jsapi::JSObject, key: &str, val: jsapi::JSVal, de
 }
 
 pub(crate) fn store_string(
-    scope: &mut v8::ContextScope<v8::HandleScope>,
+    scope: &v8::PinScope,
     s: v8::Local<v8::String>,
     text: &str,
 ) -> *mut jsapi::JSString {
@@ -490,10 +496,7 @@ pub(crate) fn store_string(
     handle
 }
 
-pub(crate) fn new_v8_string(
-    scope: &mut v8::ContextScope<v8::HandleScope>,
-    s: &str,
-) -> *mut jsapi::JSString {
+pub(crate) fn new_v8_string(scope: &v8::PinScope, s: &str) -> *mut jsapi::JSString {
     match v8::String::new(scope, s) {
         Some(vs) => store_string(scope, vs, s),
         None => ptr::null_mut(),
@@ -517,18 +520,17 @@ pub fn create_dom_global(
             *borrow = Some(v8::Isolate::new(v8::CreateParams::default()));
         }
         let isolate = borrow.as_mut().unwrap();
-        let hs = &mut v8::HandleScope::new(isolate);
-        let context = v8::Context::new(hs);
+        v8::scope!(hs, isolate);
+        let context = v8::Context::new(hs, Default::default());
         let ctx_id = next_handle();
         let ctx_global = v8::Global::new(hs, context);
         crate::V8_CONTEXTS.with(|m| {
-            m.borrow_mut().insert(ctx_id, ctx_global.clone());
+            m.borrow_mut().insert(ctx_id, ctx_global);
         });
         GLOBAL_ID.with(|g| *g.borrow_mut() = Some(ctx_id));
 
-        let local_ctx = v8::Local::new(hs, ctx_global);
-        let cs = &mut v8::ContextScope::new(hs, local_ctx);
-        let global_obj = local_ctx.global(cs);
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let global_obj = context.global(cs);
         let global = store_object(cs, global_obj);
         CURRENT_GLOBAL_HANDLE.with(|current| {
             *current.borrow_mut() = Some(global as usize);
@@ -580,9 +582,6 @@ pub fn create_dom_global(
     // The realm of the new global is the one the thread is in until another is entered.
     switch_realm(global as usize);
     V8_READY.with(|ready| ready.set(true));
-    // Bootstrap after isolate RefCell is released (evaluate_script re-enters with_scope).
-    let _ = install_console_log_bridge();
-    let _ = install_console_and_timer_bootstrap();
     global
 }
 
@@ -593,6 +592,23 @@ pub fn js_new_object() -> *mut jsapi::JSObject {
         let obj = v8::Object::new(hs);
         store_object(hs, obj)
     })
+}
+
+pub fn interface_constructor(
+    class: &'static jsapi::JSClass,
+    call: jsapi::NativeCallback,
+    construct: jsapi::NativeCallback,
+    length: i32,
+) -> *mut jsapi::JSObject {
+    let handle = with_scope(|scope| {
+        crate::bindings_bridge::create_function(scope, call, Some(construct), length)
+    })
+    .expect("create WebIDL constructor");
+    object_classes()
+        .lock()
+        .unwrap()
+        .insert(handle as usize, std::ptr::from_ref(class) as usize);
+    handle
 }
 
 pub fn js_new_object_with_class(class: *const jsapi::JSClass) -> *mut jsapi::JSObject {
@@ -705,7 +721,14 @@ pub fn current_principals() -> *mut jsapi::JSPrincipals {
 
 pub fn leave_realm(previous: Option<usize>) {
     let saved = previous.and_then(|index| {
-        SAVED_REALMS.with(|saved| saved.borrow().get(index).copied())
+        SAVED_REALMS.with(|saved| {
+            let mut saved = saved.borrow_mut();
+            if index == saved.len().checked_sub(1)? {
+                saved.pop()
+            } else {
+                saved.get(index).copied()
+            }
+        })
     });
     let (handle, realm) = match saved {
         Some(saved) => saved,
@@ -714,7 +737,9 @@ pub fn leave_realm(previous: Option<usize>) {
     };
     CURRENT_GLOBAL_HANDLE.with(|current| *current.borrow_mut() = handle);
     CURRENT_GLOBAL_PTR.with(|global_ptr| {
-        *global_ptr.borrow_mut() = handle.map(|g| g as *mut jsapi::JSObject).unwrap_or(std::ptr::null_mut());
+        *global_ptr.borrow_mut() = handle
+            .map(|g| g as *mut jsapi::JSObject)
+            .unwrap_or(std::ptr::null_mut());
     });
     if realm.is_none() {
         CURRENT_REALM.with(|current| *current.borrow_mut() = None);
@@ -734,28 +759,30 @@ pub fn evaluate_in_host_world(page: *mut jsapi::JSObject, script: &str) -> Optio
     }
     with_scope(|hs| {
         complete_window_members(hs);
-        let mut try_catch = v8::TryCatch::new(hs);
+        v8::tc_scope!(try_catch, hs);
         let run = (|| {
-            let (scope, window) = host_world(&mut try_catch, page)?;
-            let source = v8::String::new(&mut try_catch, HOST_WRAPPER)?;
-            let wrapper = v8::Script::compile(&mut try_catch, source, None)?.run(&mut try_catch)?;
+            let (scope, window) = host_world(try_catch, page)?;
+            let source = v8::String::new(try_catch, HOST_WRAPPER)?;
+            let wrapper = v8::Script::compile(try_catch, source, None)?.run(try_catch)?;
             let wrapper = v8::Local::<v8::Function>::try_from(wrapper).ok()?;
-            let script = v8::String::new(&mut try_catch, script)?;
+            let script = v8::String::new(try_catch, script)?;
             // The script sees the window of its world as `this`.
-            wrapper.call(&mut try_catch, window.into(), &[scope.into(), script.into()])
+            wrapper.call(try_catch, window.into(), &[scope.into(), script.into()])
         })();
         // A script that failed leaves its exception for the caller to report.
-        let exception = if run.is_some() { None } else { try_catch.exception() };
-        let scope = &mut *try_catch;
+        let exception = if run.is_some() {
+            None
+        } else {
+            try_catch.exception()
+        };
+        let scope = try_catch;
         let Some(value) = run else {
             if let Some(exception) = exception {
                 set_pending_exception(crate::bindings_bridge::v8_to_jsval(scope, exception));
             }
             return None;
         };
-        let context = current_context(scope);
-        let cs = &mut v8::ContextScope::new(scope, context);
-        Some(v8_local_to_jsval(cs, value))
+        Some(v8_local_to_jsval(scope, value))
     })
 }
 
@@ -782,7 +809,9 @@ const HOST_WORLD: &str = r#"(function (store) {
   var pageWindow = window;
   var own = ['window', 'self', 'globalThis', 'top', 'parent', 'frames'];
   var isMember = function (key) {
-    var d = Object.getOwnPropertyDescriptor(page, key);
+    // V8 keeps native Window accessors on the global behind its proxy.
+    var d = Object.getOwnPropertyDescriptor(page, key) ??
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(page), key);
     return d !== undefined && (d.get !== undefined || d.set !== undefined ||
       typeof d.value === 'function');
   };
@@ -823,7 +852,7 @@ thread_local! {
 /// The scope a script of the host of `page` runs inside, and the window of
 /// that world.
 fn host_world<'s>(
-    hs: &mut v8::HandleScope<'s>,
+    hs: &v8::PinScope<'s, '_>,
     page: *mut jsapi::JSObject,
 ) -> Option<(v8::Local<'s, v8::Object>, v8::Local<'s, v8::Object>)> {
     if let Some((scope, window)) =
@@ -859,7 +888,7 @@ fn host_world<'s>(
 /// a script of the host runs inside, when it is either. A bare call in a
 /// script of the host receives the scope as `this`.
 pub(crate) fn host_window_page(
-    scope: &mut v8::HandleScope,
+    scope: &v8::PinScope,
     object: v8::Local<v8::Object>,
 ) -> Option<usize> {
     HOST_WORLDS.with(|worlds| {
@@ -1287,7 +1316,11 @@ pub fn new_proxy_object(
         set_window_proxy(proto, obj);
     }
     let obj = set_prototype(obj, proto);
-    if proxy_handler_extras().lock().ok().is_some_and(|handlers| handlers.contains_key(&(handler as usize))) {
+    if proxy_handler_extras()
+        .lock()
+        .ok()
+        .is_some_and(|handlers| handlers.contains_key(&(handler as usize)))
+    {
         make_dom_proxy(obj, handler as *const DomProxyHandler);
     }
     obj
@@ -1306,7 +1339,8 @@ fn make_dom_proxy(obj: *mut jsapi::JSObject, handler: *const DomProxyHandler) {
         let target = v8::Local::new(hs, target);
         let traps = v8::Object::new(hs);
         // SAFETY: the data outlives the callback, because the shim never frees a handle.
-        let data = Box::into_raw(Box::new((obj as usize, handler as usize))) as *mut std::ffi::c_void;
+        let data =
+            Box::into_raw(Box::new((obj as usize, handler as usize))) as *mut std::ffi::c_void;
         let data = v8::External::new(hs, data).into();
         let functions = [
             ("get", v8::Function::builder(proxy_get).data(data).build(hs)),
@@ -1316,7 +1350,10 @@ fn make_dom_proxy(obj: *mut jsapi::JSObject, handler: *const DomProxyHandler) {
                 "deleteProperty",
                 v8::Function::builder(proxy_delete).data(data).build(hs),
             ),
-            ("ownKeys", v8::Function::builder(proxy_own_keys).data(data).build(hs)),
+            (
+                "ownKeys",
+                v8::Function::builder(proxy_own_keys).data(data).build(hs),
+            ),
             (
                 "getOwnPropertyDescriptor",
                 v8::Function::builder(proxy_descriptor).data(data).build(hs),
@@ -1329,7 +1366,8 @@ fn make_dom_proxy(obj: *mut jsapi::JSObject, handler: *const DomProxyHandler) {
             let key = v8::String::new(hs, name).expect("a name is valid UTF-8");
             let _ = traps.set(hs, key.into(), function.into());
         }
-        if let Some(proxy) = v8::Proxy::new(hs, target, traps).and_then(|proxy| proxy.to_object(hs)) {
+        if let Some(proxy) = v8::Proxy::new(hs, target, traps).and_then(|proxy| proxy.to_object(hs))
+        {
             OBJECT_MAP.with(|map| {
                 map.borrow_mut()
                     .insert(obj as usize, v8::Global::new(hs, proxy));
@@ -1341,7 +1379,7 @@ fn make_dom_proxy(obj: *mut jsapi::JSObject, handler: *const DomProxyHandler) {
 
 /// A function of the page's `Reflect` object.
 fn reflect_function<'s>(
-    scope: &mut v8::HandleScope<'s>,
+    scope: &v8::PinScope<'s, '_>,
     name: &str,
 ) -> Option<v8::Local<'s, v8::Function>> {
     let global = scope.get_current_context().global(scope);
@@ -1357,51 +1395,51 @@ fn reflect_function<'s>(
 /// `Reflect.get(target, key, receiver)`: the value of `key` found from `target`,
 /// with an accessor called on `receiver`.
 pub(crate) fn reflect_get<'s>(
-    scope: &mut v8::HandleScope<'s>,
+    scope: &v8::PinScope<'s, '_>,
     target: v8::Local<'_, v8::Object>,
     key: v8::Local<'_, v8::Value>,
     receiver: v8::Local<'_, v8::Value>,
 ) -> Option<v8::Local<'s, v8::Value>> {
+    if let Ok(receiver) = v8::Local::<v8::Object>::try_from(receiver) {
+        return target.get_with_receiver(scope, key, receiver);
+    }
     reflect_function(scope, "get")?.call(scope, target.into(), &[target.into(), key, receiver])
 }
 
 /// `Reflect.set(target, key, value, receiver)`: whether the assignment took.
-/// The descriptor of `key` as an own property of `object`, which is undefined
-/// when `object` has no such own property.
-pub(crate) fn own_property_descriptor<'s>(
-    scope: &mut v8::HandleScope<'s>,
-    object: v8::Local<v8::Object>,
-    key: v8::Local<v8::Value>,
-) -> Option<v8::Local<'s, v8::Value>> {
-    reflect_function(scope, "getOwnPropertyDescriptor")?.call(
-        scope,
-        object.into(),
-        &[object.into(), key],
-    )
-}
-
 fn reflect_set<'s>(
-    scope: &mut v8::HandleScope<'s>,
+    scope: &v8::PinScope<'s, '_>,
     target: v8::Local<'_, v8::Object>,
     key: v8::Local<'_, v8::Value>,
     value: v8::Local<'_, v8::Value>,
     receiver: v8::Local<'_, v8::Value>,
 ) -> Option<v8::Local<'s, v8::Value>> {
-    reflect_function(scope, "set")?.call(scope, target.into(), &[target.into(), key, value, receiver])
+    if let Ok(receiver) = v8::Local::<v8::Object>::try_from(receiver) {
+        let done = target.set_with_receiver(scope, key, value, receiver)?;
+        return Some(v8::Boolean::new(scope, done).into());
+    }
+    reflect_function(scope, "set")?.call(
+        scope,
+        target.into(),
+        &[target.into(), key, value, receiver],
+    )
 }
 
 /// The proxy handle and handler that a trap was given when it was made.
 fn proxy_trap_data(
     args: &v8::FunctionCallbackArguments,
 ) -> Option<(*mut jsapi::JSObject, *const DomProxyHandler)> {
-    let external = v8::Local::<v8::External>::try_from(args.data()?).ok()?;
+    let external = v8::Local::<v8::External>::try_from(args.data()).ok()?;
     // SAFETY: the data is a pair that `make_dom_proxy` made for this trap.
     let (handle, handler) = unsafe { *(external.value() as *const (usize, usize)) };
-    Some((handle as *mut jsapi::JSObject, handler as *const DomProxyHandler))
+    Some((
+        handle as *mut jsapi::JSObject,
+        handler as *const DomProxyHandler,
+    ))
 }
 
 /// The item that a numeric key asks for, such as `"3"` for `nodes[3]`.
-fn array_index(scope: &mut v8::HandleScope, key: v8::Local<v8::Value>) -> Option<u32> {
+fn array_index(scope: &v8::PinScope, key: v8::Local<v8::Value>) -> Option<u32> {
     let key = v8::Local::<v8::String>::try_from(key).ok()?;
     let text = key.to_rust_string_lossy(scope);
     let index: u32 = text.parse().ok()?;
@@ -1410,24 +1448,18 @@ fn array_index(scope: &mut v8::HandleScope, key: v8::Local<v8::Value>) -> Option
 
 /// The identifier that a trap's key stands for: a number for an item of a
 /// collection, else a name.
-fn property_id(
-    scope: &mut v8::HandleScope,
-    key: v8::Local<v8::Value>,
-) -> Option<jsapi::jsid> {
+fn property_id(scope: &v8::PinScope, key: v8::Local<v8::Value>) -> Option<jsapi::jsid> {
     if let Some(index) = array_index(scope, key) {
         return Some(jsapi::jsid::from_int(index as i32));
     }
     let text = key.to_string(scope)?.to_rust_string_lossy(scope);
-    Some(jsapi::jsid::from_string(crate::bindings_bridge::with_context(
-        scope,
-        |cs| new_v8_string(cs, &text),
-    )))
+    Some(jsapi::jsid::from_string(new_v8_string(scope, &text)))
 }
 
 /// Calls the binding's `get` trap. Returns `None` when the binding refused,
 /// after throwing its reason.
 fn native_get(
-    scope: &mut v8::HandleScope,
+    scope: &v8::PinScope,
     handle: *mut jsapi::JSObject,
     handler: *const DomProxyHandler,
     receiver: v8::Local<v8::Value>,
@@ -1455,13 +1487,11 @@ fn native_get(
 }
 
 fn proxy_get(
-    scope: &mut v8::HandleScope,
+    scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let scope_ptr = scope as *mut v8::HandleScope<'_>;
-    in_caller_scope(scope_ptr, || {
-        let scope = unsafe { &mut *scope_ptr };
+    in_caller_scope(scope, || {
         let Some((handle, handler)) = proxy_trap_data(&args) else {
             return;
         };
@@ -1505,13 +1535,11 @@ fn proxy_get(
 }
 
 fn proxy_set(
-    scope: &mut v8::HandleScope,
+    scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let scope_ptr = scope as *mut v8::HandleScope<'_>;
-    in_caller_scope(scope_ptr, || {
-        let scope = unsafe { &mut *scope_ptr };
+    in_caller_scope(scope, || {
         let Some((handle, handler)) = proxy_trap_data(&args) else {
             return;
         };
@@ -1556,13 +1584,11 @@ fn proxy_set(
 }
 
 fn proxy_has(
-    scope: &mut v8::HandleScope,
+    scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let scope_ptr = scope as *mut v8::HandleScope<'_>;
-    in_caller_scope(scope_ptr, || {
-        let scope = unsafe { &mut *scope_ptr };
+    in_caller_scope(scope, || {
         let Some((handle, handler)) = proxy_trap_data(&args) else {
             return;
         };
@@ -1601,7 +1627,7 @@ fn proxy_has(
 }
 
 fn proxy_delete(
-    scope: &mut v8::HandleScope,
+    scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
@@ -1613,24 +1639,29 @@ fn proxy_delete(
 }
 
 fn proxy_own_keys(
-    scope: &mut v8::HandleScope,
+    scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
     let Ok(target) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
-            return;
-        };
-    rv.set(target.get_own_property_names(scope).map(Into::into).unwrap_or_else(|| v8::undefined(scope).into()));
+        return;
+    };
+    let args = v8::GetPropertyNamesArgs {
+        property_filter: v8::PropertyFilter::ALL_PROPERTIES,
+        key_conversion: v8::KeyConversionMode::ConvertToString,
+        ..Default::default()
+    };
+    if let Some(keys) = target.get_own_property_names(scope, args) {
+        rv.set(keys.into());
+    }
 }
 
 fn proxy_descriptor(
-    scope: &mut v8::HandleScope,
+    scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let scope_ptr = scope as *mut v8::HandleScope<'_>;
-    in_caller_scope(scope_ptr, || {
-        let scope = unsafe { &mut *scope_ptr };
+    in_caller_scope(scope, || {
         let key = args.get(1);
         // An item of a collection is a property that can be changed.
         if let Some(index) = array_index(scope, key) {
@@ -1672,29 +1703,10 @@ fn proxy_descriptor(
         let Ok(target) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
             return;
         };
-        let global = scope.get_current_context().global(scope);
-        let (Some(reflect_name), Some(descriptor_name)) = (
-            v8::String::new(scope, "Reflect"),
-            v8::String::new(scope, "getOwnPropertyDescriptor"),
-        ) else {
+        let Ok(key) = v8::Local::<v8::Name>::try_from(key) else {
             return;
         };
-        let Some(reflect) = global
-            .get(scope, reflect_name.into())
-            .and_then(|value| value.to_object(scope))
-        else {
-            return;
-        };
-        let Some(descriptor) = reflect
-            .get(scope, descriptor_name.into())
-            .and_then(|value| value.to_object(scope))
-        else {
-            return;
-        };
-        let Ok(descriptor) = v8::Local::<v8::Function>::try_from(descriptor) else {
-            return;
-        };
-        if let Some(descriptor) = descriptor.call(scope, reflect.into(), &[target.into(), key]) {
+        if let Some(descriptor) = target.get_own_property_descriptor(scope, key) {
             rv.set(descriptor);
         }
     });
@@ -1836,7 +1848,7 @@ thread_local! {
 /// Copies the members of the prototypes of the window to the object that holds
 /// the members of the window of the page, before the first script of the page
 /// runs. Nothing is left to do for a page after its first script.
-fn complete_window_members(hs: &mut v8::ContextScope<v8::HandleScope>) {
+fn complete_window_members(hs: &v8::PinScope) {
     let Some(global) = CURRENT_REALM.with(|current| *current.borrow()) else {
         return;
     };
@@ -1860,27 +1872,10 @@ fn complete_window_members(hs: &mut v8::ContextScope<v8::HandleScope>) {
 /// The methods are the same function objects, so a method called on `object`
 /// runs with `object` as `this`.
 fn copy_prototype_members(
-    hs: &mut v8::ContextScope<v8::HandleScope>,
+    hs: &v8::PinScope,
     object: v8::Local<v8::Object>,
     prototype: *mut jsapi::JSObject,
 ) {
-    let Some(define) = object_function(hs, "defineProperty") else {
-        return;
-    };
-    let descriptor = v8::Object::new(hs);
-    let yes = v8::Boolean::new(hs, true).into();
-    for field in ["writable", "enumerable", "configurable"] {
-        let Some(field) = v8::String::new(hs, field).map(|field| field.into()) else {
-            return;
-        };
-        if descriptor.set(hs, field, yes).is_none() {
-            return;
-        }
-    }
-    let Some(value_field) = v8::String::new(hs, "value").map(|field| field.into()) else {
-        return;
-    };
-    let object_value: v8::Local<v8::Value> = object.into();
     let mut current = Some(prototype);
     while let Some(prototype) = current {
         let methods: Vec<(String, jsapi::JSVal)> = PROPERTIES.with(|props| {
@@ -1895,40 +1890,18 @@ fn copy_prototype_members(
             let Some(function) = lookup_object(value.to_object()) else {
                 continue;
             };
-            let Some(key) = v8::String::new(hs, &name).map(|key| key.into()) else {
+            let Some(key) = v8::String::new(hs, &name) else {
                 return;
             };
-            if object.get_own_property_names(hs).is_some_and(|names| {
-                (0..names.length()).any(|index| {
-                    names
-                        .get_index(hs, index)
-                        .is_some_and(|found| found == key)
-                })
-            }) {
+            if object.has_own_property(hs, key.into()) == Some(true) {
                 continue;
             }
             let function: v8::Local<v8::Value> = v8::Local::new(hs, function).into();
-            if descriptor.set(hs, value_field, function).is_none() {
-                return;
-            }
-            let _ = define.call(hs, object_value, &[object_value, key, descriptor.into()]);
+            let _ = object.create_data_property(hs, key.into(), function);
         }
         let above = get_prototype(prototype);
         current = (!above.is_null()).then_some(above);
     }
-}
-
-/// A function of the page's `Object` object.
-fn object_function<'s>(
-    hs: &mut v8::ContextScope<v8::HandleScope<'s>>,
-    name: &str,
-) -> Option<v8::Local<'s, v8::Function>> {
-    let global = hs.get_current_context().global(hs);
-    let object_name = v8::String::new(hs, "Object")?;
-    let object = global.get(hs, object_name.into()).and_then(|value| value.to_object(hs))?;
-    let function_name = v8::String::new(hs, name)?;
-    let function = object.get(hs, function_name.into())?;
-    v8::Local::<v8::Function>::try_from(function).ok()
 }
 
 pub fn get_prototype(obj: *mut jsapi::JSObject) -> *mut jsapi::JSObject {
@@ -1951,7 +1924,6 @@ pub fn link_constructor_and_prototype(
     if ctor.is_null() || proto.is_null() {
         return false;
     }
-    set_prototype(ctor, proto);
     set_property_by_name(
         ctor,
         c"prototype".as_ptr() as *const u8,
@@ -1973,8 +1945,7 @@ pub fn is_callable_object(obj: *mut jsapi::JSObject) -> bool {
         return true;
     }
     with_scope(|hs| {
-        lookup_object(obj)
-            .is_some_and(|global| v8::Local::new(hs, global).is_function())
+        lookup_object(obj).is_some_and(|global| v8::Local::new(hs, global).is_function())
     })
 }
 
@@ -1996,7 +1967,9 @@ fn call_page_function(
     };
     with_scope(|hs| {
         let local = v8::Local::new(hs, global);
-        let context = local.creation_context(hs);
+        let Some(context) = local.get_creation_context(hs) else {
+            return false;
+        };
         let cs = &mut v8::ContextScope::new(hs, context);
         let Ok(function) = v8::Local::<v8::Function>::try_from(local) else {
             return false;
@@ -2014,8 +1987,8 @@ fn call_page_function(
         // The try-catch takes an exception the function throws, so none stays
         // pending for the next call into V8.
         let result = {
-            let mut try_catch = v8::TryCatch::new(cs);
-            function.call(&mut try_catch, receiver, &argv)
+            v8::tc_scope!(try_catch, cs);
+            function.call(try_catch, receiver, &argv)
         };
         match result {
             Some(result) => {
@@ -2113,7 +2086,7 @@ pub fn clear_pending_exception() {
 
 /// The text of the member `name` of an exception, or undefined.
 pub(crate) fn exception_member(
-    hs: &mut v8::ContextScope<v8::HandleScope>,
+    hs: &v8::PinScope,
     exception: v8::Local<v8::Value>,
     name: &str,
 ) -> Option<String> {
@@ -2219,7 +2192,11 @@ pub fn set_property_by_name(obj: *mut jsapi::JSObject, name: *const u8, val: jsa
 }
 
 /// Defines `name` on `obj` as a data property.
-pub fn define_property_by_name(obj: *mut jsapi::JSObject, name: *const u8, val: jsapi::JSVal) -> bool {
+pub fn define_property_by_name(
+    obj: *mut jsapi::JSObject,
+    name: *const u8,
+    val: jsapi::JSVal,
+) -> bool {
     let Some(name) = property_name_from_ptr(name) else {
         return false;
     };
@@ -2236,7 +2213,9 @@ fn write_property_by_name(
         return false;
     }
     PROPERTIES.with(|props| {
-        props.borrow_mut().insert((obj as usize, name.to_string()), val);
+        props
+            .borrow_mut()
+            .insert((obj as usize, name.to_string()), val);
     });
     write_v8_property(obj, name, val, define);
     true
@@ -2283,7 +2262,11 @@ pub fn set_property_by_jsid(obj: *mut jsapi::JSObject, id: jsapi::jsid, val: jsa
 }
 
 /// Defines `id` on `obj` as a data property.
-pub fn define_property_by_jsid(obj: *mut jsapi::JSObject, id: jsapi::jsid, val: jsapi::JSVal) -> bool {
+pub fn define_property_by_jsid(
+    obj: *mut jsapi::JSObject,
+    id: jsapi::jsid,
+    val: jsapi::JSVal,
+) -> bool {
     if obj.is_null() {
         return false;
     }
@@ -2336,7 +2319,7 @@ fn object_has(obj: *mut jsapi::JSObject, id: jsapi::jsid) -> bool {
 
 /// The V8 key that stands for `id`.
 pub(crate) fn property_key<'s>(
-    hs: &mut v8::ContextScope<v8::HandleScope<'s>>,
+    hs: &v8::PinScope<'s, '_>,
     id: jsapi::jsid,
 ) -> Option<v8::Local<'s, v8::Value>> {
     if id.is_int() {
@@ -2735,7 +2718,8 @@ pub fn create_proxy_handler(
 ) -> *mut std::ffi::c_void {
     // SAFETY: `ProxyTraps` holds function pointers only, so a bitwise copy of it is a valid value.
     let copied = unsafe { std::ptr::read(traps) };
-    let handler = Box::into_raw(Box::new(DomProxyHandler { traps: copied })) as *mut std::ffi::c_void;
+    let handler =
+        Box::into_raw(Box::new(DomProxyHandler { traps: copied })) as *mut std::ffi::c_void;
     if let Ok(mut handlers) = proxy_handler_extras().lock() {
         handlers.insert(handler as usize, extra as usize);
     }
@@ -2814,7 +2798,7 @@ pub fn delete_job_queue(queue: *mut jsapi::JobQueue) {
     }
 }
 
-    pub fn dispatchable_run(_cx: *mut jsapi::JSContext) {
+pub fn dispatchable_run(_cx: *mut jsapi::JSContext) {
     crate::V8_ISOLATE.with(|cell| {
         if let Some(ref mut isolate) = *cell.borrow_mut() {
             isolate.perform_microtask_checkpoint();
@@ -2824,10 +2808,7 @@ pub fn delete_job_queue(queue: *mut jsapi::JobQueue) {
 
 // ── Promise resolution ───────────────────────────────────────────────────
 
-pub fn resolve_promise(
-    promise: *mut jsapi::JSObject,
-    value: jsapi::JSVal,
-) -> bool {
+pub fn resolve_promise(promise: *mut jsapi::JSObject, value: jsapi::JSVal) -> bool {
     if promise.is_null() {
         return false;
     }
@@ -2838,10 +2819,7 @@ pub fn resolve_promise(
     true
 }
 
-pub fn reject_promise(
-    promise: *mut jsapi::JSObject,
-    value: jsapi::JSVal,
-) -> bool {
+pub fn reject_promise(promise: *mut jsapi::JSObject, value: jsapi::JSVal) -> bool {
     if promise.is_null() {
         return false;
     }
@@ -2901,7 +2879,10 @@ pub fn get_module_resolve_hook() -> Option<usize> {
 pub fn set_module_resolve_hook(_hook: usize) {}
 pub fn set_module_private_reference_hooks(_get: usize, _set: usize) {}
 
-pub fn get_module_request_specifier(_module: *mut jsapi::JSObject, _index: u32) -> *mut jsapi::JSObject {
+pub fn get_module_request_specifier(
+    _module: *mut jsapi::JSObject,
+    _index: u32,
+) -> *mut jsapi::JSObject {
     ptr::null_mut()
 }
 
@@ -2916,10 +2897,7 @@ pub fn get_requested_module_specifier(
     ptr::null_mut()
 }
 
-pub fn get_requested_module_type(
-    _module: *mut jsapi::JSObject,
-    _index: u32,
-) -> jsapi::ModuleType {
+pub fn get_requested_module_type(_module: *mut jsapi::JSObject, _index: u32) -> jsapi::ModuleType {
     jsapi::ModuleType::JavaScript
 }
 
@@ -2933,10 +2911,7 @@ pub fn is_cyclic_module(_obj: *mut jsapi::JSObject) -> bool {
 
 // ── RegExp ─────────────────────────────────────────────────────────────────
 
-pub fn check_regexp_syntax(
-    _source: *const u16,
-    _len: u32,
-) -> bool {
+pub fn check_regexp_syntax(_source: *const u16, _len: u32) -> bool {
     // ponytail: syntax check via V8 compile; always succeeds for now.
     true
 }
@@ -2951,17 +2926,27 @@ pub fn execute_regexp_no_statics(
     false
 }
 
-pub fn object_is_regexp(
-    _obj: *mut jsapi::JSObject,
-    out: *mut bool,
-) -> bool {
+pub fn object_is_regexp(_obj: *mut jsapi::JSObject, out: *mut bool) -> bool {
     if !out.is_null() {
-        unsafe { *out = false; }
+        unsafe {
+            *out = false;
+        }
     }
     true
 }
 
 // ── Script execution ───────────────────────────────────────────────────────
+
+struct CompiledScript {
+    script: std::rc::Rc<BoundScript>,
+    private: jsapi::JSVal,
+}
+
+/// A classic script bound to its creation context. The page owns the V8 root.
+pub struct BoundScript {
+    script: v8::Global<v8::Script>,
+    realm: usize,
+}
 
 pub fn store_source_text(source: &str) -> *const std::ffi::c_void {
     let id = next_handle();
@@ -2978,27 +2963,73 @@ pub fn source_text_from_ptr(ptr: *const std::ffi::c_void) -> Option<String> {
     SOURCE_TEXTS.with(|m| m.borrow().get(&(ptr as usize)).cloned())
 }
 
-pub fn compile_script(source: &str) -> *mut jsapi::JSScript {
-    // Validate compile in current realm; store source on success.
-    let ok = with_scope(|hs| {
-        let source = match v8::String::new(hs, source) {
-            Some(s) => s,
-            None => return false,
-        };
-        v8::Script::compile(hs, source, None).is_some()
-    });
-    if !ok {
-        return ptr::null_mut();
+fn take_source_text(source: *const std::ffi::c_void) -> Option<String> {
+    SOURCE_TEXTS.with(|texts| texts.borrow_mut().remove(&(source as usize)))
+}
+
+impl BoundScript {
+    pub fn compile(source: &str, filename: &str, line: u32, opaque: bool) -> Option<Self> {
+        let realm = CURRENT_REALM.with(|current| *current.borrow())?;
+        with_scope(|hs| {
+            v8::tc_scope!(scope, hs);
+            let source = v8::String::new(scope, source)?;
+            let name = v8::String::new(scope, filename)?;
+            let origin = v8::ScriptOrigin::new(
+                scope,
+                name.into(),
+                i32::try_from(line.saturating_sub(1)).ok()?,
+                0,
+                false,
+                -1,
+                None,
+                opaque,
+                false,
+                false,
+                None,
+            );
+            let Some(script) = v8::Script::compile(scope, source, Some(&origin)) else {
+                if let Some(exception) = scope.exception() {
+                    set_pending_exception(crate::bindings_bridge::v8_to_jsval(scope, exception));
+                }
+                return None;
+            };
+            Some(Self {
+                script: v8::Global::new(scope, script),
+                realm,
+            })
+        })
     }
-    let script = allocate_object_handle() as *mut jsapi::JSScript;
-    SCRIPT_SOURCES.with(|m| {
-        m.borrow_mut().insert(script as usize, source.to_string());
+
+    pub fn run(&self) -> Option<jsapi::JSVal> {
+        let _realm = (CURRENT_REALM.with(|current| *current.borrow()) != Some(self.realm))
+            .then(|| crate::realms::AutoRealm::new((), self.realm as *mut jsapi::JSObject));
+        run_script(|scope| Some(v8::Local::new(scope, &self.script)))
+    }
+}
+
+pub fn compile_script(source: &str) -> *mut jsapi::JSScript {
+    let Some(script) = BoundScript::compile(source, "", 1, false) else {
+        return ptr::null_mut();
+    };
+    let compiled = CompiledScript {
+        script: std::rc::Rc::new(script),
+        private: jsapi::JSVal::undefined(),
+    };
+    let id = next_handle();
+    SCRIPTS.with(|scripts| {
+        scripts.borrow_mut().insert(id, compiled);
     });
-    script
+    id as *mut jsapi::JSScript
+}
+
+/// The owner of a script record calls this on its thread when the record is
+/// dropped, including when it was never run. Execution only borrows the record.
+pub fn release_script(script: *mut jsapi::JSScript) {
+    SCRIPTS.with(|scripts| scripts.borrow_mut().remove(&(script as usize)));
 }
 
 pub fn compile_script_from_source_ptr(source: *const std::ffi::c_void) -> *mut jsapi::JSScript {
-    match source_text_from_ptr(source) {
+    match take_source_text(source) {
         Some(text) => compile_script(&text),
         None => ptr::null_mut(),
     }
@@ -3017,7 +3048,7 @@ pub fn compile_function(
     args: *const *const std::ffi::c_char,
     source: *const std::ffi::c_void,
 ) -> *mut jsapi::JSFunction {
-    let Some(source) = source_text_from_ptr(source) else {
+    let Some(source) = take_source_text(source) else {
         return ptr::null_mut();
     };
     // SAFETY: the caller gives strings that end with a zero byte.
@@ -3025,7 +3056,9 @@ pub fn compile_function(
         if text.is_null() {
             String::new()
         } else {
-            std::ffi::CStr::from_ptr(text).to_string_lossy().into_owned()
+            std::ffi::CStr::from_ptr(text)
+                .to_string_lossy()
+                .into_owned()
         }
     };
     let name = identifier(&word(name));
@@ -3053,33 +3086,24 @@ pub fn compile_function(
         )
     };
     let made = with_scope(|hs| {
-        let made = {
-            let mut try_catch = v8::TryCatch::new(hs);
-            let made = (|| {
-                let text = v8::String::new(&mut *try_catch, &text)?;
-                let script = v8::Script::compile(&mut *try_catch, text, None)?;
-                let made = script.run(&mut *try_catch)?;
-                if scope.is_empty() {
-                    return made.to_object(&mut *try_catch);
-                }
-                let factory = v8::Local::<v8::Function>::try_from(made).ok()?;
-                let scope_objects = v8::Array::new(&mut *try_catch, scope.len() as i32);
-                for (at, object) in scope.iter().enumerate() {
-                    let global = lookup_object(*object)?;
-                    let object = v8::Local::new(&mut *try_catch, global);
-                    scope_objects.set_index(&mut *try_catch, at as u32, object.into());
-                }
-                let undefined = v8::undefined(&mut *try_catch).into();
-                factory
-                    .call(&mut *try_catch, undefined, &[scope_objects.into()])
-                    .and_then(|handler| handler.to_object(&mut *try_catch))
-            })();
-            made.map(|made| v8::Global::new(&mut *try_catch, made))
+        v8::tc_scope!(tc, hs);
+        let text = v8::String::new(tc, &text)?;
+        let made = v8::Script::compile(tc, text, None)?.run(tc)?;
+        let handler = if scope.is_empty() {
+            made.to_object(tc)?
+        } else {
+            let factory = v8::Local::<v8::Function>::try_from(made).ok()?;
+            let scope_objects = v8::Array::new(tc, scope.len() as i32);
+            for (at, object) in scope.iter().enumerate() {
+                let object = v8::Local::new(tc, lookup_object(*object)?);
+                scope_objects.set_index(tc, at as u32, object.into())?;
+            }
+            let undefined = v8::undefined(tc).into();
+            factory
+                .call(tc, undefined, &[scope_objects.into()])?
+                .to_object(tc)?
         };
-        made.map(|made| {
-            let local = v8::Local::new(hs, made);
-            store_object(hs, local)
-        })
+        Some(store_object(tc, handler))
     });
     let Some(made) = made else {
         return ptr::null_mut();
@@ -3095,7 +3119,9 @@ pub fn compile_function(
 /// parameter, and nothing when it may not.
 fn identifier(name: &str) -> String {
     let mut chars = name.chars();
-    if chars.next().is_some_and(|first| first.is_ascii_alphabetic() || first == '_' || first == '$')
+    if chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_' || first == '$')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
     {
         name.to_owned()
@@ -3105,30 +3131,24 @@ fn identifier(name: &str) -> String {
 }
 
 pub fn set_script_private(script: *mut jsapi::JSScript, value: jsapi::JSVal) {
-    if script.is_null() {
-        return;
-    }
-    SCRIPT_PRIVATES.with(|m| {
-        m.borrow_mut().insert(script as usize, value);
+    SCRIPTS.with(|scripts| {
+        if let Some(record) = scripts.borrow_mut().get_mut(&(script as usize)) {
+            record.private = value;
+        }
     });
 }
 
 pub fn get_script_private(script: *mut jsapi::JSScript) -> jsapi::JSVal {
-    if script.is_null() {
-        return jsapi::JSVal::undefined();
-    }
-    SCRIPT_PRIVATES.with(|m| {
-        m.borrow()
+    SCRIPTS.with(|scripts| {
+        scripts
+            .borrow()
             .get(&(script as usize))
-            .copied()
+            .map(|record| record.private)
             .unwrap_or_else(jsapi::JSVal::undefined)
     })
 }
 
-fn v8_local_to_jsval(
-    scope: &mut v8::ContextScope<v8::HandleScope>,
-    value: v8::Local<v8::Value>,
-) -> jsapi::JSVal {
+fn v8_local_to_jsval(scope: &v8::PinScope, value: v8::Local<v8::Value>) -> jsapi::JSVal {
     if value.is_undefined() {
         jsapi::JSVal::undefined()
     } else if value.is_null() {
@@ -3141,7 +3161,9 @@ fn v8_local_to_jsval(
         jsapi::JSVal::from_uint32(value.uint32_value(scope).unwrap_or(0))
     } else if value.is_number() {
         let n = value.number_value(scope).unwrap_or(f64::NAN);
-        if n.is_finite() && n == (n as i32 as f64) && (i32::MIN as f64..=i32::MAX as f64).contains(&n)
+        if n.is_finite()
+            && n == (n as i32 as f64)
+            && (i32::MIN as f64..=i32::MAX as f64).contains(&n)
         {
             jsapi::JSVal::from_int32(n as i32)
         } else {
@@ -3156,7 +3178,9 @@ fn v8_local_to_jsval(
         jsapi::JSVal::from_string(s)
     } else if value.is_object() {
         if let Ok(obj) = v8::Local::<v8::Object>::try_from(value) {
-            jsapi::JSVal::from_object(store_object(scope, obj))
+            let handle =
+                object_handle(scope, obj).unwrap_or_else(|| store_object_in_context(scope, obj));
+            jsapi::JSVal::from_object(handle)
         } else {
             jsapi::JSVal::undefined()
         }
@@ -3176,35 +3200,39 @@ pub fn evaluate_script(script: &str) -> bool {
 }
 
 pub fn evaluate_script_value(script: &str) -> Option<jsapi::JSVal> {
+    run_script(|scope| {
+        let source = v8::String::new(scope, script)?;
+        v8::Script::compile(scope, source, None)
+    })
+}
+
+fn run_script(
+    prepare: impl for<'s> FnOnce(&v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Script>>,
+) -> Option<jsapi::JSVal> {
     with_scope(|hs| {
         complete_window_members(hs);
-        let mut try_catch = v8::TryCatch::new(hs);
-        let run = (|| {
-            let source = v8::String::new(&mut *try_catch, script)?;
-            let script_obj = v8::Script::compile(&mut *try_catch, source, None)?;
-            script_obj.run(&mut *try_catch)
-        })();
+        v8::tc_scope!(scope, hs);
+        let run = prepare(scope).and_then(|script| script.run(scope));
         // A script that failed leaves its exception for the caller to report.
-        let exception = if run.is_some() { None } else { try_catch.exception() };
-        let scope = &mut *try_catch;
         let Some(value) = run else {
-            if let Some(exception) = exception {
+            if let Some(exception) = scope.exception() {
                 set_pending_exception(crate::bindings_bridge::v8_to_jsval(scope, exception));
             }
             return None;
         };
-        let context = current_context(scope);
-        let cs = &mut v8::ContextScope::new(scope, context);
-        Some(v8_local_to_jsval(cs, value))
+        Some(v8_local_to_jsval(scope, value))
     })
 }
 
 pub fn execute_script_handle(script: *mut jsapi::JSScript) -> Option<jsapi::JSVal> {
-    if script.is_null() {
-        return None;
-    }
-    let source = SCRIPT_SOURCES.with(|m| m.borrow().get(&(script as usize)).cloned())?;
-    evaluate_script_value(&source)
+    let id = script as usize;
+    let script = SCRIPTS.with(|scripts| {
+        scripts
+            .borrow()
+            .get(&id)
+            .map(|record| record.script.clone())
+    })?;
+    script.run()
 }
 
 pub fn evaluate_to_string(script: &str) -> Option<String> {
@@ -3221,74 +3249,6 @@ pub fn evaluate_to_string(script: &str) -> Option<String> {
             .run(hs)
             .and_then(|r| r.to_string(hs).map(|s| s.to_rust_string_lossy(hs)))
     })
-}
-
-/// Install console methods and timer stubs on the V8 global.
-pub fn install_console_and_timer_bootstrap() -> bool {
-    evaluate_script(
-        r#"
-        (function (g) {
-          if (typeof g.console === 'object' && typeof g.console.log === 'function') return;
-          var c = {};
-          function mkLog(level) {
-            return function () {
-              var parts = [];
-              for (var i = 0; i < arguments.length; i++) {
-                var v = arguments[i];
-                if (v === undefined) parts.push('undefined');
-                else if (v === null) parts.push('null');
-                else if (typeof v === 'string') parts.push(v);
-                else if (typeof v === 'object') {
-                  try { parts.push(JSON.stringify(v)); } catch(_) { parts.push(String(v)); }
-                } else parts.push(String(v));
-              }
-              var msg = parts.join(' ');
-              if (typeof g.__rv8ConsoleLog === 'function') g.__rv8ConsoleLog(level, msg);
-            };
-          }
-          c.log = mkLog('info');
-          c.info = mkLog('info');
-          c.warn = mkLog('warn');
-          c.error = mkLog('error');
-          c.debug = mkLog('debug');
-          c.trace = mkLog('trace');
-          c.dir = c.log;
-          c.group = function(){};
-          c.groupEnd = function(){};
-          c.time = function(){};
-          c.timeEnd = function(){};
-          c.assert = function(cond) { if (!cond) c.error('assertion failed'); };
-          g.console = c;
-          if (typeof g.setTimeout !== 'function') {
-            var tid = 1;
-            var tmrs = {};
-            g.setTimeout = function(fn, ms) { var id = tid++; tmrs[id] = fn; return id; };
-            g.clearTimeout = function(id) { delete tmrs[id]; };
-            g.setInterval = function(fn, ms) { var id = tid++; tmrs[id] = fn; return id; };
-            g.clearInterval = g.clearTimeout;
-          }
-        })(globalThis);
-        "#,
-    )
-}
-
-/// Install a `__rv8ConsoleLog` function on globalThis that routes to Rust tracing.
-pub fn install_console_log_bridge() -> bool {
-    evaluate_script(
-        r#"
-        (function (g) {
-          if (typeof g.__rv8ConsoleLog === 'function') return;
-          g.__rv8ConsoleLog = function (level, msg) {
-            if (typeof msg === 'undefined') msg = '';
-            try {
-              if (level === 'error') { console.error('[page]', msg); }
-              else if (level === 'warn') { console.warn('[page]', msg); }
-              else { console.log('[page]', msg); }
-            } catch (_) {}
-          };
-        })(globalThis);
-        "#,
-    )
 }
 
 /// Install a minimal SpiderMonkey-shaped `Debugger` constructor on the current global.
@@ -3434,7 +3394,7 @@ pub fn fire_on_new_global_object(global: *mut jsapi::JSObject) {
 
 /// Helper: creates a HandleScope + ContextScope for the current global realm,
 /// calls `f` with the HandleScope (so V8 handle allocation works).
-pub(crate) fn with_scope<R>(f: impl FnOnce(&mut v8::ContextScope<v8::HandleScope>) -> R) -> R {
+pub(crate) fn with_scope<R>(f: impl FnOnce(&mut v8::PinScope) -> R) -> R {
     if SCOPE_DEPTH.with(|d| d.get()) > 0 {
         // Re-entered from a V8 callback that runs inside an open scope. The
         // isolate cell is already borrowed, so open a nested scope on the
@@ -3443,8 +3403,12 @@ pub(crate) fn with_scope<R>(f: impl FnOnce(&mut v8::ContextScope<v8::HandleScope
         if !caller.is_null() {
             SCOPE_DEPTH.with(|d| d.set(d.get() + 1));
             let _depth = ScopeDepthGuard;
-            let caller = unsafe { &mut *caller };
-            let hs = &mut v8::HandleScope::new(caller);
+            // SAFETY: `in_caller_scope` keeps the pointer installed only during
+            // a live V8 callback. Borrow it only to obtain the entered context;
+            // never alias the native callback's mutable scope on re-entry.
+            let context = unsafe { (*caller).get_current_context() };
+            v8::callback_scope!(unsafe callback, context);
+            v8::scope!(hs, callback);
             let context = current_context(hs);
             let cs = &mut v8::ContextScope::new(hs, context);
             return f(cs);
@@ -3457,17 +3421,8 @@ pub(crate) fn with_scope<R>(f: impl FnOnce(&mut v8::ContextScope<v8::HandleScope
         let isolate = borrow
             .as_mut()
             .expect("V8 isolate not initialised; call create_dom_global first");
-        let hs = &mut v8::HandleScope::new(isolate);
-
-        let ctx_id = GLOBAL_ID.with(|g| g.borrow().expect("no global context set"));
-        let ctx_global = crate::V8_CONTEXTS.with(|m| {
-            m.borrow()
-                .get(&ctx_id)
-                .cloned()
-                .expect("global context ID not in context map")
-        });
-
-        let local_ctx = v8::Local::new(hs, ctx_global);
+        v8::scope!(hs, isolate);
+        let local_ctx = current_context(hs);
         let cs = &mut v8::ContextScope::new(hs, local_ctx);
         f(cs)
     })
@@ -3476,9 +3431,8 @@ pub(crate) fn with_scope<R>(f: impl FnOnce(&mut v8::ContextScope<v8::HandleScope
 /// Thread-local JSContext token for Servo bindings that cannot thread `&mut JSContext`.
 pub(crate) fn thread_js_context() -> Option<crate::context::JSContext> {
     GLOBAL_ID.with(|g| {
-        g.borrow().map(|_| unsafe {
-            crate::context::JSContext::from_ptr(std::ptr::NonNull::dangling())
-        })
+        g.borrow()
+            .map(|_| unsafe { crate::context::JSContext::from_ptr(std::ptr::NonNull::dangling()) })
     })
 }
 
@@ -3547,40 +3501,75 @@ mod tests {
 
     #[test]
     fn compile_and_execute_script_returns_value() {
-        let _global =
-            create_dom_global(std::ptr::null_mut(), &GLOBAL_CLASS, std::ptr::null_mut());
+        let _global = create_dom_global(std::ptr::null_mut(), &GLOBAL_CLASS, std::ptr::null_mut());
         let source = store_source_text("1 + 2");
         let script = compile_script_from_source_ptr(source);
         assert!(!script.is_null());
+        assert!(source_text_from_ptr(source).is_none());
         let value = execute_script_handle(script).expect("execute");
         assert_eq!(value.to_int32(), 3);
-        assert_eq!(evaluate_to_string("['rv', 8].join('')").as_deref(), Some("rv8"));
+        release_script(script);
+        assert_eq!(
+            evaluate_to_string("['rv', 8].join('')").as_deref(),
+            Some("rv8")
+        );
+    }
+
+    #[test]
+    fn compiled_script_reuses_its_realm_and_restores_the_caller() {
+        create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        assert!(evaluate_script("globalThis.count = 0"));
+        let script = compile_script("++globalThis.count");
+        let caller = create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        assert!(evaluate_script("globalThis.count = 100"));
+        let depth = SAVED_REALMS.with(|stack| stack.borrow().len());
+        for expected in 1..=3 {
+            let value = execute_script_handle(script).expect("repeat execution");
+            assert_eq!(value.to_int32(), expected);
+            assert_eq!(current_global_object(), caller);
+            assert_eq!(SAVED_REALMS.with(|stack| stack.borrow().len()), depth);
+        }
+        assert_eq!(evaluate_to_string("count").as_deref(), Some("100"));
+        release_script(script);
+    }
+
+    #[test]
+    fn compile_and_run_failures_leave_exceptions_without_consuming_the_script() {
+        create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let source = store_source_text("var =");
+        assert!(compile_script_from_source_ptr(source).is_null());
+        assert!(source_text_from_ptr(source).is_none());
+        assert!(take_pending_exception().expect("syntax error").is_object());
+        let script = compile_script("if (!globalThis.ran) { globalThis.ran = true; throw 42; } 7");
+        assert!(!script.is_null());
+        assert!(execute_script_handle(script).is_none());
+        assert_eq!(
+            take_pending_exception().expect("thrown value").to_int32(),
+            42
+        );
+        assert_eq!(execute_script_handle(script).expect("retry").to_int32(), 7);
+        release_script(script);
     }
 
     #[test]
     fn script_private_roundtrip() {
-        let _global =
-            create_dom_global(std::ptr::null_mut(), &GLOBAL_CLASS, std::ptr::null_mut());
+        let _global = create_dom_global(std::ptr::null_mut(), &GLOBAL_CLASS, std::ptr::null_mut());
         let script = compile_script("0");
         assert!(!script.is_null());
         set_script_private(script, jsapi::JSVal::from_int32(7));
         assert_eq!(get_script_private(script).to_int32(), 7);
+        release_script(script);
+        assert!(get_script_private(script).is_undefined());
+        assert!(execute_script_handle(script).is_none());
     }
 
     #[test]
-    fn window_event_target_bootstrap_available() {
-        let _global =
-            create_dom_global(std::ptr::null_mut(), &GLOBAL_CLASS, std::ptr::null_mut());
+    fn bare_global_does_not_install_synthetic_window_members() {
+        let _global = create_dom_global(std::ptr::null_mut(), &GLOBAL_CLASS, std::ptr::null_mut());
+        // servo_v8_linking_smoke exercises dispatch on an actual WebIDL Window.
         assert_eq!(
-            evaluate_to_string("typeof addEventListener").as_deref(),
-            Some("function")
-        );
-        assert_eq!(
-            evaluate_to_string(
-                "var n=0; addEventListener('x', function(){ n=1; }); dispatchEvent(new Event('x')); String(n)"
-            )
-            .as_deref(),
-            Some("1")
+            evaluate_to_string("[typeof addEventListener,typeof dispatchEvent,typeof Event].join(',')").as_deref(),
+            Some("undefined,undefined,undefined")
         );
     }
 }

@@ -1548,6 +1548,9 @@ pub mod jsapi {
         pub unsafe fn from_vp(vp: *mut JSVal, argc: u32) -> Self {
             CallArgs {
                 argc_: argc,
+                #[cfg(feature = "v8")]
+                _constructing_: crate::bindings_bridge::CONSTRUCTING.with(|slot| slot.get() == vp),
+                #[cfg(not(feature = "v8"))]
                 _constructing_: false,
                 _pad_: [0u8; 3],
                 // SpiderMonkey layout: vp[0] holds the callee on entry and the return
@@ -1568,7 +1571,12 @@ pub mod jsapi {
             unsafe { MutableHandleValue::from_raw(self.rval_) }
         }
         pub fn new_target(&self) -> HandleValue<'_> {
-            HandleValue::null()
+            if self.is_constructing() {
+                // V8 constructor callbacks append new.target after the positional arguments.
+                unsafe { HandleValue::from_raw(self.argv_.add(self.argc_ as usize)) }
+            } else {
+                HandleValue::null()
+            }
         }
         pub fn callee(&self) -> HandleValue<'_> {
             if self.rval_.is_null() {
@@ -1585,7 +1593,7 @@ pub mod jsapi {
             }
         }
         pub fn is_constructing(&self) -> bool {
-            false
+            self._constructing_
         }
     }
     #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -4081,8 +4089,8 @@ pub struct V8Context {
 #[cfg(feature = "v8")]
 impl V8Context {
     pub fn new(isolate: &mut v8::OwnedIsolate) -> Self {
-        let scope = &mut v8::HandleScope::new(isolate);
-        let context = v8::Context::new(scope);
+        v8::scope!(let scope, isolate);
+        let context = v8::Context::new(scope, Default::default());
         let global = v8::Global::new(scope, context);
         Self { global }
     }
@@ -4095,7 +4103,7 @@ pub struct V8Object {
 
 #[cfg(feature = "v8")]
 impl V8Object {
-    pub fn new(scope: &mut v8::HandleScope, obj: v8::Local<v8::Object>) -> Self {
+    pub fn new(scope: &v8::PinScope, obj: v8::Local<v8::Object>) -> Self {
         Self {
             handle: Some(v8::Global::new(scope, obj)),
         }

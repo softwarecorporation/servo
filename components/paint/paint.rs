@@ -716,6 +716,11 @@ impl Paint {
             .render(&self.time_profiler_chan);
     }
 
+    /// Whether WebRender has composited a layout for the current root pipeline.
+    pub fn has_document_frame(&self, webview_id: WebViewId) -> bool {
+        self.painter(webview_id.into()).has_document_frame(webview_id)
+    }
+
     /// Get the message receiver for this [`Paint`].
     pub fn receiver(&self) -> &RoutedReceiver<PaintMessage> {
         &self.paint_receiver

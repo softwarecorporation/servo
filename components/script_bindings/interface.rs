@@ -308,16 +308,18 @@ pub(crate) fn create_noncallback_interface_object<D: DomTypes>(
     legacy_window_alias_names: &[&CStr],
     mut rval: MutableHandleObject,
 ) {
-    create_object::<D>(
-        cx,
-        global,
-        proto,
+    // NonCallbackInterfaceObjectClass::new stores a static InterfaceConstructorBehavior.
+    let ops = unsafe { &*class._class.cOps };
+    let constructor = js::v8_glue::interface_constructor(
         class.as_jsclass(),
-        static_methods,
-        static_properties,
-        constants,
-        rval.reborrow(),
+        ops.call.expect("interface call hook"),
+        ops.construct.expect("interface constructor hook"),
+        i32::try_from(length).expect("constructor arity"),
     );
+    rval.set(js::v8_glue::set_prototype(constructor, *proto));
+    define_guarded_methods::<D>(cx, rval.handle(), static_methods, global);
+    define_guarded_properties::<D>(cx, rval.handle(), static_properties, global);
+    define_guarded_constants::<D>(cx, rval.handle(), constants, global);
     unsafe {
         assert!(JS_LinkConstructorAndPrototype(
             cx.raw_cx(),

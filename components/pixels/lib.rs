@@ -2,16 +2,18 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+mod animation;
 mod snapshot;
 
 use std::borrow::Cow;
 use std::io::Cursor;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU8, NonZeroU32};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
-use std::{cmp, fmt, vec};
+use std::{fmt, vec};
 
+pub use animation::{AnimationPlayer, EncodedAnimation};
 use euclid::default::{Point2D, Rect, Size2D};
 use image::codecs::{bmp, gif, ico, jpeg, png, webp};
 use image::error::ImageFormatHint;
@@ -195,15 +197,30 @@ pub fn rgba8_byte_swap_and_premultiply_inplace(pixels: &mut [u8]) {
     }
 }
 
+// Alpha conversion optimizations by Maxim Gorin (servo/servo #49941, #49957, #50158).
 /// Returns true if the pixels were found to be completely opaque.
 pub fn rgba8_premultiply_inplace(pixels: &mut [u8]) -> bool {
     assert!(pixels.len().is_multiple_of(4));
     let mut is_opaque = true;
-    for rgba in pixels.chunks_mut(4) {
-        rgba[0] = multiply_u8_color(rgba[0], rgba[3]);
-        rgba[1] = multiply_u8_color(rgba[1], rgba[3]);
-        rgba[2] = multiply_u8_color(rgba[2], rgba[3]);
-        is_opaque = is_opaque && rgba[3] == 255;
+    for rgba in pixels.as_chunks_mut::<4>().0 {
+        let [r, g, b, a] = *rgba;
+        // Fast path: full alpha keeps the color and zero alpha clears it.
+        match a {
+            u8::MAX => {},
+            0 => {
+                *rgba = [0; 4];
+                is_opaque = false;
+            },
+            _ => {
+                *rgba = [
+                    multiply_u8_color(r, a),
+                    multiply_u8_color(g, a),
+                    multiply_u8_color(b, a),
+                    a,
+                ];
+                is_opaque = false;
+            },
+        }
     }
     is_opaque
 }
@@ -215,6 +232,36 @@ pub fn rgba8_premultiply_inplace(pixels: &mut [u8]) -> bool {
 pub fn multiply_u8_color(a: u8, b: u8) -> u8 {
     let c = a as u32 * b as u32 + 128;
     ((c + (c >> 8)) >> 8) as u8
+}
+
+/// Fixed-point shift of [`RECIPROCALS`].
+const RECIPROCAL_SHIFT: u32 = 31;
+
+/// Fixed-point reciprocal of every nonzero alpha: `n * RECIPROCALS[a] >> RECIPROCAL_SHIFT`
+/// is `n / a` for any `n` that fits in a `u16`.
+static RECIPROCALS: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut alpha = 1;
+    while alpha < table.len() {
+        table[alpha] = (1u32 << RECIPROCAL_SHIFT).div_ceil(alpha as u32);
+        alpha += 1;
+    }
+    table
+};
+
+/// Returns `dividend / alpha` rounded down.
+#[inline(always)]
+const fn divide_by_alpha(dividend: u16, alpha: NonZeroU8) -> u16 {
+    ((dividend as u64 * RECIPROCALS[alpha.get() as usize] as u64) >> RECIPROCAL_SHIFT) as u16
+}
+
+/// Returns `color * 255 / alpha` rounded to nearest: the inverse of [`multiply_u8_color`]
+/// for any `color` up to `alpha`.
+#[inline(always)]
+fn unmultiply_u8_color(color: u8, alpha: NonZeroU8) -> u8 {
+    // Adding half the divisor rounds to nearest.
+    let dividend = color as u16 * 255 + (alpha.get() / 2) as u16;
+    divide_by_alpha(dividend, alpha) as u8
 }
 
 pub fn clip(
@@ -309,6 +356,8 @@ pub struct RasterImage {
     pub cors_status: CorsStatus,
     #[conditional_malloc_size_of]
     pub bytes: Arc<Vec<u8>>,
+    /// For deferred animations, `bytes` contains just the first composited frame.
+    pub animation: Option<EncodedAnimation>,
     pub frames: Vec<ImageFrame>,
     /// Whether or not all of the frames of this image are opaque.
     pub is_opaque: bool,
@@ -334,8 +383,8 @@ fn sensible_delay(delay: Duration) -> Duration {
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct ImageFrame {
     pub delay: Option<Duration>,
-    /// References a range of the `bytes` field from the image that this
-    /// frame belongs to.
+    /// Range in `RasterImage::bytes`. Deferred frames use an empty range
+    /// whose start is the frame index passed through the animation offset IPC.
     pub byte_range: Range<usize>,
     pub width: u32,
     pub height: u32,
@@ -347,10 +396,10 @@ impl ImageFrame {
     }
 }
 
-/// A non-owning reference to the data of an [ImageFrame]
+/// Borrows resident pixels, or owns the result of a one-off deferred decode.
 pub struct ImageFrameView<'a> {
     pub delay: Option<Duration>,
-    pub bytes: &'a [u8],
+    pub bytes: Cow<'a, [u8]>,
     pub width: u32,
     pub height: u32,
 }
@@ -366,17 +415,22 @@ impl RasterImage {
         self.frames.len() > 1
     }
 
-    fn frame_view<'image>(&'image self, frame: &ImageFrame) -> ImageFrameView<'image> {
-        ImageFrameView {
+    pub fn frame(&self, index: usize) -> Option<ImageFrameView<'_>> {
+        let frame = self.frames.get(index)?;
+        let bytes = if index != 0
+            && let Some(source) = &self.animation
+        {
+            let bytes = AnimationPlayer::new(source.0.clone(), self.bytes.clone()).frame(index)?;
+            Cow::Owned(Arc::unwrap_or_clone(bytes))
+        } else {
+            Cow::Borrowed(self.bytes.get(frame.byte_range.clone())?)
+        };
+        Some(ImageFrameView {
             delay: frame.delay,
-            bytes: self.bytes.get(frame.byte_range.clone()).unwrap(),
+            bytes,
             width: frame.width,
             height: frame.height,
-        }
-    }
-
-    pub fn frame(&self, index: usize) -> Option<ImageFrameView<'_>> {
-        self.frames.get(index).map(|frame| self.frame_view(frame))
+        })
     }
 
     pub fn first_frame(&self) -> ImageFrameView<'_> {
@@ -424,7 +478,16 @@ impl RasterImage {
             .get(frame_index)
             .unwrap_or_else(|| panic!("Asked for a frame that did not exist: {frame_index:?}"));
 
+        let deferred = self.animation.is_some() && frame_index != 0;
         let (format, data, should_animate) = match self.format {
+            PixelFormat::RGBA8 if deferred => (
+                WebRenderImageFormat::RGBA8,
+                self.frame(frame_index).map_or_else(
+                    || GenericSharedMemory::from_arc_vec(self.bytes.clone()),
+                    |frame| GenericSharedMemory::from_vec(frame.bytes.into_owned()),
+                ),
+                false,
+            ),
             PixelFormat::BGRA8 => (
                 WebRenderImageFormat::BGRA8,
                 GenericSharedMemory::from_arc_vec(self.bytes.clone()),
@@ -462,7 +525,11 @@ impl RasterImage {
             size,
             stride: None,
             format,
-            offset: frame.byte_range.start as i32,
+            offset: if deferred {
+                0
+            } else {
+                frame.byte_range.start as i32
+            },
             flags,
         };
         (descriptor, data, should_animate)
@@ -507,7 +574,12 @@ impl RasterImage {
             id: self.id,
             cors_status: self.cors_status,
             bytes: Arc::new(GenericSharedMemory::from_arc_vec(self.bytes.clone())),
-            frames: self.frames.clone(),
+            // Embedder notifications only receive the resident poster frame.
+            frames: if self.animation.is_some() {
+                self.frames[..1].to_vec()
+            } else {
+                self.frames.clone()
+            },
             is_opaque: self.is_opaque,
         })
     }
@@ -553,17 +625,17 @@ pub fn load_from_memory(buffer: &[u8], cors_status: CorsStatus) -> Option<Raster
                         let Ok(apng_decoder) = png_decoder.apng() else {
                             return None;
                         };
-                        decode_animated_image(cors_status, apng_decoder)
+                        decode_animated_image(cors_status, apng_decoder, buffer)
                     } else {
                         decode_static_image(cors_status, *png_decoder)
                     }
                 },
                 GenericImageDecoder::Gif(animation_decoder) => {
-                    decode_animated_image(cors_status, *animation_decoder)
+                    decode_animated_image(cors_status, *animation_decoder, buffer)
                 },
                 GenericImageDecoder::Webp(webp_decoder) => {
                     if webp_decoder.has_animation() {
-                        decode_animated_image(cors_status, *webp_decoder)
+                        decode_animated_image(cors_status, *webp_decoder, buffer)
                     } else {
                         decode_static_image(cors_status, *webp_decoder)
                     }
@@ -601,31 +673,20 @@ pub fn detect_image_format(buffer: &[u8]) -> Result<ImageFormat, &str> {
     }
 }
 
-#[expect(
-    clippy::manual_checked_ops,
-    reason = "This code becomes less readable by applying the lint"
-)]
 pub fn unmultiply_inplace<const SWAP_RB: bool>(pixels: &mut [u8]) {
-    for rgba in pixels.chunks_mut(4) {
-        let a = rgba[3] as u32;
-        let mut b = rgba[2] as u32;
-        let mut g = rgba[1] as u32;
-        let mut r = rgba[0] as u32;
-
-        if a > 0 {
-            r = r * 255 / a;
-            g = g * 255 / a;
-            b = b * 255 / a;
-
-            if SWAP_RB {
-                rgba[2] = r as u8;
-                rgba[1] = g as u8;
-                rgba[0] = b as u8;
-            } else {
-                rgba[2] = b as u8;
-                rgba[1] = g as u8;
-                rgba[0] = r as u8;
-            }
+    let (chunks, remainder) = pixels.as_chunks_mut::<4>();
+    debug_assert!(remainder.is_empty());
+    for rgba in chunks {
+        let Some(a) = NonZeroU8::new(rgba[3]) else {
+            continue;
+        };
+        if a != NonZeroU8::MAX {
+            rgba[0] = unmultiply_u8_color(rgba[0], a);
+            rgba[1] = unmultiply_u8_color(rgba[1], a);
+            rgba[2] = unmultiply_u8_color(rgba[2], a);
+        }
+        if SWAP_RB {
+            rgba.swap(0, 2);
         }
     }
 }
@@ -658,10 +719,6 @@ pub fn transform_inplace(pixels: &mut [u8], multiply: Multiply, swap_rb: bool, c
     }
 }
 
-#[expect(
-    clippy::manual_checked_ops,
-    reason = "This code becomes less readable by applying the lint"
-)]
 pub fn generic_transform_inplace<
     const MULTIPLY: u8, // 1 premultiply, 2 unmultiply
     const SWAP_RB: bool,
@@ -669,7 +726,9 @@ pub fn generic_transform_inplace<
 >(
     pixels: &mut [u8],
 ) {
-    for rgba in pixels.chunks_mut(4) {
+    let (chunks, remainder) = pixels.as_chunks_mut::<4>();
+    debug_assert!(remainder.is_empty());
+    for rgba in chunks {
         match MULTIPLY {
             1 => {
                 let a = rgba[3];
@@ -679,12 +738,14 @@ pub fn generic_transform_inplace<
                 rgba[2] = multiply_u8_color(rgba[2], a);
             },
             2 => {
-                let a = rgba[3] as u32;
+                let a = rgba[3];
 
-                if a > 0 {
-                    rgba[0] = (rgba[0] as u32 * 255 / a) as u8;
-                    rgba[1] = (rgba[1] as u32 * 255 / a) as u8;
-                    rgba[2] = (rgba[2] as u32 * 255 / a) as u8;
+                if let Some(a) = NonZeroU8::new(a) &&
+                    a != NonZeroU8::MAX
+                {
+                    rgba[0] = unmultiply_u8_color(rgba[0], a);
+                    rgba[1] = unmultiply_u8_color(rgba[1], a);
+                    rgba[2] = unmultiply_u8_color(rgba[2], a);
                 }
             },
             _ => {},
@@ -742,10 +803,10 @@ enum GenericImageDecoder<R: std::io::BufRead + std::io::Seek> {
     Ico(Box<ico::IcoDecoder<R>>),
 }
 
-fn make_decoder(
+fn make_decoder<B: AsRef<[u8]>>(
     format: ImageFormat,
-    buffer: &[u8],
-) -> ImageResult<GenericImageDecoder<Cursor<&[u8]>>> {
+    buffer: B,
+) -> ImageResult<GenericImageDecoder<Cursor<B>>> {
     let limits = Limits::default();
     let reader = Cursor::new(buffer);
     Ok(match format {
@@ -801,6 +862,7 @@ fn decode_static_image(
         format: PixelFormat::RGBA8,
         frames: vec![frame],
         bytes: Arc::new(rgba.into_vec()),
+        animation: None,
         id: None,
         cors_status,
         is_opaque,
@@ -811,75 +873,47 @@ fn decode_static_image(
 fn decode_animated_image<'a, T>(
     cors_status: CorsStatus,
     animated_image_decoder: T,
+    buffer: &[u8],
 ) -> Option<RasterImage>
 where
     T: AnimationDecoder<'a>,
 {
-    let mut width = 0;
-    let mut height = 0;
-
-    // This uses `map_while`, because the first non-decodable frame seems to
-    // send the frame iterator into an infinite loop. See
-    // <https://github.com/image-rs/image/issues/2442>.
-    let mut frame_data = vec![];
-    let mut total_number_of_bytes = 0;
-    let mut is_opaque = true;
     let loop_count = match animated_image_decoder.loop_count() {
         LoopCount::Finite(repeat_time) => Repeat::Finite(repeat_time),
         LoopCount::Infinite => Repeat::Infinite,
     };
-    let frames: Vec<ImageFrame> = animated_image_decoder
-        .into_frames()
-        .map_while(|decoded_frame| {
-            let mut animated_frame = match decoded_frame {
-                Ok(decoded_frame) => decoded_frame,
-                Err(error) => {
-                    debug!("decode Animated frame error: {error}");
-                    return None;
-                },
-            };
-
-            // Store pre-multiplied data as that prevents having to do conversions of the data at later
-            // times. This does cause an issue with some canvas APIs. See:
-            // https://github.com/servo/servo/issues/40257
-            is_opaque = rgba8_premultiply_inplace(animated_frame.buffer_mut()) && is_opaque;
-
-            let frame_start = total_number_of_bytes;
-            total_number_of_bytes += animated_frame.buffer().len();
-
-            // The image size should be at least as large as the largest frame.
-            let frame_width = animated_frame.buffer().width();
-            let frame_height = animated_frame.buffer().height();
-            width = cmp::max(width, frame_width);
-            height = cmp::max(height, frame_height);
-
-            let frame = ImageFrame {
-                byte_range: frame_start..total_number_of_bytes,
-                delay: Some(Duration::from(animated_frame.delay())),
-                width: frame_width,
-                height: frame_height,
-            };
-
-            frame_data.push(animated_frame);
-
-            Some(frame)
-        })
-        .collect();
-
+    let first = animated_image_decoder.into_frames().next()?.ok()?;
+    let (width, height) = first.buffer().dimensions();
+    let mut frames = Vec::new();
+    // Keep the valid prefix even if a later container block is truncated.
+    let _ = animation::delays(buffer, |delay| {
+        let index = frames.len();
+        frames.push(ImageFrame {
+            byte_range: index..index,
+            delay: Some(delay),
+            width,
+            height,
+        });
+    });
+    let poster = ImageFrame {
+        byte_range: 0..first.buffer().len(),
+        delay: Some(first.delay().into()),
+        width,
+        height,
+    };
     if frames.is_empty() {
-        debug!("Animated Image decoding error");
-        return None;
+        frames.push(poster);
+    } else {
+        frames[0] = poster;
     }
-
-    // Coalesce the frame data into one single shared memory region.
-    let mut bytes = Vec::with_capacity(total_number_of_bytes);
-    for frame in frame_data {
-        bytes.extend_from_slice(frame.buffer());
-    }
+    let mut bytes = first.into_buffer().into_raw();
+    let is_opaque = rgba8_premultiply_inplace(&mut bytes) && frames.len() == 1;
+    let animation = (frames.len() > 1).then(|| EncodedAnimation(Arc::new(buffer.to_vec())));
 
     Some(RasterImage {
         metadata: ImageMetadata { width, height },
         cors_status,
+        animation,
         frames,
         id: None,
         format: PixelFormat::RGBA8,
@@ -892,6 +926,41 @@ where
 #[cfg(test)]
 mod test {
     use super::detect_image_format;
+
+    #[test]
+    fn premultiply_tracks_opacity_and_clears_transparent_colors() {
+        let mut pixels = [100, 50, 25, 255, 255, 127, 1, 0, 255, 127, 1, 128];
+        assert!(super::rgba8_premultiply_inplace(&mut pixels[..4]));
+        assert!(!super::rgba8_premultiply_inplace(&mut pixels));
+        assert_eq!(pixels, [100, 50, 25, 255, 0, 0, 0, 0, 128, 64, 1, 128]);
+    }
+
+    #[test]
+    fn unmultiply_rounds_and_round_trips_every_premultiplied_channel() {
+        for alpha in 1..=u8::MAX {
+            for color in 0..=alpha {
+                let original = [color, alpha, 0, alpha];
+                let mut pixel = original;
+                super::unmultiply_inplace::<false>(&mut pixel);
+                let expected = (255.0 * f64::from(color) / f64::from(alpha)).round() as u8;
+                assert_eq!(pixel, [expected, 255, 0, alpha]);
+                assert_eq!(super::rgba8_premultiply_inplace(&mut pixel), alpha == 255);
+                assert_eq!(pixel, original);
+            }
+        }
+    }
+
+    #[test]
+    fn unmultiply_preserves_swap_and_clear_alpha_semantics() {
+        let original = [1, 2, 3, 0, 1, 0, 2, 2, 4, 5, 6, 255];
+        let mut pixels = original;
+        super::unmultiply_inplace::<true>(&mut pixels);
+        assert_eq!(pixels, [1, 2, 3, 0, 255, 0, 128, 2, 6, 5, 4, 255]);
+
+        let mut pixels = original;
+        super::generic_transform_inplace::<2, true, true>(&mut pixels);
+        assert_eq!(pixels, [3, 2, 1, 255, 255, 0, 128, 255, 6, 5, 4, 255]);
+    }
 
     #[test]
     fn test_supported_images() {

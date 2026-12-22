@@ -9,7 +9,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CStr;
 use std::mem;
 use std::ops::{Deref, Index};
-use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,10 +31,9 @@ use js::jsapi::{
 use js::jsval::UndefinedValue;
 use js::panic::maybe_resume_unwind;
 use js::realm::CurrentRealm;
-use js::rust::wrappers2::Compile1;
 use js::rust::{
     CustomAutoRooter, CustomAutoRooterGuard, HandleValue, MutableHandleValue, ParentRuntime,
-    Runtime, get_object_class, transform_str_to_source_text,
+    Runtime, get_object_class,
 };
 use js::{JSCLASS_IS_DOMJSCLASS, JSCLASS_IS_GLOBAL};
 use net_traits::blob_url_store::BlobBuf;
@@ -119,9 +117,6 @@ use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventsource::EventSource;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::file::File;
-use crate::dom::globalscope::script_execution::{
-    ErrorReporting, evaluate_script, fill_compile_options,
-};
 use crate::dom::idbfactory::IDBFactory;
 use crate::dom::messageport::MessagePort;
 use crate::dom::paintworkletglobalscope::PaintWorkletGlobalScope;
@@ -149,9 +144,7 @@ use crate::messaging::{CommonScriptMsg, ScriptEventLoopReceiver, ScriptEventLoop
 use crate::microtask::Microtask;
 use crate::network_listener::{FetchResponseListener, NetworkListener};
 use crate::realms::enter_auto_realm;
-use crate::script_module::{
-    ImportMap, ModuleRequest, ModuleStatus, ResolvedModule, ScriptFetchOptions,
-};
+use crate::script_module::{ImportMap, ModuleRequest, ModuleStatus, ResolvedModule};
 use crate::script_runtime::{CanGc, JSContext as SafeJSContext, ThreadSafeJSContext};
 use crate::script_thread::{ScriptThread, with_script_thread};
 use crate::task_manager::TaskManager;
@@ -2938,45 +2931,29 @@ impl GlobalScope {
     }
 
     /// Evaluate JS code on this global scope.
-    #[expect(unsafe_code)]
     pub(crate) fn evaluate_js_on_global(
         &self,
         cx: &mut CurrentRealm,
         code: Cow<'_, str>,
         filename: &str,
-        introduction_type: Option<&'static CStr>,
+        _introduction_type: Option<&'static CStr>,
         rval: Option<MutableHandleValue>,
     ) -> Result<(), JavaScriptEvaluationError> {
         assert!(self.can_run_script());
 
         run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
-            let url = self.api_base_url();
-            let fetch_options = ScriptFetchOptions::default_classic_script();
-
-            let options = fill_compile_options(
-                cx,
-                filename,
-                introduction_type,
-                ErrorReporting::Unmuted,
-                rval.is_none(), // noScriptRval
-                1,              // lineno
-            );
-
-            let mut source = transform_str_to_source_text(&code);
-            rooted!(&in(cx) let compiled_script = unsafe { Compile1(cx, options.ptr, &mut source) });
-
-            let Some(script) = NonNull::new(*compiled_script) else {
+            let Some(script) = js::v8_glue::BoundScript::compile(&code, filename, 1, false) else {
                 debug!("error compiling Dom string");
                 report_pending_exception(cx);
                 return Err(JavaScriptEvaluationError::CompilationFailure);
             };
 
-            rooted!(&in(cx) let mut value = UndefinedValue());
-            let rval = rval.unwrap_or_else(|| value.handle_mut());
-
-            if !evaluate_script(cx, script, url, fetch_options, rval) {
+            let Some(value) = script.run() else {
                 let error_info = take_and_report_pending_exception_for_api(cx);
                 return Err(JavaScriptEvaluationError::EvaluationFailure(error_info));
+            };
+            if let Some(mut rval) = rval {
+                rval.set(value);
             }
 
             maybe_resume_unwind();

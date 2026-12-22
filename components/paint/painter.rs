@@ -64,6 +64,11 @@ use crate::web_content_animation::WebContentAnimator;
 use crate::webrender_external_images::WebGLExternalImages;
 use crate::webview_renderer::{PinchZoomResult, ScrollResult, UnknownWebView, WebViewRenderer};
 
+enum CachedAnimation {
+    Raw(Arc<Vec<u8>>),
+    Deferred(embedder_traits::AnimationPlayer),
+}
+
 /// A [`Painter`] is responsible for all of the painting to a particular [`RenderingContext`].
 /// This holds all of the WebRender specific data structures and state necessary for painting
 /// and handling events that happen to `WebView`s that use a particular [`RenderingContext`].
@@ -125,9 +130,8 @@ pub(crate) struct Painter {
     /// Calculater for largest-contentful-paint.
     lcp_calculator: LargestContentfulPaintCalculator,
 
-    /// A cache that stores data for all animating images uploaded to WebRender. This is used
-    /// for animated images, which only need to update their offset in the data.
-    animation_image_cache: FxHashMap<ImageKey, Arc<Vec<u8>>>,
+    /// Per-image decoder state lives until the image key is deleted.
+    animation_image_cache: FxHashMap<ImageKey, CachedAnimation>,
 
     /// A [`WebContentAnimator`] used to manage web content-derived animations. Currently this only
     /// manages blinking caret animations.
@@ -337,6 +341,17 @@ impl Painter {
 
     pub(crate) fn webview_renderer(&self, webview_id: WebViewId) -> Option<&WebViewRenderer> {
         self.webview_renderers.get(&webview_id)
+    }
+
+    pub(crate) fn has_document_frame(&self, id: WebViewId) -> bool {
+        let Some(root) = self.webview_renderer(id).and_then(|view| view.root_pipeline_id) else {
+            return false;
+        };
+        // Epoch zero is the empty transaction installed before the first layout.
+        self.webrender_renderer
+            .as_ref()
+            .and_then(|wr| wr.current_epoch(self.webrender_document, root.into()))
+            .is_some_and(|epoch| epoch.0 != 0)
     }
 
     pub(crate) fn webview_renderer_mut(
@@ -1037,10 +1052,19 @@ impl Painter {
         is_animated_image: bool,
     ) -> ImageData {
         match data {
+            SerializableImageData::Animation { poster, source } => {
+                let poster = poster.into_arc_vec();
+                let player =
+                    embedder_traits::AnimationPlayer::new(source.into_arc_vec(), poster.clone());
+                self.animation_image_cache
+                    .insert(key, CachedAnimation::Deferred(player));
+                ImageData::Raw(poster)
+            },
             SerializableImageData::Raw(shared_memory) => {
                 let data = shared_memory.into_arc_vec();
                 if is_animated_image {
-                    self.animation_image_cache.insert(key, Arc::clone(&data));
+                    self.animation_image_cache
+                        .insert(key, CachedAnimation::Raw(data.clone()));
                 }
                 ImageData::Raw(data)
             },
@@ -1075,15 +1099,28 @@ impl Painter {
                     }
                     txn.update_image(key, desc, data.into(), &DirtyRect::All)
                 },
-                ImageUpdate::UpdateImageForAnimation(image_key, desc) => {
-                    let Some(image) = self.animation_image_cache.get(&image_key) else {
+                ImageUpdate::UpdateImageForAnimation(image_key, mut desc) => {
+                    let Some(image) = self.animation_image_cache.get_mut(&image_key) else {
                         error!("Could not find image key in image cache.");
                         continue;
+                    };
+                    let bytes = match image {
+                        CachedAnimation::Raw(bytes) => bytes.clone(),
+                        CachedAnimation::Deferred(player) => {
+                            let Ok(index) = usize::try_from(desc.offset) else {
+                                continue;
+                            };
+                            let Some(bytes) = player.frame(index) else {
+                                continue;
+                            };
+                            desc.offset = 0;
+                            bytes
+                        },
                     };
                     txn.update_image(
                         image_key,
                         desc,
-                        ImageData::new_shared(image.clone()),
+                        ImageData::new_shared(bytes),
                         &DirtyRect::All,
                     );
                 },

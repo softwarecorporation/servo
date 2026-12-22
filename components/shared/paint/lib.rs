@@ -742,8 +742,8 @@ pub enum ImageUpdate {
         SerializableImageData,
         Option<Epoch>,
     ),
-    /// Update an [`ImageDescriptor`] for an existing image. This is used primarily
-    /// to modify the data offset for image animations.
+    /// The descriptor offset is a frame index for deferred animations, or a
+    /// byte offset for raw images. Only byte offsets reach WebRender.
     UpdateImageForAnimation(ImageKey, ImageDescriptor),
 }
 
@@ -781,14 +781,21 @@ pub enum SerializableImageData {
     /// An image owned by the embedding, and referenced by WebRender. This may
     /// take the form of a texture or a heap-allocated buffer.
     External(ExternalImageData),
+    /// Sent once on registration. Subsequent animation updates carry no pixels.
+    Animation {
+        poster: GenericSharedMemory,
+        source: GenericSharedMemory,
+    },
 }
 
 impl From<SerializableImageData> for ImageData {
     fn from(value: SerializableImageData) -> Self {
         match value {
-            SerializableImageData::Raw(shared_memory) => {
-                ImageData::Raw(shared_memory.into_arc_vec())
-            },
+            SerializableImageData::Raw(shared_memory)
+            | SerializableImageData::Animation {
+                poster: shared_memory,
+                ..
+            } => ImageData::Raw(shared_memory.into_arc_vec()),
             SerializableImageData::External(image) => ImageData::External(image),
         }
     }

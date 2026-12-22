@@ -756,6 +756,11 @@ impl WebView {
         self.inner().servo.paint().render(self.id());
     }
 
+    /// Whether the painted surface includes the root document rather than only its clear color.
+    pub fn has_document_frame(&self) -> bool {
+        self.inner().servo.paint().has_document_frame(self.id())
+    }
+
     /// Get the [`UserContentManager`] associated with this [`WebView`].
     pub fn user_content_manager(&self) -> Option<Rc<UserContentManager>> {
         self.inner().user_content_manager.clone()

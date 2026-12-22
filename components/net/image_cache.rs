@@ -130,7 +130,13 @@ fn set_webrender_image_key(
 
     let (descriptor, ipc_shared_memory, should_be_cached) =
         image.webrender_image_descriptor_and_data_for_frame(0);
-    let data = SerializableImageData::Raw(ipc_shared_memory);
+    let data = match &image.animation {
+        Some(animation) => SerializableImageData::Animation {
+            poster: ipc_shared_memory,
+            source: animation.to_shared(),
+        },
+        None => SerializableImageData::Raw(ipc_shared_memory),
+    };
 
     paint_api.add_image(image_key, descriptor, data, should_be_cached);
     image.id = Some(image_key);
@@ -1070,6 +1076,7 @@ impl ImageCache for ImageCacheImpl {
                 format: PixelFormat::RGBA8,
                 frames: vec![frame],
                 bytes: Arc::new(bytes),
+                animation: None,
                 id: None,
                 cors_status: vector_image.cors_status,
                 is_opaque: false,
