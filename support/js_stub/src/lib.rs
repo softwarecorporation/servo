@@ -6464,12 +6464,15 @@ pub mod rust {
             false
         }
         #[cfg(feature = "v8")]
+        /// Sets `id` on `obj` with `v`. A property that a prototype of `obj`
+        /// holds as an accessor is set by its setter with `receiver` as `this`.
+        /// Any other property is stored on the object itself.
         pub unsafe fn SetPropertyIgnoringNamedGetter<C: ?Sized, O, I, V, R, D, S>(
             _cx: &C,
             obj: O,
             id: I,
             v: V,
-            _receiver: R,
+            receiver: R,
             _desc: D,
             result: S,
         ) -> bool
@@ -6477,13 +6480,16 @@ pub mod rust {
             O: Into<*mut jsapi::JSObject>,
             I: Into<jsapi::jsid>,
             V: jsapi::ToJsapiPropertyValue,
+            R: Into<*const jsapi::JSVal>,
             S: jsapi::SetObjectOpResultOut,
         {
-            let ok = crate::v8_glue::set_property_by_jsid(
-                obj.into(),
-                id.into(),
-                v.to_jsapi_property_value(),
-            );
+            let (obj, id) = (obj.into(), id.into());
+            let value = v.to_jsapi_property_value();
+            // SAFETY: the caller passes a handle to a value that lives for the call.
+            let receiver = unsafe { *receiver.into() };
+            let set = crate::bindings_bridge::set_property_through_accessor(obj, id, value, receiver);
+            let ok = set
+                .unwrap_or_else(|| crate::v8_glue::set_property_by_jsid(obj, id, value));
             if ok {
                 result.set_object_op_success();
             }

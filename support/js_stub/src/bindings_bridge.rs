@@ -188,6 +188,63 @@ pub(crate) fn v8_to_jsval<'a, 'b>(
     }
 }
 
+/// Sets `id` on `obj` as page script sets a property that the object holds
+/// through an accessor: the setter is called with `receiver` as `this`. The
+/// accessor is looked for on the expando object of a DOM proxy, where the
+/// binding looks when it reads, then on the prototype of the object and the
+/// prototypes above it. Returns `None` when no accessor is found, so that
+/// the caller can store the value on the object itself.
+pub(crate) fn set_property_through_accessor(
+    obj: *mut jsapi::JSObject,
+    id: jsapi::jsid,
+    value: jsapi::JSVal,
+    receiver: jsapi::JSVal,
+) -> Option<bool> {
+    if !v8_glue::isolate_ready() {
+        return None;
+    }
+    v8_glue::with_scope(|hs| {
+        let key = v8_glue::property_key(hs, id)?;
+        let value = jsval_to_v8(hs, value)?;
+        let receiver = jsval_to_v8(hs, receiver)?;
+        let expando = v8_glue::get_proxy_private(obj);
+        let start = if expando.is_object() {
+            v8_glue::lookup_object(expando.to_object())?
+        } else {
+            let prototype = v8_glue::get_prototype(obj);
+            if prototype.is_null() {
+                return None;
+            }
+            v8_glue::lookup_object(prototype)?
+        };
+        let mut current = v8::Local::new(hs, start);
+        let setter_key: v8::Local<v8::Value> = v8::String::new(hs, "set")?.into();
+        loop {
+            if let Some(descriptor) = v8_glue::own_property_descriptor(hs, current, key)
+                && !descriptor.is_undefined()
+            {
+                // A data property, or an accessor with no setter, is left to the caller.
+                let Ok(setter) = v8::Local::<v8::Function>::try_from(
+                    descriptor.to_object(hs)?.get(hs, setter_key)?,
+                ) else {
+                    return None;
+                };
+                let called = {
+                    let mut try_catch = v8::TryCatch::new(hs);
+                    setter.call(&mut try_catch, receiver, &[value])
+                };
+                if called.is_none() {
+                    throw_pending(hs);
+                }
+                return Some(called.is_some());
+            }
+            let above = current.get_prototype(hs)?;
+            let object = above.to_object(hs)?;
+            current = v8::Local::new(hs, object);
+        }
+    })
+}
+
 /// Reads `id` from `obj` as page script reads a property of it: the property
 /// is the one the shim keeps for `obj` in its table, else the one on its V8
 /// object, which is read with `receiver` as `this`. Returns `None` when `obj`

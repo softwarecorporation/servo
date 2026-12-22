@@ -1366,6 +1366,20 @@ pub(crate) fn reflect_get<'s>(
 }
 
 /// `Reflect.set(target, key, value, receiver)`: whether the assignment took.
+/// The descriptor of `key` as an own property of `object`, which is undefined
+/// when `object` has no such own property.
+pub(crate) fn own_property_descriptor<'s>(
+    scope: &mut v8::HandleScope<'s>,
+    object: v8::Local<v8::Object>,
+    key: v8::Local<v8::Value>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    reflect_function(scope, "getOwnPropertyDescriptor")?.call(
+        scope,
+        object.into(),
+        &[object.into(), key],
+    )
+}
+
 fn reflect_set<'s>(
     scope: &mut v8::HandleScope<'s>,
     target: v8::Local<'_, v8::Object>,
