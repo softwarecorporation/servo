@@ -2653,9 +2653,6 @@ pub mod jsapi {
     pub fn JS_AddInterruptCallback<C, F>(_cx: C, _callback: F) -> bool {
         false
     }
-    pub fn JS_FreezeObject<C, O>(_cx: C, _obj: O) -> bool {
-        false
-    }
     #[cfg(not(feature = "v8"))]
     pub fn JS_ForwardSetPropertyTo<C, O, I, V, R, S>(
         _cx: C,
@@ -5826,7 +5823,7 @@ pub mod rust {
         pub use super::super::jsapi::{
             ArrayBufferClone, ArrayBufferCopyData, GetSavedFrameColumn,
             GetSavedFrameFunctionDisplayName, GetSavedFrameLine, GetSavedFrameSource,
-            HasDefinedArrayBufferDetachKey, JS_FreezeObject, JS_GetArrayBufferViewBuffer,
+            HasDefinedArrayBufferDetachKey, JS_GetArrayBufferViewBuffer,
             JS_GetFunctionDisplayId, JS_GetFunctionId, JS_NewBigInt64ArrayWithBuffer,
             JS_NewBigUint64ArrayWithBuffer, JS_NewDataView, JS_NewFloat16ArrayWithBuffer,
             JS_NewFloat32ArrayWithBuffer, JS_NewFloat64ArrayWithBuffer, JS_NewInt8ArrayWithBuffer,

@@ -14,7 +14,7 @@ use js::rust::{HandleObject, MutableHandleObject};
 use crate::DomTypes;
 use crate::constant::ConstantSpec;
 use crate::guard::Guard;
-use crate::interface::{create_object, define_on_global_object};
+use crate::interface::create_object;
 
 /// The class of a namespace object.
 #[derive(Clone, Copy)]
@@ -59,5 +59,5 @@ pub(crate) fn create_namespace_object<D: DomTypes>(
         constants,
         rval.reborrow(),
     );
-    define_on_global_object(cx, global, name, rval.handle());
+    js::v8_glue::define_interface(global.get(), name, rval.get());
 }

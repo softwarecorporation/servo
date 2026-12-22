@@ -1068,6 +1068,16 @@ def getJSToNativeConversionInfo(type: IDLType, descriptorProvider: DescriptorPro
             typeName = "AllowSharedUint8Array"
         elif typeName in ("ArrayBuffer", "ArrayBufferView"):
             conversion = "from_allow_shared" if type.hasAllowShared() else "from_webidl"
+            if isMember == "Union":
+                # Once the buffer brand matches, invalid storage must throw instead
+                # of falling through to a string member such as BodyInit's USVString.
+                brand = "is_array_buffer_view" if typeName == "ArrayBufferView" else "is_array_buffer"
+                unwrapFailureCode = (
+                    f'if js::v8_glue::{brand}(${{val}}.get().to_object()) {{\n'
+                    f'    js::error::throw_type_error(cx.raw_cx(), c"Invalid {typeName} backing store.");\n'
+                    f'    {exceptionCode}\n'
+                    f'}}\n{unwrapFailureCode}'
+                )
 
         # For safety, we want to return types that are already rooted so callers
         # don't have to think about it.

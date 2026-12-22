@@ -192,6 +192,16 @@ pub(crate) struct HTMLImageElement {
 }
 
 impl HTMLImageElement {
+    // A detached image has no layout box. Avoid flushing the owner document
+    // just to read a dimension supplied by the constructor or an attribute.
+    fn detached_dimension(&self, name: &LocalName) -> Option<u32> {
+        self.upcast::<Element>()
+            .with_attribute(&ns!(), name, |attr| {
+                parse_unsigned_integer(attr.value().chars()).ok()
+            })
+            .flatten()
+    }
+
     // https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument
     pub(crate) fn is_usable(&self) -> Fallible<bool> {
         // If image has an intrinsic width or intrinsic height (or both) equal to zero, then return bad.
@@ -1823,6 +1833,11 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
     // <https://html.spec.whatwg.org/multipage/#dom-img-width>
     fn Width(&self) -> u32 {
         let node = self.upcast::<Node>();
+        if !node.is_connected() {
+            return self
+                .detached_dimension(&local_name!("width"))
+                .unwrap_or_else(|| self.NaturalWidth());
+        }
         node.content_box()
             .map(|rect| rect.size.width.to_px() as u32)
             .unwrap_or_else(|| self.NaturalWidth())
@@ -1834,6 +1849,11 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
     // <https://html.spec.whatwg.org/multipage/#dom-img-height>
     fn Height(&self) -> u32 {
         let node = self.upcast::<Node>();
+        if !node.is_connected() {
+            return self
+                .detached_dimension(&local_name!("height"))
+                .unwrap_or_else(|| self.NaturalHeight());
+        }
         node.content_box()
             .map(|rect| rect.size.height.to_px() as u32)
             .unwrap_or_else(|| self.NaturalHeight())
@@ -2124,6 +2144,19 @@ impl VirtualMethods for HTMLImageElement {
         // Step 1. If insertedNode's parent is a picture element, then, count this as a relevant
         // mutation for insertedNode.
         if parent.is::<HTMLPictureElement>() && std::ptr::eq(&*parent, context.parent) {
+            // A completed plain src stays current when the picture has no alternative.
+            // Resetting it to unavailable would reject an already queued decode().
+            if matches!(self.current_request.borrow().state, State::CompletelyAvailable) &&
+                matches!(self.image_request.get(), ImageRequestPhase::Current) &&
+                !self.upcast::<Element>().has_attribute(&local_name!("srcset")) &&
+                !self.upcast::<Node>()
+                    .preceding_siblings()
+                    .any(|n| n.is::<HTMLSourceElement>()) &&
+                self.current_request.borrow().final_url.as_ref()
+                    .is_some_and(|url| url.as_str() == self.Src().0)
+            {
+                return;
+            }
             self.update_the_image_data(cx);
         }
     }

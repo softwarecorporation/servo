@@ -12,7 +12,6 @@ use js::conversions::ToJSValConvertible;
 use js::glue::{IsWrapper, JSPrincipalsCallbacks, UnwrapObjectStatic};
 use js::jsapi::{CallArgs, DOMCallbacks, JSObject};
 use js::realm::CurrentRealm;
-use js::rust::wrappers2::JS_FreezeObject;
 use js::rust::{HandleObject, MutableHandleValue, get_object_class, is_dom_class};
 use script_bindings::interfaces::{DomHelpers, Interface};
 use script_bindings::reflector::{DomObject, DomObjectWrap, reflect_dom_object_with_cx};
@@ -62,7 +61,7 @@ pub(crate) fn to_frozen_array<T: ToJSValConvertible>(
     );
 
     rooted!(&in(cx) let obj = rval.to_object());
-    unsafe { JS_FreezeObject(cx, obj.handle()) };
+    assert!(js::v8_glue::frozen::freeze_object(obj.get()));
 }
 
 /// Returns wether `obj` is a platform object using static unwrap

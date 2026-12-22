@@ -451,9 +451,7 @@ fn native_function(
     let Some(op) = wrapper.op else {
         return Some(jsapi::JSVal::undefined());
     };
-    let handle = create_function(cs, op, None, length)?;
-    let function = v8::Local::<v8::Function>::try_from(object_local(cs, handle)?).ok()?;
-    function.set_name(v8::String::new(cs, name)?);
+    let handle = create_function(cs, name, op, None, length)?;
     FUNCTIONS.with(|f| f.borrow_mut().insert(handle as usize, wrapper.info));
     v8_glue::register_native(handle, Some(op));
     Some(jsapi::JSVal::from_object(handle))
@@ -461,6 +459,7 @@ fn native_function(
 
 pub(crate) fn create_function(
     cs: &v8::PinScope,
+    name: &str,
     op: Native,
     construct: Option<Native>,
     length: i32,
@@ -481,6 +480,7 @@ pub(crate) fn create_function(
         })
         .length(length)
         .build(cs)?;
+    function.set_name(v8::String::new(cs, name)?);
     let handle = v8_glue::store_object(cs, function.into());
     CALLS.with(|calls| calls.borrow_mut()[index as usize].1 = handle);
     Some(handle)
@@ -498,15 +498,20 @@ fn native_callback(
     else {
         return;
     };
-    // Pass the actual receiver, never the holder. Servo's generic_call
-    // applies the interface, cross-origin and lenient-this policies.
-    let Some(this) = receiver_handle(scope, args.this()) else {
-        return;
+    let receiver = if args.is_construct_call() {
+        // WebIDL constructors create their own reflector using newTarget. Do not
+        // permanently register V8's unused provisional receiver in the DOM map.
+        jsapi::JSVal::undefined()
+    } else {
+        let Some(this) = receiver_handle(scope, args.this()) else {
+            return;
+        };
+        jsapi::JSVal::from_object(this)
     };
     let argc = args.length();
     let mut vp = Vec::with_capacity(2 + argc as usize + usize::from(args.is_construct_call()));
     vp.push(jsapi::JSVal::from_object(callee));
-    vp.push(jsapi::JSVal::from_object(this));
+    vp.push(receiver);
     for i in 0..argc {
         vp.push(v8_to_jsval(scope, args.get(i)));
     }

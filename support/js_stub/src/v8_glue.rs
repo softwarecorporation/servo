@@ -45,6 +45,7 @@ fn object_classes() -> &'static Mutex<HashMap<usize, usize>> {
 
 mod buffers;
 pub use buffers::*;
+pub mod frozen;
 pub mod record;
 pub mod stream_buffers;
 pub mod json;
@@ -531,8 +532,33 @@ pub fn js_new_object() -> *mut jsapi::JSObject {
     })
 }
 
+pub fn callback_interface(name: &std::ffi::CStr, call: jsapi::NativeCallback) -> *mut jsapi::JSObject {
+    with_scope(|scope| {
+        crate::bindings_bridge::create_function(scope, name.to_str().ok()?, call, None, 0)
+    })
+    .expect("create WebIDL callback interface")
+}
+
+pub fn define_interface(global: *mut jsapi::JSObject, name: &std::ffi::CStr, obj: *mut jsapi::JSObject) {
+    // Replace the lazy accessor on the global itself. A property on Window.prototype
+    // would remain visible after the page deletes its own constructor.
+    with_scope(|scope| {
+        let target = v8::Local::new(scope, lookup_object(global)?);
+        let value = v8::Local::new(scope, lookup_object(obj)?);
+        let name = name.to_str().ok()?;
+        let key = v8::String::new(scope, name)?;
+        // Defining over a native accessor can invoke it again before the
+        // generated callback interface has registered its constructor.
+        target.delete(scope, key.into())?.then_some(())?;
+        target
+            .define_own_property(scope, key.into(), value.into(), v8::PropertyAttribute::DONT_ENUM)?
+            .then_some(())?;
+        Some(set_property_side_table(global, name, jsapi::JSVal::from_object(obj)))
+    });
+}
+
 pub fn interface_constructor(
-    class: &'static jsapi::JSClass,
+    class: Option<&'static jsapi::JSClass>,
     call: jsapi::NativeCallback,
     construct: jsapi::NativeCallback,
     name: &std::ffi::CStr,
@@ -541,24 +567,31 @@ pub fn interface_constructor(
 ) -> *mut jsapi::JSObject {
     let handle = with_scope(|scope| {
         use v8::PropertyAttribute as Attr;
-        let handle = crate::bindings_bridge::create_function(scope, call, Some(construct), length)?;
+        let handle = crate::bindings_bridge::create_function(
+            scope, name.to_str().ok()?, call, Some(construct), length,
+        )?;
         let ctor = v8::Local::<v8::Function>::try_from(object_value(scope, handle)?).ok()?;
-        ctor.set_name(v8::String::new(scope, name.to_str().ok()?)?);
         let proto = v8::Local::new(scope, lookup_object(prototype)?);
         let key = v8::String::new(scope, "prototype")?;
         let attrs = Attr::DONT_ENUM | Attr::DONT_DELETE | Attr::READ_ONLY;
         if !ctor.define_own_property(scope, key.into(), proto.into(), attrs)? {
             return None;
         }
+        // Legacy factories share the interface prototype without replacing its constructor.
+        if class.is_none() {
+            return Some(handle);
+        }
         let key = v8::String::new(scope, "constructor")?;
         proto.define_own_property(scope, key.into(), ctor.into(), Attr::DONT_ENUM)?
             .then_some(handle)
     })
     .expect("create WebIDL constructor");
-    object_classes()
-        .lock()
-        .unwrap()
-        .insert(handle as usize, std::ptr::from_ref(class) as usize);
+    if let Some(class) = class {
+        object_classes()
+            .lock()
+            .unwrap()
+            .insert(handle as usize, std::ptr::from_ref(class) as usize);
+    }
     handle
 }
 
