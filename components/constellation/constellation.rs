@@ -1331,8 +1331,7 @@ where
                 self.handle_exit();
             },
             // Perform a navigation previously requested by script, if approved by the embedder.
-            // If there is already a pending page (self.pending_changes), it will not be overridden;
-            // However, if the id is not encompassed by another change, it will be.
+            // A navigation that is still pending for the same page gives way to it.
             EmbedderToConstellationMessage::AllowNavigationResponse(pipeline_id, allowed) => {
                 let pending = self.pending_approval_navigations.remove(&pipeline_id);
 
@@ -1383,8 +1382,7 @@ where
                 }
             },
             // Load a new page from a typed url
-            // If there is already a pending page (self.pending_changes), it will not be overridden;
-            // However, if the id is not encompassed by another change, it will be.
+            // A navigation that is still pending for the same webview gives way to it.
             EmbedderToConstellationMessage::LoadUrl(webview_id, url_request) => {
                 let mut load_data = LoadData::new_for_new_unrelated_webview(url_request.url);
 
@@ -1396,7 +1394,34 @@ where
                 let pipeline_id = match self.browsing_contexts.get(&ctx_id) {
                     Some(ctx) => ctx.pipeline_id,
                     None => {
-                        return warn!("{}: LoadUrl for unknown browsing context", webview_id);
+                        // The first page of the webview is still loading, and no
+                        // browsing context exists until it arrives. The new address
+                        // takes its place. The load used to be dropped, so a first
+                        // page that never finished kept its webview blank.
+                        let first = self
+                            .pending_changes
+                            .iter()
+                            .position(|change| change.webview_id == webview_id && change.new_browsing_context_info.is_some());
+                        let Some(index) = first else {
+                            return warn!("{}: LoadUrl for unknown browsing context", webview_id);
+                        };
+                        let change = self.pending_changes.remove(index);
+                        let info = change
+                            .new_browsing_context_info
+                            .expect("checked when the change was found");
+                        self.close_pipeline(
+                            change.new_pipeline_id,
+                            DiscardBrowsingContext::No,
+                            ExitPipelineMode::Normal,
+                        );
+                        self.start_first_page(
+                            webview_id,
+                            change.viewport_details,
+                            load_data,
+                            info.is_private,
+                            info.throttled,
+                        );
+                        return;
                     },
                 };
                 // Since this is a top-level load, initiated by the embedder, go straight to load_url,
@@ -3301,6 +3326,25 @@ where
         self.browsing_context_group_set
             .insert(new_bc_group_id, new_bc_group);
 
+        self.start_first_page(webview_id, viewport_details, load_data, is_private, throttled);
+
+        let painter_id = PainterId::from(webview_id);
+        self.system_font_service
+            .prefetch_font_keys_for_painter(painter_id);
+    }
+
+    /// Starts the first page of a webview: a pipeline whose activation makes
+    /// the browsing context of the webview.
+    fn start_first_page(
+        &mut self,
+        webview_id: WebViewId,
+        viewport_details: ViewportDetails,
+        load_data: LoadData,
+        is_private: bool,
+        throttled: bool,
+    ) {
+        let pipeline_id = PipelineId::new();
+        let browsing_context_id = BrowsingContextId::from(webview_id);
         self.new_pipeline(
             pipeline_id,
             browsing_context_id,
@@ -3326,10 +3370,6 @@ where
             }),
             viewport_details,
         });
-
-        let painter_id = PainterId::from(webview_id);
-        self.system_font_service
-            .prefetch_font_keys_for_painter(painter_id);
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -3910,12 +3950,23 @@ where
                 None
             },
             None => {
-                // Make sure no pending page would be overridden.
-                for change in &self.pending_changes {
-                    if change.browsing_context_id == browsing_context_id {
-                        // id that sent load msg is being changed already; abort
-                        return None;
-                    }
+                // A navigation of this page that is still pending gives way to the
+                // new one: the pipeline it was loading is closed, which takes it
+                // off the pending changes. The new navigation used to be dropped
+                // here, so a page whose load never finished kept its webview from
+                // loading anything else.
+                let pending: Vec<PipelineId> = self
+                    .pending_changes
+                    .iter()
+                    .filter(|change| change.browsing_context_id == browsing_context_id)
+                    .map(|change| change.new_pipeline_id)
+                    .collect();
+                for pending_pipeline_id in pending {
+                    self.close_pipeline(
+                        pending_pipeline_id,
+                        DiscardBrowsingContext::No,
+                        ExitPipelineMode::Normal,
+                    );
                 }
 
                 if self.get_activity(source_id) == DocumentActivity::Inactive {
