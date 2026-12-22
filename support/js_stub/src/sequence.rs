@@ -1,0 +1,193 @@
+//! WebIDL sequence conversion: https://webidl.spec.whatwg.org/#es-sequence
+
+use crate::bindings_bridge::{jsval_to_v8, v8_to_jsval};
+use crate::conversions::{ConversionResult, FromJSValConvertible};
+use crate::{jsapi, v8, v8_glue};
+
+// Keep only the iterator record alive between steps. Element conversion can
+// itself enter V8 (including for nested sequences), so release the scope first.
+struct IteratorRecord {
+    iterator: v8::Global<v8::Object>,
+    next: v8::Global<v8::Object>,
+}
+
+fn checked<R>(operation: impl FnOnce(&v8::PinScope) -> Option<R>) -> Result<Option<R>, ()> {
+    v8_glue::with_scope(|hs| {
+        v8::tc_scope!(scope, hs);
+        let result = operation(scope);
+        if let Some(exception) = scope.exception() {
+            v8_glue::set_pending_exception(v8_to_jsval(scope, exception));
+            return Err(());
+        }
+        Ok(result)
+    })
+}
+
+impl IteratorRecord {
+    fn open(scope: &v8::PinScope, value: jsapi::JSVal) -> Option<Self> {
+        let object = v8::Local::<v8::Object>::try_from(jsval_to_v8(scope, value)?).ok()?;
+        let method = object.get(scope, v8::Symbol::get_iterator(scope).into())?;
+        let method = v8::Local::<v8::Object>::try_from(method).ok()?;
+        if !method.is_callable() {
+            return None;
+        }
+        let iterator = method.call_as_function(scope, object.into(), &[])?;
+        let iterator = v8::Local::<v8::Object>::try_from(iterator).ok()?;
+        let next = iterator.get(scope, v8::String::new(scope, "next")?.into())?;
+        let next = v8::Local::<v8::Object>::try_from(next).ok()?;
+        if !next.is_callable() {
+            return None;
+        }
+        Some(Self {
+            iterator: v8::Global::new(scope, iterator),
+            next: v8::Global::new(scope, next),
+        })
+    }
+
+    fn step(&self, scope: &v8::PinScope) -> Option<Option<jsapi::JSVal>> {
+        let iterator = v8::Local::new(scope, &self.iterator);
+        let next = v8::Local::new(scope, &self.next);
+        let result = next.call_as_function(scope, iterator.into(), &[])?;
+        let result = v8::Local::<v8::Object>::try_from(result).ok()?;
+        let done = result.get(scope, v8::String::new(scope, "done")?.into())?;
+        if done.boolean_value(scope) {
+            return Some(None);
+        }
+        let value = result.get(scope, v8::String::new(scope, "value")?.into())?;
+        Some(Some(v8_to_jsval(scope, value)))
+    }
+}
+
+impl<T: FromJSValConvertible> FromJSValConvertible for Vec<T>
+where
+    T::Config: Clone,
+{
+    type Config = T::Config;
+
+    unsafe fn from_jsval(
+        cx: *mut jsapi::JSContext,
+        val: jsapi::HandleValue,
+        option: Self::Config,
+    ) -> Result<ConversionResult<Self>, ()> {
+        if !val.get().is_object() {
+            return Ok(ConversionResult::Failure(c"Expected an object".into()));
+        }
+        let Some(record) = checked(|scope| IteratorRecord::open(scope, val.get()))? else {
+            return Ok(ConversionResult::Failure(
+                c"Expected an iterable object".into(),
+            ));
+        };
+        let mut values = Vec::new();
+        loop {
+            let Some(item) = checked(|scope| record.step(scope))? else {
+                return Ok(ConversionResult::Failure(
+                    c"Expected an iterator result object".into(),
+                ));
+            };
+            let Some(item) = item else {
+                return Ok(ConversionResult::Success(values));
+            };
+            let handle = unsafe { jsapi::HandleValue::from_marked_location(&item) };
+            match unsafe { T::from_jsval(cx, handle, option.clone()) }? {
+                ConversionResult::Success(value) => values.push(value),
+                ConversionResult::Failure(message) => {
+                    return Ok(ConversionResult::Failure(message));
+                },
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ptr::null_mut;
+
+    use super::*;
+    use crate::conversions::ConversionBehavior;
+
+    fn convert<T: FromJSValConvertible>(
+        source: &str,
+        option: T::Config,
+    ) -> Result<ConversionResult<Vec<T>>, ()>
+    where
+        T::Config: Clone,
+    {
+        let value = v8_glue::evaluate_script_value(source).unwrap();
+        unsafe {
+            let handle = jsapi::HandleValue::from_marked_location(&value);
+            Vec::<T>::from_jsval(null_mut(), handle, option)
+        }
+    }
+
+    #[test]
+    fn converts_attribute_filters_and_nested_iterables_in_order() {
+        v8_glue::create_dom_global(null_mut(), null_mut(), null_mut());
+        let names = convert::<String>("['id', 'class', 'id']", ()).unwrap();
+        assert_eq!(names.get_success_value().unwrap(), ["id", "class", "id"]);
+        let nullable =
+            convert::<Option<String>>("[null, undefined, 'null', 'undefined']", ()).unwrap();
+        assert_eq!(
+            nullable.get_success_value().unwrap(),
+            [None, None, Some("null".into()), Some("undefined".into())]
+        );
+        let nested =
+            convert::<Vec<u8>>("[new Set([300, -1]), []]", ConversionBehavior::Clamp).unwrap();
+        assert_eq!(nested.get_success_value().unwrap(), [vec![255, 0], vec![]]);
+    }
+
+    #[test]
+    fn caches_next_and_stops_before_reading_completed_value() {
+        v8_glue::create_dom_global(null_mut(), null_mut(), null_mut());
+        let input = r#"({ [Symbol.iterator]() {
+            return { i: 0, next() {
+                this.next = null;
+                if (++this.i <= 2) return {value: this.i};
+                return {done: 'yes', get value() {throw 42}};
+            }};
+        }})"#;
+        let result = convert::<i32>(input, ConversionBehavior::Default).unwrap();
+        assert_eq!(result.get_success_value().unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn rejects_invalid_sequences_and_stops_on_element_failure() {
+        v8_glue::create_dom_global(null_mut(), null_mut(), null_mut());
+        for input in [
+            "null",
+            "'abc'",
+            "({length: 0})",
+            "({[Symbol.iterator]: 1})",
+            "({[Symbol.iterator]() {return 1}})",
+            "({[Symbol.iterator]() {return {next: () => 1}}})",
+        ] {
+            assert!(
+                matches!(
+                    convert::<String>(input, ()),
+                    Ok(ConversionResult::Failure(_))
+                ),
+                "{input}"
+            );
+        }
+        let input = "(function*(){ yield []; yield null; throw 42 })()";
+        assert!(matches!(
+            convert::<Vec<String>>(input, ()),
+            Ok(ConversionResult::Failure(_))
+        ));
+        assert!(v8_glue::take_pending_exception().is_none());
+    }
+
+    #[test]
+    fn preserves_exceptions_from_iterator_access_calls_and_results() {
+        v8_glue::create_dom_global(null_mut(), null_mut(), null_mut());
+        for input in [
+            "({get [Symbol.iterator]() {throw 42}})",
+            "({[Symbol.iterator]() {throw 42}})",
+            "(function*(){ yield 1; throw 42 })()",
+            "({[Symbol.iterator]() {return {next: () => ({get done(){throw 42}})}}})",
+            "({[Symbol.iterator]() {return {next: () => ({get value(){throw 42}})}}})",
+        ] {
+            assert!(convert::<jsapi::JSVal>(input, ()).is_err(), "{input}");
+            assert_eq!(v8_glue::take_pending_exception().unwrap().to_int32(), 42);
+        }
+    }
+}

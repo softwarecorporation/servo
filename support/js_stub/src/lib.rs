@@ -10,6 +10,9 @@ pub mod v8_glue;
 #[cfg(feature = "v8")]
 pub(crate) mod bindings_bridge;
 
+#[cfg(feature = "v8")]
+mod sequence;
+
 use std::cell::{RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::ptr;
@@ -484,10 +487,10 @@ pub mod glue {
         false
     }
     #[cfg(feature = "v8")]
-    pub fn CallJitSetterOp<O>(
+    pub fn CallJitSetterOp(
         info: *const jsapi::JSJitInfo,
         cx: *mut jsapi::JSContext,
-        obj: O,
+        obj: jsapi::HandleObject<'_>,
         this: *mut std::ffi::c_void,
         argc: u32,
         vp: *mut jsapi::JSVal,
@@ -4347,10 +4350,7 @@ pub mod rust {
                     vp.set_property_out(val);
                     true
                 },
-                None => {
-                    vp.set_property_out(jsapi::JSVal::undefined());
-                    true
-                },
+                None => false,
             }
         }
         #[cfg(not(feature = "v8"))]
@@ -6138,11 +6138,7 @@ pub mod rust {
             N: jsapi::ToBytePtr,
             V: super::wrappers::SetPropertyOut,
         {
-            match crate::v8_glue::get_property_by_name(obj.into(), name.to_byte_ptr()) {
-                Some(val) => vp.set_property_out(val),
-                None => vp.set_property_out(jsapi::JSVal::undefined()),
-            }
-            true
+            unsafe { super::wrappers::JS_GetProperty(_cx, obj, name, vp) }
         }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn JS_ClearPendingException<C: ?Sized>(_cx: &C) {}
@@ -8140,6 +8136,7 @@ pub mod conversions {
             unsafe { std::ops::Deref::deref(self).to_jsval(cx, rval) }
         }
     }
+    #[cfg(not(feature = "v8"))]
     impl<T> FromJSValConvertible for Vec<T>
     where
         T: FromJSValConvertible,
@@ -8150,7 +8147,7 @@ pub mod conversions {
             _val: jsapi::HandleValue,
             _option: Self::Config,
         ) -> Result<ConversionResult<Self>, ()> {
-            Ok(ConversionResult::Success(Vec::new()))
+            Ok(ConversionResult::Failure(c"Sequence conversion requires V8".into()))
         }
     }
     impl<T> FromJSValConvertible for Option<T>
@@ -8163,6 +8160,9 @@ pub mod conversions {
             val: jsapi::HandleValue,
             option: Self::Config,
         ) -> Result<ConversionResult<Self>, ()> {
+            if val.get().is_null_or_undefined() {
+                return Ok(ConversionResult::Success(None));
+            }
             match unsafe { T::from_jsval(cx, val, option) }? {
                 ConversionResult::Success(value) => Ok(ConversionResult::Success(Some(value))),
                 ConversionResult::Failure(message) => Ok(ConversionResult::Failure(message)),

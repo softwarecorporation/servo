@@ -54,13 +54,12 @@ thread_local! {
         const { RefCell::new(ptr::null_mut()) };
 
     /// Object handle pointer → V8 object.
-    pub(crate) static OBJECT_MAP: RefCell<HashMap<usize, v8::Global<v8::Object>>> =
+    static OBJECT_MAP: RefCell<HashMap<usize, v8::Global<v8::Object>>> =
         RefCell::new(HashMap::new());
 
-    /// The index from a V8 object to the handle it was first stored under: a
-    /// `WeakMap`, its `get` and its `set`. It spares every native call a walk
-    /// through `OBJECT_MAP`.
-    static HANDLE_BY_V8_OBJECT: RefCell<Option<ObjectHandles>> = RefCell::new(None);
+    /// Keys are rooted by OBJECT_MAP, either directly or as a DOM proxy's target.
+    /// Keep the same lifetime as the forward table, including at isolate teardown.
+    static HANDLE_BY_V8_OBJECT: RefCell<Option<v8::Global<v8::Map>>> = const { RefCell::new(None) };
 
     pub(crate) static OBJECT_REALMS: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
 
@@ -208,92 +207,29 @@ fn allocate_function_handle() -> *mut jsapi::JSFunction {
     raw
 }
 
-/// A `WeakMap` from each V8 object the shim stored to its first handle, with
-/// the functions that read it and write it.
-#[derive(Clone)]
-struct ObjectHandles {
-    map: v8::Global<v8::Object>,
-    get: v8::Global<v8::Function>,
-    set: v8::Global<v8::Function>,
-}
-
-/// The handle a V8 object was first stored under, or `None` when none is known.
+/// Native Map operations compare object identity without calling into page JS.
 pub(crate) fn object_handle(
     scope: &v8::PinScope,
     obj: v8::Local<v8::Object>,
 ) -> Option<*mut jsapi::JSObject> {
-    let (map, get) = HANDLE_BY_V8_OBJECT.with_borrow(|handles| {
-        let handles = handles.as_ref()?;
-        Some((
-            v8::Local::new(scope, &handles.map),
-            v8::Local::new(scope, &handles.get),
-        ))
+    let map = HANDLE_BY_V8_OBJECT.with_borrow(|handles| {
+        Some(v8::Local::new(scope, handles.as_ref()?))
     })?;
-    let found = get.call(scope, map.into(), &[obj.into()])?;
-    if found.is_undefined() {
-        return None;
-    }
-    Some(found.number_value(scope)? as usize as *mut jsapi::JSObject)
+    let handle = v8::Local::<v8::External>::try_from(map.get(scope, obj.into())?).ok()?;
+    Some(handle.value().cast())
 }
 
-/// Notes that `obj` is stored under `handle`. An object known under a handle
-/// of a lower address keeps that handle: it is the one `handle_for_object`
-/// takes when it walks the map, and the two must give the same handle. An
-/// element stored under a second handle answered a method with the error
-/// that `this` does not implement its interface.
+/// Property tables use the lowest registered address for duplicate handles.
 fn remember_object(scope: &v8::PinScope, obj: v8::Local<v8::Object>, handle: *mut jsapi::JSObject) {
-    let Some(handles) = handles_for_objects(scope) else {
-        return;
-    };
-    let map = v8::Local::new(scope, handles.map);
-    let get = v8::Local::new(scope, handles.get);
-    let set = v8::Local::new(scope, handles.set);
-    let known = get.call(scope, map.into(), &[obj.into()]);
-    let lower = match known {
-        Some(known) if known.is_undefined() => true,
-        Some(known) => known
-            .number_value(scope)
-            .is_some_and(|known| (handle as usize) < known as usize),
-        None => false,
-    };
-    if !lower {
+    if object_handle(scope, obj).is_some_and(|known| known <= handle) {
         return;
     }
-    let number = v8::Number::new(scope, handle as usize as f64).into();
-    let _ = set.call(scope, map.into(), &[obj.into(), number]);
-}
-
-/// The index from objects to handles, made the first time it is needed.
-fn handles_for_objects(scope: &v8::PinScope) -> Option<ObjectHandles> {
-    let known = HANDLE_BY_V8_OBJECT.with(|handles| handles.borrow().as_ref().cloned());
-    if known.is_some() {
-        return known;
-    }
-    let source = v8::String::new(
-        scope,
-        "(function () { var map = new WeakMap(); return [map, map.get, map.set]; })()",
-    )?;
-    let made = v8::Script::compile(scope, source, None)?.run(scope)?;
-    let made = v8::Local::<v8::Array>::try_from(made).ok()?;
-    let map = made.get_index(scope, 0u32)?;
-    let get = made.get_index(scope, 1u32)?;
-    let set = made.get_index(scope, 2u32)?;
-    let (Ok(map), Ok(get), Ok(set)) = (
-        v8::Local::<v8::Object>::try_from(map),
-        v8::Local::<v8::Function>::try_from(get),
-        v8::Local::<v8::Function>::try_from(set),
-    ) else {
-        return None;
-    };
-    let made = ObjectHandles {
-        map: v8::Global::new(scope, map),
-        get: v8::Global::new(scope, get),
-        set: v8::Global::new(scope, set),
-    };
-    HANDLE_BY_V8_OBJECT.with(|handles| {
-        *handles.borrow_mut() = Some(made.clone());
+    let map = HANDLE_BY_V8_OBJECT.with_borrow_mut(|handles| {
+        let map = handles.get_or_insert_with(|| v8::Global::new(scope, v8::Map::new(scope)));
+        v8::Local::new(scope, &*map)
     });
-    Some(made)
+    let address = v8::External::new(scope, handle.cast());
+    map.set(scope, obj.into(), address.into()).expect("register object handle");
 }
 
 pub(crate) fn store_object(
@@ -971,7 +907,9 @@ pub(crate) fn object_value<'s>(
             return Some(global.into());
         }
     }
-    Some(v8::Local::new(scope, lookup_object(handle)?).into())
+    OBJECT_MAP.with_borrow(|map| {
+        Some(v8::Local::new(scope, map.get(&(handle as usize))?).into())
+    })
 }
 
 fn is_dom_global(obj: *mut jsapi::JSObject) -> bool {
@@ -1460,9 +1398,21 @@ fn proxy_trap_data(
 /// The item that a numeric key asks for, such as `"3"` for `nodes[3]`.
 fn array_index(scope: &v8::PinScope, key: v8::Local<v8::Value>) -> Option<u32> {
     let key = v8::Local::<v8::String>::try_from(key).ok()?;
-    let text = key.to_rust_string_lossy(scope);
-    let index: u32 = text.parse().ok()?;
-    (text == "0" || !text.starts_with('0')).then_some(index)
+    let mut units = [0u16; 10];
+    let digits = units.get_mut(..key.length())?;
+    key.write_v2(scope, 0, digits, v8::WriteFlags::empty());
+    if digits.len() > 1 && digits[0] == 48 {
+        return None;
+    }
+    let mut index = 0u64;
+    for unit in digits.iter() {
+        let digit = unit.wrapping_sub(48);
+        if digit > 9 {
+            return None;
+        }
+        index = index * 10 + u64::from(digit);
+    }
+    (!digits.is_empty() && index < u64::from(u32::MAX)).then_some(index as u32)
 }
 
 /// The identifier that a trap's key stands for: a number for an item of a
@@ -2277,19 +2227,20 @@ pub fn set_property(obj: *mut jsapi::JSObject, name: &str, val: jsapi::JSVal) ->
 }
 
 pub fn get_property_by_name(obj: *mut jsapi::JSObject, name: *const u8) -> Option<jsapi::JSVal> {
-    if obj.is_null() {
-        return None;
-    }
     let name = property_name_from_ptr(name)?;
-    PROPERTIES.with(|props| props.borrow().get(&(obj as usize, name)).copied())
+    read_property(obj, &name)
 }
 
 pub fn dictionary_member(obj: *mut jsapi::JSObject, name: &std::ffi::CStr) -> Option<jsapi::JSVal> {
+    read_property(obj, name.to_str().ok()?)
+}
+
+fn read_property(obj: *mut jsapi::JSObject, name: &str) -> Option<jsapi::JSVal> {
     with_scope(|hs| {
         v8::tc_scope!(scope, hs);
         let target = v8::Local::new(scope, lookup_object(obj)?);
         let key =
-            v8::String::new_from_one_byte(scope, name.to_bytes(), v8::NewStringType::Internalized)?;
+            v8::String::new_from_utf8(scope, name.as_bytes(), v8::NewStringType::Internalized)?;
         let value = target.get(scope, key.into());
         if let Some(error) = scope.exception() {
             set_pending_exception(crate::bindings_bridge::v8_to_jsval(scope, error));
@@ -2732,14 +2683,18 @@ pub unsafe fn call_jit_method_op(
             },
         )
     };
-    crate::bindings_bridge::trace(&format!("call_jit_method_op: native returned {ok}"));
+    crate::bindings_bridge::trace(if ok {
+        "call_jit_method_op: native returned true"
+    } else {
+        "call_jit_method_op: native returned false"
+    });
     ok
 }
 
-pub unsafe fn call_jit_setter_op<O>(
+pub unsafe fn call_jit_setter_op(
     info: *const jsapi::JSJitInfo,
     cx: *mut jsapi::JSContext,
-    _obj: O,
+    obj: jsapi::HandleObject<'_>,
     this: *mut std::ffi::c_void,
     argc: u32,
     vp: *mut jsapi::JSVal,
@@ -2750,8 +2705,6 @@ pub unsafe fn call_jit_setter_op<O>(
     let Some(op) = info.__bindgen_anon_1.setter else {
         return false;
     };
-    // Generated setters ignore the object handle and read `this` from vp.
-    let obj = jsapi::HandleObject::null();
     // SAFETY: callers pass the vp of a native call, which stays live for the call.
     unsafe {
         op(

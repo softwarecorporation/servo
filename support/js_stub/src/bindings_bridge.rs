@@ -103,19 +103,6 @@ pub(crate) fn handle_for_object<'a, 'b>(
     if let Some(found) = v8_glue::object_handle(scope, obj) {
         return Some(found);
     }
-    // An object stored before the index was made is still found by a walk.
-    let mut found: Option<usize> = None;
-    v8_glue::OBJECT_MAP.with(|map| {
-        for (handle, global) in map.borrow().iter() {
-            let local: v8::Local<v8::Object> = v8::Local::new(scope, global);
-            if local == obj && found.is_none_or(|previous| previous > *handle) {
-                found = Some(*handle);
-            }
-        }
-    });
-    if let Some(found) = found {
-        return Some(found as *mut jsapi::JSObject);
-    }
     Some(v8_glue::store_object_in_context(scope, obj))
 }
 
