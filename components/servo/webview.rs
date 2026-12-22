@@ -775,6 +775,20 @@ impl WebView {
         );
     }
 
+    /// Evaluate the specified string of JavaScript code in the world of the host of this page.
+    /// The code uses the objects of the page, and the variables it stores are invisible to the
+    /// page's own scripts. Once execution is complete or an error occurs, Servo will call `callback`.
+    pub fn evaluate_javascript_in_host_world<T: ToString>(
+        &self,
+        script: T,
+        callback: impl FnOnce(Result<JSValue, JavaScriptEvaluationError>) + 'static,
+    ) {
+        self.inner()
+            .servo
+            .javascript_evaluator_mut()
+            .evaluate_in_host_world(self.id(), script.to_string(), Box::new(callback));
+    }
+
     /// Asynchronously take a screenshot of the [`WebView`] contents, given a `rect` or the whole
     /// viewport, if no `rect` is given.
     ///

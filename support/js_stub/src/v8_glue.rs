@@ -59,11 +59,19 @@ thread_local! {
 
     pub(crate) static OBJECT_REALMS: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
 
-    /// Global handle pointer → the principals of its realm.
-    pub(crate) static REALM_PRINCIPALS: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
-
     /// The principals of the realm that is entered.
     pub(crate) static CURRENT_PRINCIPALS: RefCell<usize> = const { RefCell::new(0) };
+
+    /// Each realm, by the handle of its global.
+    pub(crate) static REALMS: RefCell<HashMap<usize, Realm>> = RefCell::new(HashMap::new());
+
+    /// The realm that is entered, by its key.
+    pub(crate) static CURRENT_REALM: RefCell<Option<usize>> = const { RefCell::new(None) };
+
+    /// What each `enter_realm` that has not been left saves, by the number it
+    /// returns: the global handle and the realm that were current before it.
+    static SAVED_REALMS: RefCell<Vec<(Option<usize>, Option<usize>)>> = RefCell::new(Vec::new());
+
 
     /// String handle pointer → V8 string.
     pub(crate) static STRING_MAP: RefCell<HashMap<usize, v8::Global<v8::String>>> =
@@ -458,14 +466,23 @@ pub fn create_dom_global(
         if let Ok(mut classes) = object_classes().lock() {
             classes.insert(global as usize, clasp as usize);
         }
-        REALM_PRINCIPALS.with(|principals| {
-            principals
-                .borrow_mut()
-                .insert(global as usize, principal as usize);
+        REALMS.with(|realms| {
+            realms.borrow_mut().insert(
+                global as usize,
+                Realm {
+                    context: ctx_id,
+                    object_proto: object_proto as usize,
+                    function_proto: function_proto as usize,
+                    error_proto: error_proto as usize,
+                    iterator_proto: iterator_proto as usize,
+                    principals: principal as usize,
+                },
+            );
         });
-        CURRENT_PRINCIPALS.with(|current| *current.borrow_mut() = principal as usize);
         global
     });
+    // The realm of the new global is the one the thread is in until another is entered.
+    switch_realm(global as usize);
     V8_READY.with(|ready| ready.set(true));
     // Bootstrap after isolate RefCell is released (evaluate_script re-enters with_scope).
     let _ = install_console_log_bridge();
@@ -541,20 +558,48 @@ pub fn current_global_object() -> *mut jsapi::JSObject {
     CURRENT_GLOBAL_PTR.with(|current| *current.borrow())
 }
 
+/// Makes the realm of `obj` the one the thread is in: the V8 context its
+/// scripts run in, the prototypes its objects take and its principals. Nothing
+/// changes when the realm of `obj` is not known, such as on a thread that runs
+/// no script.
+fn switch_realm(obj: usize) -> bool {
+    let Some(realm) = REALMS.with(|realms| realms.borrow().get(&obj).copied()) else {
+        return false;
+    };
+    GLOBAL_ID.with(|g| *g.borrow_mut() = Some(realm.context));
+    REALM_OBJECT_PROTOTYPE.with(|p| *p.borrow_mut() = Some(realm.object_proto));
+    REALM_FUNCTION_PROTOTYPE.with(|p| *p.borrow_mut() = Some(realm.function_proto));
+    REALM_ERROR_PROTOTYPE.with(|p| *p.borrow_mut() = Some(realm.error_proto));
+    REALM_ITERATOR_PROTOTYPE.with(|p| *p.borrow_mut() = Some(realm.iterator_proto));
+    CURRENT_PRINCIPALS.with(|c| *c.borrow_mut() = realm.principals);
+    CURRENT_REALM.with(|c| *c.borrow_mut() = Some(obj));
+    true
+}
+
+/// Enters the realm of `global`, which may be any object of that realm, for a
+/// caller that leaves no realm.
+pub fn switch_realm_object(global: *mut jsapi::JSObject) {
+    let entered = resolve_object_global(global);
+    if !entered.is_null() {
+        switch_realm(entered as usize);
+    }
+    let global = resolve_window_proxy(global);
+    if !global.is_null() {
+        CURRENT_GLOBAL_HANDLE.with(|current| *current.borrow_mut() = Some(global as usize));
+        CURRENT_GLOBAL_PTR.with(|ptr| *ptr.borrow_mut() = global);
+    }
+}
+
+/// Enters the realm of `global`, which may be any object of that realm.
+/// Returns what `leave_realm` takes to restore what was entered before.
 pub fn enter_realm(global: *mut jsapi::JSObject) -> Option<usize> {
-    CURRENT_GLOBAL_HANDLE.with(|current| {
-        let previous = *current.borrow();
-        let global = resolve_window_proxy(global);
-        if !global.is_null() {
-            *current.borrow_mut() = Some(global as usize);
-            CURRENT_GLOBAL_PTR.with(|ptr| *ptr.borrow_mut() = global);
-        }
-        REALM_PRINCIPALS.with(|principals| {
-            if let Some(principal) = principals.borrow().get(&(global as usize)) {
-                CURRENT_PRINCIPALS.with(|current| *current.borrow_mut() = *principal);
-            }
-        });
-        previous
+    let saved_handle = CURRENT_GLOBAL_HANDLE.with(|current| *current.borrow());
+    let saved_realm = CURRENT_REALM.with(|current| *current.borrow());
+    switch_realm_object(global);
+    SAVED_REALMS.with(|saved| {
+        let mut saved = saved.borrow_mut();
+        saved.push((saved_handle, saved_realm));
+        Some(saved.len() - 1)
     })
 }
 
@@ -564,14 +609,190 @@ pub fn current_principals() -> *mut jsapi::JSPrincipals {
 }
 
 pub fn leave_realm(previous: Option<usize>) {
-    CURRENT_GLOBAL_HANDLE.with(|current| {
-        *current.borrow_mut() = previous;
+    let saved = previous.and_then(|index| {
+        SAVED_REALMS.with(|saved| saved.borrow().get(index).copied())
     });
+    let (handle, realm) = match saved {
+        Some(saved) => saved,
+        // A caller that saved nothing leaves the thread with no realm entered.
+        None => (None, None),
+    };
+    CURRENT_GLOBAL_HANDLE.with(|current| *current.borrow_mut() = handle);
     CURRENT_GLOBAL_PTR.with(|global_ptr| {
-        *global_ptr.borrow_mut() = previous
-            .map(|g| g as *mut jsapi::JSObject)
-            .unwrap_or(std::ptr::null_mut());
+        *global_ptr.borrow_mut() = handle.map(|g| g as *mut jsapi::JSObject).unwrap_or(std::ptr::null_mut());
     });
+    if realm.is_none() {
+        CURRENT_REALM.with(|current| *current.borrow_mut() = None);
+    } else if let Some(key) = realm {
+        switch_realm(key);
+    }
+}
+
+/// Evaluates `script` in the world of the host of the page whose global is
+/// `page`, in the context of the page itself. The script runs with a `window`
+/// of the world's own and inside a scope that holds the variables of the host,
+/// so the page cannot see what it stores. Every other name is found on the
+/// page. Returns `None` when the script failed, with its exception pending.
+pub fn evaluate_in_host_world(page: *mut jsapi::JSObject, script: &str) -> Option<jsapi::JSVal> {
+    if !REALMS.with(|realms| realms.borrow().contains_key(&(page as usize))) {
+        return None;
+    }
+    with_scope(|hs| {
+        let mut try_catch = v8::TryCatch::new(hs);
+        let run = (|| {
+            let (scope, window) = host_world(&mut try_catch, page)?;
+            let source = v8::String::new(&mut try_catch, HOST_WRAPPER)?;
+            let wrapper = v8::Script::compile(&mut try_catch, source, None)?.run(&mut try_catch)?;
+            let wrapper = v8::Local::<v8::Function>::try_from(wrapper).ok()?;
+            let script = v8::String::new(&mut try_catch, script)?;
+            // The script sees the window of its world as `this`.
+            wrapper.call(&mut try_catch, window.into(), &[scope.into(), script.into()])
+        })();
+        // A script that failed leaves its exception for the caller to report.
+        let exception = if run.is_some() { None } else { try_catch.exception() };
+        let scope = &mut *try_catch;
+        let Some(value) = run else {
+            if let Some(exception) = exception {
+                set_pending_exception(crate::bindings_bridge::v8_to_jsval(scope, exception));
+            }
+            return None;
+        };
+        let context = current_context(scope);
+        let cs = &mut v8::ContextScope::new(scope, context);
+        Some(v8_local_to_jsval(cs, value))
+    })
+}
+
+/// The function a script of the host runs in. Its two names start with
+/// `__rv8_`, which the scope of the host leaves alone.
+const HOST_WRAPPER: &str =
+    "(function (__rv8_host, __rv8_script) { with (__rv8_host) { return eval(__rv8_script); } })";
+
+/// Makes the world of the host of a page from the variables of the host and
+/// the page itself.
+///
+/// `window` is the window of the world. It holds what the host stores on it
+/// and the members of the window of the page, and it hides what the page
+/// stored on its own window.
+///
+/// `scope` is what a script of the host runs inside. A name the host stored is
+/// found there, and every other name on the page, except `eval` and names that
+/// start with `__rv8_`.
+///
+/// A member of the window is a property of the page's global object that is an
+/// accessor or holds a function.
+const HOST_WORLD: &str = r#"(function (store) {
+  var page = globalThis;
+  var pageWindow = window;
+  var own = ['window', 'self', 'globalThis', 'top', 'parent', 'frames'];
+  var isMember = function (key) {
+    var d = Object.getOwnPropertyDescriptor(page, key);
+    return d !== undefined && (d.get !== undefined || d.set !== undefined ||
+      typeof d.value === 'function');
+  };
+  var storeIt = function (target, key, value) { target[key] = value; return true; };
+  var host = new Proxy(store, {
+    get: function (target, key, receiver) {
+      if (key in target) return target[key];
+      if (own.indexOf(key) >= 0) return host;
+      if (isMember(key)) return Reflect.get(pageWindow, key, receiver);
+      return undefined;
+    },
+    set: storeIt,
+    has: function (target, key) { return key !== Symbol.unscopables; }
+  });
+  var scope = new Proxy(store, {
+    get: function (target, key) {
+      if (key in target) return target[key];
+      if (own.indexOf(key) >= 0) return host;
+      return pageWindow[key];
+    },
+    set: storeIt,
+    has: function (target, key) {
+      return key !== Symbol.unscopables && key !== 'eval' &&
+        !(typeof key === 'string' && key.indexOf('__rv8_') === 0);
+    }
+  });
+  return [scope, host];
+})"#;
+
+thread_local! {
+    /// The scope a script of the host runs inside and the window of that
+    /// world, for each page by the handle of its global. Both hold the
+    /// variables of the host, which page script has no way to reach.
+    static HOST_WORLDS: RefCell<HashMap<usize, (v8::Global<v8::Object>, v8::Global<v8::Object>)>> =
+        RefCell::new(HashMap::new());
+}
+
+/// The scope a script of the host of `page` runs inside, and the window of
+/// that world.
+fn host_world<'s>(
+    hs: &mut v8::HandleScope<'s>,
+    page: *mut jsapi::JSObject,
+) -> Option<(v8::Local<'s, v8::Object>, v8::Local<'s, v8::Object>)> {
+    if let Some((scope, window)) =
+        HOST_WORLDS.with(|worlds| worlds.borrow().get(&(page as usize)).cloned())
+    {
+        return Some((v8::Local::new(hs, scope), v8::Local::new(hs, window)));
+    }
+    let store = v8::Object::new(hs);
+    let source = v8::String::new(hs, HOST_WORLD)?;
+    let make = v8::Script::compile(hs, source, None)?.run(hs)?;
+    let make = v8::Local::<v8::Function>::try_from(make).ok()?;
+    let undefined = v8::undefined(hs).into();
+    let made = make.call(hs, undefined, &[store.into()])?;
+    let made = v8::Local::<v8::Array>::try_from(made).ok()?;
+    let scope = made.get_index(hs, 0u32)?;
+    let window = made.get_index(hs, 1u32)?;
+    let (Ok(scope), Ok(window)) = (
+        v8::Local::<v8::Object>::try_from(scope),
+        v8::Local::<v8::Object>::try_from(window),
+    ) else {
+        return None;
+    };
+    HOST_WORLDS.with(|worlds| {
+        worlds.borrow_mut().insert(
+            page as usize,
+            (v8::Global::new(hs, scope), v8::Global::new(hs, window)),
+        );
+    });
+    Some((scope, window))
+}
+
+/// The page whose world of the host has `object` as its window or as the scope
+/// a script of the host runs inside, when it is either. A bare call in a
+/// script of the host receives the scope as `this`.
+pub(crate) fn host_window_page(
+    scope: &mut v8::HandleScope,
+    object: v8::Local<v8::Object>,
+) -> Option<usize> {
+    HOST_WORLDS.with(|worlds| {
+        worlds
+            .borrow()
+            .iter()
+            .find(|(_, (scope_object, window))| {
+                v8::Local::new(scope, scope_object.clone()) == object
+                    || v8::Local::new(scope, window.clone()) == object
+            })
+            .map(|(page, _)| *page)
+    })
+}
+
+/// Whether any world of the host has been made.
+pub(crate) fn has_host_world() -> bool {
+    HOST_WORLDS.with(|worlds| !worlds.borrow().is_empty())
+}
+
+/// A realm: the V8 context its scripts run in, the prototypes its objects
+/// take and its principals.
+#[derive(Clone, Copy)]
+struct Realm {
+    context: usize,
+    object_proto: usize,
+    function_proto: usize,
+    error_proto: usize,
+    iterator_proto: usize,
+    principals: usize,
 }
 
 pub fn current_global_handle<'a>() -> jsapi::Handle<'a, *mut jsapi::JSObject> {
@@ -1667,6 +1888,27 @@ pub fn clear_pending_exception() {
     });
 }
 
+/// The text of the member `name` of an exception, or undefined.
+pub(crate) fn exception_member(
+    hs: &mut v8::ContextScope<v8::HandleScope>,
+    exception: v8::Local<v8::Value>,
+    name: &str,
+) -> Option<String> {
+    let key = v8::String::new(hs, name)?;
+    Some(
+        exception
+            .to_object(hs)?
+            .get(hs, key.into())?
+            .to_string(hs)?
+            .to_rust_string_lossy(hs),
+    )
+}
+
+/// Takes the pending exception, which stops being pending.
+pub fn take_pending_exception() -> Option<jsapi::JSVal> {
+    PENDING_EXCEPTION.with(|pending| pending.borrow_mut().take())
+}
+
 pub fn get_pending_exception() -> Option<jsapi::JSVal> {
     PENDING_EXCEPTION.with(|pending| *pending.borrow())
 }
@@ -2601,15 +2843,35 @@ fn v8_local_to_jsval(
 }
 
 pub fn evaluate_script(script: &str) -> bool {
-    evaluate_script_value(script).is_some()
+    let evaluated = evaluate_script_value(script).is_some();
+    if !evaluated {
+        // The scripts this runs are guards the page can lack. Their failures
+        // are not the page's to report.
+        clear_pending_exception();
+    }
+    evaluated
 }
 
 pub fn evaluate_script_value(script: &str) -> Option<jsapi::JSVal> {
     with_scope(|hs| {
-        let source = v8::String::new(hs, script)?;
-        let script_obj = v8::Script::compile(hs, source, None)?;
-        let value = script_obj.run(hs)?;
-        Some(v8_local_to_jsval(hs, value))
+        let mut try_catch = v8::TryCatch::new(hs);
+        let run = (|| {
+            let source = v8::String::new(&mut *try_catch, script)?;
+            let script_obj = v8::Script::compile(&mut *try_catch, source, None)?;
+            script_obj.run(&mut *try_catch)
+        })();
+        // A script that failed leaves its exception for the caller to report.
+        let exception = if run.is_some() { None } else { try_catch.exception() };
+        let scope = &mut *try_catch;
+        let Some(value) = run else {
+            if let Some(exception) = exception {
+                set_pending_exception(crate::bindings_bridge::v8_to_jsval(scope, exception));
+            }
+            return None;
+        };
+        let context = current_context(scope);
+        let cs = &mut v8::ContextScope::new(scope, context);
+        Some(v8_local_to_jsval(cs, value))
     })
 }
 

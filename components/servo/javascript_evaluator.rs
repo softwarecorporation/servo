@@ -39,15 +39,40 @@ impl JavaScriptEvaluator {
         script: String,
         callback: Box<dyn FnOnce(Result<JSValue, JavaScriptEvaluationError>)>,
     ) {
+        self.send(webview_id, script, false, callback);
+    }
+
+    /// Evaluates `script` in the world of the host of the page, where the page
+    /// cannot see what the script stores.
+    pub(crate) fn evaluate_in_host_world(
+        &mut self,
+        webview_id: WebViewId,
+        script: String,
+        callback: Box<dyn FnOnce(Result<JSValue, JavaScriptEvaluationError>)>,
+    ) {
+        self.send(webview_id, script, true, callback);
+    }
+
+    fn send(
+        &mut self,
+        webview_id: WebViewId,
+        script: String,
+        host_world: bool,
+        callback: Box<dyn FnOnce(Result<JSValue, JavaScriptEvaluationError>)>,
+    ) {
         // Every script runs in the page. One answered elsewhere, such as in an
         // isolate of the embedder's own, tells the embedder about no page.
         let evaluation_id = self.generate_id();
-        self.constellation_proxy
-            .send(EmbedderToConstellationMessage::EvaluateJavaScript(
+        let message = if host_world {
+            EmbedderToConstellationMessage::EvaluateJavaScriptInHostWorld(
                 webview_id,
                 evaluation_id,
                 script,
-            ));
+            )
+        } else {
+            EmbedderToConstellationMessage::EvaluateJavaScript(webview_id, evaluation_id, script)
+        };
+        self.constellation_proxy.send(message);
         self.pending_evaluations
             .insert(evaluation_id, PendingEvaluation { callback });
     }

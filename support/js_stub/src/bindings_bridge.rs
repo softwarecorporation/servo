@@ -222,6 +222,12 @@ fn receiver_handle(
     scope: &mut v8::HandleScope,
     this: v8::Local<v8::Object>,
 ) -> Option<*mut jsapi::JSObject> {
+    // The window of the world of the host stands for the window of its page.
+    if v8_glue::has_host_world() {
+        if let Some(page) = v8_glue::host_window_page(scope, this) {
+            return Some(page as *mut jsapi::JSObject);
+        }
+    }
     let context = scope.get_current_context();
     let global = context.global(scope);
     let this_value: v8::Local<v8::Value> = this.into();
@@ -470,7 +476,7 @@ fn method_callback(
         return;
     };
     let index = external.value() as usize;
-    let Some(((op, info), callee)) = METHOD_TABLE.with(|t| t.borrow().get(index).copied()) else {
+    let Some(((op, _info), callee)) = METHOD_TABLE.with(|t| t.borrow().get(index).copied()) else {
         return;
     };
     let Some(op) = op else {

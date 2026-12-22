@@ -1964,7 +1964,15 @@ impl ScriptThread {
                 evaluation_id,
                 script,
             ) => {
-                self.handle_evaluate_javascript(webview_id, pipeline_id, evaluation_id, script, cx);
+                self.handle_evaluate_javascript(webview_id, pipeline_id, evaluation_id, script, false, cx);
+            },
+            ScriptThreadMessage::EvaluateJavaScriptInHostWorld(
+                webview_id,
+                pipeline_id,
+                evaluation_id,
+                script,
+            ) => {
+                self.handle_evaluate_javascript(webview_id, pipeline_id, evaluation_id, script, true, cx);
             },
             ScriptThreadMessage::SendImageKeysBatch(pipeline_id, image_keys) => {
                 if let Some(window) = self.documents.borrow().find_window(pipeline_id) {
@@ -4335,6 +4343,7 @@ impl ScriptThread {
         pipeline_id: PipelineId,
         evaluation_id: JavaScriptEvaluationId,
         script: String,
+        host_world: bool,
         cx: &mut js::context::JSContext,
     ) {
         let Some(window) = self.documents.borrow().find_window(pipeline_id) else {
@@ -4354,13 +4363,22 @@ impl ScriptThread {
         let cx = &mut realm.current_realm();
 
         rooted!(&in(cx) let mut return_value = UndefinedValue());
-        if let Err(err) = global_scope.evaluate_js_on_global(
-            cx,
-            script.into(),
-            "",
-            None, // No known `introductionType` for JS code from embedder
-            Some(return_value.handle_mut()),
-        ) {
+        let evaluated = if host_world {
+            global_scope.evaluate_js_in_host_world(
+                cx,
+                &script,
+                Some(return_value.handle_mut()),
+            )
+        } else {
+            global_scope.evaluate_js_on_global(
+                cx,
+                script.into(),
+                "",
+                None, // No known `introductionType` for JS code from embedder
+                Some(return_value.handle_mut()),
+            )
+        };
+        if let Err(err) = evaluated {
             _ = self.senders.pipeline_to_constellation_sender.send((
                 webview_id,
                 pipeline_id,

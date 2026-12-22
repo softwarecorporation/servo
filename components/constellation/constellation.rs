@@ -1496,7 +1496,14 @@ where
                 evaluation_id,
                 script,
             ) => {
-                self.handle_evaluate_javascript(webview_id, evaluation_id, script);
+                self.handle_evaluate_javascript(webview_id, evaluation_id, script, false);
+            },
+            EmbedderToConstellationMessage::EvaluateJavaScriptInHostWorld(
+                webview_id,
+                evaluation_id,
+                script,
+            ) => {
+                self.handle_evaluate_javascript(webview_id, evaluation_id, script, true);
             },
             EmbedderToConstellationMessage::CreateMemoryReport(sender) => {
                 self.mem_profiler_chan.send(ProfilerMsg::Report(sender));
@@ -1647,11 +1654,13 @@ where
     }
 
     #[servo_tracing::instrument(skip_all)]
+    #[allow(clippy::too_many_arguments)]
     fn handle_evaluate_javascript(
         &mut self,
         webview_id: WebViewId,
         evaluation_id: JavaScriptEvaluationId,
         script: String,
+        host_world: bool,
     ) {
         let browsing_context_id = BrowsingContextId::from(webview_id);
         let Some(pipeline) = self
@@ -1666,15 +1675,17 @@ where
             return;
         };
 
-        if pipeline
-            .event_loop
-            .send(ScriptThreadMessage::EvaluateJavaScript(
+        let message = if host_world {
+            ScriptThreadMessage::EvaluateJavaScriptInHostWorld(
                 webview_id,
                 pipeline.id,
                 evaluation_id,
                 script,
-            ))
-            .is_err()
+            )
+        } else {
+            ScriptThreadMessage::EvaluateJavaScript(webview_id, pipeline.id, evaluation_id, script)
+        };
+        if pipeline.event_loop.send(message).is_err()
         {
             self.handle_finish_javascript_evaluation(
                 evaluation_id,

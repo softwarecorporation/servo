@@ -2984,6 +2984,31 @@ impl GlobalScope {
         })
     }
 
+    /// Evaluates JS code in the world of the host of this page. The code uses
+    /// the objects of the page, and the variables it stores are invisible to the
+    /// page's own scripts.
+    #[expect(unsafe_code)]
+    pub(crate) fn evaluate_js_in_host_world(
+        &self,
+        cx: &mut CurrentRealm,
+        code: &str,
+        mut rval: Option<MutableHandleValue>,
+    ) -> Result<(), JavaScriptEvaluationError> {
+        let evaluated = run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
+            let global = self.reflector().get_jsobject().get();
+            let Some(value) = (unsafe { js::realm::evaluate_in_host_world(global, code) }) else {
+                let error_info = unsafe { take_and_report_pending_exception_for_api(cx) };
+                return Err(JavaScriptEvaluationError::EvaluationFailure(error_info));
+            };
+            if let Some(rval) = rval.as_mut() {
+                unsafe { rval.set(value) };
+            }
+            Ok(())
+        });
+        maybe_resume_unwind();
+        evaluated
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#timer-initialisation-steps>
     pub(crate) fn schedule_callback(
         &self,

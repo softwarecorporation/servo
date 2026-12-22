@@ -5896,12 +5896,44 @@ pub mod rust {
     pub fn describe_scripted_caller<C: ?Sized>(_cx: &C) -> Result<ScriptedCaller, ()> {
         Err(())
     }
+    #[cfg(not(feature = "v8"))]
     pub fn error_info_from_exception_stack<C: ?Sized>(
         _cx: &C,
         _value: super::jsapi::JSVal,
     ) -> Option<ExceptionStackInfo> {
         None
     }
+    /// Takes the pending exception, which stops being pending, gives it to
+    /// `value` and describes it.
+    #[cfg(feature = "v8")]
+    pub fn error_info_from_exception_stack<C: ?Sized>(
+        _cx: &C,
+        mut value: super::jsapi::MutableHandleValue<'_>,
+    ) -> Option<ExceptionStackInfo> {
+        let exception = crate::v8_glue::take_pending_exception()?;
+        value.set(exception);
+        crate::v8_glue::with_scope(|hs| {
+            let exception = crate::bindings_bridge::jsval_to_v8(hs, exception)?;
+            let is_object = exception.is_object();
+            let message = if is_object {
+                crate::v8_glue::exception_member(hs, exception, "message")?
+            } else {
+                exception.to_string(hs)?.to_rust_string_lossy(hs)
+            };
+            let filename = if is_object {
+                crate::v8_glue::exception_member(hs, exception, "fileName")?
+            } else {
+                String::new()
+            };
+            Some(ExceptionStackInfo {
+                message,
+                filename,
+                line: 0,
+                col: 0,
+            })
+        })
+    }
+
     pub trait SourceTextPtr {
         fn as_source_ptr(self) -> *const std::ffi::c_void;
     }
@@ -6455,7 +6487,7 @@ pub mod rust {
         where
             O: crate::realm::IntoJSObject,
         {
-            crate::v8_glue::enter_realm(realm.into_js_object());
+            crate::v8_glue::switch_realm_object(realm.into_js_object());
             ptr::null_mut()
         }
         pub unsafe fn LeaveRealm<C, R>(_cx: &C, _old_realm: R) {}
@@ -7322,11 +7354,28 @@ pub mod realms {
     pub fn AlreadyInRealm(_cx: *mut jsapi::JSContext) -> bool {
         true
     }
+
+    /// Evaluates `script` in the world of the host of the page whose global
+    /// object is `page`. The script uses the objects of the page, and the
+    /// variables it stores are invisible to the page's own scripts. Returns
+    /// `None` when the script failed, with its exception pending.
+    #[cfg(not(feature = "v8"))]
+    pub fn evaluate_in_host_world(_page: *mut jsapi::JSObject, _script: &str) -> Option<jsapi::JSVal> {
+        None
+    }
+    #[cfg(feature = "v8")]
+    pub fn evaluate_in_host_world(
+        page: *mut jsapi::JSObject,
+        script: &str,
+    ) -> Option<jsapi::JSVal> {
+        crate::v8_glue::evaluate_in_host_world(page, script)
+    }
+
     #[cfg(not(feature = "v8"))]
     pub fn EnterRealm(_cx: *mut jsapi::JSContext, _obj: *mut jsapi::JSObject) {}
     #[cfg(feature = "v8")]
     pub fn EnterRealm(_cx: *mut jsapi::JSContext, obj: *mut jsapi::JSObject) {
-        crate::v8_glue::enter_realm(obj);
+        crate::v8_glue::switch_realm_object(obj);
     }
     #[cfg(not(feature = "v8"))]
     pub fn LeaveRealm(_cx: *mut jsapi::JSContext) {}
