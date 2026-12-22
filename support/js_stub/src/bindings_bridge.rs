@@ -33,11 +33,6 @@ thread_local! {
     static ACCESSORS: RefCell<HashMap<(usize, String), AccessorPair>> =
         RefCell::new(HashMap::new());
 
-    // Tag and attribute names recur across calls. Compare inside V8 before
-    // copying any text across the binding boundary.
-    static SHORT_STRINGS: RefCell<[Option<*mut jsapi::JSString>; 32]> =
-        const { RefCell::new([None; 32]) };
-
     static FUNCTIONS: RefCell<HashMap<usize, *const jsapi::JSJitInfo>> = RefCell::new(HashMap::new());
     static CALLS: RefCell<Vec<(Native, *mut jsapi::JSObject, Option<Native>)>> = const { RefCell::new(Vec::new()) };
     pub(crate) static CONSTRUCTING: std::cell::Cell<*mut jsapi::JSVal> = const { std::cell::Cell::new(ptr::null_mut()) };
@@ -126,9 +121,7 @@ pub(crate) fn jsval_to_v8<'s>(
         };
         Some(v8::Number::new(scope, number).into())
     } else if val.is_string() {
-        v8_glue::lookup_string(val.to_string())
-            .map(|g| v8::Local::new(scope, g))
-            .map(|s| s.into())
+        v8_glue::string_value(scope, val.to_string())
     } else if val.is_object() {
         v8_glue::object_value(scope, val.to_object())
     } else {
@@ -153,24 +146,7 @@ pub(crate) fn v8_to_jsval<'a, 'b>(
     } else if value.is_number() {
         crate::jsval::DoubleValue(value.number_value(scope).unwrap_or(f64::NAN))
     } else if let Ok(string) = v8::Local::<v8::String>::try_from(value) {
-        let len = string.length();
-        let cached = SHORT_STRINGS.with_borrow(|strings| {
-            let handle = (*strings.get(len)?)?;
-            v8_glue::STRING_MAP.with_borrow(|map| {
-                let previous = v8::Local::new(scope, map.get(&(handle as usize))?);
-                (previous == string).then_some(handle)
-            })
-        });
-        if let Some(handle) = cached {
-            return jsapi::JSVal::from_string(handle);
-        }
-        let handle = v8_glue::store_string(scope, string, &string.to_rust_string_lossy(scope));
-        SHORT_STRINGS.with_borrow_mut(|strings| {
-            if let Some(slot) = strings.get_mut(len) {
-                *slot = Some(handle);
-            }
-        });
-        jsapi::JSVal::from_string(handle)
+        jsapi::JSVal::from_string(v8_glue::store_string(scope, string))
     } else if value.is_object() {
         match v8::Local::<v8::Object>::try_from(value) {
             Ok(obj) => match handle_for_object(scope, obj) {
@@ -303,9 +279,6 @@ pub(crate) fn define_properties(
         if name_ptr.is_null() {
             break;
         }
-        let Some(name) = v8_glue::property_name_from_raw(name_ptr) else {
-            continue;
-        };
         if matches!(spec.kind_, jsapi::JSPropertySpec_Kind::Value) {
             let value = unsafe { spec.u.value };
             let value = match value.type_ {
@@ -315,20 +288,31 @@ pub(crate) fn define_properties(
                 jsapi::JSPropertySpec_ValueWrapper_Type::Double => {
                     crate::jsval::DoubleValue(unsafe { value.__bindgen_anon_1.double_ })
                 },
-                _ => v8_glue::with_scope(|cs| {
+                _ => {
                     let text = unsafe {
                         std::ffi::CStr::from_ptr(value.__bindgen_anon_1.string).to_string_lossy()
                     };
-                    jsapi::JSVal::from_string(v8_glue::new_v8_string(cs, &text))
-                }),
+                    v8_glue::string_to_jsval(&text)
+                },
             };
             v8_glue::with_scope(|cs| {
-                define_data(cs, obj, &name, value, attributes(spec.attributes_))
+                let attrs = attributes(spec.attributes_);
+                if name_ptr.addr() == jsapi::SymbolCode::toStringTag as usize + 1 {
+                    let tag = v8::Symbol::get_to_string_tag(cs);
+                    return object_local(cs, obj)?
+                        .define_own_property(cs, tag.into(), jsval_to_v8(cs, value)?, attrs)?
+                        .then_some(());
+                }
+                let name = v8_glue::property_name_from_raw(name_ptr)?;
+                define_data(cs, obj, &name, value, attrs)
             })
             .ok_or(())?;
             continue;
         }
 
+        let Some(name) = v8_glue::property_name_from_raw(name_ptr) else {
+            continue;
+        };
         let getter = unsafe { spec.u.accessors.getter.native };
         let setter = unsafe { spec.u.accessors.setter.native };
         if getter.op.is_none() && setter.op.is_none() {

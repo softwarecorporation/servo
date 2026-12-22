@@ -1,7 +1,6 @@
 //! Real V8-backed implementations for glue stubs and wrappers.
 //!
-//! Each SM-style opaque handle (`*mut JSObject`, `*mut JSString`) is actually a
-//! numeric ID into a thread-local V8 `Global` map.  ID 0 (null pointer) = none.
+//! Opaque handles index thread-local object and string stores. Zero means none.
 
 #![cfg(feature = "v8")]
 
@@ -11,6 +10,14 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
+
+mod strings;
+pub mod unscopables;
+pub use strings::{
+    has_latin1_chars, latin1_chars_and_len, linear_string_char_at, string_len, string_text,
+    two_byte_chars_and_len,
+};
+pub(crate) use strings::{store_string, string_value};
 
 fn proxy_handler_extras() -> &'static Mutex<HashMap<usize, usize>> {
     static EXTRAS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
@@ -77,10 +84,6 @@ thread_local! {
     static SAVED_REALMS: RefCell<Vec<(Option<usize>, Option<usize>)>> = RefCell::new(Vec::new());
 
 
-    /// String handle pointer → V8 string.
-    pub(crate) static STRING_MAP: RefCell<HashMap<usize, v8::Global<v8::String>>> =
-        RefCell::new(HashMap::new());
-
     /// Function handle pointer → backing function object handle.
     pub(crate) static FUNCTION_OBJECTS: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
 
@@ -90,21 +93,6 @@ thread_local! {
 
     /// Function object handle pointer → creation JSContext for callback dispatch.
     pub(crate) static FUNCTION_CONTEXTS: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
-
-    /// String handle pointer → owned Rust text mirror for JS string readback.
-    pub(crate) static STRING_TEXT: RefCell<HashMap<usize, String>> = RefCell::new(HashMap::new());
-
-    /// String handle pointer → Latin1/UTF-8 byte scratch, stable until next update for same string.
-    pub(crate) static STRING_LATIN1: RefCell<HashMap<usize, Vec<u8>>> = RefCell::new(HashMap::new());
-
-    /// String handle pointer → UTF-16 scratch, stable until next update for same string.
-    pub(crate) static STRING_UTF16: RefCell<HashMap<usize, Vec<u16>>> = RefCell::new(HashMap::new());
-
-    /// Owned opaque object handle allocations. Pointers are valid, non-null, aligned.
-    pub(crate) static OBJECT_INDEX: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
-
-    /// Owned opaque string handle allocations. Pointers are valid, non-null, aligned.
-    pub(crate) static STRING_HANDLES: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
 
     /// Owned opaque function handle allocations. Pointers are valid, non-null, aligned.
     pub(crate) static FUNCTION_HANDLES: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
@@ -184,19 +172,7 @@ fn next_handle() -> usize {
 }
 
 fn allocate_object_handle() -> *mut jsapi::JSObject {
-    let raw = Box::into_raw(Box::new(0_u8)) as *mut jsapi::JSObject;
-    OBJECT_INDEX.with(|handles| {
-        handles.borrow_mut().insert(raw as usize);
-    });
-    raw
-}
-
-fn allocate_string_handle() -> *mut jsapi::JSString {
-    let raw = Box::into_raw(Box::new(0_u8)) as *mut jsapi::JSString;
-    STRING_HANDLES.with(|handles| {
-        handles.borrow_mut().insert(raw as usize);
-    });
-    raw
+    Box::into_raw(Box::new(0_u8)).cast()
 }
 
 fn allocate_function_handle() -> *mut jsapi::JSFunction {
@@ -260,13 +236,6 @@ pub(crate) fn lookup_object(ptr: *mut jsapi::JSObject) -> Option<v8::Global<v8::
         return None;
     }
     OBJECT_MAP.with(|m| m.borrow().get(&(ptr as usize)).cloned())
-}
-
-pub(crate) fn lookup_string(ptr: *mut jsapi::JSString) -> Option<v8::Global<v8::String>> {
-    if ptr.is_null() {
-        return None;
-    }
-    STRING_MAP.with(|m| m.borrow().get(&(ptr as usize)).cloned())
 }
 
 thread_local! {
@@ -384,7 +353,7 @@ pub fn string_to_jsval(text: &str) -> jsapi::JSVal {
     if !isolate_ready() {
         return jsapi::JSVal::undefined();
     }
-    with_scope(|hs| jsapi::JSVal::from_string(new_v8_string(hs, text)))
+    jsapi::JSVal::from_string(strings::from_str(text))
 }
 
 /// Put a property on the V8 object itself, so page scripts can see it. The
@@ -413,29 +382,6 @@ fn write_v8_property(obj: *mut jsapi::JSObject, key: &str, val: jsapi::JSVal, de
             let _ = o.set(hs, k.into(), v);
         }
     });
-}
-
-pub(crate) fn store_string(
-    scope: &v8::PinScope,
-    s: v8::Local<v8::String>,
-    text: &str,
-) -> *mut jsapi::JSString {
-    let handle = allocate_string_handle();
-    let key = handle as usize;
-    STRING_MAP.with(|m| {
-        m.borrow_mut().insert(key, v8::Global::new(scope, s));
-    });
-    STRING_TEXT.with(|m| {
-        m.borrow_mut().insert(key, text.to_string());
-    });
-    handle
-}
-
-pub(crate) fn new_v8_string(scope: &v8::PinScope, s: &str) -> *mut jsapi::JSString {
-    match v8::String::new(scope, s) {
-        Some(vs) => store_string(scope, vs, s),
-        None => ptr::null_mut(),
-    }
 }
 
 // ── Global object / context ────────────────────────────────────────────────
@@ -470,14 +416,18 @@ pub fn create_dom_global(
         OBJECT_REALMS.with(|realms| {
             realms.borrow_mut().insert(global as usize, global as usize);
         });
-        let object_proto = v8::Object::new(cs);
-        let object_proto = store_object(cs, object_proto);
-        let function_proto = v8::Object::new(cs);
-        let function_proto = store_object(cs, function_proto);
-        let error_proto = v8::Object::new(cs);
-        let error_proto = store_object(cs, error_proto);
-        let iterator_proto = v8::Object::new(cs);
-        let iterator_proto = store_object(cs, iterator_proto);
+        // Capture the realm's intrinsics before page code can replace the globals.
+        let prototype = |name: &str| {
+            let key = v8::String::new(cs, name).unwrap();
+            let constructor = global_obj.get(cs, key.into()).unwrap().to_object(cs).unwrap();
+            let key = v8::String::new(cs, "prototype").unwrap();
+            let value = constructor.get(cs, key.into()).unwrap().to_object(cs).unwrap();
+            store_object(cs, value)
+        };
+        let object_proto = prototype("Object");
+        let function_proto = prototype("Function");
+        let error_proto = prototype("Error");
+        let iterator_proto = prototype("Iterator");
         REALM_OBJECT_PROTOTYPE.with(|prototype| {
             *prototype.borrow_mut() = Some(object_proto as usize);
         });
@@ -594,6 +544,17 @@ pub fn get_realm_error_prototype() -> *mut jsapi::JSObject {
             .borrow()
             .map(|prototype| prototype as *mut jsapi::JSObject)
             .unwrap_or(ptr::null_mut())
+    })
+}
+
+pub fn define_iterator_alias(prototype: *mut jsapi::JSObject, method: jsapi::JSVal) -> bool {
+    with_scope(|scope| {
+        let Some(object) = lookup_object(prototype) else { return false };
+        let Some(value) = crate::bindings_bridge::jsval_to_v8(scope, method) else { return false };
+        let object = v8::Local::new(scope, object);
+        let key = v8::Symbol::get_iterator(scope);
+        object.define_own_property(scope, key.into(), value, v8::PropertyAttribute::DONT_ENUM)
+            == Some(true)
     })
 }
 
@@ -719,7 +680,7 @@ pub fn evaluate_in_host_world(page: *mut jsapi::JSObject, script: &str) -> Optio
             }
             return None;
         };
-        Some(v8_local_to_jsval(scope, value))
+        Some(crate::bindings_bridge::v8_to_jsval(scope, value))
     })
 }
 
@@ -1424,8 +1385,7 @@ fn property_id(scope: &v8::PinScope, key: v8::Local<v8::Value>) -> Option<jsapi:
     if let Some(index) = array_index(scope, key) {
         return Some(jsapi::jsid::from_int(index as i32));
     }
-    let text = key.to_string(scope)?.to_rust_string_lossy(scope);
-    Some(jsapi::jsid::from_string(new_v8_string(scope, &text)))
+    Some(jsapi::jsid::from_string(store_string(scope, key.to_string(scope)?)))
 }
 
 /// Calls the binding's `get` trap. Returns `None` when the binding refused,
@@ -1487,9 +1447,21 @@ fn proxy_get(
             }
             return;
         }
-        // A member that the proxy's prototypes hold, such as a method or an
-        // attribute getter, is read from there with the proxy as `this`.
-        if key.is_symbol() || target.has(scope, key) == Some(true) {
+        // An own property on Servo's expando shadows inherited methods such
+        // as Object.prototype.toString. Let the binding check access to it.
+        let shadows = || {
+            let expando = get_proxy_private(handle);
+            if !expando.is_object() {
+                return false;
+            }
+            let Ok(key) = v8::Local::<v8::Name>::try_from(key) else {
+                return false;
+            };
+            lookup_object(expando.to_object()).is_some_and(|object| {
+                v8::Local::new(scope, object).has_own_property(scope, key) == Some(true)
+            })
+        };
+        if key.is_symbol() || (target.has(scope, key) == Some(true) && !shadows()) {
             if let Some(value) = reflect_get(scope, target, key, receiver) {
                 rv.set(value);
             }
@@ -2411,21 +2383,15 @@ pub fn get_property_keys(obj: *mut jsapi::JSObject, ids: jsapi::MutableHandleIdV
             .collect::<Vec<_>>()
     });
 
-    with_scope(|hs| {
-        if let Some(len) = array_len {
-            for index in 0..len {
-                if !append_to_id_vector(ids, jsapi::jsid::from_int(index as i32)) {
-                    return false;
-                }
-            }
-        }
-        for name in names {
-            let s = new_v8_string(hs, &name);
-            if s.is_null() || !append_to_id_vector(ids, jsapi::jsid::from_string(s)) {
+    if let Some(len) = array_len {
+        for index in 0..len {
+            if !append_to_id_vector(ids, jsapi::jsid::from_int(index as i32)) {
                 return false;
             }
         }
-        true
+    }
+    names.iter().all(|name| {
+        append_to_id_vector(ids, jsapi::jsid::from_string(strings::from_str(name)))
     })
 }
 
@@ -2433,7 +2399,7 @@ pub fn id_to_string(id: jsapi::jsid) -> *mut jsapi::JSString {
     if id.is_string() {
         id.to_string()
     } else if id.is_int() {
-        with_scope(|hs| new_v8_string(hs, &id.to_int().to_string()))
+        strings::from_str(&id.to_int().to_string())
     } else {
         ptr::null_mut()
     }
@@ -2464,13 +2430,13 @@ pub fn value_to_source(val: jsapi::JSVal) -> *mut jsapi::JSString {
     } else if val.is_number() {
         val.to_number().to_string()
     } else if val.is_string() {
-        string_text(val.to_string()).unwrap_or_default()
+        return val.to_string();
     } else if val.is_object() {
         "[object Object]".to_string()
     } else {
         String::new()
     };
-    with_scope(|hs| new_v8_string(hs, &source))
+    strings::from_str(&source)
 }
 
 pub fn define_property_by_descriptor(
@@ -2530,110 +2496,7 @@ pub fn atomize_string_n(
         Ok(text) => text,
         Err(_) => return ptr::null_mut(),
     };
-    with_scope(|hs| new_v8_string(hs, text))
-}
-
-pub fn string_text(s: *mut jsapi::JSString) -> Option<String> {
-    if s.is_null() {
-        return None;
-    }
-    STRING_TEXT.with(|m| m.borrow().get(&(s as usize)).cloned())
-}
-
-pub fn string_len(s: *mut jsapi::JSString) -> usize {
-    if s.is_null() {
-        return 0;
-    }
-    STRING_TEXT.with(|m| {
-        m.borrow()
-            .get(&(s as usize))
-            .map(|text| text.encode_utf16().count())
-            .unwrap_or(0)
-    })
-}
-
-pub fn linear_string_char_at(s: *mut jsapi::JSString, index: usize) -> u16 {
-    if s.is_null() {
-        return 0;
-    }
-    STRING_TEXT.with(|m| {
-        m.borrow()
-            .get(&(s as usize))
-            .and_then(|text| text.encode_utf16().nth(index))
-            .unwrap_or(0)
-    })
-}
-
-pub fn latin1_chars_and_len(s: *mut jsapi::JSString, len: *mut usize) -> *const u8 {
-    if s.is_null() {
-        if !len.is_null() {
-            // SAFETY: non-null out pointer checked above.
-            unsafe { *len = 0 };
-        }
-        return ptr::null();
-    }
-    let key = s as usize;
-    let text = STRING_TEXT.with(|m| m.borrow().get(&key).cloned());
-    let Some(text) = text else {
-        if !len.is_null() {
-            // SAFETY: non-null out pointer checked above.
-            unsafe { *len = 0 };
-        }
-        return ptr::null();
-    };
-    STRING_LATIN1.with(|m| {
-        let mut m = m.borrow_mut();
-        let buf = m.entry(key).or_default();
-        buf.clear();
-        buf.extend(text.bytes());
-        if !len.is_null() {
-            // SAFETY: non-null out pointer checked above.
-            unsafe { *len = buf.len() };
-        }
-        buf.as_ptr()
-    })
-}
-
-pub fn two_byte_chars_and_len(s: *mut jsapi::JSString, len: *mut usize) -> *const u16 {
-    if s.is_null() {
-        if !len.is_null() {
-            // SAFETY: non-null out pointer checked above.
-            unsafe { *len = 0 };
-        }
-        return ptr::null();
-    }
-    let key = s as usize;
-    let text = STRING_TEXT.with(|m| m.borrow().get(&key).cloned());
-    let Some(text) = text else {
-        if !len.is_null() {
-            // SAFETY: non-null out pointer checked above.
-            unsafe { *len = 0 };
-        }
-        return ptr::null();
-    };
-    STRING_UTF16.with(|m| {
-        let mut m = m.borrow_mut();
-        let buf = m.entry(key).or_default();
-        buf.clear();
-        buf.extend(text.encode_utf16());
-        if !len.is_null() {
-            // SAFETY: non-null out pointer checked above.
-            unsafe { *len = buf.len() };
-        }
-        buf.as_ptr()
-    })
-}
-
-pub fn has_latin1_chars(s: *mut jsapi::JSString) -> bool {
-    if s.is_null() {
-        return false;
-    }
-    STRING_TEXT.with(|m| {
-        m.borrow()
-            .get(&(s as usize))
-            .map(|text| text.chars().all(|c| c as u32 <= 0xff))
-            .unwrap_or(false)
-    })
+    strings::from_str(text)
 }
 
 // ── JIT callbacks ──────────────────────────────────────────────────────────
@@ -3174,47 +3037,6 @@ pub fn get_script_private(script: *mut jsapi::JSScript) -> jsapi::JSVal {
     })
 }
 
-fn v8_local_to_jsval(scope: &v8::PinScope, value: v8::Local<v8::Value>) -> jsapi::JSVal {
-    if value.is_undefined() {
-        jsapi::JSVal::undefined()
-    } else if value.is_null() {
-        jsapi::JSVal::null()
-    } else if value.is_boolean() {
-        jsapi::JSVal::from_bool(value.boolean_value(scope))
-    } else if value.is_int32() {
-        jsapi::JSVal::from_int32(value.int32_value(scope).unwrap_or(0))
-    } else if value.is_uint32() {
-        jsapi::JSVal::from_uint32(value.uint32_value(scope).unwrap_or(0))
-    } else if value.is_number() {
-        let n = value.number_value(scope).unwrap_or(f64::NAN);
-        if n.is_finite()
-            && n == (n as i32 as f64)
-            && (i32::MIN as f64..=i32::MAX as f64).contains(&n)
-        {
-            jsapi::JSVal::from_int32(n as i32)
-        } else {
-            crate::jsval::DoubleValue(n)
-        }
-    } else if value.is_string() {
-        let text = value
-            .to_string(scope)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let s = new_v8_string(scope, &text);
-        jsapi::JSVal::from_string(s)
-    } else if value.is_object() {
-        if let Ok(obj) = v8::Local::<v8::Object>::try_from(value) {
-            let handle =
-                object_handle(scope, obj).unwrap_or_else(|| store_object_in_context(scope, obj));
-            jsapi::JSVal::from_object(handle)
-        } else {
-            jsapi::JSVal::undefined()
-        }
-    } else {
-        jsapi::JSVal::undefined()
-    }
-}
-
 pub fn evaluate_script(script: &str) -> bool {
     let evaluated = evaluate_script_value(script).is_some();
     if !evaluated {
@@ -3246,7 +3068,7 @@ fn run_script(
             }
             return None;
         };
-        Some(v8_local_to_jsval(scope, value))
+        Some(crate::bindings_bridge::v8_to_jsval(scope, value))
     })
 }
 

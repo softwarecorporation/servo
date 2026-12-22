@@ -1373,7 +1373,7 @@ pub mod jsapi {
     }
     impl<'a> Handle<'a, JSVal> {
         pub fn undefined() -> Self {
-            Self::null()
+            undefined_argument()
         }
         pub fn is_boolean(&self) -> bool {
             self.get().is_boolean()
@@ -1529,7 +1529,7 @@ pub mod jsapi {
     pub type MutableHandleObject<'a> = MutableHandle<'a, *mut JSObject>;
     pub type MutableHandleValue<'a> = MutableHandle<'a, JSVal>;
     pub fn UndefinedHandleValue() -> HandleValue<'static> {
-        HandleValue::null()
+        undefined_argument()
     }
     /// A handle to an undefined value, for an argument a caller did not pass.
     fn undefined_argument() -> HandleValue<'static> {
@@ -6374,8 +6374,8 @@ pub mod rust {
         pub unsafe fn JS_IsIdentifier<C, S>(_cx: &C, _chars: S, _is_valid: *mut bool) -> bool {
             false
         }
-        pub unsafe fn JS_NewObject<C: ?Sized>(_cx: &C, _clasp: *const jsapi::JSClass) -> *mut jsapi::JSObject {
-            ptr::null_mut()
+        pub unsafe fn JS_NewObject<C: ?Sized>(cx: &C, clasp: *const jsapi::JSClass) -> *mut jsapi::JSObject {
+            jsapi::JS_NewObject(cx, clasp)
         }
         /// Compiles the event handler `source` of a page as the function called
         /// `name` with the parameters `args`. The objects of `scope` are in
@@ -6939,8 +6939,7 @@ pub mod rust {
             let Some(s) = v.to_string(hs) else {
                 return std::ptr::null_mut();
             };
-            let text = s.to_rust_string_lossy(hs);
-            crate::v8_glue::new_v8_string(hs, &text)
+            crate::v8_glue::store_string(hs, s)
         })
     }
     pub unsafe trait Trace {
@@ -7704,7 +7703,6 @@ pub mod conversions {
     }
     #[cfg(feature = "v8")]
     pub fn jsstr_to_string<C, S: ToJsStringPtr>(_cx: C, s: S) -> String {
-        // The shim keeps each script string's text as UTF-8 beside its handle.
         crate::v8_glue::string_text(s.to_js_string_ptr()).unwrap_or_default()
     }
     #[cfg(not(feature = "v8"))]

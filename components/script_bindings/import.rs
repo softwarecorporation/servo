@@ -48,7 +48,7 @@ pub(crate) mod base {
     pub(crate) use crate::script_runtime::JSContext as SafeJSContext;
     pub(crate) use crate::str::{ByteString, DOMString, USVString};
     pub(crate) use crate::trace::RootedTraceableBox;
-    pub(crate) use crate::utils::{get_dictionary_property, set_dictionary_property};
+    pub(crate) use crate::utils::{define_dictionary_property, get_dictionary_property};
 }
 
 pub(crate) mod module {
@@ -72,15 +72,14 @@ pub(crate) mod module {
         JSPropertySpec_ValueWrapper_Type, JSTracer, JSTypedMethodJitInfo, JSValueType,
         MutableHandle as RawMutableHandle, MutableHandleIdVector as RawMutableHandleIdVector,
         MutableHandleObject as RawMutableHandleObject, MutableHandleValue as RawMutableHandleValue,
-        ObjectOpResult, PropertyDescriptor, SymbolCode, jsid,
+        ObjectOpResult, PropertyDescriptor, SymbolCode,
     };
     pub(crate) use js::panic::wrap_panic;
     pub(crate) use js::rust::wrappers2::{
-        Call, GetRealmFunctionPrototype, GetWellKnownSymbol, JS_CopyOwnPropertiesAndPrivateFields,
-        JS_DefineProperty, JS_DefinePropertyById2, JS_ForwardGetPropertyTo, JS_GetProperty,
+        Call, GetRealmFunctionPrototype, JS_CopyOwnPropertiesAndPrivateFields,
+        JS_DefineProperty, JS_ForwardGetPropertyTo, JS_GetProperty,
         JS_GetPropertyDescriptorById, JS_HasPropertyById, JS_NewObjectWithoutMetadata,
         JS_NewPlainObject, JS_SetImmutablePrototype, JS_SetProperty, JS_SetPrototype,
-        RUST_SYMBOL_TO_JSID,
     };
     pub(crate) use js::rust::{CustomAutoRooterGuard, GCMethods, Handle, MutableHandle};
     pub(crate) use js::{

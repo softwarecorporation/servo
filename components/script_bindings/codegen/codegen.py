@@ -3883,34 +3883,11 @@ assert!((*cache)[PrototypeList::Constructor::{properties['id']} as usize].is_nul
         if aliasedMembers:
             def defineAlias(alias: str) -> CGThing:
                 if alias == "@@iterator":
-                    symbolJSID = "RUST_SYMBOL_TO_JSID(GetWellKnownSymbol(cx, SymbolCode::iterator), iteratorId.handle_mut())"
-                    getSymbolJSID: CGThing | None = CGGeneric(fill("rooted!(&in(cx) let mut iteratorId: jsid);\n${symbolJSID};\n",
-                                                   symbolJSID=symbolJSID))
-                    defineFn = "JS_DefinePropertyById2"
-                    prop = "iteratorId.handle()"
-                    enumFlags = "0"  # Not enumerable, per spec.
-                elif alias.startswith("@@"):
+                    return CGGeneric("assert!(js::v8_glue::define_iterator_alias(prototype.get(), aliasedVal.get()));\n")
+                if alias.startswith("@@"):
                     raise TypeError("Can't handle any well-known Symbol other than @@iterator")
-                else:
-                    getSymbolJSID = None
-                    defineFn = "JS_DefineProperty"
-                    prop = f'"{alias}"'
-                    enumFlags = "JSPROP_ENUMERATE"
-                if enumFlags != "0":
-                    enumFlags = f"{enumFlags} as u32"
-                return CGList([
-                    getSymbolJSID,
-                    # XXX If we ever create non-enumerable properties that can
-                    #     be aliased, we should consider making the aliases
-                    #     match the enumerability of the property being aliased.
-                    CGGeneric(fill(
-                        """
-                        assert!(${defineFn}(cx, prototype.handle(), ${prop}, aliasedVal.handle(), ${enumFlags}));
-                        """,
-                        defineFn=defineFn,
-                        prop=prop,
-                        enumFlags=enumFlags))
-                ], "\n")
+                return CGGeneric(f'assert!(JS_DefineProperty(cx, prototype.handle(), "{alias}", '
+                                 'aliasedVal.handle(), JSPROP_ENUMERATE as u32));\n')
 
             def defineAliasesFor(m: IDLMethod) -> CGThing:
                 return CGList([
@@ -7713,7 +7690,7 @@ impl{self.generic} Clone for {self.makeClassName(self.dictionary)}{self.genericS
             insertion = (
                 f"rooted!(&in(cx) let mut {varName}_js = UndefinedValue());\n"
                 f"{varName}.safe_to_jsval(cx, {varName}_js.handle_mut());\n"
-                f'set_dictionary_property(cx, obj.handle(), c"{dictionaryName}", {varName}_js.handle()).unwrap();')
+                f'define_dictionary_property(cx, obj.handle(), c"{dictionaryName}", {varName}_js.handle()).unwrap();')
             return CGGeneric(insertion)
 
         def memberInsert(memberInfo: tuple[IDLArgument, JSToNativeConversionInfo]) -> CGThing:

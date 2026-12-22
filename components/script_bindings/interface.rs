@@ -15,21 +15,20 @@ use js::jsapi::{
     CallArgs, CheckedUnwrapStatic, Compartment, CompartmentSpecifier, GetNonCCWObjectGlobal,
     GetRealmGlobalOrNull, HandleObject as RawHandleObject, IsSharableCompartment,
     IsSystemCompartment, JS_GetFunctionObject, JS_NewObject, JS_NewStringCopyN, JS_SetReservedSlot,
-    JSClass, JSClassOps, JSContext, JSFUN_CONSTRUCTOR, JSFunctionSpec, JSObject, JSPROP_ENUMERATE,
-    JSPROP_PERMANENT, JSPROP_READONLY, JSPROP_RESOLVING, JSPropertySpec, JSString, JSTracer,
-    ObjectOps, OnNewGlobalHookOption, SymbolCode, TrueHandleValue, Value, jsid,
+    JSClass, JSClassOps, JSContext, JSFUN_CONSTRUCTOR, JSFunctionSpec, JSObject, JSPROP_PERMANENT,
+    JSPROP_READONLY, JSPROP_RESOLVING, JSPropertySpec, JSString, JSTracer, ObjectOps,
+    OnNewGlobalHookOption, Value,
 };
 use js::jsval::{JSVal, NullValue, PrivateValue};
 use js::realm::AutoRealm;
 use js::rust::wrappers2::{
-    GetWellKnownSymbol, JS_AtomizeAndPinString, JS_DefineProperty, JS_DefineProperty3,
-    JS_DefineProperty4, JS_DefineProperty5, JS_DefinePropertyById5, JS_FireOnNewGlobalObject,
-    JS_IterateCompartments, JS_LinkConstructorAndPrototype, JS_NewFunction, JS_NewGlobalObject,
-    JS_NewObjectWithGivenProto, JS_SetTrustedPrincipals, RUST_SYMBOL_TO_JSID,
+    JS_AtomizeAndPinString, JS_DefineProperty3, JS_DefineProperty4, JS_DefineProperty5,
+    JS_FireOnNewGlobalObject, JS_IterateCompartments, JS_LinkConstructorAndPrototype,
+    JS_NewFunction, JS_NewGlobalObject, JS_NewObjectWithGivenProto, JS_SetTrustedPrincipals,
 };
 use js::rust::{
-    HandleObject, HandleValue, MutableHandleObject, RealmOptions, define_methods,
-    define_properties, get_object_class, is_dom_class, maybe_wrap_object,
+    HandleObject, MutableHandleObject, RealmOptions, define_methods, define_properties,
+    get_object_class, is_dom_class, maybe_wrap_object,
 };
 use servo_url::MutableOrigin;
 
@@ -272,23 +271,10 @@ pub(crate) fn create_interface_prototype_object<D: DomTypes>(
     );
 
     if !unscopable_names.is_empty() {
-        rooted!(&in(cx) let mut unscopable_obj = ptr::null_mut::<JSObject>());
-        create_unscopable_object(cx, unscopable_names, unscopable_obj.handle_mut());
-        unsafe {
-            let unscopable_symbol = GetWellKnownSymbol(cx, SymbolCode::unscopables);
-            assert!(!unscopable_symbol.is_null());
-
-            rooted!(&in(cx) let mut unscopable_id: jsid);
-            RUST_SYMBOL_TO_JSID(unscopable_symbol, unscopable_id.handle_mut());
-
-            assert!(JS_DefinePropertyById5(
-                cx,
-                rval.handle(),
-                unscopable_id.handle(),
-                unscopable_obj.handle(),
-                JSPROP_READONLY as u32
-            ))
-        }
+        assert!(js::v8_glue::unscopables::define_unscopables(
+            rval.get(),
+            unscopable_names,
+        ));
     }
 }
 
@@ -493,32 +479,6 @@ unsafe extern "C" fn fun_to_string_hook(
     let ret = JS_NewStringCopyN(cx, repr.as_ptr() as *const libc::c_char, repr.len());
     assert!(!ret.is_null());
     ret
-}
-
-fn create_unscopable_object(
-    cx: &mut js::context::JSContext,
-    names: &[&CStr],
-    mut rval: MutableHandleObject,
-) {
-    assert!(!names.is_empty());
-    assert!(rval.is_null());
-    unsafe {
-        rval.set(JS_NewObjectWithGivenProto(
-            cx,
-            ptr::null(),
-            HandleObject::null(),
-        ));
-        assert!(!rval.is_null());
-        for &name in names {
-            assert!(JS_DefineProperty(
-                cx,
-                rval.handle(),
-                name.as_ptr(),
-                HandleValue::from_raw(TrueHandleValue),
-                JSPROP_ENUMERATE as u32,
-            ));
-        }
-    }
 }
 
 fn define_name(cx: &mut js::context::JSContext, obj: HandleObject, name: &CStr) {
