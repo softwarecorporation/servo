@@ -10,7 +10,7 @@ pub mod v8_glue;
 #[cfg(feature = "v8")]
 pub(crate) mod bindings_bridge;
 
-use std::cell::RefCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::ptr;
 use std::sync::Once;
@@ -1701,43 +1701,52 @@ pub mod jsapi {
             self.0
         }
     }
+    /// A rooted slot for a value the engine's collector knows. The style
+    /// threads of Servo read the slots of one DOM from several threads at
+    /// once, so a read takes no borrow: a borrowed cell shared by threads
+    /// failed on one load in eight and left the load unfinished. The slot is
+    /// still set only on the thread of the page, while no style runs.
     pub struct Heap<T> {
         pub ptr: HeapPtr<T>,
-        cell: RefCell<Option<Box<T>>>,
+        cell: UnsafeCell<Option<Box<T>>>,
     }
     impl<T> Heap<T> {
         pub fn new(val: T) -> Self {
             Self {
                 ptr: HeapPtr(ptr::null_mut()),
-                cell: RefCell::new(Some(Box::new(val))),
+                cell: UnsafeCell::new(Some(Box::new(val))),
             }
         }
         pub fn boxed(val: T) -> Box<Self> {
             Box::new(Self::new(val))
         }
         pub fn set(&self, val: T) {
-            *self.cell.borrow_mut() = Some(Box::new(val));
+            // SAFETY: only the thread of the page sets a slot. See the type.
+            unsafe { *self.cell.get() = Some(Box::new(val)) };
         }
         pub fn get(&self) -> T
         where
             T: Copy,
         {
-            self.cell
-                .borrow()
-                .as_ref()
-                .map(|value| **value)
-                .unwrap_or_else(|| unsafe { std::mem::zeroed() })
+            // SAFETY: the slot is read in place, and no thread sets it now.
+            unsafe {
+                (*self.cell.get())
+                    .as_ref()
+                    .map(|value| **value)
+                    .unwrap_or_else(|| std::mem::zeroed())
+            }
         }
         pub fn handle(&self) -> *const T {
-            self.cell
-                .borrow()
-                .as_ref()
-                .map(|value| &**value as *const T)
-                .unwrap_or(ptr::null())
+            // SAFETY: as in `get`.
+            unsafe {
+                (*self.cell.get())
+                    .as_ref()
+                    .map(|value| &**value as *const T)
+                    .unwrap_or(ptr::null())
+            }
         }
         pub unsafe fn get_unsafe(&self) -> *mut T {
-            self.cell
-                .borrow_mut()
+            (*self.cell.get())
                 .as_mut()
                 .map(|value| &mut **value as *mut T)
                 .unwrap_or(ptr::null_mut())
@@ -1750,7 +1759,7 @@ pub mod jsapi {
         fn default() -> Self {
             Self {
                 ptr: HeapPtr(ptr::null_mut()),
-                cell: RefCell::new(None),
+                cell: UnsafeCell::new(None),
             }
         }
     }
