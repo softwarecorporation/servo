@@ -200,6 +200,15 @@ pub(crate) unsafe fn create_interface<D: DomTypes>(
     }
 
     rooted!(&in(cx) let mut prototype = ptr::null_mut::<JSObject>());
+    if matches!(init.prototype_id, PrototypeList::ID::Window | PrototypeList::ID::EventTarget) &&
+        crate::interface::is_exposed_in(global, crate::codegen::Globals::Globals::WINDOW)
+    {
+        prototype.set(js::v8_glue::window_properties::interface_prototype(
+            init.prototype_class,
+            prototype_proto.get(),
+            matches!(init.prototype_id, PrototypeList::ID::Window),
+        ));
+    }
     create_interface_prototype_object::<D>(
         cx,
         global,

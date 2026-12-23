@@ -2149,6 +2149,12 @@ class MethodDefiner(PropertyDefiner):
                 condition, specData)
 
 
+def hasSetter(attr: IDLAttribute) -> bool:
+    return not attr.readonly or any(attr.getExtendedAttribute(name) for name in (
+        "PutForwards", "Replaceable", "LegacyLenientSetter"
+    ))
+
+
 class AttrDefiner(PropertyDefiner):
     def __init__(self, descriptor: Descriptor, name: str, static: bool, unforgeable: bool, crossorigin: bool = False) -> None:
         assert not (static and unforgeable)
@@ -2232,9 +2238,7 @@ class AttrDefiner(PropertyDefiner):
             attr = attr['attr']
 
             if ((self.crossorigin and not attr.getExtendedAttribute("CrossOriginWritable"))
-                or (attr.readonly
-                    and not attr.getExtendedAttribute("PutForwards")
-                    and not attr.getExtendedAttribute("Replaceable"))):
+                or not hasSetter(attr)):
                 return "JSNativeWrapper { op: None, info: ptr::null() }"
 
             if self.static:
@@ -4859,6 +4863,12 @@ JS_SetProperty(cx, target_obj.handle(), {str_to_cstr_ptr(forwardToAttrName)}, Ha
 """)
 
 
+class CGSpecializedLegacyLenientSetter(CGSpecializedSetter):
+    def definition_body(self) -> CGThing:
+        # generic_setter validates the receiver. Ignore the value without converting it.
+        return CGGeneric("true")
+
+
 class CGSpecializedReplaceableSetter(CGSpecializedSetter):
     """
     A class for generating the code for an IDL replaceable attribute setter.
@@ -5008,8 +5018,7 @@ pub(crate) fn init_{infoName}<D: DomTypes>() {{
                                         isAlwaysInSlot, isLazilyCachedInSlot,
                                         slotIndex,
                                         [self.member.type], None)
-            if (not self.member.readonly or self.member.getExtendedAttribute("PutForwards")
-                    or self.member.getExtendedAttribute("Replaceable")):
+            if hasSetter(self.member):
                 setterinfo = f"{internalMemberName}_setterinfo"
                 setter = f"set_{internalMemberName}"
                 # Setters are always fallible, since they have to do a typed unwrap.
@@ -7282,11 +7291,7 @@ class CGInitStatics(CGThing):
         setters = [
             f'init_{internal(m)}_setterinfo::<D>();'
             for m in descriptor.interface.members
-            if m.isAttr() and (
-                not m.readonly
-                or m.getExtendedAttribute("PutForwards")
-                or m.getExtendedAttribute("Replaceable")
-            ) and not m.isStatic()
+            if m.isAttr() and hasSetter(m) and not m.isStatic()
         ]
         methods = '\n'.join(methods)
         getters = '\n'.join(getters)
@@ -7391,6 +7396,8 @@ class CGDescriptor(CGThing):
                     cgThings.append(CGSpecializedForwardingSetter(descriptor, m))
                 elif m.getExtendedAttribute("Replaceable"):
                     cgThings.append(CGSpecializedReplaceableSetter(descriptor, m))
+                elif m.getExtendedAttribute("LegacyLenientSetter"):
+                    cgThings.append(CGSpecializedLegacyLenientSetter(descriptor, m))
 
                 if (not m.isStatic() and not descriptor.interface.isCallback()):
                     cgThings.append(CGMemberJITInfo(descriptor, m))

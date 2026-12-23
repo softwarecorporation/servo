@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use super::{CURRENT_REALM, complete_window_members, set_pending_exception, with_scope};
+use super::{CURRENT_REALM, set_pending_exception, with_scope};
 use crate::bindings_bridge::v8_to_jsval;
 use rusty_v8 as v8;
 use std::cell::RefCell;
@@ -146,7 +146,6 @@ impl BoundModule {
     pub fn evaluate(&self) -> bool {
         let _realm = crate::realms::AutoRealm::new((), self.realm as *mut crate::jsapi::JSObject);
         with_scope(|hs| {
-            complete_window_members(hs);
             v8::tc_scope!(scope, hs);
             let module = v8::Local::new(scope, &self.module);
             let result = module.evaluate(scope);

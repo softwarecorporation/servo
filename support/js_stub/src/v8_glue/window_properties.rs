@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use super::{WindowInterfaces, in_caller_scope, lookup_object, store_object, with_scope};
+use super::{WindowInterfaces, in_caller_scope, store_object, with_scope};
 use crate::{bindings_bridge::jsval_to_v8, jsapi};
 use rusty_v8 as v8;
 use std::rc::Rc;
@@ -15,94 +15,106 @@ pub enum Key {
 
 type Lookup = fn(&mut crate::realms::CurrentRealm, Key) -> Option<jsapi::JSVal>;
 
-// V8's immutable global chain is separate from the WebIDL prototypes. Forward
-// misses to the live chain so script-defined properties can shadow DOM names.
+// Definitions and deletions must fail even for the existing Symbol.toStringTag.
 pub(super) fn install_names(template: v8::Local<v8::ObjectTemplate>) {
     template.set_named_property_handler(
         v8::NamedPropertyHandlerConfiguration::new()
-            .flags(v8::PropertyHandlerFlags::NON_MASKING)
-            .getter(
+            .getter(named)
+            .setter(set_name)
+            .definer(
                 |scope: &mut v8::PinScope,
-                 key: v8::Local<v8::Name>,
+                 _: v8::Local<v8::Name>,
+                 _: &v8::PropertyDescriptor,
                  args: v8::PropertyCallbackArguments,
-                 rv: v8::ReturnValue| {
-                    forward(scope, args.holder(), key.into(), rv)
-                },
+                 rv: v8::ReturnValue<v8::Boolean>| reject(scope, args, rv),
             )
-            .query(
+            .deleter(
                 |scope: &mut v8::PinScope,
-                 key: v8::Local<v8::Name>,
+                 _: v8::Local<v8::Name>,
                  args: v8::PropertyCallbackArguments,
-                 mut rv: v8::ReturnValue<v8::Integer>| {
-                    let Some((proto, _)) = window_chain(scope, args.holder()) else {
-                        return v8::Intercepted::kNo;
-                    };
-                    if proto.has(scope, key.into()) != Some(true) {
-                        return v8::Intercepted::kNo;
-                    }
-                    rv.set_int32(v8::PropertyAttribute::DONT_ENUM.as_u32() as i32);
-                    v8::Intercepted::kYes
-                },
+                 rv: v8::ReturnValue<v8::Boolean>| reject(scope, args, rv),
             ),
     );
     template.set_indexed_property_handler(
         v8::IndexedPropertyHandlerConfiguration::new()
-            .flags(v8::PropertyHandlerFlags::NON_MASKING)
-            .getter(
+            .getter(numeric_name)
+            .setter(
                 |scope: &mut v8::PinScope,
                  index: u32,
+                 value: v8::Local<v8::Value>,
                  args: v8::PropertyCallbackArguments,
-                 rv: v8::ReturnValue| {
-                    let key = v8::Integer::new_from_unsigned(scope, index);
-                    forward(scope, args.holder(), key.into(), rv)
+                 rv: v8::ReturnValue<v8::Boolean>| {
+                    let key = v8::Integer::new_from_unsigned(scope, index)
+                        .to_string(scope)
+                        .unwrap();
+                    set_name(scope, key.into(), value, args, rv)
                 },
+            )
+            .definer(
+                |scope: &mut v8::PinScope,
+                 _: u32,
+                 _: &v8::PropertyDescriptor,
+                 args: v8::PropertyCallbackArguments,
+                 rv: v8::ReturnValue<v8::Boolean>| reject(scope, args, rv),
+            )
+            .deleter(
+                |scope: &mut v8::PinScope,
+                 _: u32,
+                 args: v8::PropertyCallbackArguments,
+                 rv: v8::ReturnValue<v8::Boolean>| reject(scope, args, rv),
             ),
     );
 }
 
-fn window_chain<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    holder: v8::Local<v8::Object>,
-) -> Option<(v8::Local<'s, v8::Object>, v8::Local<'s, v8::Object>)> {
-    let context = accessible_context(scope, holder)?;
-    let window = context.get_slot::<WindowInterfaces>()?;
-    let proto = super::get_prototype(window.global as *mut jsapi::JSObject);
-    Some((
-        crate::bindings_bridge::object_local(scope, proto)?,
-        context.global(scope),
-    ))
+fn set_name(
+    scope: &mut v8::PinScope,
+    key: v8::Local<v8::Name>,
+    _: v8::Local<v8::Value>,
+    args: v8::PropertyCallbackArguments,
+    rv: v8::ReturnValue<v8::Boolean>,
+) -> v8::Intercepted {
+    // OrdinarySet can call an inherited setter without defining an own
+    // property. Let V8 invoke it in its original realm with the real receiver.
+    let mut object = args.holder();
+    while let Some(parent) = object
+        .get_prototype(scope)
+        .and_then(|p| p.try_cast::<v8::Object>().ok())
+    {
+        object = parent;
+        if let Some(desc) = object
+            .get_own_property_descriptor(scope, key)
+            .and_then(|d| d.try_cast::<v8::Object>().ok())
+        {
+            let setter = v8::String::new(scope, "set").unwrap();
+            if desc.has_own_property(scope, setter.into()) == Some(true) {
+                return v8::Intercepted::kNo;
+            }
+            break;
+        }
+    }
+    reject(scope, args, rv)
 }
 
-fn forward(
+fn reject(
     scope: &mut v8::PinScope,
-    holder: v8::Local<v8::Object>,
-    key: v8::Local<v8::Value>,
-    mut rv: v8::ReturnValue,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Boolean>,
 ) -> v8::Intercepted {
-    let Some((proto, global)) = window_chain(scope, holder) else {
-        return v8::Intercepted::kNo;
-    };
-    let Some(value) = proto.get_with_receiver(scope, key, global) else {
-        return v8::Intercepted::kYes;
-    };
-    if value.is_undefined() && proto.has(scope, key) != Some(true) {
+    if !is_window(scope, args.holder()) {
         return v8::Intercepted::kNo;
     }
-    rv.set(value);
+    rv.set_bool(false);
     v8::Intercepted::kYes
 }
 
-fn install_dom_names(template: v8::Local<v8::ObjectTemplate>) {
-    template.set_named_property_handler(
-        v8::NamedPropertyHandlerConfiguration::new()
-            .flags(v8::PropertyHandlerFlags::NON_MASKING)
-            .getter(named),
-    );
-    template.set_indexed_property_handler(
-        v8::IndexedPropertyHandlerConfiguration::new()
-            .flags(v8::PropertyHandlerFlags::NON_MASKING)
-            .getter(numeric_name),
-    );
+fn reject_index_write(
+    scope: &mut v8::PinScope,
+    _: u32,
+    _: v8::Local<v8::Value>,
+    args: v8::PropertyCallbackArguments,
+    rv: v8::ReturnValue<v8::Boolean>,
+) -> v8::Intercepted {
+    reject(scope, args, rv)
 }
 
 pub(super) fn install_frames(template: v8::Local<v8::ObjectTemplate>) {
@@ -121,31 +133,13 @@ pub(super) fn install_frames(template: v8::Local<v8::ObjectTemplate>) {
                     v8::Intercepted::kYes
                 },
             )
-            .setter(
-                |scope: &mut v8::PinScope,
-                 _: u32,
-                 _: v8::Local<v8::Value>,
-                 args: v8::PropertyCallbackArguments,
-                 mut rv: v8::ReturnValue<v8::Boolean>| {
-                    if !is_window(scope, args.holder()) {
-                        return v8::Intercepted::kNo;
-                    }
-                    rv.set_bool(false);
-                    v8::Intercepted::kYes
-                },
-            )
+            .setter(reject_index_write)
             .definer(
                 |scope: &mut v8::PinScope,
                  _: u32,
                  _: &v8::PropertyDescriptor,
                  args: v8::PropertyCallbackArguments,
-                 mut rv: v8::ReturnValue<v8::Boolean>| {
-                    if !is_window(scope, args.holder()) {
-                        return v8::Intercepted::kNo;
-                    }
-                    rv.set_bool(false);
-                    v8::Intercepted::kYes
-                },
+                 rv: v8::ReturnValue<v8::Boolean>| reject(scope, args, rv),
             )
             .deleter(
                 |scope: &mut v8::PinScope,
@@ -206,6 +200,14 @@ fn named(
     if key.is_symbol() {
         return v8::Intercepted::kNo;
     }
+    let parent = args
+        .holder()
+        .get_prototype(scope)
+        .unwrap()
+        .cast::<v8::Object>();
+    if parent.has(scope, key.into()) != Some(false) {
+        return v8::Intercepted::kNo;
+    }
     let key = Key::Name(key.to_rust_string_lossy(scope));
     if let Some(value) = lookup(scope, args.holder(), key) {
         rv.set(value);
@@ -227,25 +229,20 @@ fn indexed(
     v8::Intercepted::kNo
 }
 
-fn reject(_: &mut v8::PinScope, _: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
-    rv.set_bool(false);
-}
-
-fn same_prototype(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue,
-) {
-    let target = args.get(0).cast::<v8::Object>();
-    rv.set_bool(target.get_prototype(scope) == Some(args.get(1)));
-}
-
 fn numeric_name(
     scope: &mut v8::PinScope,
     index: u32,
     args: v8::PropertyCallbackArguments,
     mut rv: v8::ReturnValue,
 ) -> v8::Intercepted {
+    let parent = args
+        .holder()
+        .get_prototype(scope)
+        .unwrap()
+        .cast::<v8::Object>();
+    if parent.has_index(scope, index) != Some(false) {
+        return v8::Intercepted::kNo;
+    }
     if let Some(value) = lookup(scope, args.holder(), Key::Name(index.to_string())) {
         rv.set(value);
         return v8::Intercepted::kYes;
@@ -253,39 +250,60 @@ fn numeric_name(
     v8::Intercepted::kNo
 }
 
+fn prototype(
+    scope: &v8::PinScope,
+    depth: usize,
+    proto: *mut jsapi::JSObject,
+) -> *mut jsapi::JSObject {
+    let mut object = scope.get_current_context().global(scope);
+    for _ in 0..depth {
+        object = object.get_prototype(scope).unwrap().cast::<v8::Object>();
+    }
+    let handle = store_object(scope, object);
+    super::OBJECT_MAP
+        .with_borrow_mut(|map| map.get_mut(&(handle as usize)).unwrap().prototype = proto);
+    handle
+}
+
+pub fn interface_prototype(
+    class: &'static jsapi::JSClass,
+    proto: *mut jsapi::JSObject,
+    window: bool,
+) -> *mut jsapi::JSObject {
+    let handle = with_scope(|scope| {
+        let handle = prototype(scope, if window { 1 } else { 3 }, proto);
+        if window {
+            set_tag(scope, handle, "Window");
+        }
+        handle
+    });
+    super::object_classes()
+        .lock()
+        .unwrap()
+        .insert(handle as usize, std::ptr::from_ref(class) as usize);
+    handle
+}
+
+fn set_tag(scope: &v8::PinScope, handle: *mut jsapi::JSObject, tag_name: &str) {
+    let target = crate::bindings_bridge::object_local(scope, handle).unwrap();
+    let tag = v8::Symbol::get_to_string_tag(scope);
+    let name = v8::String::new(scope, tag_name).unwrap();
+    target
+        .define_own_property(
+            scope,
+            tag.into(),
+            name.into(),
+            v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_ENUM,
+        )
+        .unwrap();
+}
+
 pub fn create(proto: *mut jsapi::JSObject, get: Lookup) -> *mut jsapi::JSObject {
     with_scope(|scope| {
         let context = scope.get_current_context();
+        let handle = prototype(scope, 2, proto);
+        set_tag(scope, handle, "WindowProperties");
         context.set_slot(Rc::new(get));
-        let template = v8::ObjectTemplate::new(scope);
-        install_dom_names(template);
-        let target = template.new_instance(scope).unwrap();
-        let parent = v8::Local::new(scope, lookup_object(proto).unwrap());
-        target.set_prototype(scope, parent.into()).unwrap();
-        let tag = v8::Symbol::get_to_string_tag(scope);
-        let name = v8::String::new(scope, "WindowProperties").unwrap();
-        target
-            .define_own_property(
-                scope,
-                tag.into(),
-                name.into(),
-                v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_ENUM,
-            )
-            .unwrap();
-        let traps = v8::Object::new(scope);
-        traps.set_prototype(scope, v8::null(scope).into()).unwrap();
-        let deny = v8::Function::new(scope, reject).unwrap();
-        for name in ["defineProperty", "deleteProperty", "preventExtensions"] {
-            let key = v8::String::new(scope, name).unwrap();
-            traps.set(scope, key.into(), deny.into()).unwrap();
-        }
-        let key = v8::String::new(scope, "setPrototypeOf").unwrap();
-        let check = v8::Function::new(scope, same_prototype).unwrap();
-        traps.set(scope, key.into(), check.into()).unwrap();
-        let proxy = v8::Proxy::new(scope, target, traps).unwrap();
-        let handle = store_object(scope, proxy.into());
-        super::OBJECT_MAP
-            .with_borrow_mut(|map| map.get_mut(&(handle as usize)).unwrap().prototype = proto);
         handle
     })
 }

@@ -345,8 +345,10 @@ pub(crate) fn create_object<D: DomTypes>(
     constants: &[Guard<&[ConstantSpec]>],
     mut rval: MutableHandleObject,
 ) {
-    unsafe {
-        rval.set(JS_NewObjectWithGivenProto(cx, class, proto));
+    if rval.is_null() {
+        unsafe {
+            rval.set(JS_NewObjectWithGivenProto(cx, class, proto));
+        }
     }
     assert!(!rval.is_null());
     define_guarded_methods::<D>(cx, rval.handle(), methods, global);

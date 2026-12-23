@@ -582,11 +582,6 @@ pub fn interface_constructor(
             return Some(handle);
         }
         let key = v8::String::new(scope, "constructor")?;
-        if name == c"Window" {
-            let global = scope.get_current_context().global(scope);
-            let visible = global.get_prototype(scope)?.to_object(scope)?;
-            visible.define_own_property(scope, key.into(), ctor.into(), Attr::DONT_ENUM)?;
-        }
         proto.define_own_property(scope, key.into(), ctor.into(), Attr::DONT_ENUM)?
             .then_some(handle)
     })
@@ -772,7 +767,6 @@ pub fn evaluate_in_host_world(page: *mut jsapi::JSObject, script: &str) -> Optio
         return None;
     }
     with_scope(|hs| {
-        complete_window_members(hs);
         v8::tc_scope!(try_catch, hs);
         let run = (|| {
             let (scope, window) = host_world(try_catch, page)?;
@@ -816,16 +810,18 @@ const HOST_WRAPPER: &str =
 /// found there, and every other name on the page, except `eval` and names that
 /// start with `__rv8_`.
 ///
-/// A member of the window is a property of the page's global object that is an
-/// accessor or holds a function.
+/// Expose accessors and methods from the global and its WebIDL prototypes,
+/// skipping named DOM elements on WindowProperties.
 const HOST_WORLD: &str = r#"(function (store) {
   var page = globalThis;
   var pageWindow = window;
+  var windowProto = Object.getPrototypeOf(page);
+  var eventTargetProto = Object.getPrototypeOf(Object.getPrototypeOf(windowProto));
   var own = ['window', 'self', 'globalThis', 'top', 'parent', 'frames'];
   var isMember = function (key) {
-    // V8 keeps native Window accessors on the global behind its proxy.
     var d = Object.getOwnPropertyDescriptor(page, key) ??
-      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(page), key);
+      Object.getOwnPropertyDescriptor(windowProto, key) ??
+      Object.getOwnPropertyDescriptor(eventTargetProto, key);
     return d !== undefined && (d.get !== undefined || d.set !== undefined ||
       typeof d.value === 'function');
   };
@@ -1863,95 +1859,19 @@ pub fn set_prototype(
             }
         }
     });
-    // Page scripts look methods up through the real prototype chain. A global
-    // is different: V8 keeps a global proxy between page script and the global
-    // object that holds its properties, the prototype of that proxy has to
-    // stay the global object, and changing the prototype of the global object
-    // makes page script lose what it assigns to `window`. So the members of the
-    // prototypes of the global become own properties of the object that holds
-    // the members of the window. They are copied before the first script of the
-    // page runs, when every prototype is made.
+    // V8 creates the immutable global chain before WebIDL populates it.
     if isolate_ready() {
         with_scope(|hs| {
             if let (Some(o), Some(p)) = (lookup_object(obj), lookup_object(proto)) {
                 let o = v8::Local::new(hs, o);
                 let p = v8::Local::new(hs, p);
-                if o == hs.get_current_context().global(hs) {
-                    PENDING_WINDOW_PROTOTYPES.with(|pending| {
-                        pending.borrow_mut().insert(obj as usize, proto as usize);
-                    });
-                } else {
+                if o != hs.get_current_context().global(hs) {
                     let _ = o.set_prototype(hs, p.into());
                 }
             }
         });
     }
     obj
-}
-
-thread_local! {
-    /// The prototype of the window of each global whose members have not yet
-    /// been copied to the object that holds the members of the window.
-    static PENDING_WINDOW_PROTOTYPES: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
-}
-
-/// Copies the members of the prototypes of the window to the object that holds
-/// the members of the window of the page, before the first script of the page
-/// runs. Nothing is left to do for a page after its first script.
-fn complete_window_members(hs: &v8::PinScope) {
-    let Some(global) = CURRENT_REALM.with(|current| *current.borrow()) else {
-        return;
-    };
-    let Some(prototype) =
-        PENDING_WINDOW_PROTOTYPES.with(|pending| pending.borrow_mut().remove(&global))
-    else {
-        return;
-    };
-    let Some(object) = lookup_object(global as *mut jsapi::JSObject) else {
-        return;
-    };
-    let object = v8::Local::new(hs, object);
-    copy_prototype_members(hs, object, prototype as *mut jsapi::JSObject);
-}
-
-/// Gives `object` the methods that `prototype` and the prototypes above it
-/// hold, down to the prototype of plain objects, when `object` has no such
-/// member. The prototypes are followed through the table of the shim, because
-/// V8 reads a prototype chain that holds a proxy of the page in parts.
-///
-/// The methods are the same function objects, so a method called on `object`
-/// runs with `object` as `this`.
-fn copy_prototype_members(
-    hs: &v8::PinScope,
-    object: v8::Local<v8::Object>,
-    prototype: *mut jsapi::JSObject,
-) {
-    let mut current = Some(prototype);
-    while let Some(prototype) = current {
-        let above = get_prototype(prototype);
-        current = (!above.is_null()).then_some(above);
-        let Some(holder) = crate::bindings_bridge::object_local(hs, prototype) else {
-            continue;
-        };
-        // WebIDL operations are enumerable. Exclude constructors and Object builtins.
-        if holder.is_proxy() {
-            continue;
-        }
-        let Some(keys) = holder.get_own_property_names(hs, Default::default()) else {
-            continue;
-        };
-        for index in 0..keys.length() {
-            let Some(key) = keys.get_index(hs, index).and_then(|k| k.try_cast::<v8::Name>().ok())
-            else {
-                continue;
-            };
-            if object.has_own_property(hs, key) == Some(false) {
-                if let Some(function) = own_method(hs, holder, key) {
-                    let _ = object.create_data_property(hs, key, function);
-                }
-            }
-        }
-    }
 }
 
 /// Inspect the descriptor without running a getter on a WebIDL holder.
@@ -3115,7 +3035,6 @@ fn run_script(
     prepare: impl for<'s> FnOnce(&v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Script>>,
 ) -> Option<jsapi::JSVal> {
     with_scope(|hs| {
-        complete_window_members(hs);
         v8::tc_scope!(scope, hs);
         let run = prepare(scope).and_then(|script| script.run(scope));
         // A script that failed leaves its exception for the caller to report.
