@@ -6,14 +6,14 @@
 
 use std::convert::TryFrom;
 use std::ffi::CStr;
-use std::ptr::{self, NonNull};
+use std::ptr;
 
 use js::error::throw_type_error;
 use js::glue::UncheckedUnwrapObject;
 use js::jsapi::JS::CompartmentIterResult;
 use js::jsapi::{
     CallArgs, CheckedUnwrapStatic, Compartment, CompartmentSpecifier, GetNonCCWObjectGlobal,
-    GetRealmGlobalOrNull, HandleObject as RawHandleObject, IsSharableCompartment,
+    HandleObject as RawHandleObject, IsSharableCompartment,
     IsSystemCompartment, JS_NewStringCopyN, JS_SetReservedSlot,
     JSClass, JSClassOps, JSContext, JSFunctionSpec, JSObject, JSPropertySpec, JSString, JSTracer, ObjectOps,
     OnNewGlobalHookOption, Value,
@@ -595,18 +595,16 @@ pub fn get_desired_proto(
 
         // Fall back to getting the proto for our given proto id in the realm that
         // GetFunctionRealm(newTarget) returns.
-        let realm = js::rust::wrappers2::GetFunctionRealm(cx, new_target.handle());
-
-        if realm.is_null() {
+        let global = js::v8_glue::function_global(*original_new_target);
+        if global.is_null() {
             return Err(());
         }
 
         {
-            let mut realm = AutoRealm::new(&mut *cx, NonNull::new(GetRealmGlobalOrNull(&*realm)).unwrap());
-            let (global, realm) = realm.global_and_reborrow();
+            let mut realm = AutoRealm::new(&mut *cx, global);
             get_per_interface_object_handle(
-                realm,
-                global,
+                &mut realm,
+                js::v8_glue::current_global_handle(),
                 ProtoOrIfaceIndex::ID(proto_id),
                 creator,
                 desired_proto.reborrow(),

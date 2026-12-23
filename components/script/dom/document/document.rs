@@ -1017,6 +1017,7 @@ impl Document {
     /// Part of <https://html.spec.whatwg.org/multipage/#navigate-ua-inline>
     /// TODO: Remove this when we create documents after processing headers
     pub(crate) fn mark_as_internal(&self) {
+        crate::dom::bindings::utils::isolate_window(self.window.as_global_scope());
         *self.origin.borrow_mut() = MutableOrigin::new(ImmutableOrigin::new_opaque());
     }
 
@@ -5301,6 +5302,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         // TODO
 
         // Step 7. Set this's origin's domain to the result of parsing the given value.
+        crate::dom::bindings::utils::isolate_window(self.window.as_global_scope());
         self.origin().set_domain(host);
 
         Ok(())

@@ -77,9 +77,6 @@ thread_local! {
     /// Keep the same lifetime as the forward table, including at isolate teardown.
     static HANDLE_BY_V8_OBJECT: RefCell<Option<v8::Global<v8::Map>>> = const { RefCell::new(None) };
 
-    /// The principals of the realm that is entered.
-    pub(crate) static CURRENT_PRINCIPALS: RefCell<usize> = const { RefCell::new(0) };
-
     /// Each realm, by the handle of its global.
     pub(crate) static REALMS: RefCell<HashMap<usize, Realm>> = RefCell::new(HashMap::new());
 
@@ -659,7 +656,6 @@ fn switch_realm(obj: usize) -> bool {
     REALM_FUNCTION_PROTOTYPE.with(|p| *p.borrow_mut() = Some(realm.function_proto));
     REALM_ERROR_PROTOTYPE.with(|p| *p.borrow_mut() = Some(realm.error_proto));
     REALM_ITERATOR_PROTOTYPE.with(|p| *p.borrow_mut() = Some(realm.iterator_proto));
-    CURRENT_PRINCIPALS.with(|c| *c.borrow_mut() = realm.principals);
     CURRENT_REALM.with(|c| *c.borrow_mut() = Some(obj));
     true
 }
@@ -687,9 +683,28 @@ pub fn enter_realm(global: *mut jsapi::JSObject) -> Option<usize> {
     })
 }
 
-/// The principals of the realm that is entered.
-pub fn current_principals() -> *mut jsapi::JSPrincipals {
-    CURRENT_PRINCIPALS.with(|current| *current.borrow() as *mut jsapi::JSPrincipals)
+pub fn realm_principals(global: *mut jsapi::JSObject) -> *mut jsapi::JSPrincipals {
+    REALMS.with_borrow(|realms| {
+        realms.get(&(global as usize)).map_or(ptr::null_mut(), |realm| {
+            realm.principals as *mut jsapi::JSPrincipals
+        })
+    })
+}
+
+/// Only resolved, unrelaxed HTTP(S) tuple origins share a token. Every other
+/// context keeps V8's unique default, including on a later origin transition.
+pub fn set_window_origin(global: *mut jsapi::JSObject, tuple: Option<&str>) {
+    with_scope(|scope| {
+        let id = REALMS.with_borrow(|realms| realms[&(global as usize)].context);
+        let context = crate::V8_CONTEXTS.with_borrow(|contexts| v8::Local::new(scope, &contexts[&id]));
+        if let Some(token) = tuple.and_then(|s| {
+            v8::String::new_from_one_byte(scope, s.as_bytes(), v8::NewStringType::Internalized)
+        }) {
+            context.set_security_token(token.into());
+        } else {
+            context.use_default_security_token();
+        }
+    });
 }
 
 pub fn leave_realm(previous: Option<usize>) {
@@ -932,17 +947,19 @@ pub(crate) fn resolve_window_proxy(obj: *mut jsapi::JSObject) -> *mut jsapi::JSO
 }
 
 /// A value returned to script, not the target for defining native properties.
-/// In this page, both Window and WindowProxy denote V8's global proxy. The
-/// shim's separate proxy would shadow global bindings on assignment. Keep
-/// another page's proxy intact rather than exposing its backing window.
+/// Use V8's global proxy for same-origin windows so writes reach the page.
+/// Leave other origins behind Servo's separate WindowProxy.
 pub(crate) fn object_value<'s>(
     scope: &v8::PinScope<'s, '_>,
     handle: *mut jsapi::JSObject,
 ) -> Option<v8::Local<'s, v8::Value>> {
     let window = resolve_window_proxy(handle);
     if window != handle {
-        let global = scope.get_current_context().global(scope);
-        if v8::Local::new(scope, lookup_object(window)?) == global {
+        let current = scope.get_current_context();
+        let global = v8::Local::new(scope, lookup_object(window)?);
+        if global == current.global(scope) || global.get_creation_context(scope).is_some_and(|other| {
+            other.get_security_token(scope) == current.get_security_token(scope)
+        }) {
             return Some(global.into());
         }
     }
@@ -975,7 +992,7 @@ fn object_realm(obj: *mut jsapi::JSObject) -> Option<usize> {
     })
 }
 
-fn resolve_object_global(obj: *mut jsapi::JSObject) -> *mut jsapi::JSObject {
+pub(crate) fn resolve_object_global(obj: *mut jsapi::JSObject) -> *mut jsapi::JSObject {
     let obj = resolve_window_proxy(obj);
     if obj.is_null() || is_dom_global(obj) {
         return obj;
@@ -984,6 +1001,17 @@ fn resolve_object_global(obj: *mut jsapi::JSObject) -> *mut jsapi::JSObject {
         .map(|global| resolve_window_proxy(global as *mut jsapi::JSObject))
         .filter(|global| is_dom_global(*global))
         .unwrap_or(ptr::null_mut())
+}
+
+pub fn function_global(function: *mut jsapi::JSObject) -> *mut jsapi::JSObject {
+    with_scope(|scope| {
+        let mut target = crate::bindings_bridge::object_local(scope, function)?;
+        while let Ok(proxy) = target.try_cast::<v8::Proxy>() {
+            target = proxy.get_target(scope).try_cast::<v8::Object>().ok()?;
+        }
+        let context = target.get_creation_context(scope)?;
+        object_handle(scope, context.global(scope))
+    }).unwrap_or(ptr::null_mut())
 }
 
 pub fn get_non_ccw_object_global(obj: *mut jsapi::JSObject) -> *mut jsapi::JSObject {
@@ -3248,13 +3276,20 @@ struct WindowInterfaces {
     define: fn(&mut crate::context::JSContext, jsapi::HandleObject, &[u8]),
 }
 
+pub(crate) fn enter_binding_realm(scope: &v8::PinScope) -> Option<crate::realm::AutoRealm<'static>> {
+    let window = scope.get_current_context().get_slot::<WindowInterfaces>()?;
+    let global = window.global as *mut jsapi::JSObject;
+    (global != current_global_object()).then(|| crate::realm::AutoRealm::new((), global))
+}
+
 fn resolve_interface(
     scope: &mut v8::PinScope,
     key: v8::Local<v8::Name>,
-    _: v8::PropertyCallbackArguments,
+    args: v8::PropertyCallbackArguments,
     mut result: v8::ReturnValue,
 ) {
-    let Some(interfaces) = scope.get_current_context().get_slot::<WindowInterfaces>() else {
+    let Some(interfaces) = args.holder().get_creation_context(scope)
+        .and_then(|context| context.get_slot::<WindowInterfaces>()) else {
         return;
     };
     let name = key.to_rust_string_lossy(scope);

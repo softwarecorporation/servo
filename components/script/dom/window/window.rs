@@ -2415,6 +2415,7 @@ impl Window {
     }
 
     pub(crate) fn clear_js_runtime(&self) {
+        crate::dom::bindings::utils::isolate_window(self.as_global_scope());
         self.as_global_scope()
             .remove_web_messaging_and_dedicated_workers_infra();
 
@@ -3268,6 +3269,8 @@ impl Window {
     }
 
     pub(crate) fn suspend(&self, cx: &mut JSContext) {
+        // A saved global proxy must not keep granting access after navigation.
+        crate::dom::bindings::utils::isolate_window(self.as_global_scope());
         // Suspend timer events.
         self.as_global_scope().suspend();
 
@@ -3284,6 +3287,7 @@ impl Window {
     }
 
     pub(crate) fn resume(&self, cx: &mut JSContext) {
+        crate::dom::bindings::utils::activate_window(self.as_global_scope());
         // Resume timer events.
         self.as_global_scope().resume();
 

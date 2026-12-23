@@ -120,7 +120,18 @@ pub(crate) const DOM_CALLBACKS: DOMCallbacks = DOMCallbacks {
     instanceClassIsError: Some(instance_class_is_error),
 };
 
+pub(crate) fn activate_window(global: &GlobalScope) {
+    let origin = global.origin();
+    if !origin.has_domain() && matches!(origin.scheme(), Some("http" | "https")) {
+        js::v8_glue::set_window_origin(
+            global.reflector().get_jsobject().get(),
+            Some(&origin.immutable().ascii_serialization()),
+        );
+    }
+}
+
 pub(crate) fn install_window_interfaces(cx: &mut JSContext, global: &GlobalScope) {
+    activate_window(global);
     let window = global.reflector().get_jsobject();
     let names: Vec<_> = InterfaceObjectMap::MAP
         .entries()
@@ -131,6 +142,10 @@ pub(crate) fn install_window_interfaces(cx: &mut JSContext, global: &GlobalScope
             (interface.define)(cx, obj);
         }
     });
+}
+
+pub(crate) fn isolate_window(global: &GlobalScope) {
+    js::v8_glue::set_window_origin(global.reflector().get_jsobject().get(), None);
 }
 
 /// Eagerly define all relevant WebIDL interface constructors on the

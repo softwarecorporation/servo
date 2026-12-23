@@ -23,8 +23,10 @@ type Native = jsapi::NativeCallback;
 // function object. Only invoked bindings need a callee in the JSAPI tables.
 type BindingKey = (String, usize, *const jsapi::JSJitInfo, i32);
 type BindingTemplates = indexmap::IndexMap<BindingKey, (Native, v8::Global<v8::FunctionTemplate>)>;
-#[derive(Default)]
-struct BindingCallees(RefCell<Vec<Option<(Native, *mut jsapi::JSObject)>>>);
+struct BindingCallees {
+    global: Option<*mut jsapi::JSObject>,
+    handles: RefCell<Vec<Option<(Native, *mut jsapi::JSObject)>>>,
+}
 
 thread_local! {
     static BINDINGS: RefCell<BindingTemplates> = RefCell::new(BindingTemplates::new());
@@ -361,11 +363,17 @@ fn binding_callback(
     let index = index as usize;
     let context = scope.get_current_context();
     let callees = context.get_slot::<BindingCallees>().unwrap_or_else(|| {
-        let callees = std::rc::Rc::new(BindingCallees::default());
+        let callees = std::rc::Rc::new(BindingCallees {
+            global: v8_glue::object_handle(scope, context.global(scope)),
+            handles: RefCell::default(),
+        });
         context.set_slot(callees.clone());
         callees
     });
-    let cached = callees.0.borrow().get(index).copied().flatten();
+    let _realm = callees.global
+        .filter(|&global| global != v8_glue::current_global_object())
+        .map(|global| crate::realm::AutoRealm::new((), global));
+    let cached = callees.handles.borrow().get(index).copied().flatten();
     let (op, callee) = if let Some(call) = cached {
         call
     } else {
@@ -379,7 +387,7 @@ fn binding_callback(
         }) else {
             return;
         };
-        let mut handles = callees.0.borrow_mut();
+        let mut handles = callees.handles.borrow_mut();
         if handles.len() <= index {
             handles.resize(index + 1, None);
         }
@@ -505,6 +513,7 @@ fn native_callback(
     else {
         return;
     };
+    let _realm = v8_glue::enter_binding_realm(scope);
     invoke_native(scope, args, rv, op, callee, construct);
 }
 

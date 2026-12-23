@@ -2891,8 +2891,8 @@ pub mod jsapi {
         ptr::null_mut()
     }
     #[cfg(feature = "v8")]
-    pub fn GetObjectRealmOrNull<O>(_obj: O) -> *mut JSObject {
-        crate::v8_glue::current_global_object()
+    pub fn GetObjectRealmOrNull(obj: *mut JSObject) -> *mut JSObject {
+        crate::v8_glue::resolve_object_global(obj)
     }
     #[cfg(not(feature = "v8"))]
     pub fn GetPropertyKeys<C, O, F, V>(_cx: C, _obj: O, _flags: F, _props: V) -> bool {
@@ -2909,8 +2909,8 @@ pub mod jsapi {
     pub fn GetPromiseUserInputEventHandlingState<P: ?Sized>(_promise: &P) -> PromiseUserInputEventHandlingState {
         PromiseUserInputEventHandlingState::DontCare
     }
-    pub fn GetRealmPrincipals<R>(_realm: R) -> *mut JSPrincipals {
-        crate::v8_glue::current_principals()
+    pub fn GetRealmPrincipals<T>(realm: *mut T) -> *mut JSPrincipals {
+        crate::v8_glue::realm_principals(realm.cast())
     }
     #[cfg(not(feature = "v8"))]
     pub fn NewFunctionWithReserved<C, N>(
@@ -7210,6 +7210,10 @@ pub mod realms {
             ptr::null_mut()
         }
         pub fn realm(&self) -> std::ptr::NonNull<std::ffi::c_void> {
+            #[cfg(feature = "v8")]
+            return std::ptr::NonNull::new(crate::v8_glue::current_global_object().cast())
+                .expect("CurrentRealm requires an entered global");
+            #[cfg(not(feature = "v8"))]
             std::ptr::NonNull::dangling()
         }
         pub fn global(&self) -> jsapi::HandleObject<'static> {
