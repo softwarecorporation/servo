@@ -146,12 +146,21 @@ struct ImageRequest {
     current_pixel_density: Option<f64>,
 }
 
+#[derive(MallocSizeOf)]
+enum LazyImageLoad {
+    Fetch(ServoUrl),
+    EmptySource,
+}
+
 #[dom_struct]
 pub(crate) struct HTMLImageElement {
     htmlelement: HTMLElement,
     image_request: Cell<ImageRequestPhase>,
     current_request: DomRefCell<ImageRequest>,
     pending_request: DomRefCell<ImageRequest>,
+    /// Resolve against the base URL at selection time, not when scrolling.
+    #[no_trace]
+    lazy_load: DomRefCell<Option<LazyImageLoad>>,
     form_owner: MutNullableDom<HTMLFormElement>,
     generation: Cell<u32>,
     /// <https://html.spec.whatwg.org/multipage/#concept-img-dimension-attribute-source>
@@ -769,16 +778,18 @@ impl HTMLImageElement {
         request: &mut RefMut<'_, ImageRequest>,
         url: &ServoUrl,
         src: &USVString,
+        lazy: bool,
         cx: &mut js::context::JSContext,
     ) {
         request.parsed_url = Some(url.clone());
         request.source_url = Some(src.clone());
         request.image = None;
         request.metadata = None;
-        let document = self.owner_document();
         LoadBlocker::terminate(&request.blocker, cx);
-        *request.blocker.borrow_mut() =
-            Some(LoadBlocker::new(&document, LoadType::Image(url.clone())));
+        if !lazy {
+            *request.blocker.borrow_mut() =
+                Some(LoadBlocker::new(&self.owner_document(), LoadType::Image(url.clone())));
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#update-the-image-data>
@@ -789,6 +800,7 @@ impl HTMLImageElement {
         image_url: &ServoUrl,
         cx: &mut js::context::JSContext,
     ) {
+        let lazy = self.upcast::<Element>().will_lazy_load_element_steps();
         match self.image_request.get() {
             ImageRequestPhase::Pending => {
                 // Step 14. If the pending request is not null and urlString is the same as the
@@ -832,6 +844,7 @@ impl HTMLImageElement {
                             &mut pending_request,
                             image_url,
                             selected_source,
+                            lazy,
                             cx,
                         );
                         pending_request.current_pixel_density = Some(selected_pixel_density);
@@ -844,6 +857,7 @@ impl HTMLImageElement {
                             &mut current_request,
                             image_url,
                             selected_source,
+                            lazy,
                             cx,
                         );
                         current_request.current_pixel_density = Some(selected_pixel_density);
@@ -858,6 +872,7 @@ impl HTMLImageElement {
                             &mut pending_request,
                             image_url,
                             selected_source,
+                            lazy,
                             cx,
                         );
                         pending_request.current_pixel_density = Some(selected_pixel_density);
@@ -866,7 +881,60 @@ impl HTMLImageElement {
             },
         }
 
-        self.fetch_image(image_url, cx);
+        if lazy {
+            self.defer_load(LazyImageLoad::Fetch(image_url.clone()), cx);
+        } else {
+            self.fetch_image(image_url, cx);
+        }
+    }
+
+    fn defer_load(&self, load: LazyImageLoad, cx: &mut JSContext) {
+        *self.lazy_load.borrow_mut() = Some(load);
+        // The observer holds strong references. Detached images register on insertion.
+        if self.upcast::<Node>().is_connected() {
+            self.owner_document()
+                .start_intersection_observing_a_lazy_loading_element(cx, self.upcast());
+        }
+    }
+
+    pub(crate) fn has_lazy_load_resumption_steps(&self) -> bool {
+        self.lazy_load.borrow().is_some()
+    }
+
+    pub(crate) fn resume_lazy_load(&self, cx: &mut JSContext) {
+        let load = self.lazy_load.borrow_mut().take();
+        match load {
+            Some(LazyImageLoad::Fetch(url)) => self.fetch_image(&url, cx),
+            Some(LazyImageLoad::EmptySource) => self.queue_empty_source_error(),
+            None => {},
+        }
+    }
+
+    fn cancel_lazy_load(&self, document: &Document) {
+        if self.lazy_load.borrow_mut().take().is_some() {
+            document.stop_intersection_observing_a_lazy_loading_element(self.upcast());
+        }
+    }
+
+    fn queue_empty_source_error(&self) {
+        let image = Trusted::new(self);
+        let generation = self.generation_id();
+        self.owner_global().task_manager().dom_manipulation_task_source().queue(
+            task!(image_null_source_error: move |cx| {
+                let image = image.root();
+                if image.generation_id() != generation {
+                    return;
+                }
+                {
+                    let mut request = image.current_request.borrow_mut();
+                    request.source_url = None;
+                    request.parsed_url = None;
+                }
+                if image.upcast::<Element>().has_attribute(&local_name!("src")) {
+                    image.upcast::<EventTarget>().fire_event(cx, atom!("error"));
+                }
+            }),
+        );
     }
 
     /// <https://html.spec.whatwg.org/multipage/#update-the-image-data>
@@ -882,32 +950,14 @@ impl HTMLImageElement {
             self.abort_request(State::Unavailable, ImageRequestPhase::Pending, cx);
             self.image_request.set(ImageRequestPhase::Current);
 
-            // Step 11.2. Queue an element task on the DOM manipulation task source given the img
-            // element and the following steps:
-            let this = Trusted::new(self);
-
-            self.owner_global().task_manager().dom_manipulation_task_source().queue(
-                task!(image_null_source_error: move |cx| {
-                    let this = this.root();
-
-                    // Step 11.2.1. Change the current request's current URL to the empty string.
-                    {
-                        let mut current_request =
-                            this.current_request.borrow_mut();
-                        current_request.source_url = None;
-                        current_request.parsed_url = None;
-                    }
-
-                    // An empty src is an error. An empty source set without src is not.
-                    // TODO: Add missing `maybe omit events` flag and previousURL.
-                    let has_src_attribute = this.upcast::<Element>().has_attribute(&local_name!("src"));
-
-                    if has_src_attribute {
-                        this.upcast::<EventTarget>().fire_event(cx, atom!("error"));
-                    }
-                }));
-
-            // Step 11.2.3. Return.
+            let element = self.upcast::<Element>();
+            if self.current_request.borrow().parsed_url.is_none() &&
+                element.has_attribute(&local_name!("src")) && element.will_lazy_load_element_steps()
+            {
+                self.defer_load(LazyImageLoad::EmptySource, cx);
+            } else {
+                self.queue_empty_source_error();
+            }
             return;
         };
 
@@ -959,6 +1009,7 @@ impl HTMLImageElement {
     pub(crate) fn update_the_image_data(&self, cx: &mut js::context::JSContext) {
         // Cancel any outstanding tasks that were queued before.
         self.generation.set(self.generation.get() + 1);
+        self.cancel_lazy_load(&self.owner_document());
 
         // Step 1. If the element's node document is not fully active, then:
         // Parser-created documents and template contents have no browsing context.
@@ -1167,11 +1218,16 @@ impl HTMLImageElement {
         };
 
         // Step 13. Set the element's pending request to image request.
+        if self.has_lazy_load_resumption_steps() {
+            self.update_the_image_data(cx);
+            return;
+        }
         self.image_request.set(ImageRequestPhase::Pending);
         self.init_image_request(
             &mut self.pending_request.borrow_mut(),
             &image_url,
             &selected_source,
+            false,
             cx,
         );
 
@@ -1385,6 +1441,7 @@ impl HTMLImageElement {
         HTMLImageElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
             image_request: Cell::new(ImageRequestPhase::Current),
+            lazy_load: DomRefCell::new(None),
             current_request: DomRefCell::new(ImageRequest {
                 state: State::Unavailable,
                 parsed_url: None,
@@ -1818,6 +1875,16 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
     // <https://html.spec.whatwg.org/multipage/#dom-img-referrerpolicy>
     make_setter!(SetReferrerPolicy, "referrerpolicy");
 
+    // <https://html.spec.whatwg.org/multipage/#dom-img-loading>
+    make_enumerated_getter!(
+        Loading,
+        "loading",
+        "lazy" | "eager",
+        missing => "eager",
+        invalid => "eager"
+    );
+    make_setter!(SetLoading, "loading");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-img-decode>
     fn Decode(&self, cx: &mut JSContext) -> Rc<Promise> {
         // Step 1. Let promise be a new promise.
@@ -1879,6 +1946,7 @@ impl VirtualMethods for HTMLImageElement {
 
     fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {
         self.super_type().unwrap().adopting_steps(cx, old_doc);
+        self.cancel_lazy_load(old_doc);
         self.update_the_image_data(cx);
     }
 
@@ -1892,6 +1960,14 @@ impl VirtualMethods for HTMLImageElement {
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
         match attr.local_name() {
+            &local_name!("loading") => {
+                if self.has_lazy_load_resumption_steps() &&
+                    (mutation.is_removal() || !attr.value().eq_ignore_ascii_case("lazy"))
+                {
+                    self.owner_document().stop_intersection_observing_a_lazy_loading_element(self.upcast());
+                    self.resume_lazy_load(cx);
+                }
+            },
             // A size hint on a new, sourceless image cannot select a resource.
             // Leave any existing request or pending source removal to the normal path.
             &local_name!("width") | &local_name!("sizes")
@@ -2014,6 +2090,9 @@ impl VirtualMethods for HTMLImageElement {
         let document = self.owner_document();
         if context.tree_connected {
             document.register_responsive_image(self);
+            if self.has_lazy_load_resumption_steps() {
+                document.start_intersection_observing_a_lazy_loading_element(cx, self.upcast());
+            }
         }
 
         let parent = self.upcast::<Node>().GetParentNode().unwrap();
@@ -2057,6 +2136,9 @@ impl VirtualMethods for HTMLImageElement {
         self.super_type().unwrap().unbind_from_tree(cx, context);
         let document = self.owner_document();
         document.unregister_responsive_image(self);
+        if self.has_lazy_load_resumption_steps() {
+            document.stop_intersection_observing_a_lazy_loading_element(self.upcast());
+        }
 
         // Step 1. If oldParent is a picture element, then, count this as a relevant mutation for
         // removedNode.

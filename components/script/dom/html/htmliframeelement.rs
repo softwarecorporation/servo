@@ -115,6 +115,27 @@ pub(crate) struct HTMLIFrameElement {
 }
 
 impl HTMLIFrameElement {
+    /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
+    pub(crate) fn has_lazy_load_resumption_steps(&self) -> bool {
+        !matches!(
+            self.lazy_load_resumption_steps.get(),
+            LazyLoadResumptionSteps::None
+        )
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
+    pub(crate) fn resume_lazy_load(&self, cx: &mut JSContext) {
+        match self
+            .lazy_load_resumption_steps
+            .replace(LazyLoadResumptionSteps::None)
+        {
+            LazyLoadResumptionSteps::None => (),
+            LazyLoadResumptionSteps::SrcDoc => {
+                self.navigate_to_the_srcdoc_resource(ProcessingMode::NotFirstTime, cx);
+            },
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#shared-attribute-processing-steps-for-iframe-and-frame-elements>,
     fn shared_attribute_processing_steps_for_iframe_and_frame_elements(
         &self,
@@ -163,6 +184,14 @@ impl HTMLIFrameElement {
         // about blank), we should always set this to false, regardless
         // of whether we synchronously fired a load in the same microtask.
         self.already_fired_synchronous_load_event.set(false);
+
+        // <https://html.spec.whatwg.org/multipage/#navigate> Step 11.
+        if self.upcast::<Element>().will_lazy_load_element_steps() {
+            self.owner_document()
+                .stop_intersection_observing_a_lazy_loading_element(self.upcast::<Element>());
+            self.lazy_load_resumption_steps
+                .set(LazyLoadResumptionSteps::None);
+        }
 
         self.start_new_pipeline(
             cx,
@@ -379,17 +408,6 @@ impl HTMLIFrameElement {
         );
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#will-lazy-load-element-steps>
-    fn will_lazy_load_element_steps(&self) -> bool {
-        // Step 1. If scripting is disabled for element, then return false.
-        if !self.owner_document().scripting_enabled() {
-            return false;
-        }
-        // Step 2. If element's lazy loading attribute is in the Lazy state, then return true.
-        // Step 3. Return false.
-        self.Loading() == "lazy"
-    }
-
     /// Step 1.3. of <https://html.spec.whatwg.org/multipage/#process-the-iframe-attributes>
     fn navigate_to_the_srcdoc_resource(&self, mode: ProcessingMode, cx: &mut JSContext) {
         // Step 1.3. Navigate to the srcdoc resource: Navigate an iframe or frame given element,
@@ -439,7 +457,7 @@ impl HTMLIFrameElement {
             // Step 1.1. Set element's current navigation was lazy loaded boolean to false.
             self.current_navigation_was_lazy_loaded.set(false);
             // Step 1.2. If the will lazy load element steps given element return true, then:
-            if self.will_lazy_load_element_steps() {
+            if element.will_lazy_load_element_steps() {
                 // Step 1.2.1. Set element's lazy load resumption steps to the rest of this algorithm
                 // starting with the step labeled navigate to the srcdoc resource.
                 self.lazy_load_resumption_steps
@@ -447,7 +465,8 @@ impl HTMLIFrameElement {
                 // Step 1.2.2. Set element's current navigation was lazy loaded boolean to true.
                 self.mark_navigation_as_lazy_loaded(cx);
                 // Step 1.2.3. Start intersection-observing a lazy loading element for element.
-                // TODO
+                self.owner_document()
+                    .start_intersection_observing_a_lazy_loading_element(cx, element);
                 // Step 1.2.4. Return.
                 return;
             }
@@ -1165,22 +1184,14 @@ impl VirtualMethods for HTMLIFrameElement {
             local_name!("loading") => {
                 // https://html.spec.whatwg.org/multipage/#attr-iframe-loading
                 // > When the loading attribute's state is changed to the Eager state, the user agent must run these steps:
-                if !mutation.is_removal() && &**attr.value() == "lazy" {
+                if !mutation.is_removal() && attr.value().eq_ignore_ascii_case("lazy") {
                     return;
                 }
 
-                // Step 1. Let resumptionSteps be the iframe element's lazy load resumption steps.
-                // Step 3. Set the iframe's lazy load resumption steps to null.
-                let previous_resumption_steps = self
-                    .lazy_load_resumption_steps
-                    .replace(LazyLoadResumptionSteps::None);
-                match previous_resumption_steps {
-                    // Step 2. If resumptionSteps is null, then return.
-                    LazyLoadResumptionSteps::None => (),
-                    LazyLoadResumptionSteps::SrcDoc => {
-                        // Step 4. Invoke resumptionSteps.
-                        self.navigate_to_the_srcdoc_resource(ProcessingMode::NotFirstTime, cx);
-                    },
+                if self.has_lazy_load_resumption_steps() {
+                    self.owner_document()
+                        .stop_intersection_observing_a_lazy_loading_element(self.upcast::<Element>());
+                    self.resume_lazy_load(cx);
                 }
             },
             _ => {},

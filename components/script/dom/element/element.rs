@@ -1678,6 +1678,37 @@ impl Element {
         self.is_html_element() && self.upcast::<Node>().is_in_html_doc()
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#will-lazy-load-element-steps>
+    pub(crate) fn will_lazy_load_element_steps(&self) -> bool {
+        self.with_attribute(&ns!(), &local_name!("loading"), |attr| {
+            attr.value().eq_ignore_ascii_case("lazy")
+        })
+        .unwrap_or(false) &&
+            self.owner_document().scripting_enabled() &&
+            // Observers cannot see a top-level document in another script thread.
+            self.owner_window().top_level_document_if_local().is_some()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
+    pub(crate) fn has_lazy_load_resumption_steps(&self) -> bool {
+        if let Some(iframe) = self.downcast::<HTMLIFrameElement>() {
+            iframe.has_lazy_load_resumption_steps()
+        } else if let Some(image) = self.downcast::<HTMLImageElement>() {
+            image.has_lazy_load_resumption_steps()
+        } else {
+            false
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
+    pub(crate) fn resume_lazy_load(&self, cx: &mut JSContext) {
+        if let Some(iframe) = self.downcast::<HTMLIFrameElement>() {
+            iframe.resume_lazy_load(cx);
+        } else if let Some(image) = self.downcast::<HTMLImageElement>() {
+            image.resume_lazy_load(cx);
+        }
+    }
+
     pub(crate) fn local_name(&self) -> &LocalName {
         &self.local_name
     }

@@ -28,6 +28,7 @@ use crate::dom::bindings::callback::ExceptionHandling;
 use crate::dom::bindings::codegen::Bindings::IntersectionObserverBinding::{
     IntersectionObserverCallback, IntersectionObserverInit, IntersectionObserverMethods,
 };
+use crate::dom::bindings::codegen::Bindings::IntersectionObserverEntryBinding::IntersectionObserverEntryMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::{DoubleOrDoubleSequence, ElementOrDocument};
 use crate::dom::bindings::error::{Error, Fallible};
@@ -48,6 +49,16 @@ use crate::dom::window::Window;
 ///
 /// <https://w3c.github.io/IntersectionObserver/#intersectionobserver-intersection-root>
 pub type IntersectionRoot = Option<ElementOrDocument>;
+
+/// The lazy load scroll margin is implementation-defined. Match Firefox.
+const LAZY_LOAD_SCROLL_MARGIN: &str = "600px";
+
+#[derive(JSTraceable, MallocSizeOf)]
+enum IntersectionObserverCallbackKind {
+    Script(#[conditional_malloc_size_of] Rc<IntersectionObserverCallback>),
+    /// <https://html.spec.whatwg.org/multipage/#lazy-load-intersection-observer>
+    LazyLoad,
+}
 
 /// The Intersection Observer interface
 ///
@@ -72,8 +83,7 @@ pub(crate) struct IntersectionObserver {
     /// > with the intersection root, as per the processing model.
     ///
     /// <https://w3c.github.io/IntersectionObserver/#intersection-observer-callback>
-    #[conditional_malloc_size_of]
-    callback: Rc<IntersectionObserverCallback>,
+    callback: IntersectionObserverCallbackKind,
 
     /// <https://w3c.github.io/IntersectionObserver/#dom-intersectionobserver-queuedentries-slot>
     queued_entries: DomRefCell<Vec<Dom<IntersectionObserverEntry>>>,
@@ -107,7 +117,7 @@ pub(crate) struct IntersectionObserver {
 impl IntersectionObserver {
     fn new_inherited(
         window: &Window,
-        callback: Rc<IntersectionObserverCallback>,
+        callback: IntersectionObserverCallbackKind,
         root: IntersectionRoot,
         root_margin: IntersectionObserverMargin,
         scroll_margin: IntersectionObserverMargin,
@@ -133,7 +143,7 @@ impl IntersectionObserver {
         cx: &mut JSContext,
         window: &Window,
         proto: Option<HandleObject>,
-        callback: Rc<IntersectionObserverCallback>,
+        callback: IntersectionObserverCallbackKind,
         init: &IntersectionObserverInit,
     ) -> Fallible<DomRoot<Self>> {
         // Step 3.
@@ -176,6 +186,20 @@ impl IntersectionObserver {
         observer.init_observer(init)?;
 
         Ok(observer)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#start-intersection-observing-a-lazy-loading-element>
+    pub(crate) fn new_lazy_load(cx: &mut JSContext, window: &Window) -> DomRoot<Self> {
+        let mut init = IntersectionObserverInit::empty();
+        init.scrollMargin = Some(DOMString::from(LAZY_LOAD_SCROLL_MARGIN));
+        Self::new(
+            cx,
+            window,
+            None,
+            IntersectionObserverCallbackKind::LazyLoad,
+            &init,
+        )
+        .expect("The lazy load scroll margin is a valid constant")
     }
 
     /// Step 5-13 of <https://w3c.github.io/IntersectionObserver/#initialize-new-intersection-observer>
@@ -380,9 +404,30 @@ impl IntersectionObserver {
             .collect();
 
         // Step 4-5
-        let _ = self
-            .callback
-            .Call_(cx, self, queued_entries, self, ExceptionHandling::Report);
+        match &self.callback {
+            IntersectionObserverCallbackKind::Script(callback) => {
+                let _ = callback.Call_(cx, self, queued_entries, self, ExceptionHandling::Report);
+            },
+            IntersectionObserverCallbackKind::LazyLoad => {
+                // <https://html.spec.whatwg.org/multipage/#lazy-load-intersection-observer>
+                for entry in &queued_entries {
+                    if !entry.IsIntersecting() {
+                        continue;
+                    }
+                    let target = entry.Target();
+                    if !target.has_lazy_load_resumption_steps() ||
+                        !target.upcast::<Node>().is_connected() ||
+                        &*target.owner_document() != &*self.owner_doc
+                    {
+                        continue;
+                    }
+                    target
+                        .owner_document()
+                        .stop_intersection_observing_a_lazy_loading_element(&target);
+                    target.resume_lazy_load(cx);
+                }
+            },
+        }
     }
 
     /// Connect the observer itself into owner doc if it is unconnected.
@@ -399,6 +444,7 @@ impl IntersectionObserver {
     fn disconnect_from_owner(&self) {
         if self.connected_to_document.get() {
             self.owner_doc.remove_intersection_observer(self);
+            self.connected_to_document.set(false);
         }
     }
 
@@ -804,7 +850,13 @@ impl IntersectionObserverMethods<crate::DomTypeHolder> for IntersectionObserver 
         callback: Rc<IntersectionObserverCallback>,
         init: &IntersectionObserverInit,
     ) -> Fallible<DomRoot<IntersectionObserver>> {
-        Self::new(cx, window, proto, callback, init)
+        Self::new(
+            cx,
+            window,
+            proto,
+            IntersectionObserverCallbackKind::Script(callback),
+            init,
+        )
     }
 }
 
