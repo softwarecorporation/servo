@@ -398,7 +398,28 @@ pub fn create_dom_global(
     crate::ensure_v8();
 
     let create = |hs: &mut v8::PinScope<'_, '_, ()>| {
-        let context = v8::Context::new(hs, Default::default());
+        // The visible prototype and the global itself are both immutable.
+        // V8 creates the former from the global constructor's prototype template.
+        fn illegal_constructor(
+            scope: &mut v8::PinScope,
+            _: v8::FunctionCallbackArguments,
+            _: v8::ReturnValue,
+        ) {
+            let message = v8::String::new(scope, "Illegal constructor").unwrap();
+            let error = v8::Exception::type_error(scope, message);
+            scope.throw_exception(error);
+        }
+        let constructor = v8::FunctionTemplate::new(hs, illegal_constructor);
+        constructor.prototype_template(hs).set_immutable_proto();
+        let global_template = constructor.instance_template(hs);
+        global_template.set_immutable_proto();
+        let context = v8::Context::new(
+            hs,
+            v8::ContextOptions {
+                global_template: Some(global_template),
+                ..Default::default()
+            },
+        );
         let ctx_id = next_handle();
         let ctx_global = v8::Global::new(hs, context);
         crate::V8_CONTEXTS.with(|m| {
@@ -1853,30 +1874,45 @@ fn copy_prototype_members(
 ) {
     let mut current = Some(prototype);
     while let Some(prototype) = current {
-        let methods: Vec<(String, jsapi::JSVal)> = PROPERTIES.with(|props| {
-            props
-                .borrow()
-                .iter()
-                .filter(|((handle, _), _)| *handle == prototype as usize)
-                .map(|((_, name), value)| (name.clone(), *value))
-                .collect()
-        });
-        for (name, value) in methods {
-            let Some(function) = lookup_object(value.to_object()) else {
-                continue;
-            };
-            let Some(key) = v8::String::new(hs, &name) else {
-                return;
-            };
-            if object.has_own_property(hs, key.into()) == Some(true) {
-                continue;
-            }
-            let function: v8::Local<v8::Value> = v8::Local::new(hs, function).into();
-            let _ = object.create_data_property(hs, key.into(), function);
-        }
         let above = get_prototype(prototype);
         current = (!above.is_null()).then_some(above);
+        let Some(holder) = crate::bindings_bridge::object_local(hs, prototype) else {
+            continue;
+        };
+        // WebIDL operations are enumerable. Exclude constructors and Object builtins.
+        if holder.is_proxy() {
+            continue;
+        }
+        let Some(keys) = holder.get_own_property_names(hs, Default::default()) else {
+            continue;
+        };
+        for index in 0..keys.length() {
+            let Some(key) = keys.get_index(hs, index).and_then(|k| k.try_cast::<v8::Name>().ok())
+            else {
+                continue;
+            };
+            if object.has_own_property(hs, key) == Some(false) {
+                if let Some(function) = own_method(hs, holder, key) {
+                    let _ = object.create_data_property(hs, key, function);
+                }
+            }
+        }
     }
+}
+
+/// Inspect the descriptor without running a getter on a WebIDL holder.
+fn own_method<'s>(
+    hs: &v8::PinScope<'s, '_>,
+    holder: v8::Local<'s, v8::Object>,
+    key: v8::Local<'s, v8::Name>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let desc = holder
+        .get_own_property_descriptor(hs, key)?
+        .try_cast::<v8::Object>()
+        .ok()?;
+    let value = v8::String::new(hs, "value")?;
+    desc.has_own_property(hs, value.into())?.then_some(())?;
+    desc.get(hs, value.into()).filter(|v| v.is_function())
 }
 
 pub fn get_prototype(obj: *mut jsapi::JSObject) -> *mut jsapi::JSObject {
@@ -2324,7 +2360,21 @@ where
         return true;
     }
 
-    match get_property_by_jsid(obj, id) {
+    let value = get_property_by_jsid(obj, id).or_else(|| {
+        if !isolate_ready() || id.is_int() {
+            return None;
+        }
+        with_scope(|hs| {
+            let holder = crate::bindings_bridge::object_local(hs, obj)?;
+            if holder.is_proxy() {
+                return None;
+            }
+            let key = property_key(hs, id)?.try_cast::<v8::Name>().ok()?;
+            let function = own_method(hs, holder, key)?;
+            Some(crate::bindings_bridge::v8_to_jsval(hs, function))
+        })
+    });
+    match value {
         Some(value) => {
             is_none.set_jsapi_bool_out(false);
             if !desc.is_null() {
@@ -3391,6 +3441,41 @@ mod tests {
     }
 
     #[test]
+    fn binding_descriptor_and_native_callee_agree_in_each_realm() {
+        // Leaving vp[0] alone returns the actual callee to the script.
+        unsafe extern "C" fn identity(_: *mut jsapi::JSContext, _: u32, _: *mut jsapi::JSVal) -> bool {
+            true
+        }
+        let method = jsapi::JSFunctionSpec {
+            name: jsapi::JSPropertySpec_Name { string_: c"identity".as_ptr() },
+            call: jsapi::JSNativeWrapper { op: Some(identity), info: ptr::null() },
+            nargs: 1,
+            flags: jsapi::JSPROP_ENUMERATE as u16,
+            selfHostedName: ptr::null(),
+        };
+        let mut previous = ptr::null_mut();
+        for _ in 0..2 {
+            let global = create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+            let holder = js_new_object();
+            crate::bindings_bridge::define_methods(holder, std::slice::from_ref(&method)).unwrap();
+            let id = jsapi::jsid::from_string(strings::from_str("identity"));
+            let mut desc = jsapi::PropertyDescriptor::default();
+            let mut missing = true;
+            assert!(get_property_descriptor_by_jsid(holder, id, &mut desc, &mut missing));
+            assert!(!missing);
+            assert_ne!(desc.value().to_object(), previous);
+            previous = desc.value().to_object();
+            assert!(set_property(global, "saved", desc.value()));
+            assert!(set_property(global, "holder", jsapi::JSVal::from_object(holder)));
+            assert_eq!(evaluate_to_string("saved === holder.identity && saved.length === 1 &&
+                holder.identity() === saved && delete holder.identity && saved() === saved")
+                .as_deref(), Some("true"));
+            assert!(get_property_descriptor_by_jsid(holder, id, &mut desc, &mut missing));
+            assert!(missing);
+        }
+    }
+
+    #[test]
     fn holder_copy_preserves_native_descriptors_without_reading_getters() {
         let global = create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
         let source = js_new_object();
@@ -3506,6 +3591,11 @@ mod tests {
     #[test]
     fn bare_global_does_not_install_synthetic_window_members() {
         let _global = create_dom_global(std::ptr::null_mut(), &GLOBAL_CLASS, std::ptr::null_mut());
+        assert_eq!(
+            evaluate_to_string("[globalThis, Object.getPrototypeOf(globalThis)].map(
+                o => Reflect.setPrototypeOf(o, {})).join()").as_deref(),
+            Some("false,false")
+        );
         // servo_v8_linking_smoke exercises dispatch on an actual WebIDL Window.
         assert_eq!(
             evaluate_to_string(

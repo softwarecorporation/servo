@@ -20,14 +20,14 @@ use std::ptr;
 type Native = jsapi::NativeCallback;
 
 // Generated bindings are static. Share the recipe across realms, never the
-// function object. Only invoked accessors need a callee in the JSAPI tables.
-type AccessorKey = (String, usize, *const jsapi::JSJitInfo, i32);
-type AccessorTemplates = indexmap::IndexMap<AccessorKey, (Native, v8::Global<v8::FunctionTemplate>)>;
+// function object. Only invoked bindings need a callee in the JSAPI tables.
+type BindingKey = (String, usize, *const jsapi::JSJitInfo, i32);
+type BindingTemplates = indexmap::IndexMap<BindingKey, (Native, v8::Global<v8::FunctionTemplate>)>;
 #[derive(Default)]
-struct AccessorCallees(RefCell<Vec<Option<(Native, *mut jsapi::JSObject)>>>);
+struct BindingCallees(RefCell<Vec<Option<(Native, *mut jsapi::JSObject)>>>);
 
 thread_local! {
-    static ACCESSORS: RefCell<AccessorTemplates> = RefCell::new(AccessorTemplates::new());
+    static BINDINGS: RefCell<BindingTemplates> = RefCell::new(BindingTemplates::new());
     static FUNCTIONS: RefCell<HashMap<usize, *const jsapi::JSJitInfo>> = RefCell::new(HashMap::new());
     static CALLS: RefCell<Vec<(Native, *mut jsapi::JSObject, Option<Native>)>> = const { RefCell::new(Vec::new()) };
     pub(crate) static CONSTRUCTING: std::cell::Cell<*mut jsapi::JSVal> = const { std::cell::Cell::new(ptr::null_mut()) };
@@ -310,8 +310,8 @@ pub(crate) fn define_properties(
             let target = object_local(cs, obj)?;
             let key = v8::String::new(cs, &name)?;
             let mut descriptor = v8::PropertyDescriptor::new_from_get_set(
-                accessor(cs, format!("get {name}"), getter, 0)?,
-                accessor(cs, format!("set {name}"), setter, 1)?,
+                binding_function(cs, format!("get {name}"), getter, 0)?,
+                binding_function(cs, format!("set {name}"), setter, 1)?,
             );
             descriptor.set_enumerable(spec.attributes_ & jsapi::JSPROP_ENUMERATE != 0);
             descriptor.set_configurable(spec.attributes_ & jsapi::JSPROP_PERMANENT == 0);
@@ -322,7 +322,7 @@ pub(crate) fn define_properties(
     Ok(())
 }
 
-fn accessor<'s>(
+fn binding_function<'s>(
     cs: &v8::PinScope<'s, '_>,
     name: String,
     wrapper: jsapi::JSNativeWrapper,
@@ -332,11 +332,11 @@ fn accessor<'s>(
         return Some(v8::undefined(cs).into());
     };
     let function_name = v8::String::new(cs, &name)?;
-    let template = ACCESSORS.with_borrow_mut(|templates| {
+    let template = BINDINGS.with_borrow_mut(|templates| {
         let entry = templates.entry((name, op as usize, wrapper.info, length));
         let index = u32::try_from(entry.index()).ok()?;
         let (_, template) = entry.or_insert_with(|| {
-            let template = v8::FunctionTemplate::builder(accessor_callback)
+            let template = v8::FunctionTemplate::builder(binding_callback)
                 .data(v8::Integer::new_from_unsigned(cs, index).into())
                 .constructor_behavior(v8::ConstructorBehavior::Throw)
                 .length(length)
@@ -350,7 +350,7 @@ fn accessor<'s>(
     Some(function.into())
 }
 
-fn accessor_callback(
+fn binding_callback(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     rv: v8::ReturnValue,
@@ -360,8 +360,8 @@ fn accessor_callback(
     };
     let index = index as usize;
     let context = scope.get_current_context();
-    let callees = context.get_slot::<AccessorCallees>().unwrap_or_else(|| {
-        let callees = std::rc::Rc::new(AccessorCallees::default());
+    let callees = context.get_slot::<BindingCallees>().unwrap_or_else(|| {
+        let callees = std::rc::Rc::new(BindingCallees::default());
         context.set_slot(callees.clone());
         callees
     });
@@ -369,7 +369,7 @@ fn accessor_callback(
     let (op, callee) = if let Some(call) = cached {
         call
     } else {
-        let Some(call) = ACCESSORS.with_borrow(|templates| {
+        let Some(call) = BINDINGS.with_borrow(|templates| {
             let ((_, _, info, _), (op, template)) = templates.get_index(index)?;
             let function = v8::Local::new(scope, template).get_function(scope)?;
             let handle = handle_for_object(scope, function.into())?;
@@ -462,22 +462,6 @@ fn define_data(
         .define_own_property(cs, key.into(), jsval_to_v8(cs, value)?, attrs)?
         .then_some(())?;
     v8_glue::set_property_side_table(obj, name, value).then_some(())
-}
-
-/// Methods also appear in native property tables, so register them on definition.
-fn native_function(
-    cs: &v8::PinScope,
-    name: &str,
-    wrapper: jsapi::JSNativeWrapper,
-    length: i32,
-) -> Option<jsapi::JSVal> {
-    let Some(op) = wrapper.op else {
-        return Some(jsapi::JSVal::undefined());
-    };
-    let handle = create_function(cs, name, op, None, length)?;
-    FUNCTIONS.with(|f| f.borrow_mut().insert(handle as usize, wrapper.info));
-    v8_glue::register_native(handle, Some(op));
-    Some(jsapi::JSVal::from_object(handle))
 }
 
 pub(crate) fn create_function(
@@ -670,8 +654,11 @@ pub(crate) fn define_methods(
             continue;
         };
         v8_glue::with_scope(|cs| {
-            let value = native_function(cs, &name, method.call, method.nargs.into())?;
-            define_data(cs, obj, &name, value, attributes(method.flags.into()))
+            let key = v8::String::new(cs, &name)?;
+            let value = binding_function(cs, name, method.call, method.nargs.into())?;
+            object_local(cs, obj)?
+                .define_own_property(cs, key.into(), value, attributes(method.flags.into()))?
+                .then_some(())
         })
         .ok_or(())?;
     }
