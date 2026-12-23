@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::mem;
 use std::rc::Rc;
 
-use js::jsapi::JobQueueMayNotBeEmpty;
 use js::realm::AutoRealm;
 use script_bindings::cell::DomRefCell;
 use servo_base::id::PipelineId;
@@ -28,7 +27,7 @@ use crate::dom::stream::byteteereadintorequest::ByteTeeReadIntoRequestMicrotask;
 use crate::dom::stream::byteteereadrequest::ByteTeeReadRequestMicrotask;
 use crate::dom::stream::defaultteereadrequest::DefaultTeeReadRequestMicrotask;
 use crate::realms::enter_auto_realm;
-use crate::script_runtime::{JSContext, notify_about_rejected_promises};
+use crate::script_runtime::notify_about_rejected_promises;
 use crate::script_thread::ScriptThread;
 
 /// A collection of microtasks in FIFO order.
@@ -36,9 +35,9 @@ use crate::script_thread::ScriptThread;
 pub(crate) struct MicrotaskQueue {
     /// The list of enqueued microtasks that will be invoked at the next microtask checkpoint.
     microtask_queue: DomRefCell<Vec<Microtask>>,
-    // V8 holds only the job ID. Keep the elements and decode promises traced here.
-    image_jobs: DomRefCell<HashMap<u32, ImageElementMicrotask>>,
-    next_image_job: Cell<u32>,
+    // V8 holds only the job ID. Keep DOM objects and callbacks traced here.
+    script_jobs: DomRefCell<HashMap<u32, Microtask>>,
+    next_script_job: Cell<u32>,
     /// <https://html.spec.whatwg.org/multipage/#performing-a-microtask-checkpoint>
     performing_a_microtask_checkpoint: Cell<bool>,
 }
@@ -83,41 +82,61 @@ pub(crate) struct UserMicrotask {
     pub(crate) pipeline: PipelineId,
 }
 
-impl js::v8_glue::promises::HostMicrotask for ImageElementMicrotask {
+impl UserMicrotask {
+    fn run(&self, cx: &mut js::context::JSContext, target: &GlobalScope) {
+        let mut realm = enter_auto_realm(cx, target);
+        let _ = self.callback.Call_(&mut realm, target, ExceptionHandling::Report);
+    }
+}
+
+impl js::v8_glue::promises::HostMicrotask for Microtask {
     fn run(cx: &mut js::context::JSContext, id: u32) {
         let queue = ScriptThread::microtask_queue();
-        let job = queue.image_jobs.borrow_mut().remove(&id);
-        if let Some(task) = job {
-            let mut realm = task.enter_realm(cx);
-            task.handler(&mut realm);
+        let job = queue.script_jobs.borrow_mut().remove(&id);
+        match job {
+            Some(Microtask::ImageElement(task)) => {
+                let mut realm = task.enter_realm(cx);
+                task.handler(&mut realm);
+            },
+            Some(Microtask::User(task)) => {
+                if let Some(document) = ScriptThread::find_document(task.pipeline) {
+                    task.run(cx, document.window().as_global_scope());
+                }
+            },
+            Some(Microtask::NotifyMutationObservers) => {
+                ScriptThread::mutation_observers().notify_mutation_observers(cx);
+            },
+            None => {}, // The queue was cleared during teardown.
+            _ => unreachable!(),
         }
     }
 }
 
 impl MicrotaskQueue {
-    /// Add a new microtask to this queue. It will be invoked as part of the next
-    /// microtask checkpoint.
-    #[expect(unsafe_code)]
-    pub(crate) fn enqueue(&self, job: Microtask, cx: JSContext) {
-        if let Microtask::ImageElement(task) = job {
-            let id = self.next_image_job.get();
-            if !self.image_jobs.borrow().contains_key(&id) &&
-                js::v8_glue::promises::enqueue_from_script::<ImageElementMicrotask>(id)
+    /// Keep jobs from Window scripts in FIFO order with V8 promise reactions.
+    pub(crate) fn enqueue_script(&self, job: Microtask) {
+        if matches!(
+            job,
+            Microtask::ImageElement(_) | Microtask::NotifyMutationObservers | Microtask::User(_)
+        ) {
+            let id = self.next_script_job.get();
+            if !self.script_jobs.borrow().contains_key(&id) &&
+                js::v8_glue::promises::enqueue_from_script::<Microtask>(id)
             {
-                self.next_image_job.set(id.wrapping_add(1));
-                self.image_jobs.borrow_mut().insert(id, task);
+                self.next_script_job.set(id.wrapping_add(1));
+                self.script_jobs.borrow_mut().insert(id, job);
                 return;
             }
-            self.microtask_queue.borrow_mut().push(Microtask::ImageElement(task));
-        } else {
-            self.microtask_queue.borrow_mut().push(job);
         }
-        unsafe { JobQueueMayNotBeEmpty(&cx) };
+        self.enqueue(job);
+    }
+
+    pub(crate) fn enqueue(&self, job: Microtask) {
+        self.microtask_queue.borrow_mut().push(job);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#perform-a-microtask-checkpoint>
     /// Perform a microtask checkpoint, executing all queued microtasks until the queue is empty.
-    #[expect(unsafe_code)]
     pub(crate) fn checkpoint<F>(
         &self,
         cx: &mut js::context::JSContext,
@@ -145,11 +164,7 @@ impl MicrotaskQueue {
             rooted_vec!(let mut pending_queue);
             mem::swap(&mut *pending_queue, &mut *self.microtask_queue.borrow_mut());
 
-            for (idx, job) in pending_queue.iter().enumerate() {
-                if idx == pending_queue.len() - 1 && self.microtask_queue.borrow().is_empty() {
-                    unsafe { js::rust::wrappers2::JobQueueIsEmpty(cx) };
-                }
-
+            for job in pending_queue.iter() {
                 match *job {
                     Microtask::Module(pipeline, ref task) => {
                         if let Some(target) = target_provider(pipeline) {
@@ -167,9 +182,7 @@ impl MicrotaskQueue {
                     },
                     Microtask::User(ref job) => {
                         if let Some(target) = target_provider(job.pipeline) {
-                            let mut realm = enter_auto_realm(cx, &*target);
-                            let cx = &mut realm;
-                            let _ = job.callback.Call_(cx, &*target, ExceptionHandling::Report);
+                            job.run(cx, &target);
                         }
                     },
                     Microtask::MediaElement(ref task) => {
@@ -232,11 +245,11 @@ impl MicrotaskQueue {
     }
 
     pub(crate) fn empty(&self) -> bool {
-        self.microtask_queue.borrow().is_empty() && self.image_jobs.borrow().is_empty()
+        self.microtask_queue.borrow().is_empty() && self.script_jobs.borrow().is_empty()
     }
 
     pub(crate) fn clear(&self) {
         self.microtask_queue.borrow_mut().clear();
-        self.image_jobs.borrow_mut().clear();
+        self.script_jobs.borrow_mut().clear();
     }
 }

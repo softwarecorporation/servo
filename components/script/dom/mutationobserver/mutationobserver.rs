@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::LazyCell;
+use std::cell::{Cell, LazyCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -18,9 +18,9 @@ use crate::dom::bindings::codegen::Bindings::MutationObserverBinding::{
     MutationCallback, MutationObserverInit,
 };
 use crate::dom::bindings::error::{Error, Fallible};
-use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::globalscope::GlobalScope;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::mutationrecord::MutationRecord;
 use crate::dom::node::Node;
@@ -34,6 +34,8 @@ pub(crate) struct MutationObserver {
     #[conditional_malloc_size_of]
     callback: Rc<MutationCallback>,
     record_queue: DomRefCell<Vec<Dom<MutationRecord>>>,
+    pending: Cell<bool>,
+    creation_index: u64,
     node_list: DomRefCell<Vec<Dom<Node>>>,
 }
 
@@ -69,7 +71,7 @@ pub(crate) struct ObserverOptions {
     character_data_old_value: bool,
     child_list: bool,
     subtree: bool,
-    attribute_filter: Vec<DOMString>,
+    attribute_filter: Option<Vec<DOMString>>,
 }
 
 impl MutationObserver {
@@ -88,8 +90,18 @@ impl MutationObserver {
             reflector_: Reflector::new(),
             callback,
             record_queue: DomRefCell::new(vec![]),
+            pending: Cell::new(false),
+            creation_index: ScriptThread::mutation_observers().allocate_creation_index(),
             node_list: DomRefCell::new(vec![]),
         }
+    }
+
+    pub(crate) fn creation_index(&self) -> u64 {
+        self.creation_index
+    }
+
+    pub(crate) fn replace_pending(&self, pending: bool) -> bool {
+        self.pending.replace(pending)
     }
 
     pub(crate) fn record_queue(&self) -> &DomRefCell<Vec<Dom<MutationRecord>>> {
@@ -107,7 +119,8 @@ impl MutationObserver {
     ) where
         F: FnOnce() -> Mutation<'a>,
     {
-        if !target.global().as_window().get_exists_mut_observer() {
+        let mutation_observers = ScriptThread::mutation_observers();
+        if mutation_observers.registrations.get() == 0 {
             return;
         }
         // Step 1 Let interestedObservers be an empty map.
@@ -116,16 +129,16 @@ impl MutationObserver {
 
         // Step 2 Let nodes be the inclusive ancestors of target.
         // Step 3 For each node in nodes ...
-        for node in target.inclusive_ancestors(ShadowIncluding::No) {
-            let registered = node.registered_mutation_observers();
-            if registered.is_none() {
+        let cx = GlobalScope::get_cx();
+        for node in target.inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No) {
+            let Some(registered) = node.registered_mutation_observers() else {
                 continue;
-            }
+            };
 
             // Step 3 ... and then for each registered of node’s registered observer list:
-            for registered in &*registered.unwrap() {
+            for registered in &*registered {
                 // 3.2 "1": node is not target and options["subtree"] is false
-                if &*node != target && !registered.options.subtree {
+                if &**node != target && !registered.options.subtree {
                     continue;
                 }
 
@@ -142,16 +155,11 @@ impl MutationObserver {
                         }
                         // 3.1.2 "3": type is "attributes", options["attributeFilter"] exists,
                         // and options["attributeFilter"] does not contain name or namespace is non-null
-                        if !registered.options.attribute_filter.is_empty() {
+                        if let Some(filter) = &registered.options.attribute_filter {
                             if *namespace != ns!() {
                                 continue;
                             }
-                            if !registered
-                                .options
-                                .attribute_filter
-                                .iter()
-                                .any(|s| *s == **name)
-                            {
+                            if !filter.iter().any(|s| *s == **name) {
                                 continue;
                             }
                         }
@@ -198,6 +206,9 @@ impl MutationObserver {
             }
         }
 
+        if interested_observers.is_empty() {
+            return;
+        }
         // Step 4 For each observer → mappedOldValue of interestedObservers:
         for (observer, mapped_old_value) in interested_observers {
             // Step 4.1 Let record be a new MutationRecord object ...
@@ -245,12 +256,11 @@ impl MutationObserver {
                 .borrow_mut()
                 .push(Dom::from_ref(&*record));
             // Step 4.3 Append observer to the surrounding agent’s pending mutation observers.
-            ScriptThread::mutation_observers().add_mutation_observer(&observer);
+            mutation_observers.add_mutation_observer(&observer);
         }
 
         // Step 5 Queue a mutation observer microtask.
-        let mutation_observers = ScriptThread::mutation_observers();
-        mutation_observers.queue_mutation_observer_microtask(ScriptThread::microtask_queue());
+        mutation_observers.queue_mutation_observer_microtask();
     }
 }
 
@@ -262,15 +272,12 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
         proto: Option<HandleObject>,
         callback: Rc<MutationCallback>,
     ) -> Fallible<DomRoot<MutationObserver>> {
-        global.set_exists_mut_observer();
-        let observer = MutationObserver::new_with_proto(cx, global, proto, callback);
-        ScriptThread::mutation_observers().add_mutation_observer(&observer);
-        Ok(observer)
+        Ok(MutationObserver::new_with_proto(cx, global, proto, callback))
     }
 
     /// <https://dom.spec.whatwg.org/#dom-mutationobserver-observe>
     fn Observe(&self, target: &Node, options: &MutationObserverInit) -> Fallible<()> {
-        let attribute_filter = options.attributeFilter.clone().unwrap_or_default();
+        let attribute_filter = options.attributeFilter.clone();
         let attribute_old_value = options.attributeOldValue.unwrap_or(false);
         let mut attributes = options.attributes.unwrap_or(false);
         let mut character_data = options.characterData.unwrap_or(false);
@@ -357,6 +364,8 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
             });
 
             self.node_list.borrow_mut().push(Dom::from_ref(target));
+            let observers = ScriptThread::mutation_observers();
+            observers.registrations.set(observers.registrations.get() + 1);
         }
 
         Ok(())
@@ -385,6 +394,8 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
             .collect::<Vec<_>>();
         self.node_list.borrow_mut().clear();
 
+        let observers = ScriptThread::mutation_observers();
+        observers.registrations.set(observers.registrations.get() - nodes.len());
         for node in nodes {
             node.remove_mutation_observer(self);
         }

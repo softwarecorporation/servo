@@ -73,7 +73,6 @@ use profile_traits::time::ProfilerCategory;
 use profile_traits::time_profile;
 use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::cell::DomRefCell;
-use script_bindings::script_runtime::JSContext;
 use script_traits::{
     ConstellationInputEvent, DiscardBrowsingContext, DocumentActivity, InitialScriptState,
     NewPipelineInfo, Painter, ProgressiveWebMetricType, ScriptThreadMessage,
@@ -605,11 +604,7 @@ impl ScriptThread {
 
     // https://html.spec.whatwg.org/multipage/#await-a-stable-state
     pub(crate) fn await_stable_state(task: Microtask) {
-        with_script_thread(|script_thread| {
-            script_thread
-                .microtask_queue
-                .enqueue(task, script_thread.get_cx());
-        });
+        Self::enqueue_microtask(task);
     }
 
     /// Check that two origins are "similar enough",
@@ -1048,11 +1043,6 @@ impl ScriptThread {
             }),
             cx,
         )
-    }
-
-    #[expect(unsafe_code)]
-    pub(crate) fn get_cx(&self) -> JSContext {
-        unsafe { JSContext::from_raw_ptr(js::rust::Runtime::get().unwrap().as_ptr()) }
     }
 
     /// Check if we are closing.
@@ -4318,9 +4308,7 @@ impl ScriptThread {
 
     pub(crate) fn enqueue_microtask(job: Microtask) {
         with_script_thread(|script_thread| {
-            script_thread
-                .microtask_queue
-                .enqueue(job, script_thread.get_cx());
+            script_thread.microtask_queue.enqueue_script(job);
         });
     }
 

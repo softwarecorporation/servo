@@ -413,9 +413,6 @@ pub(crate) struct Window {
     /// <https://drafts.css-houdini.org/css-paint-api-1/#paint-worklet>
     paint_worklet: MutNullableDom<Worklet>,
 
-    /// Flag to identify whether mutation observers are present(true)/absent(false)
-    exists_mut_observer: Cell<bool>,
-
     /// Cross-process access to `Paint`.
     #[no_trace]
     paint_api: CrossProcessPaintApi,
@@ -501,14 +498,6 @@ impl Window {
 
     pub(crate) fn layout_mut(&self) -> RefMut<'_, Box<dyn Layout>> {
         self.layout.borrow_mut()
-    }
-
-    pub(crate) fn get_exists_mut_observer(&self) -> bool {
-        self.exists_mut_observer.get()
-    }
-
-    pub(crate) fn set_exists_mut_observer(&self) {
-        self.exists_mut_observer.set(true);
     }
 
     #[expect(unsafe_code)]
@@ -3753,7 +3742,6 @@ impl Window {
             local_script_source,
             test_worklet: Default::default(),
             paint_worklet: Default::default(),
-            exists_mut_observer: Cell::new(false),
             paint_api,
             user_scripts,
             player_context,

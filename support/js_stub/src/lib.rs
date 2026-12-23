@@ -2653,7 +2653,6 @@ pub mod jsapi {
     {
         crate::v8_glue::promises::is_promise(obj.into())
     }
-    pub fn JobQueueMayNotBeEmpty<Q>(_queue: Q) {}
     pub fn JS_AddInterruptCallback<C, F>(_cx: C, _callback: F) -> bool {
         false
     }
@@ -6386,9 +6385,6 @@ pub mod rust {
             0
         }
         pub unsafe fn InitConsumeStreamCallback<C, F, E>(_cx: &C, _callback: F, _error: E) {}
-        pub unsafe fn JobQueueIsEmpty<C: ?Sized>(_cx: &C) -> bool {
-            true
-        }
         pub unsafe fn JS_AddExtraGCRootsTracer<C, F, D>(_cx: &C, _tracer: F, _data: D) {}
         pub unsafe fn JS_AddInterruptCallback<C, F>(_cx: &C, _callback: F) -> bool {
             false
