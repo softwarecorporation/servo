@@ -19,8 +19,6 @@ use std::ptr;
 
 type Native = jsapi::NativeCallback;
 
-/// Keep the original functions when copying unforgeable properties to a window.
-#[derive(Clone, Copy)]
 struct AccessorPair {
     getter: jsapi::JSVal,
     setter: jsapi::JSVal,
@@ -28,11 +26,6 @@ struct AccessorPair {
 }
 
 thread_local! {
-    /// (object handle, property name) → accessor natives from the property tables.
-    /// Used to copy a window's unforgeable properties to the global object.
-    static ACCESSORS: RefCell<HashMap<(usize, String), AccessorPair>> =
-        RefCell::new(HashMap::new());
-
     static FUNCTIONS: RefCell<HashMap<usize, *const jsapi::JSJitInfo>> = RefCell::new(HashMap::new());
     static CALLS: RefCell<Vec<(Native, *mut jsapi::JSObject, Option<Native>)>> = const { RefCell::new(Vec::new()) };
     pub(crate) static CONSTRUCTING: std::cell::Cell<*mut jsapi::JSVal> = const { std::cell::Cell::new(ptr::null_mut()) };
@@ -131,7 +124,8 @@ pub(crate) fn jsval_to_v8<'s>(
     } else if val.is_object() {
         v8_glue::object_value(scope, val.to_object())
     } else if let Some(index) = val.native_primitive_index() {
-        NATIVE_PRIMITIVES.with_borrow(|values| Some(v8::Local::new(scope, values.get_index(index)?)))
+        NATIVE_PRIMITIVES
+            .with_borrow(|values| Some(v8::Local::new(scope, values.get_index(index)?)))
     } else {
         None
     }
@@ -352,8 +346,6 @@ fn define_v8_accessor(
     name: &str,
     pair: AccessorPair,
 ) -> Option<()> {
-    let local = v8::Local::new(cs, lookup_object(obj)?);
-    let canonical = handle_for_object(cs, local)?;
     let target = object_local(cs, obj)?;
     let key = v8::String::new(cs, name)?;
     let mut descriptor = v8::PropertyDescriptor::new_from_get_set(
@@ -364,17 +356,11 @@ fn define_v8_accessor(
     descriptor.set_configurable(pair.flags & jsapi::JSPROP_PERMANENT == 0);
     target
         .define_property(cs, key.into(), &descriptor)?
-        .then_some(())?;
-    ACCESSORS.with(|a| {
-        a.borrow_mut()
-            .insert((canonical as usize, name.to_owned()), pair)
-    });
-    Some(())
+        .then_some(())
 }
 
-/// `JS_CopyOwnPropertiesAndPrivateFields`: give `target` the accessors and data
-/// properties that were defined on `source`. Servo defines the window's
-/// unforgeable properties on a holder object and copies them to the global.
+/// Copy only the WebIDL holder's own descriptors. Reading values directly would
+/// invoke getters such as Event.isTrusted on the holder instead of the event.
 pub(crate) fn copy_own_properties(
     target: *mut jsapi::JSObject,
     source: *mut jsapi::JSObject,
@@ -382,33 +368,41 @@ pub(crate) fn copy_own_properties(
     if target.is_null() || source.is_null() {
         return false;
     }
-    let mut accessors = Vec::new();
-    ACCESSORS.with(|a| {
-        for ((handle, name), pair) in a.borrow().iter() {
-            if *handle == source as usize {
-                accessors.push((name.clone(), *pair));
-            }
+    v8_glue::with_scope(|cs| {
+        let holder = object_local(cs, source)?;
+        let destination = object_local(cs, target)?;
+        let keys = holder.get_own_property_names(
+            cs,
+            v8::GetPropertyNamesArgs {
+                property_filter: v8::PropertyFilter::ALL_PROPERTIES,
+                key_conversion: v8::KeyConversionMode::ConvertToString,
+                ..Default::default()
+            },
+        )?;
+        for index in 0..keys.length() {
+            let key = v8::Local::<v8::Name>::try_from(keys.get_index(cs, index)?).ok()?;
+            let desc =
+                v8::Local::<v8::Object>::try_from(holder.get_own_property_descriptor(cs, key)?)
+                    .ok()?;
+            let field = |name| desc.get(cs, v8::String::new(cs, name)?.into());
+            let value = v8::String::new(cs, "value")?;
+            let mut property = if desc.has_own_property(cs, value.into())? {
+                v8::PropertyDescriptor::new_from_value_writable(
+                    desc.get(cs, value.into())?,
+                    field("writable")?.is_true(),
+                )
+            } else {
+                v8::PropertyDescriptor::new_from_get_set(field("get")?, field("set")?)
+            };
+            property.set_enumerable(field("enumerable")?.is_true());
+            property.set_configurable(field("configurable")?.is_true());
+            destination
+                .define_property(cs, key, &property)?
+                .then_some(())?;
         }
-    });
-    for (name, pair) in accessors {
-        if v8_glue::with_scope(|cs| define_v8_accessor(cs, target, &name, pair)).is_none() {
-            return false;
-        }
-    }
-    let mut values = Vec::new();
-    v8_glue::properties_of(source, &mut values);
-    for (name, value) in values {
-        if v8_glue::with_scope(|cs| {
-            let key = v8::String::new(cs, &name)?;
-            let attrs = object_local(cs, source)?.get_property_attributes(cs, key.into())?;
-            define_data(cs, target, &name, value, attrs)
-        })
-        .is_none()
-        {
-            return false;
-        }
-    }
-    true
+        Some(())
+    })
+    .is_some()
 }
 
 fn attributes(flags: u32) -> v8::PropertyAttribute {

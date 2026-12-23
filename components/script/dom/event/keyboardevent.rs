@@ -112,7 +112,7 @@ impl KeyboardEvent {
         can_bubble: bool,
         cancelable: bool,
         view: Option<&Window>,
-        _detail: i32,
+        detail: i32,
         key: Key,
         code: DOMString,
         original_code: Option<Code>,
@@ -140,6 +140,7 @@ impl KeyboardEvent {
         event.is_composing.set(is_composing);
         event.char_code.set(char_code);
         event.key_code.set(key_code);
+        event.uievent.set_detail(detail);
         event.uievent.set_which(key_code);
         event
     }
@@ -219,6 +220,7 @@ impl KeyboardEventMethods<crate::DomTypeHolder> for KeyboardEvent {
             init.keyCode,
         );
         *event.key.borrow_mut() = init.key.clone();
+        event.upcast::<Event>().set_composed(init.parent.parent.parent.composed);
         Ok(event)
     }
 

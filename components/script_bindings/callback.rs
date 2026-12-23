@@ -217,10 +217,12 @@ impl<D: DomTypes> CallbackInterface<D> {
             }
 
             if !callable.is_object() || !IsCallable(callable.to_object()) {
-                return Err(Error::Type(cformat!(
+                let message = cformat!(
                     "The value of the {} property is not callable",
                     name.to_string_lossy()
-                )));
+                );
+                js::error::throw_type_error(cx.raw_cx(), &message);
+                return Err(Error::JSFailed);
             }
         }
         Ok(callable.get())

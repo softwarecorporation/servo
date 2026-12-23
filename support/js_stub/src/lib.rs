@@ -921,7 +921,7 @@ pub mod jsapi {
                 asBits_: Self::UINT32 | (u as u64),
             }
         }
-        pub fn null() -> Self {
+        pub const fn null() -> Self {
             Self {
                 asBits_: Self::NULL,
             }
@@ -1299,12 +1299,6 @@ pub mod jsapi {
                 _phantom: std::marker::PhantomData,
             }
         }
-        pub fn null() -> Self {
-            Self {
-                ptr: ptr::null(),
-                _phantom: std::marker::PhantomData,
-            }
-        }
         pub fn as_ptr(self) -> *const T {
             self.ptr
         }
@@ -1379,7 +1373,17 @@ pub mod jsapi {
             handle.get()
         }
     }
+    impl<T> Handle<'_, *mut T> {
+        pub fn null() -> Self {
+            Self { ptr: ptr::null(), _phantom: std::marker::PhantomData }
+        }
+    }
     impl<'a> Handle<'a, JSVal> {
+        pub fn null() -> Self {
+            // A zero-filled JSVal represents undefined, not the WebIDL null default.
+            static NULL: JSVal = JSVal::null();
+            Self { ptr: &NULL, _phantom: std::marker::PhantomData }
+        }
         pub fn undefined() -> Self {
             undefined_argument()
         }
@@ -5676,22 +5680,18 @@ pub mod rust {
         value.set(exception);
         crate::v8_glue::with_scope(|hs| {
             let exception = crate::bindings_bridge::jsval_to_v8(hs, exception)?;
-            let is_object = exception.is_object();
-            let message = if is_object {
-                crate::v8_glue::exception_member(hs, exception, "message")?
-            } else {
-                exception.to_string(hs)?.to_rust_string_lossy(hs)
-            };
-            let filename = if is_object {
-                crate::v8_glue::exception_member(hs, exception, "fileName")?
-            } else {
-                String::new()
-            };
+            // Reading message or fileName on an arbitrary thrown object can itself throw.
+            let report = rusty_v8::Exception::create_message(hs, exception);
+            let filename = report.get_script_resource_name(hs)
+                .filter(|name| name.is_string())
+                .map(|name| name.to_rust_string_lossy(hs))
+                .unwrap_or_default();
+            let line = report.get_line_number(hs).unwrap_or_default() as u32;
             Some(ExceptionStackInfo {
-                message,
+                message: report.get(hs).to_rust_string_lossy(hs),
                 filename,
-                line: 0,
-                col: 0,
+                line,
+                col: if line == 0 { 0 } else { report.get_start_column() as u32 + 1 },
             })
         })
     }

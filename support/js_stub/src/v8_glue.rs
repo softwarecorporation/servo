@@ -336,22 +336,6 @@ pub(crate) fn isolate_ready() -> bool {
     V8_READY.with(|ready| ready.get())
 }
 
-/// List the data properties defined on an object through the shim.
-pub(crate) fn properties_of(obj: *mut jsapi::JSObject, out: &mut Vec<(String, jsapi::JSVal)>) {
-    if obj.is_null() {
-        return;
-    }
-    PROPERTIES.with(|props| {
-        out.extend(
-            props
-                .borrow()
-                .iter()
-                .filter(|((handle, _), _)| *handle == obj as usize)
-                .map(|((_, name), value)| (name.clone(), *value)),
-        );
-    });
-}
-
 /// Store a value in the shim's property table only.
 pub(crate) fn set_property_side_table(
     obj: *mut jsapi::JSObject,
@@ -1994,21 +1978,22 @@ fn call_page_function(
             };
             argv.push(value);
         }
-        // The try-catch takes an exception the function throws, so none stays
-        // pending for the next call into V8.
-        let result = {
-            v8::tc_scope!(try_catch, cs);
-            function.call(try_catch, receiver, &argv)
-        };
-        match result {
+        // Servo's callback setup decides whether to report or rethrow this value.
+        v8::tc_scope!(try_catch, cs);
+        match function.call(try_catch, receiver, &argv) {
             Some(result) => {
                 if !rval.is_null() {
                     // SAFETY: the out-param is a valid `JSVal` or null.
-                    unsafe { *rval = crate::bindings_bridge::v8_to_jsval(cs, result) };
+                    unsafe { *rval = crate::bindings_bridge::v8_to_jsval(try_catch, result) };
                 }
                 true
             },
-            None => false,
+            None => {
+                if let Some(exception) = try_catch.exception() {
+                    set_pending_exception(crate::bindings_bridge::v8_to_jsval(try_catch, exception));
+                }
+                false
+            },
         }
     })
 }
@@ -2092,22 +2077,6 @@ pub fn clear_pending_exception() {
     PENDING_EXCEPTION.with(|pending| {
         *pending.borrow_mut() = None;
     });
-}
-
-/// The text of the member `name` of an exception, or undefined.
-pub(crate) fn exception_member(
-    hs: &v8::PinScope,
-    exception: v8::Local<v8::Value>,
-    name: &str,
-) -> Option<String> {
-    let key = v8::String::new(hs, name)?;
-    Some(
-        exception
-            .to_object(hs)?
-            .get(hs, key.into())?
-            .to_string(hs)?
-            .to_rust_string_lossy(hs),
-    )
 }
 
 /// Takes the pending exception, which stops being pending.
@@ -3410,6 +3379,34 @@ mod tests {
             evaluate_to_string("foreign !== globalThis && typeof pageFn").as_deref(),
             Some("undefined")
         );
+    }
+
+    #[test]
+    fn holder_copy_preserves_native_descriptors_without_reading_getters() {
+        let global = create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let source = js_new_object();
+        let target = js_new_object();
+        assert!(set_property(global, "holder", jsapi::JSVal::from_object(source)));
+        assert!(set_property(global, "destination", jsapi::JSVal::from_object(target)));
+        assert!(evaluate_script(r#"
+            const token = Symbol('token');
+            let reads = 0;
+            Object.setPrototypeOf(holder, { inherited: 1 });
+            Object.defineProperty(holder, token, {value: holder, writable: true});
+            Object.defineProperty(holder, 'own', {
+                get() { ++reads; return this; }, enumerable: true, configurable: true
+            });
+        "#));
+        assert!(crate::bindings_bridge::copy_own_properties(target, source));
+        assert_eq!(evaluate_to_string(r#"(() => {
+            const data = Object.getOwnPropertyDescriptor(destination, token);
+            const accessor = Object.getOwnPropertyDescriptor(destination, 'own');
+            return reads === 0 && !Object.hasOwn(destination, 'inherited') &&
+                data.value === holder && data.writable && !data.enumerable && !data.configurable &&
+                accessor.enumerable && accessor.configurable && accessor.set === undefined &&
+                accessor.get === Object.getOwnPropertyDescriptor(holder, 'own').get &&
+                destination.own === destination && reads === 1;
+        })()"#).as_deref(), Some("true"));
     }
 
     #[test]
