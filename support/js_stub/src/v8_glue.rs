@@ -193,6 +193,10 @@ fn remember_object(scope: &v8::PinScope, obj: v8::Local<v8::Object>, handle: *mu
     if object_handle(scope, obj).is_some_and(|known| known <= handle) {
         return;
     }
+    register_identity(scope, obj, handle);
+}
+
+fn register_identity(scope: &v8::PinScope, obj: v8::Local<v8::Object>, handle: *mut jsapi::JSObject) {
     let map = HANDLE_BY_V8_OBJECT.with_borrow_mut(|handles| {
         let map = handles.get_or_insert_with(|| v8::Global::new(scope, v8::Map::new(scope)));
         v8::Local::new(scope, &*map)
@@ -255,18 +259,39 @@ pub(crate) fn store_object(
     scope: &v8::PinScope,
     obj: v8::Local<v8::Object>,
 ) -> *mut jsapi::JSObject {
+    let handle = root_object(scope, obj, ptr::null_mut());
+    remember_object(scope, obj, handle);
+    handle
+}
+
+fn root_object(
+    scope: &v8::PinScope,
+    obj: v8::Local<v8::Object>,
+    prototype: *mut jsapi::JSObject,
+) -> *mut jsapi::JSObject {
     let handle = allocate_object_handle();
     let realm = current_global_object();
     OBJECT_MAP.with_borrow_mut(|map| {
+        let realm = if realm.is_null() {
+            map.get(&(prototype as usize)).map_or(realm, |p| p.realm)
+        } else {
+            realm
+        };
         map.insert(handle as usize, ObjectRecord {
             object: v8::Global::new(scope, obj),
             realm,
-            prototype: ptr::null_mut(),
+            prototype,
             slots: Default::default(),
         });
     });
-    remember_object(scope, obj, handle);
     handle
+}
+
+pub(crate) fn object_local<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    handle: *mut jsapi::JSObject,
+) -> Option<v8::Local<'s, v8::Object>> {
+    OBJECT_MAP.with_borrow(|map| Some(v8::Local::new(scope, &map.get(&(handle as usize))?.object)))
 }
 
 pub(crate) fn lookup_object(ptr: *mut jsapi::JSObject) -> Option<v8::Global<v8::Object>> {
@@ -599,21 +624,31 @@ pub fn interface_constructor(
 }
 
 pub fn js_new_object_with_class(class: *const jsapi::JSClass) -> *mut jsapi::JSObject {
-    let obj = js_new_object();
-    if !class.is_null() {
-        if let Ok(mut classes) = object_classes().lock() {
-            classes.insert(obj as usize, class as usize);
-        }
-    }
-    obj
+    js_new_object_with_proto(class, ptr::null_mut())
 }
 
 pub fn js_new_object_with_proto(
     class: *const jsapi::JSClass,
     proto: *mut jsapi::JSObject,
 ) -> *mut jsapi::JSObject {
-    let obj = js_new_object_with_class(class);
-    set_prototype(obj, proto)
+    let obj = with_scope(|scope| {
+        // Object::with_prototype_and_properties uses dictionary properties even
+        // for an empty wrapper. Start from V8's shared fast object shape.
+        let object = v8::Object::new(scope);
+        if let Some(parent) = object_local(scope, proto) {
+            let _ = object.set_prototype(scope, parent.into());
+        }
+        // A fresh wrapper cannot already have a canonical handle.
+        let handle = root_object(scope, object, proto);
+        register_identity(scope, object, handle);
+        handle
+    });
+    if !class.is_null() {
+        if let Ok(mut classes) = object_classes().lock() {
+            classes.insert(obj as usize, class as usize);
+        }
+    }
+    obj
 }
 
 pub fn get_realm_object_prototype() -> *mut jsapi::JSObject {
@@ -988,9 +1023,7 @@ pub(crate) fn object_value<'s>(
             return Some(global.into());
         }
     }
-    OBJECT_MAP.with_borrow(|map| {
-        Some(v8::Local::new(scope, &map.get(&(handle as usize))?.object).into())
-    })
+    object_local(scope, handle).map(Into::into)
 }
 
 fn is_dom_global(obj: *mut jsapi::JSObject) -> bool {

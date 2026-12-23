@@ -11,7 +11,7 @@
 #![cfg(feature = "v8")]
 
 use crate::jsapi;
-use crate::v8_glue::{self, lookup_object};
+use crate::v8_glue;
 use rusty_v8 as v8;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -65,12 +65,7 @@ pub(crate) fn dummy_cx() -> *mut jsapi::JSContext {
 ///
 /// Define Window members through V8's global proxy. Its visible prototype is
 /// inherited by the global, so defining them there loses own descriptors.
-pub(crate) fn object_local<'s>(
-    scope: &v8::PinScope<'s, '_>,
-    handle: *mut jsapi::JSObject,
-) -> Option<v8::Local<'s, v8::Object>> {
-    Some(v8::Local::new(scope, lookup_object(handle)?))
-}
+pub(crate) use v8_glue::object_local;
 
 /// The shim handle for a V8 object.
 ///
@@ -397,50 +392,127 @@ fn binding_callback(
     invoke_native(scope, args, rv, op, callee, None);
 }
 
-/// Copy only the WebIDL holder's own descriptors. Reading values directly would
-/// invoke getters such as Event.isTrusted on the holder instead of the event.
+struct HolderProperty {
+    key: v8::Global<v8::Name>,
+    kind: HolderValue,
+    enumerable: bool,
+    configurable: bool,
+}
+
+enum HolderValue {
+    Data(v8::Global<v8::Value>, bool),
+    Accessor(v8::Global<v8::Value>, v8::Global<v8::Value>),
+}
+
+/// Only generated, private WebIDL holders are immutable. Keep their functions
+/// in the originating context and never cache page-owned descriptors.
+#[derive(Default)]
+struct Unforgeables(RefCell<HashMap<usize, std::rc::Rc<[HolderProperty]>>>);
+
 pub(crate) fn copy_own_properties(
     target: *mut jsapi::JSObject,
     source: *mut jsapi::JSObject,
 ) -> bool {
-    if target.is_null() || source.is_null() {
-        return false;
-    }
+    copy_properties(target, source, false)
+}
+
+pub(crate) fn install_unforgeables(
+    target: *mut jsapi::JSObject,
+    source: *mut jsapi::JSObject,
+) -> bool {
+    copy_properties(target, source, true)
+}
+
+fn copy_properties(
+    target: *mut jsapi::JSObject,
+    source: *mut jsapi::JSObject,
+    cache: bool,
+) -> bool {
     v8_glue::with_scope(|cs| {
-        let holder = object_local(cs, source)?;
         let destination = object_local(cs, target)?;
-        let keys = holder.get_own_property_names(
-            cs,
-            v8::GetPropertyNamesArgs {
-                property_filter: v8::PropertyFilter::ALL_PROPERTIES,
-                key_conversion: v8::KeyConversionMode::ConvertToString,
-                ..Default::default()
-            },
-        )?;
-        for index in 0..keys.length() {
-            let key = v8::Local::<v8::Name>::try_from(keys.get_index(cs, index)?).ok()?;
-            let desc =
-                v8::Local::<v8::Object>::try_from(holder.get_own_property_descriptor(cs, key)?)
-                    .ok()?;
-            let field = |name| desc.get(cs, v8::String::new(cs, name)?.into());
-            let value = v8::String::new(cs, "value")?;
-            let mut property = if desc.has_own_property(cs, value.into())? {
-                v8::PropertyDescriptor::new_from_value_writable(
-                    desc.get(cs, value.into())?,
-                    field("writable")?.is_true(),
-                )
+        let properties = if cache {
+            let context = cs.get_current_context();
+            let holders = context.get_slot::<Unforgeables>().unwrap_or_else(|| {
+                let holders = std::rc::Rc::new(Unforgeables::default());
+                context.set_slot(holders.clone());
+                holders
+            });
+            let cached = holders.0.borrow().get(&(source as usize)).cloned();
+            if let Some(properties) = cached {
+                properties
             } else {
-                v8::PropertyDescriptor::new_from_get_set(field("get")?, field("set")?)
+                let properties = holder_properties(cs, object_local(cs, source)?)?;
+                holders
+                    .0
+                    .borrow_mut()
+                    .insert(source as usize, properties.clone());
+                properties
+            }
+        } else {
+            holder_properties(cs, object_local(cs, source)?)?
+        };
+        for entry in properties.iter() {
+            let mut property = match &entry.kind {
+                HolderValue::Data(value, writable) => {
+                    v8::PropertyDescriptor::new_from_value_writable(
+                        v8::Local::new(cs, value),
+                        *writable,
+                    )
+                },
+                HolderValue::Accessor(get, set) => v8::PropertyDescriptor::new_from_get_set(
+                    v8::Local::new(cs, get),
+                    v8::Local::new(cs, set),
+                ),
             };
-            property.set_enumerable(field("enumerable")?.is_true());
-            property.set_configurable(field("configurable")?.is_true());
+            property.set_enumerable(entry.enumerable);
+            property.set_configurable(entry.configurable);
             destination
-                .define_property(cs, key, &property)?
+                .define_property(cs, v8::Local::new(cs, &entry.key), &property)?
                 .then_some(())?;
         }
         Some(())
     })
     .is_some()
+}
+
+fn holder_properties(
+    cs: &v8::PinScope,
+    holder: v8::Local<v8::Object>,
+) -> Option<std::rc::Rc<[HolderProperty]>> {
+    let keys = holder.get_own_property_names(
+        cs,
+        v8::GetPropertyNamesArgs {
+            property_filter: v8::PropertyFilter::ALL_PROPERTIES,
+            key_conversion: v8::KeyConversionMode::ConvertToString,
+            ..Default::default()
+        },
+    )?;
+    let mut entries = Vec::with_capacity(keys.length() as usize);
+    for index in 0..keys.length() {
+        let key = v8::Local::<v8::Name>::try_from(keys.get_index(cs, index)?).ok()?;
+        let desc =
+            v8::Local::<v8::Object>::try_from(holder.get_own_property_descriptor(cs, key)?).ok()?;
+        let field = |name| desc.get(cs, v8::String::new(cs, name)?.into());
+        let value = v8::String::new(cs, "value")?;
+        let kind = if desc.has_own_property(cs, value.into())? {
+            HolderValue::Data(
+                v8::Global::new(cs, desc.get(cs, value.into())?),
+                field("writable")?.is_true(),
+            )
+        } else {
+            HolderValue::Accessor(
+                v8::Global::new(cs, field("get")?),
+                v8::Global::new(cs, field("set")?),
+            )
+        };
+        entries.push(HolderProperty {
+            key: v8::Global::new(cs, key),
+            kind,
+            enumerable: field("enumerable")?.is_true(),
+            configurable: field("configurable")?.is_true(),
+        });
+    }
+    Some(entries.into())
 }
 
 fn attributes(flags: u32) -> v8::PropertyAttribute {

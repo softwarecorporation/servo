@@ -4477,7 +4477,7 @@ pub mod rust {
             D: Into<*mut jsapi::JSObject>,
             S: Into<*mut jsapi::JSObject>,
         {
-            crate::bindings_bridge::copy_own_properties(dst.into(), src.into())
+            crate::bindings_bridge::install_unforgeables(dst.into(), src.into())
         }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn JS_NewObjectWithGivenProto<C: ?Sized, P>(

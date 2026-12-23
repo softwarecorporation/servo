@@ -322,6 +322,17 @@ impl MouseEvent {
         Some(self.client_point.get().to_f32())
     }
 
+    fn offset_origin(&self, node: &Node) -> Point2D<i32, CSSPixel> {
+        if self.IsTrusted() {
+            return node.client_rect().origin;
+        }
+
+        // Synthetic client coordinates are viewport-relative. client_rect() only
+        // gives the padding edge relative to the node's own border box.
+        let origin = node.padding_box().unwrap_or_default().origin;
+        Point2D::new(origin.x.to_nearest_px(), origin.y.to_nearest_px())
+    }
+
     /// Create a PointerEvent from this MouseEvent.
     /// <https://w3c.github.io/pointerevents/#the-primary-pointer>
     /// For mouse, the pointer ID is always -1, and is_primary is always true.
@@ -586,7 +597,7 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
             let Some(node) = target.downcast::<Node>() else {
                 return 0;
             };
-            return self.ClientX() - node.client_rect().origin.x;
+            return self.ClientX().saturating_sub(self.offset_origin(node).x);
         }
 
         // > 2. Return the value of the event’s pageX attribute.
@@ -608,7 +619,7 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
             let Some(node) = target.downcast::<Node>() else {
                 return 0;
             };
-            return self.ClientY() - node.client_rect().origin.y;
+            return self.ClientY().saturating_sub(self.offset_origin(node).y);
         }
 
         // 2. Return the value of the event’s pageY attribute.
