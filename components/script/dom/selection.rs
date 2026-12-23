@@ -21,6 +21,8 @@ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
+use crate::dom::html::input_element::HTMLInputElement;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::range::Range;
 
@@ -537,14 +539,18 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
 
     /// <https://w3c.github.io/selection-api/#dom-selection-stringifier>
     fn Stringifier(&self) -> DOMString {
-        // The spec as of Jan 31 2020 just says
-        // "See W3C bug 10583." for this method.
-        // Stringifying the range seems at least approximately right
-        // and passes the non-style-dependent case in the WPT tests.
         if let Some(range) = self.range.get() {
-            range.Stringifier()
-        } else {
-            DOMString::from("")
+            return range.Stringifier();
         }
+        // Text controls keep their selection outside the document range.
+        if let Some(element) = self.document.focus_handler().focused_area().element() {
+            if let Some(input) = element.downcast::<HTMLInputElement>() {
+                return input.selection().masked_selection_content();
+            }
+            if let Some(area) = element.downcast::<HTMLTextAreaElement>() {
+                return area.selection().masked_selection_content();
+            }
+        }
+        DOMString::new()
     }
 }

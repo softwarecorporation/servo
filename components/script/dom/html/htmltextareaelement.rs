@@ -610,7 +610,7 @@ impl HTMLTextAreaElement {
         self.handle_text_content_changed(cx);
     }
 
-    fn selection(&self) -> TextControlSelection<'_, Self> {
+    pub(crate) fn selection(&self) -> TextControlSelection<'_, Self> {
         TextControlSelection::new(self, &self.textinput)
     }
 

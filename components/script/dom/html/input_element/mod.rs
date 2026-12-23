@@ -1984,7 +1984,7 @@ impl HTMLInputElement {
         self.input_type().as_specific().sanitize_value(self, value);
     }
 
-    fn selection(&self) -> TextControlSelection<'_, Self> {
+    pub(crate) fn selection(&self) -> TextControlSelection<'_, Self> {
         TextControlSelection::new(self, &self.textinput)
     }
 

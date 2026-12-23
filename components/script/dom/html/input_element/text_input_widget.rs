@@ -20,7 +20,7 @@ use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::textcontrol::TextControlElement;
 
-const PASSWORD_REPLACEMENT_CHAR: char = '●';
+pub(crate) const PASSWORD_REPLACEMENT_CHAR: char = '●';
 
 #[derive(Default, JSTraceable, MallocSizeOf, PartialEq)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]

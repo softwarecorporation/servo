@@ -20,6 +20,7 @@ use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::event::{EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::html::input_element::text_input_widget::PASSWORD_REPLACEMENT_CHAR;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::types::Element;
 use crate::textinput::{SelectionDirection, SelectionState, TextInput};
@@ -51,6 +52,21 @@ impl<'a, E: TextControlElement> TextControlSelection<'a, E> {
         textinput: &'a DomRefCell<TextInput<EmbedderClipboardProvider>>,
     ) -> Self {
         TextControlSelection { element, textinput }
+    }
+
+    pub(crate) fn masked_selection_content(&self) -> DOMString {
+        if !self.element.has_selectable_text() {
+            return DOMString::new();
+        }
+        let input = self.textinput.borrow();
+        if self.element.is_password_field() {
+            return input
+                .sorted_selection_character_offsets_range()
+                .map(|_| PASSWORD_REPLACEMENT_CHAR)
+                .collect::<String>()
+                .into();
+        }
+        input.get_selection_text().unwrap_or_default().into()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea/input-select>
