@@ -55,6 +55,7 @@ use script_bindings::interfaces::DocumentHelpers;
 use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
 use script_bindings::trace::CustomTraceable;
 use script_traits::{DocumentActivity, ProgressiveWebMetricType};
+use selectors::parser::SelectorList;
 use servo_arc::Arc;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::GenericSend;
@@ -68,7 +69,7 @@ use style::attr::AttrValue;
 use style::context::QuirksMode;
 use style::dom::OpaqueNode;
 use style::invalidation::element::restyle_hints::RestyleHint;
-use style::selector_parser::Snapshot;
+use style::selector_parser::{SelectorImpl, Snapshot};
 use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::str::{split_html_space_chars, str_join};
 use style::stylesheet_set::DocumentStylesheetSet;
@@ -402,6 +403,9 @@ pub(crate) struct Document {
     /// A helper to handle showing and hiding user interface controls in the embedding layer.
     embedder_controls: DocumentEmbedderControls,
     id_map: TreeOrderedIndexMap,
+    #[ignore_malloc_size_of = "SelectorList is shared with Stylo"]
+    #[no_trace]
+    parsed_selectors: DomRefCell<VecDeque<(String, SelectorList<SelectorImpl>)>>,
     name_map: TreeOrderedIndexMap,
     tag_map: DomRefCell<HashMapTracedValues<LocalName, Dom<HTMLCollection>, FxBuildHasher>>,
     tagns_map: DomRefCell<HashMapTracedValues<QualName, Dom<HTMLCollection>, FxBuildHasher>>,
@@ -1032,6 +1036,7 @@ impl Document {
     }
 
     pub(crate) fn set_url(&self, url: ServoUrl) {
+        self.parsed_selectors.borrow_mut().clear();
         *self.url.borrow_mut() = url;
     }
 
@@ -3204,6 +3209,22 @@ impl Document {
         result
     }
 
+    pub(crate) fn parse_dom_selectors(&self, input: &str) -> Fallible<SelectorList<SelectorImpl>> {
+        // Cache immutable syntax only, never matches or tree-dependent selector state.
+        let mut cache = self.parsed_selectors.borrow_mut();
+        if let Some((_, list)) = cache.iter().find(|(key, _)| key == input) {
+            return Ok(list.clone());
+        }
+        let list = super::selectors::parse(input, self.url())?;
+        if input.len() <= 1024 {
+            if cache.len() == 16 {
+                cache.pop_front();
+            }
+            cache.push_back((input.to_owned(), list.clone()));
+        }
+        Ok(list)
+    }
+
     pub(crate) fn id_map(&self) -> &TreeOrderedIndexMap {
         &self.id_map
     }
@@ -3789,6 +3810,7 @@ impl Document {
             focus_handler: DocumentFocusHandler::new(window, has_focus),
             embedder_controls: DocumentEmbedderControls::new(window),
             id_map: TreeOrderedIndexMap::id(),
+            parsed_selectors: Default::default(),
             name_map: TreeOrderedIndexMap::name(),
             // https://dom.spec.whatwg.org/#concept-document-encoding
             encoding: Cell::new(encoding),

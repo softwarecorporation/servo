@@ -1168,7 +1168,11 @@ pub fn new_proxy_object(
             });
             let template = v8::Local::new(scope, &proxies.template);
             let target = template.new_instance(scope).expect("create DOM proxy target");
-            let handle = store_object(scope, target);
+            // Only the proxy escapes to JS. Its private target carries the same
+            // handle for traps without a second entry in the V8 identity map.
+            let traps = dom_proxy_traps(scope, handler.cast()).expect("create DOM proxy traps");
+            let proxy = v8::Proxy::new(scope, target, traps).expect("create DOM proxy");
+            let handle = store_object(scope, proxy.into());
             let data = v8::External::new(scope, handle.cast());
             assert!(target.set_internal_field(0, data.into()));
             handle
@@ -1188,11 +1192,7 @@ pub fn new_proxy_object(
     if is_dom_global(proto) {
         set_window_proxy(proto, obj);
     }
-    let obj = set_prototype(obj, proto);
-    if registered.is_some() {
-        make_dom_proxy(obj, handler as *const DomProxyHandler);
-    }
-    obj
+    set_prototype(obj, proto)
 }
 
 // ── DOM proxies ──────────────────────────────────────────────────────────────
@@ -1200,28 +1200,6 @@ pub fn new_proxy_object(
 struct DomProxies {
     template: v8::Global<v8::ObjectTemplate>,
     traps: RefCell<HashMap<usize, v8::Global<v8::Object>>>,
-}
-
-/// Makes the V8 object of `obj` a script proxy around the object it holds.
-/// A page's script reads a member of a DOM proxy, such as an item of a
-/// collection by its number or a style by its name, through that proxy.
-fn make_dom_proxy(obj: *mut jsapi::JSObject, handler: *const DomProxyHandler) {
-    with_scope(|hs| {
-        let Some(target) = lookup_object(obj) else {
-            return;
-        };
-        let target = v8::Local::new(hs, target);
-        let Some(traps) = dom_proxy_traps(hs, handler) else {
-            return;
-        };
-        if let Some(proxy) = v8::Proxy::new(hs, target, traps).and_then(|proxy| proxy.to_object(hs))
-        {
-            OBJECT_MAP.with_borrow_mut(|map| {
-                map.get_mut(&(obj as usize)).unwrap().object = v8::Global::new(hs, proxy);
-            });
-            remember_object(hs, proxy, obj);
-        }
-    });
 }
 
 fn dom_proxy_traps<'s>(
