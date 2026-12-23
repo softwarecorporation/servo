@@ -872,12 +872,14 @@ impl Node {
 
         // This `while` loop is equivalent to iterating over the non-shadow-inclusive ancestors
         // without creating intermediate rooted DOM objects.
-        let mut node = &MutNullableDom::new(Some(self));
-        while let Some(p) = node.if_is_some(|p| {
-            p.inclusive_descendants_version.set(version);
-            &p.parent_node
-        }) {
-            node = p
+        let mut node = self;
+        node.inclusive_descendants_version.set(version);
+        while let Some(parent) = node.parent_node.if_is_some(|p| p) {
+            parent.inclusive_descendants_version.set(version);
+            node = parent;
+        }
+        if let Some(fragment) = node.downcast::<DocumentFragment>() {
+            fragment.invalidate_fragment_ids();
         }
         doc.inclusive_descendants_version.set(version);
     }

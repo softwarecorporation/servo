@@ -7,13 +7,13 @@ use crate::{bindings_bridge::jsval_to_v8, jsapi};
 use rusty_v8 as v8;
 use std::rc::Rc;
 
-pub enum Key {
-    Name(String),
+pub enum Key<'a> {
+    Name(&'a str),
     Frame(u32),
     HasFrame(u32),
 }
 
-type Lookup = fn(&mut crate::realms::CurrentRealm, Key) -> Option<jsapi::JSVal>;
+type Lookup = fn(&mut crate::realms::CurrentRealm, Key<'_>) -> Option<jsapi::JSVal>;
 
 // Definitions and deletions must fail even for the existing Symbol.toStringTag.
 pub(super) fn install_names(template: v8::Local<v8::ObjectTemplate>) {
@@ -177,7 +177,7 @@ fn accessible_context<'s>(
 fn lookup<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     holder: v8::Local<v8::Object>,
-    key: Key,
+    key: Key<'_>,
 ) -> Option<v8::Local<'s, v8::Value>> {
     let context = accessible_context(scope, holder)?;
     let window = context.get_slot::<WindowInterfaces>()?;
@@ -208,8 +208,11 @@ fn named(
     if parent.has(scope, key.into()) != Some(false) {
         return v8::Intercepted::kNo;
     }
-    let key = Key::Name(key.to_rust_string_lossy(scope));
-    if let Some(value) = lookup(scope, args.holder(), key) {
+    let mut buffer = [std::mem::MaybeUninit::uninit(); 128];
+    let name = key
+        .cast::<v8::String>()
+        .to_rust_cow_lossy(scope, &mut buffer);
+    if let Some(value) = lookup(scope, args.holder(), Key::Name(&name)) {
         rv.set(value);
         return v8::Intercepted::kYes;
     }
@@ -243,7 +246,7 @@ fn numeric_name(
     if parent.has_index(scope, index) != Some(false) {
         return v8::Intercepted::kNo;
     }
-    if let Some(value) = lookup(scope, args.holder(), Key::Name(index.to_string())) {
+    if let Some(value) = lookup(scope, args.holder(), Key::Name(&index.to_string())) {
         rv.set(value);
         return v8::Intercepted::kYes;
     }

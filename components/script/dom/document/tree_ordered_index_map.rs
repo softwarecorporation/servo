@@ -201,16 +201,11 @@ impl TreeOrderedIndexMap {
         assert_in_script();
 
         let mut map = self.map.borrow_mut();
-        let Entry::Occupied(mut occupied_entry) = map.entry(key.clone()) else {
-            return None;
-        };
-        if let Some(element) = occupied_entry.get().element.get() {
-            return Some(element);
+        let entry = map.get_mut(key)?;
+        if entry.needs_resolution() {
+            Self::resolve_one(no_gc, scope, key, entry, self.index_type);
         }
-
-        Self::resolve_one(no_gc, scope, key, occupied_entry.get_mut(), self.index_type);
-
-        occupied_entry.get().element.get()
+        entry.element.get()
     }
 
     /// Get all of the entries in the map, in DOM order that share a particular `key`. If the
@@ -225,13 +220,10 @@ impl TreeOrderedIndexMap {
     ) -> Ref<'_, [Dom<Element>]> {
         assert_in_script();
 
+        if self.might_need_rebuild_for_layout.get() &&
+            let Some(entry) = self.map.borrow_mut().get_mut(key) && entry.needs_resolution()
         {
-            let mut map = self.map.borrow_mut();
-            if let Entry::Occupied(mut occupied_entry) = map.entry(key.clone()) &&
-                occupied_entry.get().needs_resolution()
-            {
-                Self::resolve_one(no_gc, scope, key, occupied_entry.get_mut(), self.index_type);
-            }
+            Self::resolve_one(no_gc, scope, key, entry, self.index_type);
         }
         Ref::map(self.map.borrow(), |map| {
             map.get(key)

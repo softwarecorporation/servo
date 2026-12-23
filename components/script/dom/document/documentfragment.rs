@@ -5,6 +5,8 @@
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::rust::HandleObject;
+use rustc_hash::FxBuildHasher;
+use script_bindings::cell::DomRefCell;
 use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::DocumentFragmentBinding::DocumentFragmentMethods;
@@ -12,24 +14,38 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::NodeOrString;
 use crate::dom::bindings::error::{ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::{DomRoot, LayoutDom, MutNullableDom};
+use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::document::Document;
 use crate::dom::document::tree_ordered_index_map::TreeOrderedIndexMap;
 use crate::dom::element::Element;
 use crate::dom::html::htmlcollection::HTMLCollection;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::nodelist::NodeList;
 use crate::dom::window::Window;
+
+#[derive(JSTraceable, MallocSizeOf)]
+enum FragmentIds {
+    Shadow(TreeOrderedIndexMap),
+    Detached(DomRefCell<Option<FragmentIndex>>),
+}
+
+#[derive(JSTraceable, MallocSizeOf)]
+struct FragmentIndex {
+    first: HashMapTracedValues<Atom, Dom<Element>, FxBuildHasher>,
+    /// Resume after the last match. None means the whole fragment has been scanned.
+    after: Option<Dom<Node>>,
+}
 
 /// <https://dom.spec.whatwg.org/#documentfragment>
 #[dom_struct]
 pub(crate) struct DocumentFragment {
     /// The [`Node`] that this [`DocumentFragment`] inherits from.
     node: Node,
-    /// The [`TreeOrderedIndexMap`] that maps `id` attribute values to [`Element`]s.
-    id_map: TreeOrderedIndexMap,
+    ids: FragmentIds,
     /// <https://dom.spec.whatwg.org/#concept-documentfragment-host>
     host: MutNullableDom<Element>,
 }
@@ -39,7 +55,11 @@ impl DocumentFragment {
     pub(crate) fn new_inherited(document: &Document, host: Option<&Element>) -> DocumentFragment {
         DocumentFragment {
             node: Node::new_inherited(document),
-            id_map: TreeOrderedIndexMap::id(),
+            ids: if host.is_some() {
+                FragmentIds::Shadow(TreeOrderedIndexMap::id())
+            } else {
+                FragmentIds::Detached(Default::default())
+            },
             host: MutNullableDom::new(host),
         }
     }
@@ -65,7 +85,16 @@ impl DocumentFragment {
     }
 
     pub(crate) fn id_map(&self) -> &TreeOrderedIndexMap {
-        &self.id_map
+        let FragmentIds::Shadow(map) = &self.ids else {
+            unreachable!("Only shadow roots register individual IDs");
+        };
+        map
+    }
+
+    pub(crate) fn invalidate_fragment_ids(&self) {
+        if let FragmentIds::Detached(cache) = &self.ids {
+            cache.borrow_mut().take();
+        }
     }
 
     pub(crate) fn host(&self) -> Option<DomRoot<Element>> {
@@ -112,7 +141,39 @@ impl DocumentFragmentMethods<crate::DomTypeHolder> for DocumentFragment {
 
     /// <https://dom.spec.whatwg.org/#dom-nonelementparentnode-getelementbyid>
     fn GetElementById(&self, cx: &JSContext, id: DOMString) -> Option<DomRoot<Element>> {
-        self.id_map.get(cx, self.upcast(), &Atom::from(id))
+        if id.is_empty() {
+            return None;
+        }
+        let id = Atom::from(id);
+        match &self.ids {
+            FragmentIds::Shadow(map) => map.get(cx, self.upcast(), &id),
+            FragmentIds::Detached(cache) => {
+                // A one-off lookup near the start should not index the entire fragment.
+                let mut cache = cache.borrow_mut();
+                let index = cache.get_or_insert_with(|| FragmentIndex {
+                    first: HashMapTracedValues::new_fx(),
+                    after: Some(Dom::from_ref(&self.node)),
+                });
+                if let Some(element) = index.first.get(&id) {
+                    return Some(DomRoot::from_ref(&**element));
+                }
+                let start = index.after.as_deref()?;
+                for node in start.following_nodes_unrooted(cx, &self.node, ShadowIncluding::No) {
+                    if let Some(element) = node.downcast::<Element>() &&
+                        let Some(key) = element.get_id() && !key.is_empty()
+                    {
+                        let matched = key == id;
+                        index.first.entry(key).or_insert_with(|| Dom::from_ref(element));
+                        if matched {
+                            index.after = Some(Dom::from_ref(&*node));
+                            return Some(DomRoot::from_ref(element));
+                        }
+                    }
+                }
+                index.after = None;
+                None
+            },
+        }
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-firstelementchild>

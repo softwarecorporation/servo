@@ -819,8 +819,8 @@ impl WindowProxy {
         self.name.borrow().clone()
     }
 
-    pub(crate) fn has_name(&self, name: &DOMString) -> bool {
-        &*self.name.borrow() == name
+    pub(crate) fn has_name(&self, name: &str) -> bool {
+        self.name.borrow().str().as_ref() == name
     }
 
     pub(crate) fn set_name(&self, name: DOMString) {

@@ -17,7 +17,7 @@ pub(crate) fn create(proto: HandleObject, mut object: MutableHandleObject) {
         let global = GlobalScope::from_current_realm(cx);
         let window = global.as_window();
         let value = match key {
-            Key::Name(name) => window.NamedGetter(cx, name.into())?,
+            Key::Name(name) => window.named_property(cx, name)?,
             Key::HasFrame(index) => return (index < window.Length()).then(UndefinedValue),
             Key::Frame(index) => {
                 let document = window.Document();

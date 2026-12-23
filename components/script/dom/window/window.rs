@@ -2242,6 +2242,34 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-window-nameditem>
     fn NamedGetter(&self, cx: &mut JSContext, name: DOMString) -> Option<NamedPropertyValue> {
+        self.named_property(cx, &name.str())
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-tree-accessors:supported-property-names>
+    fn SupportedPropertyNames(&self, no_gc: &NoGC) -> Vec<DOMString> {
+        self.Document().SupportedPropertyNames(no_gc)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-structuredclone>
+    fn StructuredClone(
+        &self,
+        cx: &mut JSContext,
+        value: HandleValue,
+        options: RootedTraceableBox<StructuredSerializeOptions>,
+        retval: MutableHandleValue,
+    ) -> Fallible<()> {
+        self.as_global_scope()
+            .structured_clone(cx, value, options, retval)
+    }
+
+    fn TrustedTypes(&self, cx: &mut JSContext) -> DomRoot<TrustedTypePolicyFactory> {
+        self.trusted_types
+            .or_init(|| TrustedTypePolicyFactory::new(cx, self.as_global_scope()))
+    }
+}
+
+impl Window {
+    pub(crate) fn named_property(&self, cx: &mut JSContext, name: &str) -> Option<NamedPropertyValue> {
         if name.is_empty() {
             return None;
         }
@@ -2249,7 +2277,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
 
         // https://html.spec.whatwg.org/multipage/#document-tree-child-browsing-context-name-property-set
         for iframe in document.iframes().iter() {
-            if let Some(child) = iframe.GetContentWindow() && child.has_name(&name) {
+            if let Some(child) = iframe.GetContentWindow() && child.has_name(name) {
                 return Some(NamedPropertyValue::WindowProxy(child));
             }
         }
@@ -2314,30 +2342,6 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         Some(NamedPropertyValue::HTMLCollection(collection))
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#dom-tree-accessors:supported-property-names>
-    fn SupportedPropertyNames(&self, no_gc: &NoGC) -> Vec<DOMString> {
-        self.Document().SupportedPropertyNames(no_gc)
-    }
-
-    /// <https://html.spec.whatwg.org/multipage/#dom-structuredclone>
-    fn StructuredClone(
-        &self,
-        cx: &mut JSContext,
-        value: HandleValue,
-        options: RootedTraceableBox<StructuredSerializeOptions>,
-        retval: MutableHandleValue,
-    ) -> Fallible<()> {
-        self.as_global_scope()
-            .structured_clone(cx, value, options, retval)
-    }
-
-    fn TrustedTypes(&self, cx: &mut JSContext) -> DomRoot<TrustedTypePolicyFactory> {
-        self.trusted_types
-            .or_init(|| TrustedTypePolicyFactory::new(cx, self.as_global_scope()))
-    }
-}
-
-impl Window {
     pub(crate) fn scroll_offset(&self) -> Vector2D<f32, LayoutPixel> {
         self.scroll_offset_query_with_external_scroll_id(self.pipeline_id().root_scroll_id())
     }
