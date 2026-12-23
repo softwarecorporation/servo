@@ -53,6 +53,12 @@ pub mod promises;
 
 // ── Thread-local handle stores ─────────────────────────────────────────────
 
+struct ObjectRecord {
+    object: v8::Global<v8::Object>,
+    realm: *mut jsapi::JSObject,
+    prototype: *mut jsapi::JSObject,
+}
+
 thread_local! {
     /// Current realm's V8 context ID (index into super::V8_CONTEXTS).
     pub(crate) static GLOBAL_ID: RefCell<Option<usize>> = const { RefCell::new(None) };
@@ -63,15 +69,13 @@ thread_local! {
     pub(crate) static CURRENT_GLOBAL_PTR: RefCell<*mut jsapi::JSObject> =
         const { RefCell::new(ptr::null_mut()) };
 
-    /// Object handle pointer → V8 object.
-    static OBJECT_MAP: RefCell<HashMap<usize, v8::Global<v8::Object>>> =
+    /// Keep realm and prototype metadata alive exactly as long as the V8 root.
+    static OBJECT_MAP: RefCell<HashMap<usize, ObjectRecord>> =
         RefCell::new(HashMap::new());
 
     /// Keys are rooted by OBJECT_MAP, either directly or as a DOM proxy's target.
     /// Keep the same lifetime as the forward table, including at isolate teardown.
     static HANDLE_BY_V8_OBJECT: RefCell<Option<v8::Global<v8::Map>>> = const { RefCell::new(None) };
-
-    pub(crate) static OBJECT_REALMS: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
 
     /// The principals of the realm that is entered.
     pub(crate) static CURRENT_PRINCIPALS: RefCell<usize> = const { RefCell::new(0) };
@@ -131,9 +135,6 @@ thread_local! {
     /// (object handle pointer, property name) → JS value.
     pub(crate) static PROPERTIES: RefCell<HashMap<(usize, String), jsapi::JSVal>> =
         RefCell::new(HashMap::new());
-
-    /// Object handle pointer → prototype object handle pointer.
-    pub(crate) static PROTOTYPES: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
 
     /// Array object handle pointer → elements.
     pub(crate) static ARRAYS: RefCell<HashMap<usize, Vec<jsapi::JSVal>>> = RefCell::new(HashMap::new());
@@ -234,7 +235,11 @@ pub(crate) fn store_return_object(
     }
     RETURN_SLOT.set((slot, true));
     OBJECT_MAP.with_borrow_mut(|map| {
-        map.insert(slot as usize, v8::Global::new(scope, obj));
+        map.insert(slot as usize, ObjectRecord {
+            object: v8::Global::new(scope, obj),
+            realm: ptr::null_mut(),
+            prototype: ptr::null_mut(),
+        });
     });
     slot.cast()
 }
@@ -251,21 +256,15 @@ pub(crate) fn store_object(
     obj: v8::Local<v8::Object>,
 ) -> *mut jsapi::JSObject {
     let handle = allocate_object_handle();
-    OBJECT_MAP.with(|m| {
-        m.borrow_mut()
-            .insert(handle as usize, v8::Global::new(scope, obj));
+    let realm = current_global_object();
+    OBJECT_MAP.with_borrow_mut(|map| {
+        map.insert(handle as usize, ObjectRecord {
+            object: v8::Global::new(scope, obj),
+            realm,
+            prototype: ptr::null_mut(),
+        });
     });
     remember_object(scope, obj, handle);
-    CURRENT_GLOBAL_HANDLE.with(|current| {
-        if let Some(global) = *current.borrow() {
-            let global = resolve_object_global(global as *mut jsapi::JSObject) as usize;
-            if global != 0 {
-                OBJECT_REALMS.with(|realms| {
-                    realms.borrow_mut().insert(handle as usize, global);
-                });
-            }
-        }
-    });
     handle
 }
 
@@ -273,7 +272,7 @@ pub(crate) fn lookup_object(ptr: *mut jsapi::JSObject) -> Option<v8::Global<v8::
     if ptr.is_null() {
         return None;
     }
-    OBJECT_MAP.with(|m| m.borrow().get(&(ptr as usize)).cloned())
+    OBJECT_MAP.with_borrow(|map| Some(map.get(&(ptr as usize))?.object.clone()))
 }
 
 thread_local! {
@@ -362,8 +361,8 @@ pub(crate) fn store_object_in_context(
     if let Some(context) = obj.get_creation_context(scope) {
         if context != scope.get_current_context() {
             if let Some(global) = object_handle(scope, context.global(scope)) {
-                OBJECT_REALMS.with(|realms| {
-                    realms.borrow_mut().insert(handle as usize, global as usize);
+                OBJECT_MAP.with_borrow_mut(|map| {
+                    map.get_mut(&(handle as usize)).unwrap().realm = global;
                 });
             }
         }
@@ -444,8 +443,8 @@ pub fn create_dom_global(
         CURRENT_GLOBAL_PTR.with(|current| {
             *current.borrow_mut() = global;
         });
-        OBJECT_REALMS.with(|realms| {
-            realms.borrow_mut().insert(global as usize, global as usize);
+        OBJECT_MAP.with_borrow_mut(|map| {
+            map.get_mut(&(global as usize)).unwrap().realm = global;
         });
         // Capture the realm's intrinsics before page code can replace the globals.
         let prototype = |name: &str| {
@@ -955,7 +954,7 @@ pub(crate) fn object_value<'s>(
         }
     }
     OBJECT_MAP.with_borrow(|map| {
-        Some(v8::Local::new(scope, map.get(&(handle as usize))?).into())
+        Some(v8::Local::new(scope, &map.get(&(handle as usize))?.object).into())
     })
 }
 
@@ -970,18 +969,17 @@ fn is_dom_global(obj: *mut jsapi::JSObject) -> bool {
 }
 
 fn object_realm(obj: *mut jsapi::JSObject) -> Option<usize> {
-    let mut obj = obj as usize;
-    for _ in 0..16 {
-        if let Some(global) = OBJECT_REALMS.with(|realms| realms.borrow().get(&obj).copied()) {
-            return Some(global);
+    OBJECT_MAP.with_borrow(|map| {
+        let mut handle = obj;
+        for _ in 0..16 {
+            let record = map.get(&(handle as usize))?;
+            if !record.realm.is_null() {
+                return Some(record.realm as usize);
+            }
+            handle = record.prototype;
         }
-        let proto = get_prototype(obj as *mut jsapi::JSObject) as usize;
-        if proto == 0 || proto == obj {
-            return None;
-        }
-        obj = proto;
-    }
-    None
+        None
+    })
 }
 
 fn resolve_object_global(obj: *mut jsapi::JSObject) -> *mut jsapi::JSObject {
@@ -1172,9 +1170,8 @@ fn make_dom_proxy(obj: *mut jsapi::JSObject, handler: *const DomProxyHandler) {
         };
         if let Some(proxy) = v8::Proxy::new(hs, target, traps).and_then(|proxy| proxy.to_object(hs))
         {
-            OBJECT_MAP.with(|map| {
-                map.borrow_mut()
-                    .insert(obj as usize, v8::Global::new(hs, proxy));
+            OBJECT_MAP.with_borrow_mut(|map| {
+                map.get_mut(&(obj as usize)).unwrap().object = v8::Global::new(hs, proxy);
             });
             remember_object(hs, proxy, obj);
         }
@@ -1810,18 +1807,12 @@ pub fn set_prototype(
     if obj.is_null() {
         return ptr::null_mut();
     }
-    PROTOTYPES.with(|m| {
-        let mut m = m.borrow_mut();
-        if proto.is_null() {
-            m.remove(&(obj as usize));
-        } else {
-            m.insert(obj as usize, proto as usize);
-            if let Some(global) =
-                OBJECT_REALMS.with(|realms| realms.borrow().get(&(proto as usize)).copied())
-            {
-                OBJECT_REALMS.with(|realms| {
-                    realms.borrow_mut().entry(obj as usize).or_insert(global);
-                });
+    OBJECT_MAP.with_borrow_mut(|map| {
+        if let Some(record) = map.get_mut(&(obj as usize)) {
+            record.prototype = proto;
+            if record.realm.is_null() && !proto.is_null() {
+                let realm = map.get(&(proto as usize)).map_or(ptr::null_mut(), |p| p.realm);
+                map.get_mut(&(obj as usize)).unwrap().realm = realm;
             }
         }
     });
@@ -1920,12 +1911,8 @@ pub fn get_prototype(obj: *mut jsapi::JSObject) -> *mut jsapi::JSObject {
     if obj.is_null() {
         return ptr::null_mut();
     }
-    PROTOTYPES.with(|m| {
-        m.borrow()
-            .get(&(obj as usize))
-            .copied()
-            .map(|proto| proto as *mut jsapi::JSObject)
-            .unwrap_or(ptr::null_mut())
+    OBJECT_MAP.with_borrow(|map| {
+        map.get(&(obj as usize)).map_or(ptr::null_mut(), |record| record.prototype)
     })
 }
 
@@ -2115,12 +2102,26 @@ pub fn set_pending_exception(val: jsapi::JSVal) {
 }
 
 pub fn get_object_class(obj: *mut jsapi::JSObject) -> *const jsapi::JSClass {
-    object_classes()
+    // Class registrations are immutable and handles are never recycled. Layout
+    // threads still share the registry, but repeated getters need no lock.
+    thread_local! {
+        static LAST_CLASS: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    }
+    let key = obj as usize;
+    if let Some((handle, class)) = LAST_CLASS.get() {
+        if handle == key {
+            return class as *const jsapi::JSClass;
+        }
+    }
+    let class = object_classes()
         .lock()
         .ok()
-        .and_then(|classes| classes.get(&(obj as usize)).copied())
-        .map(|class| class as *const jsapi::JSClass)
-        .unwrap_or(&jsapi::ProxyClass)
+        .and_then(|classes| classes.get(&key).copied());
+    let Some(class) = class else {
+        return &jsapi::ProxyClass;
+    };
+    LAST_CLASS.set(Some((key, class)));
+    class as *const jsapi::JSClass
 }
 
 /// The expando object of a DOM proxy, or undefined when it has none.

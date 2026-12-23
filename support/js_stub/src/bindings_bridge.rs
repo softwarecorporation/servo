@@ -59,23 +59,13 @@ pub(crate) fn dummy_cx() -> *mut jsapi::JSContext {
 
 /// The V8 object for a shim handle, as a target for defining properties.
 ///
-/// The context's global proxy does not hold properties that scripts can see.
-/// Its prototype, the global object, does, so that is where the window's
-/// properties are defined.
+/// Define Window members through V8's global proxy. Its visible prototype is
+/// inherited by the global, so defining them there loses own descriptors.
 pub(crate) fn object_local<'s>(
     scope: &v8::PinScope<'s, '_>,
     handle: *mut jsapi::JSObject,
 ) -> Option<v8::Local<'s, v8::Object>> {
-    let local = v8::Local::new(scope, lookup_object(handle)?);
-    let context = scope.get_current_context();
-    if local == context.global(scope) {
-        if let Some(prototype) = local.get_prototype(scope) {
-            if let Ok(prototype) = v8::Local::<v8::Object>::try_from(prototype) {
-                return Some(prototype);
-            }
-        }
-    }
-    Some(local)
+    Some(v8::Local::new(scope, lookup_object(handle)?))
 }
 
 /// The shim handle for a V8 object.
@@ -244,13 +234,8 @@ pub(crate) fn get_property(
     })
 }
 
-/// The handle that a native receives as `this`. Page script reads the window
-/// as the context's global object, which holds the window's properties, while
-/// the class of the window is on the global proxy above it. A native that
-/// checks for the window needs that proxy.
-///
-/// Page script also reads the window as `window`, which is its window proxy.
-/// A native that takes a window receives the window that proxy stands for.
+/// Resolve Window proxies for native calls without treating their prototypes
+/// as Window instances.
 fn receiver_handle(
     scope: &v8::PinScope,
     this: v8::Local<v8::Object>,
@@ -260,12 +245,6 @@ fn receiver_handle(
         if let Some(page) = v8_glue::host_window_page(scope, this) {
             return Some(page as *mut jsapi::JSObject);
         }
-    }
-    let context = scope.get_current_context();
-    let global = context.global(scope);
-    let this_value: v8::Local<v8::Value> = this.into();
-    if this != global && global.get_prototype(scope) == Some(this_value) {
-        return handle_for_object(scope, global);
     }
     handle_for_object(scope, this).map(v8_glue::resolve_window_proxy)
 }
