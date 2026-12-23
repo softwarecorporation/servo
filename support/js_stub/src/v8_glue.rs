@@ -13,6 +13,7 @@ use std::sync::{Mutex, OnceLock};
 
 mod strings;
 pub mod unscopables;
+pub mod window_properties;
 pub use strings::{
     byte_string, has_latin1_chars, latin1_chars_and_len, linear_string_char_at, string_len, string_text,
     two_byte_chars_and_len,
@@ -406,9 +407,20 @@ pub fn create_dom_global(
             let error = v8::Exception::type_error(scope, message);
             scope.throw_exception(error);
         }
+        // Interceptors on a prototype template otherwise introduce an extra
+        // mutable prototype. Give V8 the complete immutable inheritance chain.
+        let event_target = v8::FunctionTemplate::new(hs, illegal_constructor);
+        event_target.prototype_template(hs).set_immutable_proto();
+        let names = v8::FunctionTemplate::new(hs, illegal_constructor);
+        names.inherit(event_target);
+        let named_proto = names.prototype_template(hs);
+        named_proto.set_immutable_proto();
+        window_properties::install_names(named_proto);
         let constructor = v8::FunctionTemplate::new(hs, illegal_constructor);
+        constructor.inherit(names);
         constructor.prototype_template(hs).set_immutable_proto();
         let global_template = constructor.instance_template(hs);
+        window_properties::install_frames(global_template);
         global_template.set_immutable_proto();
         let context = v8::Context::new(
             hs,
@@ -426,6 +438,15 @@ pub fn create_dom_global(
 
         let cs = &mut v8::ContextScope::new(hs, context);
         let global_obj = context.global(cs);
+        let key = v8::String::new(cs, "prototype").unwrap();
+        let named_proto = names
+            .get_function(cs)
+            .unwrap()
+            .get(cs, key.into())
+            .unwrap()
+            .cast::<v8::Object>();
+        let key = v8::String::new(cs, "constructor").unwrap();
+        named_proto.delete(cs, key.into()).unwrap();
         let global = store_object(cs, global_obj);
         CURRENT_GLOBAL_HANDLE.with(|current| {
             *current.borrow_mut() = Some(global as usize);
@@ -561,6 +582,11 @@ pub fn interface_constructor(
             return Some(handle);
         }
         let key = v8::String::new(scope, "constructor")?;
+        if name == c"Window" {
+            let global = scope.get_current_context().global(scope);
+            let visible = global.get_prototype(scope)?.to_object(scope)?;
+            visible.define_own_property(scope, key.into(), ctor.into(), Attr::DONT_ENUM)?;
+        }
         proto.define_own_property(scope, key.into(), ctor.into(), Attr::DONT_ENUM)?
             .then_some(handle)
     })

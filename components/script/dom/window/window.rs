@@ -1693,7 +1693,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
 
     /// <https://html.spec.whatwg.org/multipage/#accessing-other-browsing-contexts>
     fn Length(&self) -> u32 {
-        self.Document().iframes().iter().count() as u32
+        self.Document().iframes().iter().len() as u32
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-parent>
@@ -2248,18 +2248,11 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         let document = self.Document();
 
         // https://html.spec.whatwg.org/multipage/#document-tree-child-browsing-context-name-property-set
-        let iframes: Vec<_> = document
-            .iframes()
-            .iter()
-            .filter(|iframe| {
-                if let Some(window) = iframe.GetContentWindow() {
-                    return window.get_name() == name;
-                }
-                false
-            })
-            .collect();
-
-        let iframe_iter = iframes.iter().map(|iframe| iframe.upcast::<Element>());
+        for iframe in document.iframes().iter() {
+            if let Some(child) = iframe.GetContentWindow() && child.has_name(&name) {
+                return Some(NamedPropertyValue::WindowProxy(child));
+            }
+        }
 
         let name = Atom::from(name);
 
@@ -2276,21 +2269,12 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
             .map(|element| &**element)
             .filter(|elem| is_named_element_with_id_attribute(elem));
 
-        // Step 2.
-        for elem in iframe_iter.clone() {
-            if let Some(nested_window_proxy) = elem
-                .downcast::<HTMLIFrameElement>()
-                .and_then(|iframe| iframe.GetContentWindow())
-            {
-                return Some(NamedPropertyValue::WindowProxy(nested_window_proxy));
-            }
-        }
-
-        let mut elements = iframe_iter.chain(name_iter).chain(id_iter);
+        let mut elements = name_iter.chain(id_iter);
 
         let first = elements.next()?;
 
-        if elements.next().is_none() {
+        // A single element can match both indexes, but counts only once.
+        if !elements.any(|element| !std::ptr::eq(element, first)) {
             // Step 3.
             return Some(NamedPropertyValue::Element(DomRoot::from_ref(first)));
         }
@@ -2361,11 +2345,11 @@ impl Window {
     // https://heycam.github.io/webidl/#named-properties-object
     // https://html.spec.whatwg.org/multipage/#named-access-on-the-window-object
     pub(crate) fn create_named_properties_object(
-        cx: &mut JSContext,
+        _cx: &mut JSContext,
         proto: HandleObject,
         object: MutableHandleObject,
     ) {
-        window_named_properties::create(cx.into(), proto, object)
+        window_named_properties::create(proto, object)
     }
 
     pub(crate) fn current_event(&self) -> Option<DomRoot<Event>> {

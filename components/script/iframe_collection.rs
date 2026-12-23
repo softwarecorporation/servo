@@ -175,7 +175,7 @@ impl IFrameCollection {
         }
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = DomRoot<HTMLIFrameElement>> + use<'_> {
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = DomRoot<HTMLIFrameElement>> + use<'_> {
         self.iframes.iter().map(|iframe| iframe.element.as_rooted())
     }
 }
