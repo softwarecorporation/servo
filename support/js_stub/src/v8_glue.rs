@@ -386,34 +386,6 @@ pub fn string_to_jsval(text: &str) -> jsapi::JSVal {
     jsapi::JSVal::from_string(strings::from_str(text))
 }
 
-/// Put a property on the V8 object itself, so page scripts can see it. The
-/// side table is kept as well for callers that read through the shim.
-/// Writes `key` to the V8 object of `obj`. A definition makes the property an
-/// own data property of the object, where an assignment would call a setter of
-/// the same name on its prototype chain.
-fn write_v8_property(obj: *mut jsapi::JSObject, key: &str, val: jsapi::JSVal, define: bool) {
-    if !isolate_ready() {
-        return;
-    }
-    with_scope(|hs| {
-        let Some(o) = lookup_object(obj) else {
-            return;
-        };
-        let o = v8::Local::new(hs, o);
-        let Some(k) = v8::String::new(hs, key) else {
-            return;
-        };
-        let Some(v) = crate::bindings_bridge::jsval_to_v8(hs, val) else {
-            return;
-        };
-        if define {
-            let _ = o.create_data_property(hs, k.into(), v);
-        } else {
-            let _ = o.set(hs, k.into(), v);
-        }
-    });
-}
-
 // ── Global object / context ────────────────────────────────────────────────
 
 /// Create a DOM global — the first V8 context for this thread.  Must be called
@@ -2189,18 +2161,32 @@ fn write_property_by_name(
     val: jsapi::JSVal,
     define: bool,
 ) -> bool {
-    if obj.is_null() {
+    if obj.is_null() || !isolate_ready() {
         return false;
     }
-    if obj != RETURN_SLOT.get().0.cast() {
-        PROPERTIES.with(|props| {
-            props
-                .borrow_mut()
-                .insert((obj as usize, name.to_string()), val);
-        });
+    let written = with_scope(|hs| {
+        v8::tc_scope!(scope, hs);
+        let target = v8::Local::new(scope, lookup_object(obj)?);
+        let key = v8::String::new(scope, name)?;
+        let value = crate::bindings_bridge::jsval_to_v8(scope, val)?;
+        let result = if define {
+            target.create_data_property(scope, key.into(), value)
+        } else {
+            target.set(scope, key.into(), value)
+        };
+        if let Some(error) = scope.exception() {
+            set_pending_exception(crate::bindings_bridge::v8_to_jsval(scope, error));
+            return None;
+        }
+        result
+    });
+    // A [Replaceable] setter must throw even in non-strict script. Never
+    // publish a rejected definition to native property readers.
+    if written == Some(false) && define {
+        throw_error(false, &format!("Cannot redefine property: {name}"));
     }
-    write_v8_property(obj, name, val, define);
-    true
+    written == Some(true) &&
+        (obj == RETURN_SLOT.get().0.cast() || set_property_side_table(obj, name, val))
 }
 
 /// Defines `name` on `obj` as a data property.
@@ -2252,11 +2238,7 @@ pub fn set_property_by_jsid(obj: *mut jsapi::JSObject, id: jsapi::jsid, val: jsa
     let Some(name) = property_name_from_jsid(id) else {
         return false;
     };
-    PROPERTIES.with(|props| {
-        props.borrow_mut().insert((obj as usize, name.clone()), val);
-    });
-    write_v8_property(obj, &name, val, false);
-    true
+    write_property_by_name(obj, &name, val, false)
 }
 
 /// Defines `id` on `obj` as a data property.
@@ -2274,11 +2256,7 @@ pub fn define_property_by_jsid(
     let Some(name) = property_name_from_jsid(id) else {
         return false;
     };
-    PROPERTIES.with(|props| {
-        props.borrow_mut().insert((obj as usize, name.clone()), val);
-    });
-    write_v8_property(obj, &name, val, true);
-    true
+    write_property_by_name(obj, &name, val, true)
 }
 
 pub fn get_property_by_jsid(obj: *mut jsapi::JSObject, id: jsapi::jsid) -> Option<jsapi::JSVal> {

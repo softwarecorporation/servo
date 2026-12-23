@@ -19,13 +19,15 @@ use std::ptr;
 
 type Native = jsapi::NativeCallback;
 
-struct AccessorPair {
-    getter: jsapi::JSVal,
-    setter: jsapi::JSVal,
-    flags: u32,
-}
+// Generated bindings are static. Share the recipe across realms, never the
+// function object. Only invoked accessors need a callee in the JSAPI tables.
+type AccessorKey = (String, usize, *const jsapi::JSJitInfo, i32);
+type AccessorTemplates = indexmap::IndexMap<AccessorKey, (Native, v8::Global<v8::FunctionTemplate>)>;
+#[derive(Default)]
+struct AccessorCallees(RefCell<Vec<Option<(Native, *mut jsapi::JSObject)>>>);
 
 thread_local! {
+    static ACCESSORS: RefCell<AccessorTemplates> = RefCell::new(AccessorTemplates::new());
     static FUNCTIONS: RefCell<HashMap<usize, *const jsapi::JSJitInfo>> = RefCell::new(HashMap::new());
     static CALLS: RefCell<Vec<(Native, *mut jsapi::JSObject, Option<Native>)>> = const { RefCell::new(Vec::new()) };
     pub(crate) static CONSTRUCTING: std::cell::Cell<*mut jsapi::JSVal> = const { std::cell::Cell::new(ptr::null_mut()) };
@@ -305,37 +307,86 @@ pub(crate) fn define_properties(
             continue;
         }
         v8_glue::with_scope(|cs| {
-            let pair = AccessorPair {
-                getter: native_function(cs, &format!("get {name}"), getter, 0)?,
-                setter: native_function(cs, &format!("set {name}"), setter, 1)?,
-                flags: spec.attributes_,
-            };
-            define_v8_accessor(cs, obj, &name, pair)
+            let target = object_local(cs, obj)?;
+            let key = v8::String::new(cs, &name)?;
+            let mut descriptor = v8::PropertyDescriptor::new_from_get_set(
+                accessor(cs, format!("get {name}"), getter, 0)?,
+                accessor(cs, format!("set {name}"), setter, 1)?,
+            );
+            descriptor.set_enumerable(spec.attributes_ & jsapi::JSPROP_ENUMERATE != 0);
+            descriptor.set_configurable(spec.attributes_ & jsapi::JSPROP_PERMANENT == 0);
+            target.define_property(cs, key.into(), &descriptor)?.then_some(())
         })
         .ok_or(())?;
     }
     Ok(())
 }
 
-/// Use an ordinary accessor descriptor, not a named property interceptor:
-/// global lexical lookup must see bare identifiers such as `document`.
-fn define_v8_accessor(
-    cs: &v8::PinScope,
-    obj: *mut jsapi::JSObject,
-    name: &str,
-    pair: AccessorPair,
-) -> Option<()> {
-    let target = object_local(cs, obj)?;
-    let key = v8::String::new(cs, name)?;
-    let mut descriptor = v8::PropertyDescriptor::new_from_get_set(
-        jsval_to_v8(cs, pair.getter)?,
-        jsval_to_v8(cs, pair.setter)?,
-    );
-    descriptor.set_enumerable(pair.flags & jsapi::JSPROP_ENUMERATE != 0);
-    descriptor.set_configurable(pair.flags & jsapi::JSPROP_PERMANENT == 0);
-    target
-        .define_property(cs, key.into(), &descriptor)?
-        .then_some(())
+fn accessor<'s>(
+    cs: &v8::PinScope<'s, '_>,
+    name: String,
+    wrapper: jsapi::JSNativeWrapper,
+    length: i32,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let Some(op) = wrapper.op else {
+        return Some(v8::undefined(cs).into());
+    };
+    let function_name = v8::String::new(cs, &name)?;
+    let template = ACCESSORS.with_borrow_mut(|templates| {
+        let entry = templates.entry((name, op as usize, wrapper.info, length));
+        let index = u32::try_from(entry.index()).ok()?;
+        let (_, template) = entry.or_insert_with(|| {
+            let template = v8::FunctionTemplate::builder(accessor_callback)
+                .data(v8::Integer::new_from_unsigned(cs, index).into())
+                .constructor_behavior(v8::ConstructorBehavior::Throw)
+                .length(length)
+                .build(cs);
+            (op, v8::Global::new(cs, template))
+        });
+        Some(v8::Local::new(cs, &*template))
+    })?;
+    let function = template.get_function(cs)?;
+    function.set_name(function_name);
+    Some(function.into())
+}
+
+fn accessor_callback(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue,
+) {
+    let Some(index) = args.data().uint32_value(scope) else {
+        return;
+    };
+    let index = index as usize;
+    let context = scope.get_current_context();
+    let callees = context.get_slot::<AccessorCallees>().unwrap_or_else(|| {
+        let callees = std::rc::Rc::new(AccessorCallees::default());
+        context.set_slot(callees.clone());
+        callees
+    });
+    let cached = callees.0.borrow().get(index).copied().flatten();
+    let (op, callee) = if let Some(call) = cached {
+        call
+    } else {
+        let Some(call) = ACCESSORS.with_borrow(|templates| {
+            let ((_, _, info, _), (op, template)) = templates.get_index(index)?;
+            let function = v8::Local::new(scope, template).get_function(scope)?;
+            let handle = handle_for_object(scope, function.into())?;
+            FUNCTIONS.with_borrow_mut(|f| f.insert(handle as usize, *info));
+            v8_glue::register_native(handle, Some(*op));
+            Some((*op, handle))
+        }) else {
+            return;
+        };
+        let mut handles = callees.0.borrow_mut();
+        if handles.len() <= index {
+            handles.resize(index + 1, None);
+        }
+        handles[index] = Some(call);
+        call
+    };
+    invoke_native(scope, args, rv, op, callee, None);
 }
 
 /// Copy only the WebIDL holder's own descriptors. Reading values directly would
@@ -413,8 +464,7 @@ fn define_data(
     v8_glue::set_property_side_table(obj, name, value).then_some(())
 }
 
-/// Each accessor half and method carries its own operation, independent of
-/// argument count. The actual V8 function is also the generated native's callee.
+/// Methods also appear in native property tables, so register them on definition.
 fn native_function(
     cs: &v8::PinScope,
     name: &str,
@@ -462,7 +512,7 @@ pub(crate) fn create_function(
 fn native_callback(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue,
+    rv: v8::ReturnValue,
 ) {
     let Some(index) = args.data().uint32_value(scope) else {
         return;
@@ -471,6 +521,17 @@ fn native_callback(
     else {
         return;
     };
+    invoke_native(scope, args, rv, op, callee, construct);
+}
+
+fn invoke_native(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+    op: Native,
+    callee: *mut jsapi::JSObject,
+    construct: Option<Native>,
+) {
     let constructing = args.is_construct_call();
     let receiver = if constructing {
         // WebIDL constructors create their own reflector using newTarget. Do not
