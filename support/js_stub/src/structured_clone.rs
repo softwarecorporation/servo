@@ -87,13 +87,17 @@ impl v8::ValueSerializerImpl for Writer<'_> {
     }
 }
 
-/// Serialize getters before transferring anything. A second V8 stream records
-/// the final contents and resizable limits of buffers, in transfer-list order.
-/// Only that stream contains buffer bytes; the graph holds transfer IDs.
+/// Only synchronous structuredClone can move backing stores within this isolate.
+/// IPC and stored messages always carry self-contained V8 streams.
+#[derive(Default)]
+pub struct LocalTransfers(Vec<v8::SharedRef<v8::BackingStore>>);
+
+/// Serialize getters before transferring anything. The graph holds transfer IDs.
 pub fn write(
     value: JSVal,
     transfers: &[*mut JSObject],
     host: &mut impl HostWriter,
+    mut local: Option<&mut LocalTransfers>,
 ) -> Option<Vec<u8>> {
     with_scope(|hs| {
         v8::tc_scope!(scope, hs);
@@ -145,6 +149,19 @@ pub fn write(
             if let Some(buffer) = buffer {
                 if buffer.was_detached() || !buffer.is_detachable() || buffer.is_immutable() {
                     return None;
+                }
+                // Keep resizable limits and length-tracking views in V8's wire format.
+                if let Some(stores) = local.as_deref_mut()
+                    && !buffer.is_resizable_by_user_javascript()
+                {
+                    let store = buffer.get_backing_store();
+                    if buffer.detach(None) != Some(true) {
+                        return None;
+                    }
+                    stores.0.push(store);
+                    // A V8 stream always has a header, even for a zero-byte buffer.
+                    bytes.extend_from_slice(&[0; 12]);
+                    continue;
                 }
                 let stream = v8::ValueSerializer::new(
                     scope,
@@ -203,7 +220,7 @@ impl v8::ValueDeserializerImpl for BufferReader {}
 
 pub enum Destination {
     Stored,
-    NativeReturn,
+    NativeReturn(LocalTransfers),
 }
 
 pub fn read(
@@ -253,7 +270,16 @@ pub fn read(
         if graph.read_header(context) != Some(true) {
             return None;
         }
+        let mut stores = match &destination {
+            Destination::Stored => [].iter(),
+            Destination::NativeReturn(local) => local.0.iter(),
+        };
         for (id, bytes) in buffers {
+            if bytes.is_empty() {
+                let buffer = v8::ArrayBuffer::with_backing_store(scope, stores.next()?);
+                graph.transfer_array_buffer(id, buffer);
+                continue;
+            }
             let stream = v8::ValueDeserializer::new(scope, Box::new(BufferReader), bytes);
             if stream.read_header(context) != Some(true) {
                 return None;
@@ -263,7 +289,7 @@ pub fn read(
             graph.transfer_array_buffer(id, buffer);
         }
         let value = graph.read_value(context)?;
-        if matches!(destination, Destination::NativeReturn)
+        if matches!(destination, Destination::NativeReturn(_))
             && let Ok(object) = v8::Local::<v8::Object>::try_from(value)
             && object_handle(scope, object).is_none()
         {

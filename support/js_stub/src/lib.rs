@@ -7655,7 +7655,9 @@ pub mod conversions {
             let truncated = value.trunc();
             match behavior {
                 ConversionBehavior::EnforceRange => {
-                    if !truncated.is_finite() || truncated < min as f64 || truncated > max as f64 {
+                    // WebIDL limits 64-bit arguments to ECMAScript safe integers.
+                    let limit = (1i128 << 53) - 1;
+                    if truncated < min.max(-limit) as f64 || truncated > max.min(limit) as f64 {
                         Err(())
                     } else {
                         Ok(truncated as i128)
@@ -7687,9 +7689,14 @@ pub mod conversions {
                         value: jsapi::HandleValue,
                         option: Self::Config,
                     ) -> Result<ConversionResult<Self>, ()> {
-                        let number = to_f64(value);
+                        let number = if matches!(option, ConversionBehavior::EnforceRange) {
+                            v8_glue::to_number(value.get())?
+                        } else {
+                            to_f64(value)
+                        };
                         to_integer(number, option, <$ty>::BITS, <$ty>::MIN < 0)
                             .map(|integer| ConversionResult::Success(integer as $ty))
+                            .map_err(|()| v8_glue::throw_error(false, "Integer outside the allowed range"))
                     }
                 })*
             };

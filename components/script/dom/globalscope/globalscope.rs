@@ -3361,18 +3361,7 @@ impl GlobalScope {
         #[expect(unsafe_code)]
         let guard = unsafe { CustomAutoRooterGuard::new(&mut *cx, &mut rooted) };
 
-        let data = structuredclone::write(cx, value, Some(guard))?;
-
-        // Generated WebIDL copies this local result into the native return slot.
-        structuredclone::read_into(
-            cx,
-            self,
-            data,
-            retval,
-            js::structured_clone::Destination::NativeReturn,
-        )?;
-
-        Ok(())
+        structuredclone::clone_into(cx, self, value, guard, retval)
     }
 
     pub(crate) fn fetch<Listener: FetchResponseListener>(

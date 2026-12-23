@@ -2080,6 +2080,20 @@ pub fn get_pending_exception() -> Option<jsapi::JSVal> {
     PENDING_EXCEPTION.with(|pending| *pending.borrow())
 }
 
+pub(crate) fn to_number(value: jsapi::JSVal) -> Result<f64, ()> {
+    use crate::bindings_bridge::{jsval_to_v8, v8_to_jsval};
+
+    with_scope(|hs| {
+        v8::tc_scope!(scope, hs);
+        let value = jsval_to_v8(scope, value).ok_or(())?;
+        value.number_value(scope).ok_or_else(|| {
+            if let Some(error) = scope.exception() {
+                set_pending_exception(v8_to_jsval(scope, error));
+            }
+        })
+    })
+}
+
 /// Sets an error object with `message` as the pending exception: a
 /// `RangeError` when `range` is true, else a `TypeError`.
 pub fn throw_error(range: bool, message: &str) {
