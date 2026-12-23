@@ -1308,9 +1308,11 @@ fn invoke(
             atom!("animationiteration") => atom!("webkitAnimationIteration"),
             atom!("animationstart") => atom!("webkitAnimationStart"),
             atom!("transitionend") => atom!("webkitTransitionEnd"),
-            atom!("transitionrun") => atom!("webkitTransitionRun"),
             _ => return,
         };
+        // Servo indexes listeners by type. No callback ran in the first pass,
+        // so this bucket still represents the snapshot from step 6.
+        let listeners = segment.invocation_target.get_listeners_for(&legacy_type);
         *event.type_.borrow_mut() = legacy_type;
 
         // Step 9.3 Inner invoke with event, listeners, phase, invocationTargetInShadowTree,

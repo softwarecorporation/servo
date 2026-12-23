@@ -740,10 +740,10 @@ macro_rules! global_event_handlers(
         event_handler!(transitionrun, GetOntransitionrun, SetOntransitionrun);
         event_handler!(volumechange, GetOnvolumechange, SetOnvolumechange);
         event_handler!(waiting, GetOnwaiting, SetOnwaiting);
-        event_handler!(webkitanimationend, GetOnwebkitanimationend, SetOnwebkitanimationend);
-        event_handler!(webkitanimationiteration, GetOnwebkitanimationiteration, SetOnwebkitanimationiteration);
-        event_handler!(webkitanimationstart, GetOnwebkitanimationstart, SetOnwebkitanimationstart);
-        event_handler!(webkittransitionend, GetOnwebkittransitionend, SetOnwebkittransitionend);
+        event_handler!(webkitAnimationEnd, GetOnwebkitanimationend, SetOnwebkitanimationend);
+        event_handler!(webkitAnimationIteration, GetOnwebkitanimationiteration, SetOnwebkitanimationiteration);
+        event_handler!(webkitAnimationStart, GetOnwebkitanimationstart, SetOnwebkitanimationstart);
+        event_handler!(webkitTransitionEnd, GetOnwebkittransitionend, SetOnwebkittransitionend);
         event_handler!(wheel, GetOnwheel, SetOnwheel);
     )
 );
