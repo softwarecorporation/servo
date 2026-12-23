@@ -4620,7 +4620,17 @@ impl VirtualMethods for Element {
             // Event handler content attributes are defined on `Element` rather than `HTMLElement`
             // so that other element types (such as SVG elements) activate them as well.
             ref name if name.starts_with("on") && EventTarget::is_content_event_handler(name) => {
-                let evtarget = self.upcast::<EventTarget>();
+                let evtarget = if self
+                    .downcast::<HTMLElement>()
+                    .is_some_and(|element| element.forwards_handler_to_window(name))
+                {
+                    if !doc.has_browsing_context() {
+                        return;
+                    }
+                    doc.window().upcast::<EventTarget>()
+                } else {
+                    self.upcast::<EventTarget>()
+                };
                 let event_name = &name[2..];
                 match mutation {
                     // https://html.spec.whatwg.org/multipage/#activate-an-event-handler
@@ -4629,7 +4639,7 @@ impl VirtualMethods for Element {
                         let source_line = 1; // TODO(#9604) get current JS execution line
                         evtarget.set_event_handler_uncompiled(
                             cx,
-                            self.owner_window().get_url(),
+                            self,
                             source_line,
                             event_name,
                             source,

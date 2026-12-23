@@ -599,33 +599,32 @@ impl EventTarget {
     pub(crate) fn set_event_handler_uncompiled(
         &self,
         cx: &mut JSContext,
-        url: ServoUrl,
+        element: &Element,
         line: usize,
         ty: &str,
         source: &str,
     ) {
-        if let Some(element) = self.downcast::<Element>() {
-            let doc = element.owner_document();
-            let global = &doc.global();
-            if global
-                .get_csp_list()
-                .should_elements_inline_type_behavior_be_blocked(
-                    cx,
-                    global,
-                    element.upcast(),
-                    InlineCheckType::ScriptAttribute,
-                    source,
-                    line as u32,
-                )
-            {
-                return;
-            }
-        };
+        // Forwarded handlers still belong to the source element for CSP checks.
+        let doc = element.owner_document();
+        let global = &doc.global();
+        if global
+            .get_csp_list()
+            .should_elements_inline_type_behavior_be_blocked(
+                cx,
+                global,
+                element.upcast(),
+                InlineCheckType::ScriptAttribute,
+                source,
+                line as u32,
+            )
+        {
+            return;
+        }
 
         let handler = InternalRawUncompiledHandler {
             source: DOMString::from(source),
             line,
-            url,
+            url: doc.window().get_url(),
         };
         self.set_inline_event_listener(
             Atom::from(ty),
