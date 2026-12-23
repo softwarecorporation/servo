@@ -460,17 +460,13 @@ impl MouseEvent {
 
         pointer_event
     }
-}
 
-impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
-    /// <https://w3c.github.io/pointerevents/#dom-mouseevent-constructor>
-    fn Constructor(
-        cx: &mut JSContext,
+    pub(crate) fn init_from_dict(
+        &self,
         window: &Window,
-        proto: Option<HandleObject>,
         event_type: DOMString,
         init: &MouseEventBinding::MouseEventInit,
-    ) -> Fallible<DomRoot<MouseEvent>> {
+    ) {
         let bubbles = EventBubbles::from(init.parent.parent.parent.bubbles);
         let cancelable = EventCancelable::from(init.parent.parent.parent.cancelable);
         let scroll_offset = window.scroll_offset();
@@ -478,10 +474,7 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
             scroll_offset.x as i32 + init.clientX,
             scroll_offset.y as i32 + init.clientY,
         );
-        let event = MouseEvent::new_with_proto(
-            cx,
-            window,
-            proto,
+        self.initialize_mouse_event(
             event_type.into(),
             bubbles,
             cancelable,
@@ -496,9 +489,23 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
             init.relatedTarget.as_deref(),
             None,
         );
-        event
-            .upcast::<Event>()
-            .set_composed(init.parent.parent.parent.composed);
+        let event = self.upcast::<Event>();
+        event.set_target(None);
+        event.set_composed(init.parent.parent.parent.composed);
+    }
+}
+
+impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
+    /// <https://w3c.github.io/pointerevents/#dom-mouseevent-constructor>
+    fn Constructor(
+        cx: &mut JSContext,
+        window: &Window,
+        proto: Option<HandleObject>,
+        event_type: DOMString,
+        init: &MouseEventBinding::MouseEventInit,
+    ) -> Fallible<DomRoot<MouseEvent>> {
+        let event = MouseEvent::new_uninitialized_with_proto(cx, window, proto);
+        event.init_from_dict(window, event_type, init);
         Ok(event)
     }
 

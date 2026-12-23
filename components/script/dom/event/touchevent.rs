@@ -12,7 +12,8 @@ use style::Atom;
 use crate::dom::bindings::codegen::Bindings::TouchEventBinding::TouchEventMethods;
 use crate::dom::bindings::codegen::Bindings::UIEventBinding::UIEventMethods;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::{DomRoot, MutDom};
+use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::event::{Event, EventBubbles, EventCancelable, EventComposed};
 use crate::dom::touchlist::TouchList;
 use crate::dom::uievent::UIEvent;
@@ -24,13 +25,13 @@ pub(crate) struct TouchEvent {
     uievent: UIEvent,
 
     /// <https://w3c.github.io/touch-events/#dom-touchevent-touches>
-    touches: MutDom<TouchList>,
+    touches: MutNullableDom<TouchList>,
 
     /// <https://w3c.github.io/touch-events/#dom-touchevent-targettouches>
-    target_touches: MutDom<TouchList>,
+    target_touches: MutNullableDom<TouchList>,
 
     /// <https://w3c.github.io/touch-events/#dom-touchevent-changedtouches>
-    changed_touches: MutDom<TouchList>,
+    changed_touches: MutNullableDom<TouchList>,
 
     /// <https://w3c.github.io/touch-events/#dom-touchevent-altkey>
     alt_key: Cell<bool>,
@@ -46,16 +47,12 @@ pub(crate) struct TouchEvent {
 }
 
 impl TouchEvent {
-    fn new_inherited(
-        touches: &TouchList,
-        changed_touches: &TouchList,
-        target_touches: &TouchList,
-    ) -> TouchEvent {
+    fn new_inherited() -> TouchEvent {
         TouchEvent {
             uievent: UIEvent::new_inherited(),
-            touches: MutDom::new(touches),
-            target_touches: MutDom::new(target_touches),
-            changed_touches: MutDom::new(changed_touches),
+            touches: Default::default(),
+            target_touches: Default::default(),
+            changed_touches: Default::default(),
             ctrl_key: Cell::new(false),
             shift_key: Cell::new(false),
             alt_key: Cell::new(false),
@@ -63,22 +60,8 @@ impl TouchEvent {
         }
     }
 
-    pub(crate) fn new_uninitialized(
-        cx: &mut JSContext,
-        window: &Window,
-        touches: &TouchList,
-        changed_touches: &TouchList,
-        target_touches: &TouchList,
-    ) -> DomRoot<TouchEvent> {
-        reflect_dom_object_with_cx(
-            Box::new(TouchEvent::new_inherited(
-                touches,
-                changed_touches,
-                target_touches,
-            )),
-            window,
-            cx,
-        )
+    pub(crate) fn new_uninitialized(cx: &mut JSContext, window: &Window) -> DomRoot<TouchEvent> {
+        reflect_dom_object_with_cx(Box::new(TouchEvent::new_inherited()), window, cx)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -99,8 +82,10 @@ impl TouchEvent {
         shift_key: bool,
         meta_key: bool,
     ) -> DomRoot<TouchEvent> {
-        let ev =
-            TouchEvent::new_uninitialized(cx, window, touches, changed_touches, target_touches);
+        let ev = TouchEvent::new_uninitialized(cx, window);
+        ev.touches.set(Some(touches));
+        ev.changed_touches.set(Some(changed_touches));
+        ev.target_touches.set(Some(target_touches));
         ev.upcast::<UIEvent>().init_event(
             event_type,
             bool::from(can_bubble),
@@ -139,18 +124,21 @@ impl TouchEventMethods<crate::DomTypeHolder> for TouchEvent {
     }
 
     /// <https://w3c.github.io/touch-events/#widl-TouchEventInit-touches>
-    fn Touches(&self) -> DomRoot<TouchList> {
-        self.touches.get()
+    fn Touches(&self, cx: &mut JSContext) -> DomRoot<TouchList> {
+        self.touches
+            .or_init(|| TouchList::new(cx, self.global().as_window(), &[]))
     }
 
     /// <https://w3c.github.io/touch-events/#widl-TouchEvent-targetTouches>
-    fn TargetTouches(&self) -> DomRoot<TouchList> {
-        self.target_touches.get()
+    fn TargetTouches(&self, cx: &mut JSContext) -> DomRoot<TouchList> {
+        self.target_touches
+            .or_init(|| TouchList::new(cx, self.global().as_window(), &[]))
     }
 
     /// <https://w3c.github.io/touch-events/#widl-TouchEvent-changedTouches>
-    fn ChangedTouches(&self) -> DomRoot<TouchList> {
-        self.changed_touches.get()
+    fn ChangedTouches(&self, cx: &mut JSContext) -> DomRoot<TouchList> {
+        self.changed_touches
+            .or_init(|| TouchList::new(cx, self.global().as_window(), &[]))
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>

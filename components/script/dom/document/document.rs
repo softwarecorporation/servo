@@ -134,6 +134,8 @@ use crate::dom::customelementregistry::{
     CustomElementDefinition, CustomElementReactionStack, CustomElementRegistry,
 };
 use crate::dom::customevent::CustomEvent;
+use crate::dom::devicemotionevent::DeviceMotionEvent;
+use crate::dom::deviceorientationevent::DeviceOrientationEvent;
 use crate::dom::document::accessibility_data::AccessibilityData;
 use crate::dom::document::focus::{DocumentFocusHandler, FocusableArea};
 use crate::dom::document::tree_ordered_index_map::TreeOrderedIndexMap;
@@ -146,6 +148,7 @@ use crate::dom::documentorshadowroot::{
 use crate::dom::documenttimeline::DocumentTimeline;
 use crate::dom::documenttype::DocumentType;
 use crate::dom::domimplementation::DOMImplementation;
+use crate::dom::dragevent::DragEvent;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
@@ -196,8 +199,8 @@ use crate::dom::servoparser::ServoParser;
 use crate::dom::shadowroot::ShadowRoot;
 use crate::dom::storageevent::StorageEvent;
 use crate::dom::text::Text;
+use crate::dom::textevent::TextEvent;
 use crate::dom::touchevent::TouchEvent as DomTouchEvent;
-use crate::dom::touchlist::TouchList;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::types::{HTMLCanvasElement, VisibilityStateEntry};
 use crate::dom::uievent::UIEvent;
@@ -5776,15 +5779,24 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
                 cx,
                 &self.window,
             ))),
-            "compositionevent" | "textevent" => Ok(DomRoot::upcast(
-                CompositionEvent::new_uninitialized(cx, &self.window),
-            )),
+            "compositionevent" => Ok(DomRoot::upcast(CompositionEvent::new_uninitialized(
+                cx,
+                &self.window,
+            ))),
             "customevent" => Ok(DomRoot::upcast(CustomEvent::new_uninitialized(
                 cx,
                 self.window.upcast(),
             ))),
-            // FIXME(#25136): devicemotionevent, deviceorientationevent
-            // FIXME(#7529): dragevent
+            "devicemotionevent" if self.window.as_global_scope().is_secure_context() => Ok(
+                DomRoot::upcast(DeviceMotionEvent::new_uninitialized(cx, &self.window)),
+            ),
+            "deviceorientationevent" if self.window.as_global_scope().is_secure_context() => Ok(
+                DomRoot::upcast(DeviceOrientationEvent::new_uninitialized(cx, &self.window)),
+            ),
+            "dragevent" => Ok(DomRoot::upcast(DragEvent::new_uninitialized(
+                cx,
+                &self.window,
+            ))),
             "events" | "event" | "htmlevents" | "svgevents" => {
                 Ok(Event::new_uninitialized(cx, self.window.upcast()))
             },
@@ -5813,19 +5825,14 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
                 &self.window,
                 "".into(),
             ))),
-            "touchevent" => {
-                let touches = TouchList::new(cx, &self.window, &[]);
-                let changed_touches = TouchList::new(cx, &self.window, &[]);
-                let target_touches = TouchList::new(cx, &self.window, &[]);
-
-                Ok(DomRoot::upcast(DomTouchEvent::new_uninitialized(
-                    cx,
-                    &self.window,
-                    &touches,
-                    &changed_touches,
-                    &target_touches,
-                )))
-            },
+            "textevent" => Ok(DomRoot::upcast(TextEvent::new_uninitialized(
+                cx,
+                &self.window,
+            ))),
+            "touchevent" => Ok(DomRoot::upcast(DomTouchEvent::new_uninitialized(
+                cx,
+                &self.window,
+            ))),
             "uievent" | "uievents" => Ok(DomRoot::upcast(UIEvent::new_uninitialized(
                 cx,
                 &self.window,
