@@ -86,6 +86,7 @@ use crate::dom::html::htmlunknownelement::HTMLUnknownElement;
 use crate::dom::html::htmlvideoelement::HTMLVideoElement;
 use crate::dom::html::input_element::HTMLInputElement;
 use crate::dom::htmlmarqueeelement::HTMLMarqueeElement;
+use crate::dom::mathmlelement::MathMLElement;
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::svg::svgimageelement::SVGImageElement;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
@@ -446,6 +447,7 @@ pub(crate) fn create_element(
     match name.ns {
         ns!(html) => create_html_element(cx, name, prefix, is, document, creator, mode, proto),
         ns!(svg) => create_svg_element(cx, name, prefix, document, proto),
+        ns!(mathml) => DomRoot::upcast(MathMLElement::new(cx, name.local, prefix, document, proto)),
         _ => Element::new(cx, name.local, name.ns, prefix, document, proto),
     }
 }

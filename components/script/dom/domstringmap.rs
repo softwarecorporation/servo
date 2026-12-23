@@ -8,19 +8,17 @@ use js::context::{JSContext, NoGC};
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 
 use crate::dom::bindings::codegen::Bindings::DOMStringMapBinding::DOMStringMapMethods;
+use crate::dom::bindings::domname::is_valid_attribute_local_name;
 use crate::dom::bindings::error::{Error, ErrorResult};
-use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
-use crate::dom::bindings::xmlname::matches_name_production;
 use crate::dom::element::Element;
-use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::NodeTraits;
 
 #[dom_struct]
 pub(crate) struct DOMStringMap {
     reflector_: Reflector,
-    element: Dom<HTMLElement>,
+    element: Dom<Element>,
 }
 
 static DATA_PREFIX: &str = "data-";
@@ -115,14 +113,14 @@ fn to_snake_case(name: &DOMString, should_throw: bool) -> Option<String> {
 }
 
 impl DOMStringMap {
-    fn new_inherited(element: &HTMLElement) -> DOMStringMap {
+    fn new_inherited(element: &Element) -> DOMStringMap {
         DOMStringMap {
             reflector_: Reflector::new(),
             element: Dom::from_ref(element),
         }
     }
 
-    pub(crate) fn new(cx: &mut JSContext, element: &HTMLElement) -> DomRoot<DOMStringMap> {
+    pub(crate) fn new(cx: &mut JSContext, element: &Element) -> DomRoot<DOMStringMap> {
         reflect_dom_object_with_cx(
             Box::new(DOMStringMap::new_inherited(element)),
             &*element.owner_window(),
@@ -130,9 +128,6 @@ impl DOMStringMap {
         )
     }
 
-    fn as_element(&self) -> &Element {
-        self.element.upcast::<Element>()
-    }
 }
 
 // https://html.spec.whatwg.org/multipage/#domstringmap
@@ -144,7 +139,7 @@ impl DOMStringMapMethods<crate::DomTypeHolder> for DOMStringMap {
         // Step 2. Insert the string data- at the front of name.
         let name = to_snake_case(&name, false).expect("Must always succeed");
         // Step 3. Remove an attribute by name given name and the DOMStringMap's associated element.
-        self.as_element()
+        self.element
             .remove_attribute(cx, &ns!(), &LocalName::from(name));
     }
 
@@ -159,12 +154,12 @@ impl DOMStringMapMethods<crate::DomTypeHolder> for DOMStringMap {
             return Err(Error::Syntax(None));
         };
         // Step 4. If name is not a valid attribute local name, then throw an "InvalidCharacterError" DOMException.
-        if !matches_name_production(&name) {
+        if !is_valid_attribute_local_name(&name) {
             return Err(Error::InvalidCharacter(None));
         }
         // Step 5. Set an attribute value for the DOMStringMap's associated element using name and value.
         let name = LocalName::from(name);
-        let element = self.as_element();
+        let element = &self.element;
         let value = element.parse_attribute(&ns!(), &name, value);
         element.set_attribute_with_namespace(cx, name.clone(), value, name, ns!(), None);
         Ok(())
@@ -175,7 +170,7 @@ impl DOMStringMapMethods<crate::DomTypeHolder> for DOMStringMap {
         // > To determine the value of a named property name for a DOMStringMap,
         // > return the value component of the name-value pair whose name component is
         // > name in the list returned from getting the DOMStringMap's name-value pairs.
-        self.as_element()
+        self.element
             .attrs()
             .borrow()
             .iter()
@@ -188,7 +183,7 @@ impl DOMStringMapMethods<crate::DomTypeHolder> for DOMStringMap {
         // > The supported property names on a DOMStringMap object at any instant are
         // > the names of each pair returned from getting the DOMStringMap's name-value
         // > pairs at that instant, in the order returned.
-        self.as_element()
+        self.element
             .attrs()
             .borrow()
             .iter()

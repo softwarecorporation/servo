@@ -52,6 +52,11 @@ pub mod glue {
 
     #[repr(C)]
     pub struct ProxyTraps {
+        // None for ordinary properties, Some(writable) for WebIDL getters.
+        pub indexed: Option<bool>,
+        pub named: Option<bool>,
+        pub named_deleter: bool,
+        pub override_builtins: bool,
         pub enter:
             Option<unsafe extern "C" fn(*mut jsapi::JSContext, *mut jsapi::JSObject) -> bool>,
         pub getOwnPropertyDescriptor: Option<

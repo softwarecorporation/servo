@@ -40,6 +40,10 @@ unsafe impl Send for SyncWrapper {}
 
 static HANDLER: LazyLock<SyncWrapper> = LazyLock::new(|| {
     let traps = ProxyTraps {
+        indexed: None,
+        named: None,
+        named_deleter: false,
+        override_builtins: false,
         enter: None,
         getOwnPropertyDescriptor: Some(get_own_property_descriptor),
         defineProperty: Some(define_property),

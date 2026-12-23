@@ -4071,10 +4071,19 @@ class CGDefineProxyHandler(CGAbstractMethod):
            self.descriptor.isMaybeCrossOriginObject():
             getOwnEnumerablePropertyKeys = "getOwnEnumerablePropertyKeys::<D>"
 
+        def property_kind(kind: str) -> str:
+            if not self.descriptor.operations[kind + 'Getter']:
+                return 'None'
+            return 'Some(true)' if self.descriptor.operations[kind + 'Setter'] else 'Some(false)'
+
         return CGGeneric(f"""
 init_proxy_handler_dom_class::<D>();
 
 let traps = ProxyTraps {{
+    indexed: {property_kind('Indexed')},
+    named: {property_kind('Named')},
+    named_deleter: {str(bool(self.descriptor.operations['NamedDeleter'])).lower()},
+    override_builtins: {str(bool(self.descriptor.interface.getExtendedAttribute('LegacyOverrideBuiltIns'))).lower()},
     enter: None,
     getOwnPropertyDescriptor: Some(getOwnPropertyDescriptor::<D>),
     defineProperty: Some({customDefineProperty}),
@@ -6407,13 +6416,11 @@ class CGDOMJSProxyHandler_getOwnPropertyDescriptor(CGAbstractExternMethod):
             condition = "id.is_string() || id.is_int()"
             if indexedGetter:
                 condition = f"index.is_none() && ({condition})"
-            # Once we start supporting OverrideBuiltins we need to make
-            # ResolveOwnProperty or EnumerateOwnProperties filter out named
-            # properties that shadow prototype properties.
+            check_proto = not self.descriptor.interface.getExtendedAttribute('LegacyOverrideBuiltIns')
             namedGet = f"""
 if {condition} {{
     let mut has_on_proto = false;
-    if !has_property_on_prototype(cx, proxy, id, &mut has_on_proto) {{
+    if {str(check_proto).lower()} && !has_property_on_prototype(cx, proxy, id, &mut has_on_proto) {{
         return false;
     }}
     if !has_on_proto {{
@@ -6542,6 +6549,7 @@ class CGDOMJSProxyHandler_delete(CGAbstractExternMethod):
                 raise TypeError("Can't handle a deleter on an interface that has "
                                 "unforgeables. Figure out how that should work!")
             set += CGProxyNamedDeleter(self.descriptor).define()
+            return set + "return (*res).succeed();"
         set += "return proxyhandler::delete(cx.raw_cx(), proxy.into(), id.into(), res);"
         return set
 
@@ -6672,10 +6680,11 @@ class CGDOMJSProxyHandler_hasOwn(CGAbstractExternMethod):
         if indexedGetter:
             condition = f"index.is_none() && ({condition})"
         if self.descriptor.supportsNamedProperties():
+            check_proto = not self.descriptor.interface.getExtendedAttribute('LegacyOverrideBuiltIns')
             named = f"""
 if {condition} {{
     let mut has_on_proto = false;
-    if !has_property_on_prototype(cx, proxy, id, &mut has_on_proto) {{
+    if {str(check_proto).lower()} && !has_property_on_prototype(cx, proxy, id, &mut has_on_proto) {{
         return false;
     }}
     if !has_on_proto {{
@@ -6779,6 +6788,7 @@ if !expando.is_null() {
         else:
             getNamed = ""
 
+        override = self.descriptor.interface.getExtendedAttribute('LegacyOverrideBuiltIns')
         return f"""
 //MOZ_ASSERT(!xpc::WrapperFactory::IsXrayWrapper(proxy),
 //"Should not have a XrayWrapper here");
@@ -6794,6 +6804,7 @@ let mut vp = MutableHandle::from_raw(vp);
 {maybeCrossOriginGet}
 
 {getIndexedOrExpando}
+{getNamed if override else ''}
 let mut found = false;
 if !get_property_on_prototype(cx, proxy, receiver, id, &mut found, vp.reborrow()) {{
     return false;
@@ -6802,7 +6813,7 @@ if !get_property_on_prototype(cx, proxy, receiver, id, &mut found, vp.reborrow()
 if found {{
     return true;
 }}
-{getNamed}
+{'' if override else getNamed}
 vp.set(UndefinedValue());
 true"""
 

@@ -1152,6 +1152,10 @@ unsafe extern "C" fn get_prototype_if_ordinary(
 }
 
 static PROXY_TRAPS: ProxyTraps = ProxyTraps {
+    indexed: None,
+    named: None,
+    named_deleter: false,
+    override_builtins: false,
     // TODO: These traps should change their behavior depending on
     //       `IsPlatformObjectSameOrigin(this.[[Window]])`
     enter: None,
@@ -1394,6 +1398,10 @@ unsafe extern "C" fn preventExtensions_xorigin(
 }
 
 static XORIGIN_PROXY_TRAPS: ProxyTraps = ProxyTraps {
+    indexed: None,
+    named: None,
+    named_deleter: false,
+    override_builtins: false,
     enter: None,
     getOwnPropertyDescriptor: Some(getOwnPropertyDescriptor_xorigin),
     defineProperty: Some(defineProperty_xorigin),
