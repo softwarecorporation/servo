@@ -12,7 +12,7 @@ use html5ever::{LocalName, Prefix, local_name};
 use js::context::JSContext;
 use js::rust::HandleObject;
 use net_traits::image_cache::{
-    Image, ImageCache, ImageCacheResponseCallback, ImageCacheResult, ImageLoadListener,
+    Image, ImageCache, ImageCacheResult,
     ImageOrMetadataAvailable, ImageResponse, PendingImageId,
 };
 use net_traits::request::{Destination, Initiator, ParserMetadata, RequestBuilder, RequestId};
@@ -767,24 +767,14 @@ impl HTMLLinkElement {
             },
             ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(_, id)) |
             ImageCacheResult::Pending(id) => {
-                let sender = self.register_image_cache_callback(id);
-                window.image_cache().add_listener(ImageLoadListener::new(
-                    sender,
-                    window.pipeline_id(),
-                    id,
-                ));
+                self.listen_for_favicon(id);
             },
             ImageCacheResult::ReadyForRequest(id) => {
                 let Some(request) = self.default_fetch_and_process_the_linked_resource() else {
                     return;
                 };
 
-                let sender = self.register_image_cache_callback(id);
-                window.image_cache().add_listener(ImageLoadListener::new(
-                    sender,
-                    window.pipeline_id(),
-                    id,
-                ));
+                self.listen_for_favicon(id);
 
                 let document = self.upcast::<Node>().owner_doc();
                 let fetch_context = FaviconFetchContext {
@@ -799,7 +789,7 @@ impl HTMLLinkElement {
         };
     }
 
-    fn register_image_cache_callback(&self, id: PendingImageId) -> ImageCacheResponseCallback {
+    fn listen_for_favicon(&self, id: PendingImageId) {
         let trusted_node = Trusted::new(self);
         let window = self.owner_window();
         let request_generation_id = self.get_request_generation_id();
@@ -877,14 +867,32 @@ impl HTMLLinkElement {
                 {
                     send_rasterized_favicon_to_embedder(&raster_image);
                 } else {
-                    // The rasterization callback will end up calling "process_favicon_response" again,
-                    // but this time with a raster image.
-                    let image_cache_sender = self.register_image_cache_callback(vector_image.id);
+                    // Raster completion is separate from the already finished image load.
+                    let task_source = window
+                        .as_global_scope()
+                        .task_manager()
+                        .networking_task_source()
+                        .to_sendable();
+                    let link = Trusted::new(self);
+                    let generation = self.get_request_generation_id();
+                    let id = vector_image.id;
                     image_cache.add_rasterization_complete_listener(
                         window.pipeline_id(),
-                        vector_image.id,
+                        id,
                         size,
-                        image_cache_sender,
+                        Box::new(move |_| {
+                            let link = link.clone();
+                            task_source.queue(task!(rasterized_favicon: move || {
+                                let element = link.root();
+                                if element.get_request_generation_id() != generation {
+                                    return;
+                                }
+                                let cache = element.owner_window().image_cache();
+                                if let Some(image) = cache.rasterize_vector_image(id, size, None) {
+                                    element.process_favicon_response(Image::Raster(std::sync::Arc::new(image)));
+                                }
+                            }));
+                        }),
                     );
                 }
             },

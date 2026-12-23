@@ -50,7 +50,7 @@ use layout_api::{
 use malloc_size_of::MallocSizeOf;
 use media::WindowGLContext;
 use net_traits::image_cache::{
-    ImageCache, ImageCacheResponseCallback, ImageCacheResponseMessage, ImageLoadListener,
+    ImageCache, ImageCacheResponseMessage, ImageLoadListener,
     ImageResponse, PendingImageId, PendingImageResponse, RasterizationCompleteResponse,
 };
 use net_traits::request::Referrer;
@@ -691,17 +691,22 @@ impl Window {
         &self,
         id: PendingImageId,
         callback: impl Fn(PendingImageResponse, &mut JSContext) + 'static,
-    ) -> ImageCacheResponseCallback {
-        self.pending_image_callbacks
-            .borrow_mut()
-            .entry(id)
-            .or_default()
-            .push(PendingImageCallback(Box::new(callback)));
-
-        let image_cache_sender = self.image_cache_sender.clone();
-        Box::new(move |message| {
-            let _ = image_cache_sender.send(message);
-        })
+    ) {
+        // One cache notification already fans out to every callback for this
+        // window and load. A sender per element would replay metadata N² times.
+        let mut pending = self.pending_image_callbacks.borrow_mut();
+        let callbacks = pending.entry(id).or_insert_with(|| {
+            let sender = self.image_cache_sender.clone();
+            self.image_cache().add_listener(ImageLoadListener::new(
+                Box::new(move |message| {
+                    let _ = sender.send(message);
+                }),
+                self.pipeline_id(),
+                id,
+            ));
+            Vec::new()
+        });
+        callbacks.push(PendingImageCallback(Box::new(callback)));
     }
 
     fn pending_layout_image_notification(&self, response: PendingImageResponse) {
@@ -756,28 +761,30 @@ impl Window {
         response: PendingImageResponse,
         cx: &mut JSContext,
     ) {
-        // We take the images here, in order to prevent maintaining a mutable borrow when
-        // image callbacks are called. These, in turn, can trigger garbage collection.
-        // Normally this shouldn't trigger more pending image notifications, but just in
-        // case we do not want to cause a double borrow here.
-        let mut images = std::mem::take(&mut *self.pending_image_callbacks.borrow_mut());
-        let Entry::Occupied(callbacks) = images.entry(response.id) else {
-            let _ = std::mem::replace(&mut *self.pending_image_callbacks.borrow_mut(), images);
-            return;
+        // Callbacks can register other images. Never replace the whole map after dispatch.
+        let metadata = matches!(response.response, ImageResponse::MetadataLoaded(_));
+        let mut callbacks = {
+            let mut pending = self.pending_image_callbacks.borrow_mut();
+            let Entry::Occupied(mut entry) = pending.entry(response.id) else {
+                return;
+            };
+            if metadata {
+                std::mem::take(entry.get_mut())
+            } else {
+                entry.remove()
+            }
         };
 
-        for callback in callbacks.get() {
+        for callback in &callbacks {
             callback.0(response.clone(), cx);
         }
 
-        match response.response {
-            ImageResponse::MetadataLoaded(_) => {},
-            ImageResponse::Loaded(_, _) | ImageResponse::FailedToLoadOrDecode => {
-                callbacks.remove();
-            },
+        if metadata &&
+            let Some(new) = self.pending_image_callbacks.borrow_mut().get_mut(&response.id)
+        {
+            callbacks.append(new);
+            *new = callbacks;
         }
-
-        let _ = std::mem::replace(&mut *self.pending_image_callbacks.borrow_mut(), images);
     }
 
     pub(crate) fn paint_api(&self) -> &CrossProcessPaintApi {
@@ -3543,14 +3550,12 @@ impl Window {
             let mut images = self.pending_layout_images.borrow_mut();
             if !images.contains_key(&id) {
                 let trusted_node = Trusted::new(&*node);
-                let sender = self.register_image_cache_listener(id, move |response, _| {
+                self.register_image_cache_listener(id, move |response, _| {
                     trusted_node
                         .root()
                         .owner_window()
                         .pending_layout_image_notification(response);
                 });
-
-                image_cache.add_listener(ImageLoadListener::new(sender, pipeline_id, id));
             }
 
             let nodes = images.entry(id).or_default();

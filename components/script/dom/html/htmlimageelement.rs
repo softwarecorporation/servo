@@ -18,7 +18,7 @@ use js::rust::HandleObject;
 use mime::{self, Mime};
 use net_traits::http_status::HttpStatus;
 use net_traits::image_cache::{
-    Image, ImageCache, ImageCacheResult, ImageLoadListener, ImageOrMetadataAvailable,
+    Image, ImageCache, ImageCacheResult, ImageOrMetadataAvailable,
     ImageResponse, PendingImageId,
 };
 use net_traits::request::{CorsSettings, Destination, Initiator, RequestId};
@@ -377,7 +377,7 @@ impl HTMLImageElement {
         let trusted_node = Trusted::new(self);
         let generation = self.generation_id();
         let window = self.owner_window();
-        let callback = window.register_image_cache_listener(id, move |response, _| {
+        window.register_image_cache_listener(id, move |response, _| {
             let trusted_node = trusted_node.clone();
             let window = trusted_node.root().owner_window();
             let callback_type = change_type.clone();
@@ -406,12 +406,6 @@ impl HTMLImageElement {
                 }
             }));
         });
-
-        window.image_cache().add_listener(ImageLoadListener::new(
-            callback,
-            window.pipeline_id(),
-            id,
-        ));
     }
 
     fn fetch_request(&self, img_url: &ServoUrl, id: PendingImageId) {
@@ -537,6 +531,12 @@ impl HTMLImageElement {
                 (false, true)
             },
         };
+
+        // A parent can capture even non-bubbling events. Only a standalone
+        // image without handlers can skip creating the event wrappers entirely.
+        if !self.upcast::<Node>().has_parent() && !self.upcast::<EventTarget>().has_handlers() {
+            return;
+        }
 
         // Fire image.onload and loadend
         if trigger_image_load {
@@ -703,11 +703,22 @@ impl HTMLImageElement {
     }
 
     fn source_size(&self, element: &Element) -> f64 {
+        let document = self.owner_document();
+        // A new iframe can select its first image before the child receives its
+        // initial resize. Resolve the default 100vw against the laid-out frame.
+        if !element.has_attribute(&local_name!("sizes")) &&
+            document.window().viewport_details().size.width == 0.0 &&
+            let Some(proxy) = document.browsing_context() &&
+            let Some(frame) = proxy.frame_element() &&
+            let Some(viewport) = frame.owner_window()
+                .get_iframe_viewport_details_if_known(proxy.browsing_context_id())
+        {
+            return f64::from(viewport.size.width);
+        }
         let sizes = element
             .get_attribute_string_value(&local_name!("sizes"))
             .map(|sizes| parse_a_sizes_attribute(&sizes))
             .unwrap_or_else(SourceSizeList::empty);
-        let document = self.owner_document();
         sizes
             .evaluate(document.window().layout().device(), document.quirks_mode())
             .to_f64_px()
@@ -887,14 +898,11 @@ impl HTMLImageElement {
                         current_request.parsed_url = None;
                     }
 
-                    // Step 11.2.2. If all of the following are true:
-                    // the element has a src attribute or it uses srcset or picture; and
-                    // maybe omit events is not set or previousURL is not the empty string,
-                    // then fire an event named error at the img element.
+                    // An empty src is an error. An empty source set without src is not.
                     // TODO: Add missing `maybe omit events` flag and previousURL.
                     let has_src_attribute = this.upcast::<Element>().has_attribute(&local_name!("src"));
 
-                    if has_src_attribute || this.uses_srcset_or_picture() {
+                    if has_src_attribute {
                         this.upcast::<EventTarget>().fire_event(cx, atom!("error"));
                     }
                 }));
@@ -953,6 +961,11 @@ impl HTMLImageElement {
         self.generation.set(self.generation.get() + 1);
 
         // Step 1. If the element's node document is not fully active, then:
+        // Parser-created documents and template contents have no browsing context.
+        // Adopting the image into a live document restarts selection in adopting_steps.
+        if !self.owner_document().has_browsing_context() {
+            return;
+        }
         if !self.owner_document().is_active() {
             // TODO Step 1.1. Continue running this algorithm in parallel.
             // TODO Step 1.2. Wait until the element's node document is fully active.
@@ -1040,12 +1053,16 @@ impl HTMLImageElement {
                     // Step 7.4.7. Queue an element task on the DOM manipulation task source given
                     // the img element and the following steps:
                     let this = Trusted::new(self);
+                    let generation = self.generation_id();
 
                     self.owner_global()
                         .task_manager()
                         .dom_manipulation_task_source()
                         .queue(task!(image_load_event: move |cx| {
                             let this = this.root();
+                            if this.generation_id() != generation {
+                                return;
+                            }
 
                             // TODO Step 7.4.7.1. If restart animation is set, then restart the
                             // animation.
@@ -2015,6 +2032,20 @@ impl VirtualMethods for HTMLImageElement {
                 self.current_request.borrow().final_url.as_ref()
                     .is_some_and(|url| url.as_str() == self.Src().0)
             {
+                // A cache hit sets parsed_url in its queued load task. If that task
+                // has already run, the picture insertion needs its own load event.
+                if self.current_request.borrow().parsed_url.is_some() {
+                    let image = Trusted::new(self);
+                    let generation = self.generation_id();
+                    self.owner_global().task_manager().dom_manipulation_task_source().queue(
+                        task!(picture_load: move |cx| {
+                            let image = image.root();
+                            if generation == image.generation_id() {
+                                image.upcast::<EventTarget>().fire_event(cx, atom!("load"));
+                            }
+                        }),
+                    );
+                }
                 return;
             }
             self.update_the_image_data(cx);
