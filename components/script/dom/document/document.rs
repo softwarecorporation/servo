@@ -203,6 +203,7 @@ use crate::dom::uievent::UIEvent;
 use crate::dom::websocket::WebSocket;
 use crate::dom::window::Window;
 use crate::dom::windowproxy::WindowProxy;
+use crate::dom::xmldocument::XMLDocument;
 use crate::dom::xpathevaluator::XPathEvaluator;
 use crate::dom::xpathexpression::XPathExpression;
 use crate::fetch::{DeferredFetchRecordInvokeState, FetchCanceller};
@@ -4115,6 +4116,52 @@ impl Document {
             let node = document.upcast::<Node>();
             node.set_owner_doc(&document);
         }
+        document
+    }
+
+    pub(crate) fn clone_document(&self, cx: &mut JSContext) -> DomRoot<Document> {
+        let window = self.window();
+        let timeline = DocumentTimeline::new(cx, window);
+        let copy = Self::new_inherited(
+            window,
+            HasBrowsingContext::No,
+            Some(self.url()),
+            None,
+            self.origin().clone(),
+            if self.is_html_document() {
+                IsHTMLDocument::HTMLDocument
+            } else {
+                IsHTMLDocument::NonHTMLDocument
+            },
+            Some(self.content_type.clone()),
+            None,
+            DocumentActivity::Inactive,
+            DocumentSource::NotFromParser,
+            DocumentLoader::new(&self.loader()),
+            None,
+            self.status_code(),
+            Default::default(),
+            false,
+            self.allow_declarative_shadow_roots(),
+            Some(self.insecure_requests_policy()),
+            self.has_trustworthy_ancestor_or_current_origin(),
+            self.custom_element_reaction_stack(),
+            self.creation_sandboxing_flag_set(),
+            &timeline,
+            self.pipeline_id(),
+            self.image_cache(),
+        );
+        let document = if self.is::<XMLDocument>() {
+            DomRoot::upcast::<Document>(reflect_dom_object_with_proto_and_cx(
+                Box::new(XMLDocument::from_document(copy)),
+                window,
+                None,
+                cx,
+            ))
+        } else {
+            reflect_dom_object_with_proto_and_cx(Box::new(copy), window, None, cx)
+        };
+        document.upcast::<Node>().set_owner_doc(&document);
         document
     }
 

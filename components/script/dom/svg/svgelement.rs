@@ -26,6 +26,7 @@ use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::scrolling_box::{ScrollAxisState, ScrollRequirement};
+use crate::dom::svg::svgsvgelement::SVGSVGElement;
 
 #[dom_struct]
 pub(crate) struct SVGElement {
@@ -106,6 +107,20 @@ impl VirtualMethods for SVGElement {
 }
 
 impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__ownerSVGElement>
+    fn GetOwnerSVGElement(&self) -> Option<DomRoot<SVGSVGElement>> {
+        for ancestor in self.upcast::<Node>().ancestors() {
+            let svg = ancestor.downcast::<SVGElement>()?;
+            if let Some(root) = svg.downcast::<SVGSVGElement>() {
+                return Some(DomRoot::from_ref(root));
+            }
+            if svg.as_element().local_name() == &local_name!("foreignObject") {
+                return None;
+            }
+        }
+        None
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-dataset>
     fn Dataset(&self, cx: &mut JSContext) -> DomRoot<DOMStringMap> {
         self.dataset

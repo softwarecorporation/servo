@@ -1079,6 +1079,10 @@ impl ParserContext {
             MediaType::Html => self.load_html_document(parser),
             // Return the result of loading an XML document given navigationParams and type.
             MediaType::Xml => self.load_xml_document(parser),
+            // SVG is an image for subresource fetches, but navigation uses the XML tokenizer.
+            MediaType::Image if mime_type.suffix() == Some(mime::XML) => {
+                self.load_xml_document(parser)
+            },
             // Return the result of loading a text document given navigationParams and type.
             MediaType::JavaScript | MediaType::Text | MediaType::Css => {
                 self.load_text_document(cx, parser)
@@ -1944,7 +1948,6 @@ impl TreeSink for Sink {
                 cx,
                 attr.name,
                 DOMString::from(String::from(attr.value)),
-                None,
             );
         }
     }
@@ -2115,7 +2118,7 @@ fn create_element_for_token(
 
     // Step 11. Append each attribute in the given token to element.
     for attr in attrs {
-        element.set_attribute_from_parser(cx, attr.name, attr.value, None);
+        element.set_attribute_from_parser(cx, attr.name, attr.value);
     }
 
     // Record if the tokenizer saw duplicate attributes on this element,

@@ -58,6 +58,8 @@ struct ObjectRecord {
     object: v8::Global<v8::Object>,
     realm: *mut jsapi::JSObject,
     prototype: *mut jsapi::JSObject,
+    // DOM wrappers use slot zero for the native object and one for weak references.
+    slots: [jsapi::JSVal; 2],
 }
 
 thread_local! {
@@ -102,14 +104,13 @@ thread_local! {
     /// Owned opaque function handle allocations. Pointers are valid, non-null, aligned.
     pub(crate) static FUNCTION_HANDLES: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
 
-    /// Object handle pointer → reserved JS values.
     /// The expando object of each DOM proxy that has one, by proxy handle.
     /// An expando holds the properties that were defined on the proxy itself,
     /// such as the `href` of a `location`.
     pub(crate) static PROXY_PRIVATE: RefCell<HashMap<usize, jsapi::JSVal>> =
         RefCell::new(HashMap::new());
 
-    pub(crate) static RESERVED_SLOTS: RefCell<HashMap<usize, Vec<jsapi::JSVal>>> =
+    static EXTRA_SLOTS: RefCell<HashMap<(usize, u32), jsapi::JSVal>> =
         RefCell::new(HashMap::new());
 
     /// Object handle pointer → private native pointer.
@@ -237,6 +238,7 @@ pub(crate) fn store_return_object(
             object: v8::Global::new(scope, obj),
             realm: ptr::null_mut(),
             prototype: ptr::null_mut(),
+            slots: Default::default(),
         });
     });
     slot.cast()
@@ -260,6 +262,7 @@ pub(crate) fn store_object(
             object: v8::Global::new(scope, obj),
             realm,
             prototype: ptr::null_mut(),
+            slots: Default::default(),
         });
     });
     remember_object(scope, obj, handle);
@@ -2638,27 +2641,22 @@ pub fn get_reserved_slot(obj: *mut jsapi::JSObject, slot: u32) -> jsapi::JSVal {
     if obj.is_null() {
         return jsapi::JSVal::default();
     }
-    RESERVED_SLOTS.with(|slots| {
-        slots
-            .borrow()
-            .get(&(obj as usize))
-            .and_then(|values| values.get(slot as usize).copied())
-            .unwrap_or_default()
-    })
+    OBJECT_MAP.with_borrow(|map| map.get(&(obj as usize))?.slots.get(slot as usize).copied())
+        .unwrap_or_else(|| EXTRA_SLOTS.with_borrow(|slots| {
+            slots.get(&(obj as usize, slot)).copied().unwrap_or_default()
+        }))
 }
 
 pub fn set_reserved_slot(obj: *mut jsapi::JSObject, slot: u32, val: jsapi::JSVal) {
     if obj.is_null() {
         return;
     }
-    RESERVED_SLOTS.with(|slots| {
-        let mut slots = slots.borrow_mut();
-        let values = slots.entry(obj as usize).or_default();
-        let slot = slot as usize;
-        if values.len() <= slot {
-            values.resize(slot + 1, jsapi::JSVal::default());
+    OBJECT_MAP.with_borrow_mut(|map| {
+        if let Some(value) = map.get_mut(&(obj as usize)).and_then(|r| r.slots.get_mut(slot as usize)) {
+            *value = val;
+        } else {
+            EXTRA_SLOTS.with_borrow_mut(|slots| slots.insert((obj as usize, slot), val));
         }
-        values[slot] = val;
     });
 }
 
@@ -3338,6 +3336,21 @@ mod tests {
         ext: std::ptr::null(),
         oOps: std::ptr::null(),
     };
+
+    #[test]
+    fn reserved_slots_preserve_independent_wrapper_values() {
+        let page = create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let object = js_new_object();
+        for slot in [0, 1, 7] {
+            set_reserved_slot(object, slot, jsapi::JSVal::from_uint32(slot + 1));
+        }
+        set_reserved_slot(page, 7, jsapi::JSVal::from_object(object));
+        assert_eq!(get_reserved_slot(page, 7).to_object(), object);
+        assert_eq!(get_reserved_slot(object, 2), jsapi::JSVal::default());
+        for slot in [0, 1, 7] {
+            assert_eq!(get_reserved_slot(object, slot), jsapi::JSVal::from_uint32(slot + 1));
+        }
+    }
 
     #[test]
     fn native_promises_adopt_thenables_once_and_preserve_rejection_identity() {

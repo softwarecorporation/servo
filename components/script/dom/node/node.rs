@@ -37,7 +37,6 @@ use script_bindings::codegen::GenericBindings::EventBinding::EventMethods;
 use script_bindings::codegen::GenericBindings::ProcessingInstructionBinding::ProcessingInstructionMethods;
 use script_bindings::codegen::InheritTypes::{DocumentFragmentTypeId, TextTypeId};
 use script_bindings::reflector::{DomObject, DomObjectWrap, reflect_dom_object_with_proto_and_cx};
-use script_traits::DocumentActivity;
 use servo_arc::Arc as ServoArc;
 use servo_base::id::PipelineId;
 use servo_config::pref;
@@ -53,7 +52,6 @@ use uuid::Uuid;
 use xml5ever::{local_name, serialize as xml_serialize};
 
 use crate::conversions::Convert;
-use crate::document_loader::DocumentLoader;
 use crate::dom::ChildrenMutation;
 use crate::dom::attr::Attr;
 use crate::dom::bindings::codegen::Bindings::AttrBinding::AttrMethods;
@@ -89,7 +87,7 @@ use crate::dom::css::stylesheetlist::StyleSheetListOwner;
 use crate::dom::customelementregistry::{
     CallbackReaction, CustomElementRegistry, try_upgrade_element,
 };
-use crate::dom::document::{Document, DocumentSource, HasBrowsingContext, IsHTMLDocument};
+use crate::dom::document::Document;
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::documenttype::DocumentType;
 use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
@@ -2932,39 +2930,7 @@ impl Node {
                 // Step 1. Set copy’s encoding, content type, URL, origin, type, mode,
                 // and allow declarative shadow roots, to those of node.
                 let document = node.downcast::<Document>().unwrap();
-                let is_html_doc = if document.is_html_document() {
-                    IsHTMLDocument::HTMLDocument
-                } else {
-                    IsHTMLDocument::NonHTMLDocument
-                };
-                let window = document.window();
-                let loader = DocumentLoader::new(&document.loader());
-                let document = Document::new(
-                    cx,
-                    window,
-                    HasBrowsingContext::No,
-                    Some(document.url()),
-                    None,
-                    // https://github.com/whatwg/dom/issues/378
-                    document.origin().clone(),
-                    is_html_doc,
-                    None,
-                    None,
-                    DocumentActivity::Inactive,
-                    DocumentSource::NotFromParser,
-                    loader,
-                    None,
-                    document.status_code(),
-                    Default::default(),
-                    false,
-                    document.allow_declarative_shadow_roots(),
-                    Some(document.insecure_requests_policy()),
-                    document.has_trustworthy_ancestor_or_current_origin(),
-                    document.custom_element_reaction_stack(),
-                    document.creation_sandboxing_flag_set(),
-                    document.pipeline_id(),
-                    document.image_cache(),
-                );
+                let document = document.clone_document(cx);
                 // Step 2. If node’s custom element registry’s is scoped is true,
                 // then set copy’s custom element registry to node’s custom element registry.
                 // TODO

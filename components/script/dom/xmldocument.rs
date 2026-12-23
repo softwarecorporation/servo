@@ -37,6 +37,10 @@ pub(crate) struct XMLDocument {
 }
 
 impl XMLDocument {
+    pub(crate) fn from_document(document: Document) -> Self {
+        Self { document }
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn new_inherited(
         window: &Window,

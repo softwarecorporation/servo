@@ -3581,7 +3581,7 @@ impl ScriptThread {
             .and_then(|charset| Encoding::for_label(charset.as_bytes()));
 
         let is_html_document = match content_type {
-            Some(ref mime) if mime.type_ == APPLICATION && mime.has_suffix("xml") => {
+            Some(ref mime) if mime.has_suffix("xml") => {
                 IsHTMLDocument::NonHTMLDocument
             },
 
