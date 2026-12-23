@@ -2097,6 +2097,11 @@ impl Document {
         cx: &mut JSContext,
         recursive_flag: bool,
     ) -> bool {
+        let event_target = self.window.upcast::<EventTarget>();
+        let has_listeners = event_target.has_listeners_for(&atom!("beforeunload"));
+        if !has_listeners && (recursive_flag || self.iframes().iter().next().is_none()) {
+            return true;
+        }
         // TODO: Step 1, increase the event loop's termination nesting level by 1.
         // Step 2
         self.incr_ignore_opens_during_unload_counter();
@@ -2110,8 +2115,6 @@ impl Document {
         );
         let event = beforeunload_event.upcast::<Event>();
         event.set_trusted(true);
-        let event_target = self.window.upcast::<EventTarget>();
-        let has_listeners = event_target.has_listeners_for(&atom!("beforeunload"));
         self.window.dispatch_event_with_target_override(cx, event);
         // TODO: Step 6, decrease the event loop's termination nesting level by 1.
         // Step 7
@@ -2133,13 +2136,17 @@ impl Document {
             can_unload = port.recv().unwrap() == AllowOrDeny::Allow;
         }
         // Step 9
-        if !recursive_flag {
+        if can_unload && !recursive_flag {
             // `check_if_unloading_is_cancelled` might cause futher modifications to the DOM so collecting here prevents
             // a double borrow if the `IFrameCollection` needs to be validated again.
             let iframes: Vec<_> = self.iframes().iter().collect();
             for iframe in &iframes {
-                // TODO: handle the case of cross origin iframes.
-                let document = iframe.owner_document();
+                let Some(document) = iframe.GetContentDocument() else {
+                    continue;
+                };
+                if document.is_prompting_or_unloading() {
+                    continue;
+                }
                 can_unload = document.check_if_unloading_is_cancelled(cx, true);
                 if !document.salvageable() {
                     self.salvageable.set(false);

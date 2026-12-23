@@ -26,6 +26,7 @@ use servo_constellation_traits::{
 use servo_url::ServoUrl;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 use stylo_atoms::Atom;
+use url::Position;
 
 use crate::document_loader::{LoadBlocker, LoadType};
 use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
@@ -573,6 +574,23 @@ impl HTMLIFrameElement {
         }
 
         let pipeline_id = self.pipeline_id();
+        // Attribute navigations bypass navigation::navigate's unload check.
+        if mode == ProcessingMode::NotFirstTime &&
+            load_data.url.scheme() != "javascript" &&
+            let Some(child) = self.GetContentDocument()
+        {
+            let pending = self.pending_pipeline_id.get();
+            let fragment_navigation = load_data.url.fragment().is_some() &&
+                load_data.url.as_url()[..Position::AfterQuery] ==
+                    child.url().as_url()[..Position::AfterQuery];
+            if child.is_prompting_or_unloading() ||
+                (!fragment_navigation && !child.check_if_unloading_is_cancelled(cx, false)) ||
+                self.pipeline_id() != pipeline_id ||
+                self.pending_pipeline_id.get() != pending
+            {
+                return;
+            }
+        }
         // If the initial `about:blank` page is the current page, load with replacement enabled,
         // see https://html.spec.whatwg.org/multipage/#the-iframe-element:about:blank-3
         let is_about_blank =
