@@ -112,13 +112,12 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
     /// <https://dom.spec.whatwg.org/#dom-characterdata-data>
     fn SetData(&self, cx: &mut JSContext, data: DOMString) {
         self.queue_mutation_record();
-        let old_length = self.Length();
-        let new_length = data.str().encode_utf16().count() as u32;
-        *self.data.borrow_mut() = String::from(data.str());
-        self.content_changed(cx);
+        *self.data.borrow_mut() = data.into();
         let node = self.upcast::<Node>();
-        node.ranges()
-            .replace_code_units(node, 0, old_length, new_length);
+        if !node.ranges_is_empty() {
+            node.ranges().reset_offsets(node);
+        }
+        self.content_changed(cx);
     }
 
     /// <https://dom.spec.whatwg.org/#dom-characterdata-length>
@@ -241,15 +240,17 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
             new_data.push_str(suffix);
         }
         *self.data.borrow_mut() = new_data;
-        self.content_changed(cx);
         // Steps 8-11.
         let node = self.upcast::<Node>();
-        node.ranges().replace_code_units(
-            node,
-            offset,
-            count,
-            arg.str().encode_utf16().count() as u32,
-        );
+        if !node.ranges_is_empty() {
+            node.ranges().replace_code_units(
+                node,
+                offset,
+                count,
+                arg.str().encode_utf16().count() as u32,
+            );
+        }
+        self.content_changed(cx);
         Ok(())
     }
 

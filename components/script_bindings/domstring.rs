@@ -7,18 +7,18 @@ use std::borrow::{Cow, ToOwned};
 use std::cell::{Ref, RefCell, RefMut};
 use std::default::Default;
 use std::ops::Deref;
-use std::ptr::{self, NonNull};
+use std::ptr::NonNull;
 use std::str::FromStr;
 use std::sync::LazyLock;
 use std::{fmt, slice, str};
 
 use html5ever::{LocalName, Namespace};
 use js::context::{JSContext, RawJSContext};
-use js::conversions::{ToJSValConvertible, jsstr_to_string};
+use js::conversions::ToJSValConvertible;
 use js::gc::{HandleValue, MutableHandleValue};
-use js::jsapi::{Heap, JS_GetLatin1StringCharsAndLength, JSString};
-use js::jsval::StringValue;
-use js::rust::{Runtime, Trace};
+use js::jsapi::{JSString, JSVal};
+use js::rust::Trace;
+use js::v8_glue;
 use malloc_size_of::MallocSizeOfOps;
 use num_traits::{ToPrimitive, Zero};
 use regex::Regex;
@@ -26,8 +26,6 @@ use servo_base::text::{Utf8CodeUnitLength, Utf16CodeUnitLength};
 use style::Atom;
 use style::str::HTML_SPACE_CHARACTERS;
 use zeroize::Zeroize;
-
-use crate::trace::RootedTraceableBox;
 
 const ASCII_END: u8 = 0x7E;
 const ASCII_CAPITAL_A: u8 = 0x41;
@@ -39,25 +37,6 @@ const ASCII_NEWLINE: u8 = 0x0A;
 const ASCII_FORMFEED: u8 = 0x0C;
 const ASCII_CR: u8 = 0x0D;
 const ASCII_SPACE: u8 = 0x20;
-
-/// Gets the latin1 bytes from the js engine.
-/// Safety: Make sure the *mut JSString is not null.
-unsafe fn get_latin1_string_bytes(
-    rooted_traceable_box: &RootedTraceableBox<Heap<*mut JSString>>,
-) -> &[u8] {
-    debug_assert!(!rooted_traceable_box.get().is_null());
-    let mut length = 0;
-    unsafe {
-        let chars = JS_GetLatin1StringCharsAndLength(
-            Runtime::get().expect("JS runtime has shut down").as_ptr(),
-            ptr::null(),
-            rooted_traceable_box.get(),
-            &mut length,
-        );
-        assert!(!chars.is_null());
-        slice::from_raw_parts(chars, length)
-    }
-}
 
 /// A type representing the underlying encoded bytes of a [`DOMString`].
 #[derive(Debug)]
@@ -98,9 +77,9 @@ impl EncodedBytes<'_> {
 enum DOMStringType {
     /// A simple rust string
     Rust(String),
-    /// A JS String stored in mozjs.
+    /// Thread-local interner index, never a pointer into the V8 heap.
     #[zeroize(skip)]
-    JSString(RootedTraceableBox<Heap<*mut JSString>>),
+    Latin1(NonNull<JSString>),
     #[cfg(test)]
     /// This is used for testing of the bindings to give
     /// a raw u8 Latin1 encoded string without having a js engine.
@@ -121,8 +100,12 @@ impl DOMStringType {
     fn as_raw_bytes(&self) -> &[u8] {
         match self {
             DOMStringType::Rust(s) => s.as_bytes(),
-            DOMStringType::JSString(rooted_traceable_box) => unsafe {
-                get_latin1_string_bytes(rooted_traceable_box)
+            DOMStringType::Latin1(handle) => {
+                let mut length = 0;
+                let chars = v8_glue::latin1_chars_and_len(handle.as_ptr(), &mut length);
+                assert!(!chars.is_null());
+                // The thread-local interner keeps each boxed byte slice immutable and stable.
+                unsafe { slice::from_raw_parts(chars, length) }
             },
             #[cfg(test)]
             DOMStringType::Latin1Vec(items) => items,
@@ -132,10 +115,8 @@ impl DOMStringType {
     fn ensure_rust_string(&mut self) -> &mut String {
         let new_string = match self {
             DOMStringType::Rust(string) => return string,
-            DOMStringType::JSString(rooted_traceable_box) => {
-                let cx = unsafe { JSContext::get_from_thread() };
-                let cx = cx.as_ref().expect("JS runtime has shut down");
-                unsafe { jsstr_to_string(cx, NonNull::new(rooted_traceable_box.get()).unwrap()) }
+            DOMStringType::Latin1(handle) => {
+                v8_glue::string_text(handle.as_ptr()).expect("interned Latin1 string")
             },
             #[cfg(test)]
             DOMStringType::Latin1Vec(items) => {
@@ -211,22 +192,9 @@ impl Ord for StringView<'_> {
     }
 }
 
-/// Safety comment:
-///
-/// This method will _not_ trace the pointer if the rust string exists.
-/// The js string could be garbage collected and, hence, violating this
-/// could lead to undefined behavior
+// Neither owned bytes nor thread-local string indices refer to a GC object.
 unsafe impl Trace for DOMStringType {
-    unsafe fn trace(&self, tracer: *mut js::jsapi::JSTracer) {
-        unsafe {
-            match self {
-                DOMStringType::Rust(_s) => {},
-                DOMStringType::JSString(rooted_traceable_box) => rooted_traceable_box.trace(tracer),
-                #[cfg(test)]
-                DOMStringType::Latin1Vec(_s) => {},
-            }
-        }
-    }
+    unsafe fn trace(&self, _: *mut js::jsapi::JSTracer) {}
 }
 
 unsafe impl js::gc::Traceable for DOMStringType {
@@ -239,10 +207,7 @@ impl malloc_size_of::MallocSizeOf for DOMStringType {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         match self {
             DOMStringType::Rust(s) => s.size_of(ops),
-            DOMStringType::JSString(_rooted_traceable_box) => {
-                // Managed by JS Engine
-                0
-            },
+            DOMStringType::Latin1(_) => 0,
             #[cfg(test)]
             DOMStringType::Latin1Vec(s) => s.size_of(ops),
         }
@@ -253,7 +218,7 @@ impl std::fmt::Debug for DOMStringType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DOMStringType::Rust(s) => f.debug_struct("DOMString").field("rust_string", s).finish(),
-            DOMStringType::JSString(_rooted_traceable_box) => f.debug_struct("DOMString").finish(),
+            DOMStringType::Latin1(_) => f.debug_struct("DOMString").finish(),
             #[cfg(test)]
             DOMStringType::Latin1Vec(s) => f
                 .debug_struct("DOMString")
@@ -291,8 +256,7 @@ impl std::fmt::Debug for DOMStringType {
 /// unify the `DOMString` and `USVString` types, both in the WebIDL standard
 /// and in Servo.)
 ///
-/// This string class will keep either the Reference to the mozjs object alive
-/// or will have an internal rust string.
+/// This string holds either an interned Latin1 handle or a Rust string.
 /// We currently default to doing most of the string operation on the rust side.
 /// You should use `str()` to get the Rust string (represented by a `StringView`
 /// which you can deref to a `&str`). You should assume that this conversion is
@@ -318,29 +282,21 @@ impl DOMString {
         Default::default()
     }
 
-    /// Creates the string from js. If the string can be encoded in latin1, just take the reference
-    /// to the JSString. Otherwise do the conversion to utf8 now.
+    /// Keep Latin1 values in the V8 bridge's interner until a caller needs UTF-8.
     pub fn from_js_string(
         cx: &mut JSContext,
         value: HandleValue,
     ) -> Result<DOMString, DOMStringErrorType> {
-        let string_ptr = unsafe { js::rust::ToString(cx, value) };
-        if string_ptr.is_null() {
-            debug!("ToString failed");
-            Err(DOMStringErrorType::JSConversionError)
+        let handle = NonNull::new(unsafe { js::rust::ToString(cx, value) })
+            .ok_or(DOMStringErrorType::JSConversionError)?;
+        let inner = if v8_glue::has_latin1_chars(handle.as_ptr()) {
+            DOMStringType::Latin1(handle)
         } else {
-            let latin1 = unsafe { js::jsapi::JS_DeprecatedStringHasLatin1Chars(string_ptr) };
-            let inner = if latin1 {
-                let h = RootedTraceableBox::from_box(Heap::boxed(string_ptr));
-                DOMStringType::JSString(h)
-            } else {
-                // We need to convert the string anyway as it is not just latin1
-                DOMStringType::Rust(unsafe {
-                    jsstr_to_string(cx, NonNull::new(string_ptr).unwrap())
-                })
-            };
-            Ok(DOMString(RefCell::new(inner)))
-        }
+            DOMStringType::Rust(
+                v8_glue::string_text(handle.as_ptr()).ok_or(DOMStringErrorType::JSConversionError)?,
+            )
+        };
+        Ok(DOMString(RefCell::new(inner)))
     }
 
     /// Transforms the internal storage of this [`DOMString`] into a Rust string if it is not
@@ -348,22 +304,6 @@ impl DOMString {
     fn ensure_rust_string(&self) -> RefMut<'_, String> {
         let inner = self.0.borrow_mut();
         RefMut::map(inner, |inner| inner.ensure_rust_string())
-    }
-
-    /// Debug the current  state of the string without modifying it.
-    #[expect(unused)]
-    fn debug_js(&self, cx: &JSContext) {
-        match *self.0.borrow() {
-            DOMStringType::Rust(ref s) => info!("Rust String ({})", s),
-            DOMStringType::JSString(ref rooted_traceable_box) => {
-                let s = unsafe {
-                    jsstr_to_string(cx, NonNull::new(rooted_traceable_box.get()).unwrap())
-                };
-                info!("JSString ({})", s);
-            },
-            #[cfg(test)]
-            DOMStringType::Latin1Vec(ref items) => info!("Latin1 string"),
-        }
     }
 
     /// Returns the underlying rust string.
@@ -779,8 +719,8 @@ impl ToJSValConvertible for DOMString {
             DOMStringType::Rust(ref s) => unsafe {
                 s.to_jsval(cx, rval);
             },
-            DOMStringType::JSString(ref rooted_traceable_box) => unsafe {
-                rval.set(StringValue(&*rooted_traceable_box.get()));
+            DOMStringType::Latin1(handle) => {
+                rval.set(JSVal::from_string(handle.as_ptr()));
             },
             #[cfg(test)]
             DOMStringType::Latin1Vec(ref items) => {
@@ -915,7 +855,7 @@ impl From<DOMString> for String {
         let inner = val.0.take();
         match inner {
             DOMStringType::Rust(s) => s,
-            DOMStringType::JSString(_) => unreachable!(),
+            DOMStringType::Latin1(_) => unreachable!(),
             #[cfg(test)]
             DOMStringType::Latin1Vec(items) => String::from_utf8(items).expect("Not valid latin1"),
         }
@@ -928,7 +868,7 @@ impl From<DOMString> for Vec<u8> {
         let inner = value.0.take();
         match inner {
             DOMStringType::Rust(s) => s.into_bytes(),
-            DOMStringType::JSString(_) => unreachable!(),
+            DOMStringType::Latin1(_) => unreachable!(),
             #[cfg(test)]
             DOMStringType::Latin1Vec(items) => items,
         }

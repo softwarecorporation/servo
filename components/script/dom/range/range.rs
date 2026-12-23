@@ -1396,6 +1396,11 @@ impl WeakRangeVec {
         });
     }
 
+    /// Replacing the entire string collapses every endpoint in this node to zero.
+    pub(crate) fn reset_offsets(&self, node: &Node) {
+        self.map_offset_above(node, 0, |_| 0);
+    }
+
     /// Used for steps 8-11. when replacing character data.
     /// <https://dom.spec.whatwg.org/#concept-cd-replace>
     pub(crate) fn replace_code_units(
@@ -1406,10 +1411,10 @@ impl WeakRangeVec {
         added_code_units: u32,
     ) {
         self.map_offset_above(node, offset, |range_offset| {
-            if range_offset <= offset + removed_code_units {
+            if range_offset - offset <= removed_code_units {
                 offset
             } else {
-                range_offset + added_code_units - removed_code_units
+                range_offset - removed_code_units + added_code_units
             }
         });
     }
