@@ -63,6 +63,47 @@ const MAX_SVG_PIXMAP_DIMENSION: u32 = 5000;
 // Helper functions.
 // ======================================================================
 
+// usvg defaults a missing dimension to the corresponding viewBox length. Resolve
+// it before conversion so both the rasterization viewport and metadata agree.
+fn svg_with_intrinsic_size(root: usvg::roxmltree::Node<'_, '_>) -> Option<String> {
+    let (length, missing) = match (root.attribute("width"), root.attribute("height")) {
+        (Some(width), None) => (width, "height"),
+        (None, Some(height)) => (height, "width"),
+        _ => return None,
+    };
+    let view_box = root.attribute_node("viewBox")?;
+    let mut values = view_box
+        .value()
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<f32>().ok().filter(|v| v.is_finite()));
+    let _x = values.next()??;
+    let _y = values.next()??;
+    let width = values.next()??;
+    let height = values.next()??;
+    if values.next().is_some() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+
+    let length = length.trim();
+    let number = length
+        .strip_suffix("px")
+        .unwrap_or(length)
+        .parse::<f32>()
+        .ok()?;
+    let size = if missing == "height" {
+        number * (height / width)
+    } else {
+        number * (width / height)
+    };
+    if !size.is_finite() || size <= 0.0 {
+        return None;
+    }
+    let mut svg = root.document().input_text().to_owned();
+    svg.insert_str(view_box.range().start, &format!("{missing}=\"{size}\" "));
+    Some(svg)
+}
+
 fn parse_svg_document_in_memory(
     bytes: &[u8],
     fontdb: Arc<fontdb::Database>,
@@ -81,7 +122,27 @@ fn parse_svg_document_in_memory(
         ..usvg::Options::default()
     };
 
-    usvg::Tree::from_data(bytes, &opt)
+    let parse = || {
+        let decompressed;
+        let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
+            decompressed = usvg::decompress_svgz(bytes)?;
+            &decompressed[..]
+        } else {
+            bytes
+        };
+        let text = std::str::from_utf8(bytes).map_err(|_| usvg::Error::NotAnUtf8Str)?;
+        let options = usvg::roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        };
+        let doc = usvg::roxmltree::Document::parse_with_options(text, options)
+            .map_err(usvg::Error::ParsingFailed)?;
+        if let Some(svg) = svg_with_intrinsic_size(doc.root_element()) {
+            return usvg::Tree::from_str(&svg, &opt);
+        }
+        usvg::Tree::from_xmltree(&doc, &opt)
+    };
+    parse()
         .inspect_err(|error| {
             warn!("Error when parsing SVG data: {error}");
         })

@@ -7,6 +7,7 @@
 //! perform checkpoints at appropriate times, as well as enqueue microtasks as required.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::mem;
 use std::rc::Rc;
 
@@ -35,6 +36,9 @@ use crate::script_thread::ScriptThread;
 pub(crate) struct MicrotaskQueue {
     /// The list of enqueued microtasks that will be invoked at the next microtask checkpoint.
     microtask_queue: DomRefCell<Vec<Microtask>>,
+    // V8 holds only the job ID. Keep the elements and decode promises traced here.
+    image_jobs: DomRefCell<HashMap<u32, ImageElementMicrotask>>,
+    next_image_job: Cell<u32>,
     /// <https://html.spec.whatwg.org/multipage/#performing-a-microtask-checkpoint>
     performing_a_microtask_checkpoint: Cell<bool>,
 }
@@ -79,12 +83,35 @@ pub(crate) struct UserMicrotask {
     pub(crate) pipeline: PipelineId,
 }
 
+impl js::v8_glue::promises::HostMicrotask for ImageElementMicrotask {
+    fn run(cx: &mut js::context::JSContext, id: u32) {
+        let queue = ScriptThread::microtask_queue();
+        let job = queue.image_jobs.borrow_mut().remove(&id);
+        if let Some(task) = job {
+            let mut realm = task.enter_realm(cx);
+            task.handler(&mut realm);
+        }
+    }
+}
+
 impl MicrotaskQueue {
     /// Add a new microtask to this queue. It will be invoked as part of the next
     /// microtask checkpoint.
     #[expect(unsafe_code)]
     pub(crate) fn enqueue(&self, job: Microtask, cx: JSContext) {
-        self.microtask_queue.borrow_mut().push(job);
+        if let Microtask::ImageElement(task) = job {
+            let id = self.next_image_job.get();
+            if !self.image_jobs.borrow().contains_key(&id) &&
+                js::v8_glue::promises::enqueue_from_script::<ImageElementMicrotask>(id)
+            {
+                self.next_image_job.set(id.wrapping_add(1));
+                self.image_jobs.borrow_mut().insert(id, task);
+                return;
+            }
+            self.microtask_queue.borrow_mut().push(Microtask::ImageElement(task));
+        } else {
+            self.microtask_queue.borrow_mut().push(job);
+        }
         unsafe { JobQueueMayNotBeEmpty(&cx) };
     }
 
@@ -205,10 +232,11 @@ impl MicrotaskQueue {
     }
 
     pub(crate) fn empty(&self) -> bool {
-        self.microtask_queue.borrow().is_empty()
+        self.microtask_queue.borrow().is_empty() && self.image_jobs.borrow().is_empty()
     }
 
     pub(crate) fn clear(&self) {
         self.microtask_queue.borrow_mut().clear();
+        self.image_jobs.borrow_mut().clear();
     }
 }

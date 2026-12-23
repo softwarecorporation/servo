@@ -8,7 +8,6 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 use std::{char, mem};
 
-use app_units::Au;
 use cssparser::{Parser, ParserInput};
 use dom_struct::dom_struct;
 use euclid::default::Point2D;
@@ -29,7 +28,6 @@ use net_traits::{
 use num_traits::ToPrimitive;
 use pixels::{CorsStatus, ImageMetadata, Snapshot};
 use regex::Regex;
-use rustc_hash::FxHashSet;
 use script_bindings::cell::{DomRefCell, RefMut};
 use servo_url::ServoUrl;
 use servo_url::origin::MutableOrigin;
@@ -103,29 +101,6 @@ const SUPPORTED_IMAGE_MIME_TYPES: &[&str] = &[
     "image/webp",
 ];
 
-#[derive(Clone, Copy, Debug)]
-enum ParseState {
-    InDescriptor,
-    InParens,
-    AfterDescriptor,
-}
-
-/// <https://html.spec.whatwg.org/multipage/#source-set>
-#[derive(MallocSizeOf)]
-pub(crate) struct SourceSet {
-    image_sources: Vec<ImageSource>,
-    source_size: SourceSizeList,
-}
-
-impl SourceSet {
-    fn new() -> SourceSet {
-        SourceSet {
-            image_sources: Vec::new(),
-            source_size: SourceSizeList::empty(),
-        }
-    }
-}
-
 #[derive(Clone, Debug, MallocSizeOf, PartialEq)]
 pub struct ImageSource {
     pub url: String,
@@ -179,7 +154,6 @@ pub(crate) struct HTMLImageElement {
     pending_request: DomRefCell<ImageRequest>,
     form_owner: MutNullableDom<HTMLFormElement>,
     generation: Cell<u32>,
-    source_set: DomRefCell<SourceSet>,
     /// <https://html.spec.whatwg.org/multipage/#concept-img-dimension-attribute-source>
     /// Always non-null after construction.
     dimension_attribute_source: MutNullableDom<Element>,
@@ -642,38 +616,23 @@ impl HTMLImageElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#create-a-source-set>
-    fn create_source_set(&self) -> SourceSet {
+    fn create_source_set(&self) -> Vec<ImageSource> {
         let element = self.upcast::<Element>();
-
-        // Step 1. Let source set be an empty source set.
-        let mut source_set = SourceSet::new();
-
-        // Step 2. If srcset is not an empty string, then set source set to the result of parsing
-        // srcset.
-        if let Some(srcset) = element.get_attribute_string_value(&local_name!("srcset")) {
-            source_set.image_sources = parse_a_srcset_attribute(&srcset);
-        }
-
-        // Step 3. Set source set's source size to the result of parsing sizes with img.
-        if let Some(sizes) = element.get_attribute_string_value(&local_name!("sizes")) {
-            source_set.source_size = parse_a_sizes_attribute(&sizes);
-        }
+        let mut sources = element
+            .get_attribute_string_value(&local_name!("srcset"))
+            .map(|srcset| parse_a_srcset_attribute(&srcset))
+            .unwrap_or_default();
 
         // Step 4. If default source is not the empty string and source set does not contain an
         // image source with a pixel density descriptor value of 1, and no image source with a width
         // descriptor, append default source to source set.
-        let src = element.get_string_attribute(&local_name!("src"));
-        let no_density_source_of_1 = source_set
-            .image_sources
-            .iter()
-            .all(|source| source.descriptor.density != Some(1.));
-        let no_width_descriptor = source_set
-            .image_sources
-            .iter()
-            .all(|source| source.descriptor.width.is_none());
-        if !src.is_empty() && no_density_source_of_1 && no_width_descriptor {
-            source_set.image_sources.push(ImageSource {
-                url: String::from(src),
+        if sources.iter().all(|source| {
+            source.descriptor.density != Some(1.) && source.descriptor.width.is_none()
+        }) && let Some(src) = element.get_attribute_string_value(&local_name!("src"))
+            && !src.is_empty()
+        {
+            sources.push(ImageSource {
+                url: src,
                 descriptor: Descriptor {
                     width: None,
                     density: None,
@@ -681,221 +640,117 @@ impl HTMLImageElement {
             })
         }
 
-        // Step 5. Normalize the source densities of source set.
-        self.normalise_source_densities(&mut source_set);
-
-        // Step 6. Return source set.
-        source_set
+        sources
     }
 
     /// <https://html.spec.whatwg.org/multipage/#update-the-source-set>
-    fn update_source_set(&self) {
-        // Step 1. Set el's source set to an empty source set.
-        *self.source_set.borrow_mut() = SourceSet::new();
-
-        // Step 2. Let elements be « el ».
-        // Step 3. If el is an img element whose parent node is a picture element, then replace the
-        // contents of elements with el's parent node's child elements, retaining relative order.
-        // Step 4. Let img be el if el is an img element, otherwise null.
+    fn picture_source(&self) -> Option<(DomRoot<Element>, Vec<ImageSource>)> {
         let elem = self.upcast::<Element>();
-        let parent = elem.upcast::<Node>().GetParentElement();
-        let elements = match parent.as_ref() {
-            Some(p) => {
-                if p.is::<HTMLPictureElement>() {
-                    p.upcast::<Node>()
-                        .children()
-                        .filter_map(DomRoot::downcast::<Element>)
-                        .map(|n| DomRoot::from_ref(&*n))
-                        .collect()
-                } else {
-                    vec![DomRoot::from_ref(elem)]
-                }
-            },
-            None => vec![DomRoot::from_ref(elem)],
-        };
-
-        // Step 5. For each child in elements:
-        for element in &elements {
-            // Step 5.1. If child is el:
-            if *element == DomRoot::from_ref(elem) {
-                // Step 5.1.10. Set el's source set to the result of creating a source set given
-                // default source, srcset, sizes, and img.
-                *self.source_set.borrow_mut() = self.create_source_set();
-
-                // Step 5.1.11. Return.
-                return;
+        let parent = elem
+            .upcast::<Node>()
+            .GetParentElement()
+            .filter(|p| p.is::<HTMLPictureElement>())?;
+        for element in parent
+            .upcast::<Node>()
+            .children()
+            .filter_map(DomRoot::downcast::<Element>)
+        {
+            if &*element == elem {
+                break;
             }
             // Step 5.2. If child is not a source element, then continue.
             if !element.is::<HTMLSourceElement>() {
                 continue;
             }
 
-            let mut source_set = SourceSet::new();
-
-            // Step 5.3. If child does not have a srcset attribute, continue to the next child.
-            // Step 5.4. Parse child's srcset attribute and let source set be the returned source
-            // set.
-            match element.get_attribute_string_value(&local_name!("srcset")) {
-                Some(srcset) => {
-                    source_set.image_sources = parse_a_srcset_attribute(&srcset);
-                },
-                _ => continue,
-            }
-
-            // Step 5.5. If source set has zero image sources, continue to the next child.
-            if source_set.image_sources.is_empty() {
+            let Some(srcset) = element.get_attribute_string_value(&local_name!("srcset")) else {
+                continue;
+            };
+            let sources = parse_a_srcset_attribute(&srcset);
+            if sources.is_empty() {
                 continue;
             }
 
             // Step 5.6. If child has a media attribute, and its value does not match the
             // environment, continue to the next child.
-            if let Some(media) = element.get_attribute_string_value(&local_name!("media")) &&
-                !MediaList::matches_environment(&element.owner_document(), &media)
+            if let Some(media) = element.get_attribute_string_value(&local_name!("media"))
+                && !MediaList::matches_environment(&element.owner_document(), &media)
             {
                 continue;
             }
 
-            // Step 5.7. Parse child's sizes attribute with img, and let source set's source size be
-            // the returned value.
-            if let Some(sizes) = element.get_attribute_string_value(&local_name!("sizes")) {
-                source_set.source_size = parse_a_sizes_attribute(&sizes);
-            }
-
             // Step 5.8. If child has a type attribute, and its value is an unknown or unsupported
             // MIME type, continue to the next child.
-            if let Some(type_) = element.get_attribute_string_value(&local_name!("type")) &&
-                !is_supported_image_mime_type(&type_)
+            if let Some(type_) = element.get_attribute_string_value(&local_name!("type"))
+                && !is_supported_image_mime_type(&type_)
             {
                 continue;
             }
 
             // Step 5.9. If child has width or height attributes, set el's dimension attribute
             // source to child. Otherwise, set el's dimension attribute source to el.
-            if element.has_attribute(&local_name!("width")) ||
-                element.has_attribute(&local_name!("height"))
+            if element.has_attribute(&local_name!("width"))
+                || element.has_attribute(&local_name!("height"))
             {
-                self.dimension_attribute_source.set(Some(element));
+                self.dimension_attribute_source.set(Some(&element));
             } else {
                 self.dimension_attribute_source.set(Some(elem));
             }
 
-            // Step 5.10. Normalize the source densities of source set.
-            self.normalise_source_densities(&mut source_set);
-
-            // Step 5.11. Set el's source set to source set.
-            *self.source_set.borrow_mut() = source_set;
-
-            // Step 5.12. Return.
-            return;
+            return Some((element, sources));
         }
+        None
     }
 
-    fn evaluate_source_size_list(&self, source_size_list: &SourceSizeList) -> Au {
+    fn source_size(&self, element: &Element) -> f64 {
+        let sizes = element
+            .get_attribute_string_value(&local_name!("sizes"))
+            .map(|sizes| parse_a_sizes_attribute(&sizes))
+            .unwrap_or_else(SourceSizeList::empty);
         let document = self.owner_document();
-        let quirks_mode = document.quirks_mode();
-        source_size_list.evaluate(document.window().layout().device(), quirks_mode)
-    }
-
-    /// <https://html.spec.whatwg.org/multipage/#normalise-the-source-densities>
-    fn normalise_source_densities(&self, source_set: &mut SourceSet) {
-        // Step 1. Let source size be source set's source size.
-        let source_size = self.evaluate_source_size_list(&source_set.source_size);
-
-        // Step 2. For each image source in source set:
-        for image_source in &mut source_set.image_sources {
-            // Step 2.1. If the image source has a pixel density descriptor, continue to the next
-            // image source.
-            if image_source.descriptor.density.is_some() {
-                continue;
-            }
-
-            // Step 2.2. Otherwise, if the image source has a width descriptor, replace the width
-            // descriptor with a pixel density descriptor with a value of the width descriptor value
-            // divided by source size and a unit of x.
-            if let Some(width) = image_source.descriptor.width {
-                image_source.descriptor.density = Some(width as f64 / source_size.to_f64_px());
-            } else {
-                // Step 2.3. Otherwise, give the image source a pixel density descriptor of 1x.
-                image_source.descriptor.density = Some(1_f64);
-            }
-        }
+        sizes
+            .evaluate(document.window().layout().device(), document.quirks_mode())
+            .to_f64_px()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#select-an-image-source>
     fn select_image_source(&self) -> Option<(USVString, f64)> {
-        // Step 1. Update the source set for el.
-        self.update_source_set();
-
-        // Step 2. If el's source set is empty, return null as the URL and undefined as the pixel
-        // density.
-        if self.source_set.borrow().image_sources.is_empty() {
-            return None;
-        }
-
-        // Step 3. Return the result of selecting an image from el's source set.
-        self.select_image_source_from_source_set()
-    }
-
-    /// <https://html.spec.whatwg.org/multipage/#select-an-image-source-from-a-source-set>
-    fn select_image_source_from_source_set(&self) -> Option<(USVString, f64)> {
-        // Step 1. If an entry b in sourceSet has the same associated pixel density descriptor as an
-        // earlier entry a in sourceSet, then remove entry b. Repeat this step until none of the
-        // entries in sourceSet have the same associated pixel density descriptor as an earlier
-        // entry.
-        let source_set = self.source_set.borrow();
-        let len = source_set.image_sources.len();
-
-        // Using FxHash is ok here as the indices are just 0..len
-        let mut repeat_indices = FxHashSet::default();
-        for outer_index in 0..len {
-            if repeat_indices.contains(&outer_index) {
-                continue;
-            }
-            let imgsource = &source_set.image_sources[outer_index];
-            let pixel_density = imgsource.descriptor.density.unwrap();
-            for inner_index in (outer_index + 1)..len {
-                let imgsource2 = &source_set.image_sources[inner_index];
-                if pixel_density == imgsource2.descriptor.density.unwrap() {
-                    repeat_indices.insert(inner_index);
-                }
-            }
-        }
-
-        let mut max = (0f64, 0);
-        let img_sources = &mut vec![];
-        for (index, image_source) in source_set.image_sources.iter().enumerate() {
-            if repeat_indices.contains(&index) {
-                continue;
-            }
-            let den = image_source.descriptor.density.unwrap();
-            if max.0 < den {
-                max = (den, img_sources.len());
-            }
-            img_sources.push(image_source);
-        }
-
-        // Step 2. In an implementation-defined manner, choose one image source from sourceSet. Let
-        // selectedSource be this choice.
-        let mut best_candidate = max;
+        let (element, sources) = self.picture_source().unwrap_or_else(|| {
+            let elem = self.upcast::<Element>();
+            self.dimension_attribute_source.set(Some(elem));
+            (DomRoot::from_ref(elem), self.create_source_set())
+        });
+        let mut size = None;
+        let mut best: Option<(USVString, f64)> = None;
         let device_pixel_ratio = self
             .owner_document()
             .window()
             .viewport_details()
             .hidpi_scale_factor
             .get() as f64;
-        for (index, image_source) in img_sources.iter().enumerate() {
-            let current_den = image_source.descriptor.density.unwrap();
-            if current_den < best_candidate.0 && current_den >= device_pixel_ratio {
-                best_candidate = (current_den, index);
+        for source in sources {
+            let density = match source.descriptor.width {
+                Some(width) => {
+                    width as f64 / *size.get_or_insert_with(|| self.source_size(&element))
+                },
+                None => source.descriptor.density.unwrap_or(1.),
+            };
+            // Prefer the smallest adequate density, otherwise the largest available.
+            // Strict comparisons keep the first URL at each density.
+            if best.as_ref().is_none_or(|&(_, previous)| {
+                if previous < device_pixel_ratio {
+                    density > previous
+                } else {
+                    density >= device_pixel_ratio && density < previous
+                }
+            }) {
+                best = Some((USVString(source.url), density));
+                if density == device_pixel_ratio {
+                    break;
+                }
             }
         }
-        let selected_source = img_sources.remove(best_candidate.1).clone();
-
-        // Step 3. Return selectedSource and its associated pixel density.
-        Some((
-            USVString(selected_source.url),
-            selected_source.descriptor.density.unwrap(),
-        ))
+        best
     }
 
     fn init_image_request(
@@ -1535,7 +1390,6 @@ impl HTMLImageElement {
             }),
             form_owner: Default::default(),
             generation: Default::default(),
-            source_set: DomRefCell::new(SourceSet::new()),
             dimension_attribute_source: Default::default(),
             last_selected_source: DomRefCell::new(None),
             image_decode_promises: DomRefCell::new(vec![]),
@@ -2279,9 +2133,6 @@ pub fn parse_a_srcset_attribute(input: &str) -> Vec<ImageSource> {
         // of the string to prase.
         current_index += url.len();
 
-        // 7. Let descriptors be a new empty list.
-        let mut descriptors = Vec::new();
-
         // > 8. If url ends with U+002C (,), then:
         // >    1. Remove all trailing U+002C COMMA characters from url. If this removed
         // >       more than one character, that is a parse error.
@@ -2297,105 +2148,23 @@ pub fn parse_a_srcset_attribute(input: &str) -> Vec<ImageSource> {
             continue;
         }
 
-        // Otherwise:
-        // > 8.1. Descriptor tokenizer: Skip ASCII whitespace within input given position.
-        let descriptors_string = &input[current_index..];
-        let (spaces, descriptors_string) =
-            collect_sequence_characters(descriptors_string, |character| {
-                character.is_ascii_whitespace()
-            });
-        current_index += spaces.len();
-
-        // > 8.2. Let current descriptor be the empty string.
-        let mut current_descriptor = String::new();
-
-        // > 8.3. Let state be "in descriptor".
-        let mut state = ParseState::InDescriptor;
-
-        // > 8.4. Let c be the character at position. Do the following depending on the value of
-        // > state. For the purpose of this step, "EOF" is a special character representing
-        // > that position is past the end of input.
-        let mut characters = descriptors_string.chars();
-        let mut character = characters.next();
-        if let Some(character) = character {
-            current_index += character.len_utf8();
-        }
-
-        loop {
-            match (state, character) {
-                (ParseState::InDescriptor, Some(character)) if character.is_ascii_whitespace() => {
-                    // > If current descriptor is not empty, append current descriptor to
-                    // > descriptors and let current descriptor be the empty string. Set
-                    // > state to after descriptor.
-                    if !current_descriptor.is_empty() {
-                        descriptors.push(current_descriptor);
-                        current_descriptor = String::new();
-                        state = ParseState::AfterDescriptor;
-                    }
-                },
-                (ParseState::InDescriptor, Some(',')) => {
-                    // > Advance position to the next character in input. If current descriptor
-                    // > is not empty, append current descriptor to descriptors. Jump to the
-                    // > step labeled descriptor parser.
-                    if !current_descriptor.is_empty() {
-                        descriptors.push(current_descriptor);
-                    }
-                    break;
-                },
-                (ParseState::InDescriptor, Some('(')) => {
-                    // > Append c to current descriptor. Set state to in parens.
-                    current_descriptor.push('(');
-                    state = ParseState::InParens;
-                },
-                (ParseState::InDescriptor, Some(character)) => {
-                    // > Append c to current descriptor.
-                    current_descriptor.push(character);
-                },
-                (ParseState::InDescriptor, None) => {
-                    // > If current descriptor is not empty, append current descriptor to
-                    // > descriptors. Jump to the step labeled descriptor parser.
-                    if !current_descriptor.is_empty() {
-                        descriptors.push(current_descriptor);
-                    }
-                    break;
-                },
-                (ParseState::InParens, Some(')')) => {
-                    // > Append c to current descriptor. Set state to in descriptor.
-                    current_descriptor.push(')');
-                    state = ParseState::InDescriptor;
-                },
-                (ParseState::InParens, Some(character)) => {
-                    // Append c to current descriptor.
-                    current_descriptor.push(character);
-                },
-                (ParseState::InParens, None) => {
-                    // > Append current descriptor to descriptors. Jump to the step
-                    // > labeled descriptor parser.
-                    descriptors.push(current_descriptor);
-                    break;
-                },
-                (ParseState::AfterDescriptor, Some(character))
-                    if character.is_ascii_whitespace() =>
-                {
-                    // > Stay in this state.
-                },
-                (ParseState::AfterDescriptor, Some(_)) => {
-                    // > Set state to in descriptor. Set position to the previous
-                    // > character in input.
-                    state = ParseState::InDescriptor;
-                    continue;
-                },
-                (ParseState::AfterDescriptor, None) => {
-                    // > Jump to the step labeled descriptor parser.
-                    break;
-                },
-            }
-
-            character = characters.next();
-            if let Some(character) = character {
-                current_index += character.len_utf8();
-            }
-        }
+        // Step 8. Parentheses invalidate a descriptor, but commas inside them
+        // still belong to this candidate. Only split after finding its boundary.
+        let remaining = &input[current_index..];
+        let mut in_parens = false;
+        let end = remaining.bytes().position(|byte| match byte {
+            b'(' => {
+                in_parens = true;
+                false
+            },
+            b')' => {
+                in_parens = false;
+                false
+            },
+            _ => byte == b',' && !in_parens,
+        });
+        let descriptors = &remaining[..end.unwrap_or(remaining.len())];
+        current_index += descriptors.len() + usize::from(end.is_some());
 
         // > 9. Descriptor parser: Let error be no.
         let mut error = false;
@@ -2408,7 +2177,7 @@ pub fn parse_a_srcset_attribute(input: &str) -> Vec<ImageSource> {
 
         // > 13. For each descriptor in descriptors, run the appropriate set of steps from
         // > the following list:
-        for descriptor in descriptors.into_iter() {
+        for descriptor in descriptors.split_ascii_whitespace() {
             let Some(last_character) = descriptor.chars().last() else {
                 break;
             };

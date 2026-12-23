@@ -37,6 +37,39 @@ pub fn checkpoint() {
     }
 }
 
+pub trait HostMicrotask {
+    fn run(cx: &mut crate::context::JSContext, id: u32);
+}
+
+fn run_host_task<H: HostMicrotask>(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _: v8::ReturnValue,
+) {
+    let id = v8::Local::<v8::Uint32>::try_from(args.data()).expect("host task id");
+    if let Some(mut cx) = super::thread_js_context() {
+        in_caller_scope(scope, || H::run(&mut cx, id.value()));
+    }
+}
+
+/// Keep DOM jobs scheduled by a script in FIFO order with that script's await continuations.
+pub fn enqueue_from_script<H: HostMicrotask>(id: u32) -> bool {
+    if super::CALLER_SCOPE.get().is_null() {
+        return false;
+    }
+    with_scope(|scope| {
+        let data = v8::Integer::new_from_unsigned(scope, id);
+        let Some(task) = v8::Function::builder(run_host_task::<H>)
+            .data(data.into())
+            .build(scope)
+        else {
+            return false;
+        };
+        scope.enqueue_microtask(task);
+        true
+    })
+}
+
 fn promise<'s>(
     scope: &v8::PinScope<'s, '_>,
     object: *mut JSObject,
