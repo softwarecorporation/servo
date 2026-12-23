@@ -2869,99 +2869,129 @@ pub fn compile_script_from_source_ptr(source: *const std::ffi::c_void) -> *mut j
     }
 }
 
-/// Compiles an event handler written in a page: the function called `name`
-/// with the parameters `args`, whose body is `source`. The objects of
-/// `scope` are in scope of the body as they are in `with` statements, the
-/// last of them first: the element, then its form, then the document. Returns
-/// the handle of a function whose object is the handler, or null when the
-/// text does not compile.
-pub fn compile_function(
-    scope: &[*mut jsapi::JSObject],
-    name: *const std::ffi::c_char,
-    nargs: u32,
-    args: *const *const std::ffi::c_char,
-    source: *const std::ffi::c_void,
-) -> *mut jsapi::JSFunction {
-    let Some(source) = take_source_text(source) else {
-        return ptr::null_mut();
-    };
-    // SAFETY: the caller gives strings that end with a zero byte.
-    let word = |text: *const std::ffi::c_char| unsafe {
-        if text.is_null() {
-            String::new()
-        } else {
-            std::ffi::CStr::from_ptr(text)
-                .to_string_lossy()
-                .into_owned()
-        }
-    };
-    let name = identifier(&word(name));
-    let parameters: Vec<String> = if args.is_null() {
-        Vec::new()
-    } else {
-        // SAFETY: the caller gives `nargs` strings that end with a zero byte.
-        let names = unsafe { std::slice::from_raw_parts(args, nargs as usize) };
-        names.iter().map(|name| identifier(&word(*name))).collect()
-    };
-    let parameters = parameters.join(", ");
-    // A function in strict mode cannot hold a `with` statement.
-    let strict = source.trim_start().starts_with("'use strict'")
-        || source.trim_start().starts_with("\"use strict\"");
-    let text = if strict || scope.is_empty() {
-        format!("(function {name}({parameters}) {{\n{source}\n}})")
-    } else {
-        let opens: String = (0..scope.len())
-            .rev()
-            .map(|at| format!("with (__rv8_scope[{at}]) {{ "))
-            .collect();
-        let closes = "}".repeat(scope.len());
-        format!(
-            "(function (__rv8_scope) {{ return function {name}({parameters}) {{ {opens}\n{source}\n{closes} }} }})"
-        )
-    };
-    let made = with_scope(|hs| {
-        v8::tc_scope!(tc, hs);
-        let text = v8::String::new(tc, &text)?;
-        let made = v8::Script::compile(tc, text, None)?.run(tc)?;
-        let handler = if scope.is_empty() {
-            made.to_object(tc)?
-        } else {
-            let factory = v8::Local::<v8::Function>::try_from(made).ok()?;
-            let scope_objects = v8::Array::new(tc, scope.len() as i32);
-            for (at, object) in scope.iter().enumerate() {
-                let object = v8::Local::new(tc, lookup_object(*object)?);
-                scope_objects.set_index(tc, at as u32, object.into())?;
-            }
-            let undefined = v8::undefined(tc).into();
-            factory
-                .call(tc, undefined, &[scope_objects.into()])?
-                .to_object(tc)?
-        };
-        Some(store_object(tc, handler))
-    });
-    let Some(made) = made else {
-        return ptr::null_mut();
-    };
-    let fun = allocate_function_handle();
-    FUNCTION_OBJECTS.with(|objects| {
-        objects.borrow_mut().insert(fun as usize, made as usize);
-    });
-    fun
+struct HandlerFactory {
+    realm: usize,
+    depth: usize,
+    name: String,
+    body: String,
+    filename: String,
+    line: usize,
+    function: v8::Global<v8::Function>,
 }
 
-/// `name` when a script may use it as the name of a function or of a
-/// parameter, and nothing when it may not.
-fn identifier(name: &str) -> String {
-    let mut chars = name.chars();
-    if chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_' || first == '$')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-    {
-        name.to_owned()
-    } else {
-        String::new()
-    }
+thread_local! {
+    // Repeated attributes can share code, never a receiver or its scope chain.
+    static LAST_HANDLER: RefCell<Option<HandlerFactory>> = const { RefCell::new(None) };
+}
+
+/// Compile on the first read or dispatch. V8 rejects proxies (including
+/// Document and HTMLFormElement) in CompileFunction's context extensions.
+/// Establish those environments outside the handler so strict directives,
+/// parameter shadowing and Function.prototype.toString all work normally.
+pub fn compile_event_handler(
+    scope: &[*mut jsapi::JSObject],
+    name: &str,
+    source: &str,
+    filename: &str,
+    line: usize,
+) -> Option<*mut jsapi::JSObject> {
+    use v8::script_compiler::{self, CompileOptions, NoCacheReason, Source};
+    let realm = CURRENT_REALM.with_borrow(|current| *current)?;
+    with_scope(|hs| {
+        v8::tc_scope!(tc, hs);
+        let depth = scope.len();
+        let cached = LAST_HANDLER.with_borrow(|last| {
+            let entry = last.as_ref()?;
+            (entry.realm == realm &&
+                entry.depth == depth &&
+                entry.name == name &&
+                entry.body == source &&
+                entry.line == line &&
+                entry.filename == filename)
+                .then(|| v8::Local::new(tc, &entry.function))
+        });
+        let factory = if let Some(factory) = cached {
+            factory
+        } else {
+            let args: &[&str] = if depth == 0 && name == "onerror" {
+                &["event", "source", "lineno", "colno", "error"]
+            } else {
+                &["event"]
+            };
+            let parameters = args
+                .iter()
+                .map(|arg| v8::String::new(tc, arg))
+                .collect::<Option<Vec<_>>>()?;
+            let origin = v8::ScriptOrigin::new(
+                tc,
+                v8::String::new(tc, filename)?.into(),
+                i32::try_from(line.saturating_sub(1)).ok()?,
+                0,
+                false,
+                -1,
+                None,
+                false,
+                false,
+                false,
+                None,
+            );
+            // Parse the attribute as a function body before embedding it. Invalid
+            // braces must not escape the function and run code during a read.
+            let mut body = Source::new(v8::String::new(tc, source)?, Some(&origin));
+            let Some(handler) = script_compiler::compile_function(
+                tc,
+                &mut body,
+                &parameters,
+                &[],
+                CompileOptions::NoCompileOptions,
+                NoCacheReason::NoReason,
+            ) else {
+                if let Some(exception) = tc.exception() {
+                    set_pending_exception(crate::bindings_bridge::v8_to_jsval(tc, exception));
+                }
+                return None;
+            };
+            if depth == 0 {
+                handler.set_name(v8::String::new(tc, name)?);
+                return Some(store_object(tc, handler.into()));
+            }
+            if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return None;
+            }
+            let scopes = match depth {
+                2 => "with(this[0]) with(this[1]) ",
+                3 => "with(this[0]) with(this[1]) with(this[2]) ",
+                _ => return None,
+            };
+            let text = format!("{scopes}return function {name}(event) {{\n{source}\n}}");
+            let mut script = Source::new(v8::String::new(tc, &text)?, Some(&origin));
+            let factory = script_compiler::compile_function(
+                tc,
+                &mut script,
+                &[],
+                &[],
+                CompileOptions::NoCompileOptions,
+                NoCacheReason::NoReason,
+            )?;
+            LAST_HANDLER.replace(Some(HandlerFactory {
+                realm,
+                depth,
+                name: name.to_owned(),
+                body: source.to_owned(),
+                filename: filename.to_owned(),
+                line,
+                function: v8::Global::new(tc, factory),
+            }));
+            factory
+        };
+        let mut objects = [v8::undefined(tc).into(); 3];
+        for (slot, &handle) in objects.iter_mut().zip(scope) {
+            *slot = crate::bindings_bridge::object_local(tc, handle)?.into();
+        }
+        let chain = v8::Array::new_with_elements(tc, &objects[..depth]);
+        let handler = factory.call(tc, chain.into(), &[])?.to_object(tc)?;
+        Some(store_object(tc, handler))
+    })
 }
 
 pub fn set_script_private(script: *mut jsapi::JSScript, value: jsapi::JSVal) {

@@ -36,7 +36,7 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::element::Element;
-use crate::dom::eventtarget::{EventListeners, EventTarget, ListenerPhase};
+use crate::dom::eventtarget::{EventListenerEntry, EventListeners, EventTarget, ListenerPhase};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlslotelement::HTMLSlotElement;
 use crate::dom::html::input_element::InputActivationState;
@@ -1373,9 +1373,7 @@ fn inner_invoke(
         }
 
         let Some(compiled_listener) =
-            listener
-                .borrow()
-                .get_compiled_listener(cx, &event_target, &event.type_())
+            EventListenerEntry::get_compiled_listener(listener, cx, &event_target, &event.type_())
         else {
             continue;
         };

@@ -5,7 +5,6 @@
 use std::cell::RefCell;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::default::Default;
-use std::ffi::CString;
 use std::mem;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
@@ -15,14 +14,10 @@ use deny_public_fields::DenyPublicFields;
 use devtools_traits::EventListenerInfo;
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::jsapi::{JS_GetFunctionObject, SupportUnscopables};
 use js::jsval::JSVal;
-use js::rust::wrappers2::CompileFunction;
-use js::rust::{CompileOptionsWrapper, HandleObject, transform_u16_to_source_text};
-use libc::c_char;
+use js::rust::HandleObject;
 use rustc_hash::{FxBuildHasher, FxHashSet};
 use script_bindings::cell::DomRefCell;
-use script_bindings::cformat;
 use script_bindings::reflector::{DomObject, Reflector, reflect_dom_object_with_proto_and_cx};
 use servo_constellation_traits::ConstellationInterest;
 use servo_url::ServoUrl;
@@ -73,7 +68,6 @@ use crate::dom::shadowroot::ShadowRoot;
 use crate::dom::window::Window;
 use crate::dom::workerglobalscope::WorkerGlobalScope;
 use crate::realms::enter_auto_realm;
-use crate::script_runtime::IntroductionType;
 
 /// <https://html.spec.whatwg.org/multipage/#event-handler-content-attributes>
 /// Generated from WebIDL definitions of EventHandler attributes on interfaces
@@ -133,49 +127,35 @@ enum InlineEventListener {
 /// <https://html.spec.whatwg.org/multipage/#getting-the-current-value-of-the-event-handler>
 fn get_compiled_handler(
     cx: &mut JSContext,
-    inline_listener: &RefCell<InlineEventListener>,
+    entry: &RefCell<EventListenerEntry>,
     owner: &EventTarget,
     ty: &Atom,
 ) -> Option<CommonEventHandler> {
-    let listener = mem::replace(
-        &mut *inline_listener.borrow_mut(),
-        InlineEventListener::Null,
-    );
-    let compiled = match listener {
-        InlineEventListener::Null => None,
-        InlineEventListener::Uncompiled(handler) => {
-            owner.get_compiled_event_handler(cx, handler, ty)
-        },
-        InlineEventListener::Compiled(handler) => Some(handler),
+    // Reporting a syntax error can synchronously replace this listener. Mark
+    // it null first and release the entry borrow before entering the page.
+    let raw = {
+        let mut entry = entry.borrow_mut();
+        let EventListenerType::Inline(listener) = &mut entry.listener else {
+            unreachable!()
+        };
+        if let InlineEventListener::Compiled(handler) = listener {
+            return Some(handler.clone());
+        }
+        mem::replace(listener, InlineEventListener::Null)
     };
-    if let Some(ref compiled) = compiled {
-        *inline_listener.borrow_mut() = InlineEventListener::Compiled(compiled.clone());
-    }
-    compiled
+    let InlineEventListener::Uncompiled(raw) = raw else {
+        return None;
+    };
+    let compiled = owner.get_compiled_event_handler(cx, raw, ty)?;
+    entry.borrow_mut().listener =
+        EventListenerType::Inline(InlineEventListener::Compiled(compiled.clone()));
+    Some(compiled)
 }
 
 #[derive(Clone, JSTraceable, MallocSizeOf, PartialEq)]
 enum EventListenerType {
     Additive(#[conditional_malloc_size_of] Rc<EventListener>),
-    Inline(RefCell<InlineEventListener>),
-}
-
-impl EventListenerType {
-    fn get_compiled_listener(
-        &self,
-        cx: &mut JSContext,
-        owner: &EventTarget,
-        ty: &Atom,
-    ) -> Option<CompiledEventListener> {
-        match *self {
-            EventListenerType::Inline(ref inline) => {
-                get_compiled_handler(cx, inline, owner, ty).map(CompiledEventListener::Handler)
-            },
-            EventListenerType::Additive(ref listener) => {
-                Some(CompiledEventListener::Listener(listener.clone()))
-            },
-        }
-    }
+    Inline(InlineEventListener),
 }
 
 /// A representation of an EventListener/EventHandler object that has previously
@@ -348,12 +328,15 @@ impl EventListenerEntry {
 
     /// <https://html.spec.whatwg.org/multipage/#getting-the-current-value-of-the-event-handler>
     pub(crate) fn get_compiled_listener(
-        &self,
+        entry: &RefCell<Self>,
         cx: &mut JSContext,
         owner: &EventTarget,
         ty: &Atom,
     ) -> Option<CompiledEventListener> {
-        self.listener.get_compiled_listener(cx, owner, ty)
+        if let EventListenerType::Additive(listener) = &entry.borrow().listener {
+            return Some(CompiledEventListener::Listener(listener.clone()));
+        }
+        get_compiled_handler(cx, entry, owner, ty).map(CompiledEventListener::Handler)
     }
 }
 
@@ -383,24 +366,6 @@ impl DerefMut for EventListeners {
 }
 
 impl EventListeners {
-    /// <https://html.spec.whatwg.org/multipage/#getting-the-current-value-of-the-event-handler>
-    fn get_inline_listener(
-        &self,
-        cx: &mut JSContext,
-        owner: &EventTarget,
-        ty: &Atom,
-    ) -> Option<CommonEventHandler> {
-        for entry in &self.0 {
-            if let EventListenerType::Inline(ref inline) = entry.borrow().listener {
-                // Step 1.1-1.8 and Step 2
-                return get_compiled_handler(cx, inline, owner, ty);
-            }
-        }
-
-        // Step 2
-        None
-    }
-
     fn has_listeners(&self) -> bool {
         !self.0.is_empty()
     }
@@ -538,7 +503,7 @@ impl EventTarget {
                 // Replace if there's something to replace with,
                 // but remove entirely if there isn't.
                 Some(listener) => {
-                    entries[idx].borrow_mut().listener = EventListenerType::Inline(listener.into());
+                    entries[idx].borrow_mut().listener = EventListenerType::Inline(listener);
                 },
                 None => {
                     entries.remove(idx).borrow_mut().removed = true;
@@ -549,7 +514,7 @@ impl EventTarget {
                 if let Some(listener) = listener {
                     entries.push(Rc::new(RefCell::new(EventListenerEntry {
                         phase: ListenerPhase::Bubbling,
-                        listener: EventListenerType::Inline(listener.into()),
+                        listener: EventListenerType::Inline(listener),
                         once: false,
                         passive: self.default_passive_value(&ty),
                         removed: false,
@@ -588,10 +553,14 @@ impl EventTarget {
         cx: &mut JSContext,
         ty: &Atom,
     ) -> Option<CommonEventHandler> {
-        let handlers = self.handlers.borrow();
-        handlers
-            .get(ty)
-            .and_then(|entry| entry.get_inline_listener(cx, self, ty))
+        let entry = self
+            .handlers
+            .borrow()
+            .get(ty)?
+            .iter()
+            .find(|entry| matches!(entry.borrow().listener, EventListenerType::Inline(_)))?
+            .clone();
+        get_compiled_handler(cx, &entry, self, ty)
     }
 
     /// Store the raw uncompiled event handler for on-demand compilation later.
@@ -653,11 +622,6 @@ impl EventTarget {
             return None;
         }
 
-        // Step 3.3
-        let body: Vec<u16> = handler.source.str().encode_utf16().collect();
-
-        // Step 3.4 is handler.line
-
         // Step 3.5
         let form_owner = element
             .and_then(|e| e.as_maybe_form_control())
@@ -665,72 +629,41 @@ impl EventTarget {
 
         // Step 3.6 TODO: settings objects not implemented
 
-        // Step 3.7 is written as though we call the parser separately
-        // from the compiler; since we just call CompileFunction with
-        // source text, we handle parse errors later
-
-        // Step 3.8 TODO: settings objects not implemented
         let window = document.window();
         let mut realm = enter_auto_realm(cx, window);
         let cx = &mut realm.current_realm();
 
-        // Step 3.9
-
-        let name = CString::new(format!("on{}", &**ty)).unwrap();
-
         // Step 3.9, subsection ParameterList
-        const ARG_NAMES: &[*const c_char] = &[c"event".as_ptr()];
-        const ERROR_ARG_NAMES: &[*const c_char] = &[
-            c"event".as_ptr(),
-            c"source".as_ptr(),
-            c"lineno".as_ptr(),
-            c"colno".as_ptr(),
-            c"error".as_ptr(),
-        ];
         let is_error = ty == &atom!("error") && self.is::<Window>();
-        let args = if is_error { ERROR_ARG_NAMES } else { ARG_NAMES };
-
-        let url = cformat!("{}", handler.url);
-        let mut options = CompileOptionsWrapper::new(cx, url, handler.line as u32);
-        options.set_introduction_type(IntroductionType::EVENT_HANDLER);
 
         // Step 3.9, subsection Scope steps 1-6
-        let mut scopechain =
-            js::rust::EnvironmentChain::new(&mut *cx, SupportUnscopables::Yes);
-
+        let mut scopechain = arrayvec::ArrayVec::<_, 3>::new();
         if let Some(element) = element {
-            scopechain.append(document.reflector().get_jsobject().get());
+            scopechain.push(document.reflector().get_jsobject().get());
             if let Some(form_owner) = form_owner {
-                scopechain.append(form_owner.reflector().get_jsobject().get());
+                scopechain.push(form_owner.reflector().get_jsobject().get());
             }
-            scopechain.append(element.reflector().get_jsobject().get());
+            scopechain.push(element.reflector().get_jsobject().get());
         }
 
-        rooted!(&in(cx) let mut handler = unsafe {
-            CompileFunction(
-                cx,
-                scopechain.get(),
-                options.ptr,
-                name.as_ptr(),
-                args.len() as u32,
-                args.as_ptr(),
-                &mut transform_u16_to_source_text(&body),
-            )
-        });
-        if handler.get().is_null() {
+        let Some(funobj) = js::v8_glue::compile_event_handler(
+            &scopechain,
+            &format!("on{}", &**ty),
+            &handler.source.str(),
+            handler.url.as_str(),
+            handler.line,
+        ) else {
             // Step 3.7
             let mut realm = enter_auto_realm(cx, self);
             report_pending_exception(&mut realm.current_realm());
             return None;
-        }
+        };
 
         // Step 3.10 happens when we drop _ac
 
         // TODO Step 3.11
 
         // Step 3.12
-        let funobj = unsafe { JS_GetFunctionObject(handler.get()) };
-        assert!(!funobj.is_null());
         // Step 1.14
         if is_error {
             Some(CommonEventHandler::ErrorEventHandler(unsafe {

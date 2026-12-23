@@ -2561,11 +2561,6 @@ pub mod jsapi {
         DisabledByAsmJSPref,
     }
     #[derive(Copy, Clone)]
-    pub enum SupportUnscopables {
-        Yes,
-        No,
-    }
-    #[derive(Copy, Clone)]
     pub enum SavedFrameSelfHosted {
         Include,
         Exclude,
@@ -5578,23 +5573,6 @@ pub mod rust {
         pub fn set_no_script_rval(&mut self, _no_script_rval: bool) {}
     }
 
-    /// The objects whose properties a script sees as bare names, in the order
-    /// they were added: the last one added is looked at first.
-    pub struct EnvironmentChain(Vec<*mut super::jsapi::JSObject>);
-    impl EnvironmentChain {
-        pub fn new<C, S>(_cx: &C, _support_unscopables: S) -> Self {
-            Self(Vec::new())
-        }
-        pub fn append<O>(&mut self, object: O)
-        where
-            O: Into<*mut super::jsapi::JSObject>,
-        {
-            self.0.push(object.into());
-        }
-        pub fn get(&self) -> &[*mut super::jsapi::JSObject] {
-            &self.0
-        }
-    }
     pub struct JSEngine;
     pub struct JSEngineHandle;
     pub struct ParentRuntime;
@@ -6118,32 +6096,6 @@ pub mod rust {
         }
         pub unsafe fn JS_NewObject<C: ?Sized>(cx: &C, clasp: *const jsapi::JSClass) -> *mut jsapi::JSObject {
             jsapi::JS_NewObject(cx, clasp)
-        }
-        /// Compiles the event handler `source` of a page as the function called
-        /// `name` with the parameters `args`. The objects of `scope` are in
-        /// scope of its body. Returns the handle of a function whose object is
-        /// the handler, or null when the text does not compile.
-        pub unsafe fn CompileFunction<C: ?Sized, Opt, S>(
-            _cx: &C,
-            scope: &[*mut jsapi::JSObject],
-            _options: Opt,
-            name: *const std::ffi::c_char,
-            nargs: u32,
-            args: *const *const std::ffi::c_char,
-            source: S,
-        ) -> *mut jsapi::JSFunction
-        where
-            S: super::SourceTextPtr,
-        {
-            #[cfg(feature = "v8")]
-            {
-                crate::v8_glue::compile_function(scope, name, nargs, args, source.as_source_ptr())
-            }
-            #[cfg(not(feature = "v8"))]
-            {
-                let _ = (scope, name, nargs, args, source);
-                ptr::null_mut()
-            }
         }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn JS_GetOwnPropertyDescriptorById<C: ?Sized, O, I, D>(
