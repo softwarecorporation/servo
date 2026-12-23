@@ -475,6 +475,8 @@ pub fn create_dom_global(
         let function_proto = prototype("Function");
         let error_proto = prototype("Error");
         let iterator_proto = prototype("Iterator");
+        let reflect_get = store_object(cs, reflect_function(cs, "get").unwrap().into());
+        let reflect_set = store_object(cs, reflect_function(cs, "set").unwrap().into());
         REALM_OBJECT_PROTOTYPE.with(|prototype| {
             *prototype.borrow_mut() = Some(object_proto as usize);
         });
@@ -499,6 +501,8 @@ pub fn create_dom_global(
                     function_proto: function_proto as usize,
                     error_proto: error_proto as usize,
                     iterator_proto: iterator_proto as usize,
+                    reflect_get: reflect_get as usize,
+                    reflect_set: reflect_set as usize,
                     principals: principal as usize,
                 },
             );
@@ -908,6 +912,8 @@ struct Realm {
     function_proto: usize,
     error_proto: usize,
     iterator_proto: usize,
+    reflect_get: usize,
+    reflect_set: usize,
     principals: usize,
 }
 
@@ -1112,20 +1118,37 @@ pub fn new_proxy_object(
     proto: *mut jsapi::JSObject,
     _flag: bool,
 ) -> *mut jsapi::JSObject {
-    let obj = js_new_object();
+    let registered = proxy_handler_extras()
+        .lock()
+        .ok()
+        .and_then(|handlers| handlers.get(&(handler as usize)).copied());
+    let obj = if registered.is_some() {
+        with_scope(|scope| {
+            let context = scope.get_current_context();
+            let proxies = context.get_slot::<DomProxies>().unwrap_or_else(|| {
+                let template = v8::ObjectTemplate::new(scope);
+                assert!(template.set_internal_field_count(1));
+                let proxies = std::rc::Rc::new(DomProxies {
+                    template: v8::Global::new(scope, template),
+                    traps: RefCell::new(HashMap::new()),
+                });
+                context.set_slot(proxies.clone());
+                proxies
+            });
+            let template = v8::Local::new(scope, &proxies.template);
+            let target = template.new_instance(scope).expect("create DOM proxy target");
+            let handle = store_object(scope, target);
+            let data = v8::External::new(scope, handle.cast());
+            assert!(target.set_internal_field(0, data.into()));
+            handle
+        })
+    } else {
+        js_new_object()
+    };
     if let Ok(mut classes) = object_classes().lock() {
         classes.insert(obj as usize, &jsapi::ProxyClass as *const _ as usize);
     }
-    let extra = proxy_handler_extras()
-        .lock()
-        .ok()
-        .and_then(|handlers| handlers.get(&(handler as usize)).copied())
-        .or_else(|| {
-            last_proxy_handler_extra()
-                .lock()
-                .ok()
-                .and_then(|last| *last)
-        });
+    let extra = registered.or_else(|| last_proxy_handler_extra().lock().ok().and_then(|last| *last));
     if let Some(extra) = extra {
         if let Ok(mut extras) = proxy_object_extras().lock() {
             extras.insert(obj as usize, extra);
@@ -1135,17 +1158,18 @@ pub fn new_proxy_object(
         set_window_proxy(proto, obj);
     }
     let obj = set_prototype(obj, proto);
-    if proxy_handler_extras()
-        .lock()
-        .ok()
-        .is_some_and(|handlers| handlers.contains_key(&(handler as usize)))
-    {
+    if registered.is_some() {
         make_dom_proxy(obj, handler as *const DomProxyHandler);
     }
     obj
 }
 
 // ── DOM proxies ──────────────────────────────────────────────────────────────
+
+struct DomProxies {
+    template: v8::Global<v8::ObjectTemplate>,
+    traps: RefCell<HashMap<usize, v8::Global<v8::Object>>>,
+}
 
 /// Makes the V8 object of `obj` a script proxy around the object it holds.
 /// A page's script reads a member of a DOM proxy, such as an item of a
@@ -1156,35 +1180,9 @@ fn make_dom_proxy(obj: *mut jsapi::JSObject, handler: *const DomProxyHandler) {
             return;
         };
         let target = v8::Local::new(hs, target);
-        let traps = v8::Object::new(hs);
-        // SAFETY: the data outlives the callback, because the shim never frees a handle.
-        let data =
-            Box::into_raw(Box::new((obj as usize, handler as usize))) as *mut std::ffi::c_void;
-        let data = v8::External::new(hs, data).into();
-        let functions = [
-            ("get", v8::Function::builder(proxy_get).data(data).build(hs)),
-            ("set", v8::Function::builder(proxy_set).data(data).build(hs)),
-            ("has", v8::Function::builder(proxy_has).data(data).build(hs)),
-            (
-                "deleteProperty",
-                v8::Function::builder(proxy_delete).data(data).build(hs),
-            ),
-            (
-                "ownKeys",
-                v8::Function::builder(proxy_own_keys).data(data).build(hs),
-            ),
-            (
-                "getOwnPropertyDescriptor",
-                v8::Function::builder(proxy_descriptor).data(data).build(hs),
-            ),
-        ];
-        for (name, function) in functions {
-            let Some(function) = function.and_then(|function| function.to_object(hs)) else {
-                return;
-            };
-            let key = v8::String::new(hs, name).expect("a name is valid UTF-8");
-            let _ = traps.set(hs, key.into(), function.into());
-        }
+        let Some(traps) = dom_proxy_traps(hs, handler) else {
+            return;
+        };
         if let Some(proxy) = v8::Proxy::new(hs, target, traps).and_then(|proxy| proxy.to_object(hs))
         {
             OBJECT_MAP.with(|map| {
@@ -1194,6 +1192,43 @@ fn make_dom_proxy(obj: *mut jsapi::JSObject, handler: *const DomProxyHandler) {
             remember_object(hs, proxy, obj);
         }
     });
+}
+
+fn dom_proxy_traps<'s>(
+    hs: &v8::PinScope<'s, '_>,
+    handler: *const DomProxyHandler,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let proxies = hs.get_current_context().get_slot::<DomProxies>()?;
+    let key = handler as usize;
+    if let Some(traps) = proxies.traps.borrow().get(&key) {
+        return Some(v8::Local::new(hs, traps));
+    }
+    let traps = v8::Object::new(hs);
+    traps.set_prototype(hs, v8::null(hs).into())?;
+    let data = v8::External::new(hs, handler.cast_mut().cast()).into();
+    let functions = [
+        ("get", v8::Function::builder(proxy_get).data(data).build(hs)),
+        ("set", v8::Function::builder(proxy_set).data(data).build(hs)),
+        ("has", v8::Function::builder(proxy_has).data(data).build(hs)),
+        (
+            "deleteProperty",
+            v8::Function::builder(proxy_delete).data(data).build(hs),
+        ),
+        (
+            "ownKeys",
+            v8::Function::builder(proxy_own_keys).data(data).build(hs),
+        ),
+        (
+            "getOwnPropertyDescriptor",
+            v8::Function::builder(proxy_descriptor).data(data).build(hs),
+        ),
+    ];
+    for (name, function) in functions {
+        let name = v8::String::new(hs, name)?;
+        traps.set(hs, name.into(), function?.into())?;
+    }
+    proxies.traps.borrow_mut().insert(key, v8::Global::new(hs, traps));
+    Some(traps)
 }
 
 /// A function of the page's `Reflect` object.
@@ -1222,7 +1257,17 @@ pub(crate) fn reflect_get<'s>(
     if let Ok(receiver) = v8::Local::<v8::Object>::try_from(receiver) {
         return target.get_with_receiver(scope, key, receiver);
     }
-    reflect_function(scope, "get")?.call(scope, target.into(), &[target.into(), key, receiver])
+    let get = realm_reflect(scope, |realm| realm.reflect_get)?;
+    get.call(scope, target.into(), &[target.into(), key, receiver])
+}
+
+fn realm_reflect<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    member: impl FnOnce(&Realm) -> usize,
+) -> Option<v8::Local<'s, v8::Function>> {
+    let global = current_global_object() as usize;
+    let handle = REALMS.with_borrow(|realms| realms.get(&global).map(member))?;
+    v8::Local::try_from(v8::Local::new(scope, lookup_object(handle as *mut jsapi::JSObject)?)).ok()
 }
 
 /// `Reflect.set(target, key, value, receiver)`: whether the assignment took.
@@ -1233,28 +1278,24 @@ fn reflect_set<'s>(
     value: v8::Local<'_, v8::Value>,
     receiver: v8::Local<'_, v8::Value>,
 ) -> Option<v8::Local<'s, v8::Value>> {
-    if let Ok(receiver) = v8::Local::<v8::Object>::try_from(receiver) {
-        let done = target.set_with_receiver(scope, key, value, receiver)?;
-        return Some(v8::Boolean::new(scope, done).into());
-    }
-    reflect_function(scope, "set")?.call(
+    // V8's SetWithReceiver reports success even for rejected non-strict writes.
+    // Proxy [[Set]] needs the actual boolean, including for frozen properties.
+    realm_reflect(scope, |realm| realm.reflect_set)?.call(
         scope,
         target.into(),
         &[target.into(), key, value, receiver],
     )
 }
 
-/// The proxy handle and handler that a trap was given when it was made.
+/// The handler is shared. The target holds the per-instance DOM handle.
 fn proxy_trap_data(
+    scope: &v8::PinScope,
     args: &v8::FunctionCallbackArguments,
 ) -> Option<(*mut jsapi::JSObject, *const DomProxyHandler)> {
     let external = v8::Local::<v8::External>::try_from(args.data()).ok()?;
-    // SAFETY: the data is a pair that `make_dom_proxy` made for this trap.
-    let (handle, handler) = unsafe { *(external.value() as *const (usize, usize)) };
-    Some((
-        handle as *mut jsapi::JSObject,
-        handler as *const DomProxyHandler,
-    ))
+    let target = v8::Local::<v8::Object>::try_from(args.get(0)).ok()?;
+    let handle = v8::Local::<v8::External>::try_from(target.get_internal_field(scope, 0)?).ok()?;
+    Some((handle.value().cast(), external.value().cast()))
 }
 
 /// The item that a numeric key asks for, such as `"3"` for `nodes[3]`.
@@ -1325,7 +1366,7 @@ fn proxy_get(
     mut rv: v8::ReturnValue,
 ) {
     in_caller_scope(scope, || {
-        let Some((handle, handler)) = proxy_trap_data(&args) else {
+        let Some((handle, handler)) = proxy_trap_data(scope, &args) else {
             return;
         };
         let Ok(target) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
@@ -1385,7 +1426,7 @@ fn proxy_set(
     mut rv: v8::ReturnValue,
 ) {
     in_caller_scope(scope, || {
-        let Some((handle, handler)) = proxy_trap_data(&args) else {
+        let Some((handle, handler)) = proxy_trap_data(scope, &args) else {
             return;
         };
         let Ok(target) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
@@ -1434,7 +1475,7 @@ fn proxy_has(
     mut rv: v8::ReturnValue,
 ) {
     in_caller_scope(scope, || {
-        let Some((handle, handler)) = proxy_trap_data(&args) else {
+        let Some((handle, handler)) = proxy_trap_data(scope, &args) else {
             return;
         };
         let key = args.get(1);
@@ -1492,7 +1533,7 @@ fn proxy_own_keys(
 ) {
     in_caller_scope(scope, || {
         let target = v8::Local::<v8::Object>::try_from(args.get(0)).ok()?;
-        let (handle, handler) = proxy_trap_data(&args)?;
+        let (handle, handler) = proxy_trap_data(scope, &args)?;
         let mut ids = Vec::new();
         // SAFETY: make_dom_proxy installs a live handler; the outputs live through the call.
         if let Some(own_keys) = (unsafe { &*handler }).traps.ownPropertyKeys {
@@ -1542,7 +1583,7 @@ fn proxy_descriptor(
             rv.set(own);
             return Some(());
         }
-        let (handle, handler) = proxy_trap_data(&args)?;
+        let (handle, handler) = proxy_trap_data(scope, &args)?;
         let id = property_id(scope, key.into())?;
         // SAFETY: make_dom_proxy installs a live handler; all handles live through the call.
         let get_descriptor = (unsafe { &*handler }).traps.getOwnPropertyDescriptor?;
