@@ -3199,8 +3199,27 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         cx: &mut JSContext,
         localname: DOMString,
     ) -> DomRoot<HTMLCollection> {
-        let window = self.owner_window();
-        HTMLCollection::by_qualified_name(cx, &window, self.upcast(), LocalName::from(localname))
+        if let Some(data) = self.rare_data().as_ref() &&
+            let Some((_, list)) = data.tag_collections.iter().find(|(name, _)| name == &localname)
+        {
+            return DomRoot::from_ref(list);
+        }
+        let list = HTMLCollection::by_qualified_name(
+            cx,
+            &self.owner_window(),
+            self.upcast(),
+            LocalName::from(&localname),
+        );
+        // Keep only a few short names per queried element, never a document-wide root list.
+        if localname.len() > 256 {
+            return list;
+        }
+        let mut data = self.ensure_rare_data();
+        if data.tag_collections.len() == 4 {
+            data.tag_collections.remove(0);
+        }
+        data.tag_collections.push((localname, Dom::from_ref(&*list)));
+        list
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-getelementsbytagnamens>
@@ -4864,6 +4883,9 @@ impl VirtualMethods for Element {
     fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {
         self.super_type().unwrap().adopting_steps(cx, old_doc);
 
+        if let Some(data) = self.rare_data_mut().as_mut() {
+            data.tag_collections.clear();
+        }
         if self.owner_document().is_html_document() != old_doc.is_html_document() {
             self.tag_name.clear();
         }

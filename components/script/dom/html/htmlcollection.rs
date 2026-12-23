@@ -246,13 +246,13 @@ impl HTMLCollection {
             #[no_trace]
             qualified_name: LocalName,
             #[no_trace]
-            ascii_lower_qualified_name: LocalName,
+            html_qualified_name: LocalName,
         }
         impl CollectionFilter for HtmlDocumentFilter {
-            fn filter(&self, elem: &Element, root: &Node) -> bool {
-                if root.is_in_html_doc() && elem.namespace() == &ns!(html) {
+            fn filter(&self, elem: &Element, _root: &Node) -> bool {
+                if elem.namespace() == &ns!(html) {
                     // case 2
-                    HTMLCollection::match_element(elem, &self.ascii_lower_qualified_name)
+                    HTMLCollection::match_element(elem, &self.html_qualified_name)
                 } else {
                     // case 2 and 3
                     HTMLCollection::match_element(elem, &self.qualified_name)
@@ -260,8 +260,13 @@ impl HTMLCollection {
             }
         }
 
+        // Adoption changes the root's document, not an existing list's matching rules.
         let filter = HtmlDocumentFilter {
-            ascii_lower_qualified_name: qualified_name.to_ascii_lowercase(),
+            html_qualified_name: if root.is_in_html_doc() {
+                qualified_name.to_ascii_lowercase()
+            } else {
+                qualified_name.clone()
+            },
             qualified_name,
         };
         HTMLCollection::create(cx, window, root, Box::new(filter))
@@ -271,9 +276,7 @@ impl HTMLCollection {
         match elem.prefix().as_ref() {
             None => elem.local_name() == qualified_name,
             Some(prefix) => {
-                qualified_name.starts_with(&**prefix) &&
-                    qualified_name.find(':') == Some(prefix.len()) &&
-                    qualified_name.ends_with(&**elem.local_name())
+                qualified_name.split_once(':') == Some((&**prefix, &**elem.local_name()))
             },
         }
     }

@@ -11,6 +11,7 @@ use stylo_atoms::Atom;
 
 use crate::dom::UniqueId;
 use crate::dom::bindings::root::{Dom, MutNullableDom};
+use crate::dom::bindings::str::DOMString;
 use crate::dom::customelementregistry::{
     CustomElementDefinition, CustomElementReaction, CustomElementRegistry, CustomElementState,
 };
@@ -22,7 +23,7 @@ use crate::dom::mutationobserver::RegisteredObserver;
 use crate::dom::nodelist::NodeList;
 use crate::dom::range::{Range, WeakRangeVec};
 use crate::dom::shadowroot::ShadowRoot;
-use crate::dom::types::Element;
+use crate::dom::types::{Element, HTMLCollection};
 use crate::dom::window::LayoutValue;
 
 // XXX(ferjm) Ideally merge NodeRareData and ElementRareData so they share
@@ -62,6 +63,7 @@ pub(crate) struct NodeRareData {
 #[derive(Default, JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct ElementRareData {
+    pub(crate) tag_collections: Vec<(DOMString, Dom<HTMLCollection>)>,
     /// <https://dom.spec.whatwg.org/#dom-element-shadowroot>
     /// The ShadowRoot this element is host of.
     pub(crate) shadow_root: Option<Dom<ShadowRoot>>,
