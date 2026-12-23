@@ -3963,6 +3963,41 @@ impl Document {
         &self.focus_handler
     }
 
+    /// Make the local part of the focus chain observable before Window.focus() returns.
+    /// Only the target document should advertise the request to the constellation.
+    pub(crate) fn focus_local_ancestors(&self, cx: &mut JSContext) {
+        let Some(proxy) = self.window().undiscarded_window_proxy() else {
+            return;
+        };
+        let Some(iframe) = proxy
+            .frame_element()
+            .and_then(Element::downcast::<HTMLIFrameElement>)
+        else {
+            return;
+        };
+        if iframe.GetContentDocument().as_deref() != Some(self) {
+            return;
+        }
+
+        let parent = iframe.owner_document();
+        parent.focus_local_ancestors(cx);
+        // An ancestor's focus handlers may have removed or navigated this frame.
+        if iframe.GetContentDocument().as_deref() != Some(self) {
+            return;
+        }
+        let target = FocusableArea::IFrameViewport {
+            iframe_element: DomRoot::from_ref(iframe),
+            kind: iframe.upcast::<Element>().focusable_area_kind(),
+        };
+        let handler = parent.focus_handler();
+        handler.focus_update_steps(
+            cx,
+            target.focus_chain(),
+            handler.current_focus_chain(),
+            &target,
+        );
+    }
+
     /// Get the [`Document`]'s [`DocumentEmbedderControls`].
     pub(crate) fn embedder_controls(&self) -> &DocumentEmbedderControls {
         &self.embedder_controls

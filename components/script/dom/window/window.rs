@@ -1289,6 +1289,12 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // TODO: Implement this.
 
         // Step 4. Run the focusing steps with current.
+        if document.is_fully_active() {
+            document.focus_local_ancestors(cx);
+            if !document.is_fully_active() || self.undiscarded_window_proxy().is_none() {
+                return;
+            }
+        }
         document.focus_handler().focus(cx, FocusableArea::Viewport);
 
         // Step 5. If current is a top-level traversable, user agents are encouraged to trigger some

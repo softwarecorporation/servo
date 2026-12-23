@@ -206,6 +206,11 @@ fn register_identity(scope: &v8::PinScope, obj: v8::Local<v8::Object>, handle: *
 }
 
 thread_local! {
+    // The same collection can serve many consecutive indexed reads. Slot zero
+    // holds its native receiver. Writes and temporary handle removal invalidate it.
+    static LAST_RECEIVER: std::cell::Cell<Option<(usize, jsapi::JSVal)>> =
+        const { std::cell::Cell::new(None) };
+
     // The native's return slot is unique and live through finish_native, even
     // when an argument getter re-enters a different native on this thread.
     static RETURN_SLOT: std::cell::Cell<(*mut jsapi::JSVal, bool)> =
@@ -218,6 +223,7 @@ pub(crate) fn with_return_slot<R>(slot: *mut jsapi::JSVal, f: impl FnOnce() -> R
         fn drop(&mut self) {
             let (slot, used) = RETURN_SLOT.replace(self.0);
             if used {
+                LAST_RECEIVER.set(None);
                 OBJECT_MAP.with_borrow_mut(|map| map.remove(&(slot as usize)));
             }
         }
@@ -2637,30 +2643,51 @@ pub fn create_proxy_handler(
 }
 
 pub fn get_proxy_handler_extra(proxy: *mut jsapi::JSObject) -> *mut std::ffi::c_void {
-    if proxy.is_null() {
-        return ptr::null_mut();
+    // Like LAST_CLASS, cache only immutable registrations, never a miss.
+    thread_local! {
+        static LAST_PROXY: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
     }
-    proxy_object_extras()
-        .lock()
-        .ok()
-        .and_then(|extras| extras.get(&(proxy as usize)).copied())
-        .map(|extra| extra as *mut std::ffi::c_void)
-        .unwrap_or(ptr::null_mut())
+    let key = proxy as usize;
+    if let Some((handle, extra)) = LAST_PROXY.get() {
+        if handle == key {
+            return extra as *mut std::ffi::c_void;
+        }
+    }
+    let extra = proxy_object_extras().lock().ok().and_then(|extras| extras.get(&key).copied());
+    let Some(extra) = extra else {
+        return ptr::null_mut();
+    };
+    LAST_PROXY.set(Some((key, extra)));
+    extra as *mut std::ffi::c_void
 }
 
 pub fn get_reserved_slot(obj: *mut jsapi::JSObject, slot: u32) -> jsapi::JSVal {
     if obj.is_null() {
         return jsapi::JSVal::default();
     }
-    OBJECT_MAP.with_borrow(|map| map.get(&(obj as usize))?.slots.get(slot as usize).copied())
-        .unwrap_or_else(|| EXTRA_SLOTS.with_borrow(|slots| {
-            slots.get(&(obj as usize, slot)).copied().unwrap_or_default()
-        }))
+    let key = obj as usize;
+    if slot == 0 {
+        if let Some((handle, value)) = LAST_RECEIVER.get() {
+            if handle == key {
+                return value;
+            }
+        }
+    }
+    if let Some(value) = OBJECT_MAP.with_borrow(|map| map.get(&key)?.slots.get(slot as usize).copied()) {
+        if slot == 0 {
+            LAST_RECEIVER.set(Some((key, value)));
+        }
+        return value;
+    }
+    EXTRA_SLOTS.with_borrow(|slots| slots.get(&(key, slot)).copied().unwrap_or_default())
 }
 
 pub fn set_reserved_slot(obj: *mut jsapi::JSObject, slot: u32, val: jsapi::JSVal) {
     if obj.is_null() {
         return;
+    }
+    if slot == 0 {
+        LAST_RECEIVER.set(None);
     }
     OBJECT_MAP.with_borrow_mut(|map| {
         if let Some(value) = map.get_mut(&(obj as usize)).and_then(|r| r.slots.get_mut(slot as usize)) {
@@ -3361,6 +3388,10 @@ mod tests {
         for slot in [0, 1, 7] {
             assert_eq!(get_reserved_slot(object, slot), jsapi::JSVal::from_uint32(slot + 1));
         }
+        set_reserved_slot(object, 0, jsapi::JSVal::from_uint32(42));
+        assert_eq!(get_reserved_slot(object, 0), jsapi::JSVal::from_uint32(42));
+        assert_eq!(get_reserved_slot(page, 0), jsapi::JSVal::default());
+        assert_eq!(get_reserved_slot(object, 0), jsapi::JSVal::from_uint32(42));
     }
 
     #[test]
