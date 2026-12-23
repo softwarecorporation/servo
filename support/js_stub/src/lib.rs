@@ -6237,13 +6237,17 @@ pub mod rust {
             ptr::null_mut()
         }
         #[cfg(feature = "v8")]
-        pub unsafe fn EnterRealm<C, O>(_cx: &C, realm: O) -> *mut std::ffi::c_void
+        pub unsafe fn EnterRealm<C, O>(_cx: &C, realm: O) -> Option<usize>
         where
             O: crate::realm::IntoJSObject,
         {
-            crate::v8_glue::switch_realm_object(realm.into_js_object());
-            ptr::null_mut()
+            crate::v8_glue::enter_realm(realm.into_js_object())
         }
+        #[cfg(feature = "v8")]
+        pub unsafe fn LeaveRealm<C>(_cx: &C, old_realm: Option<usize>) {
+            crate::v8_glue::leave_realm(old_realm);
+        }
+        #[cfg(not(feature = "v8"))]
         pub unsafe fn LeaveRealm<C, R>(_cx: &C, _old_realm: R) {}
         #[cfg(not(feature = "v8"))]
         pub unsafe fn Compile1<C, O, S>(_cx: &C, _options: O, _source: S) -> *mut jsapi::JSScript {

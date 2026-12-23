@@ -402,14 +402,6 @@ pub(crate) fn store_object_in_context(
     handle
 }
 
-pub(crate) fn register_native(handle: *mut jsapi::JSObject, op: Option<jsapi::NativeCallback>) {
-    if let Some(op) = op {
-        FUNCTION_NATIVES.with(|m| {
-            m.borrow_mut().insert(handle as usize, op);
-        });
-    }
-}
-
 /// A Rust string as a script string value. Undefined when no page context exists.
 pub fn string_to_jsval(text: &str) -> jsapi::JSVal {
     if !isolate_ready() {
@@ -1461,15 +1453,22 @@ fn proxy_get(
                 v8::Local::new(scope, object).has_own_property(scope, key) == Some(true)
             })
         };
-        let overrides = unsafe { (*handler).traps.override_builtins };
-        let ordinary = if overrides {
+        // Indexed-only collections have no named getter. A preliminary `has`
+        // would invoke a user prototype's trap and intern every absent name.
+        let traps = unsafe { &(*handler).traps };
+        let ordinary = if key.is_symbol() {
+            true
+        } else if traps.indexed.is_some() && traps.named.is_none() {
+            !shadows()
+        } else if traps.override_builtins {
             v8::Local::<v8::Name>::try_from(key).is_ok_and(|name| {
                 target.has_own_property(scope, name) == Some(true)
             })
         } else {
-            target.has(scope, key) == Some(true) && !shadows()
+            let Some(found) = target.has(scope, key) else { return };
+            found && !shadows()
         };
-        if key.is_symbol() || ordinary {
+        if ordinary {
             if let Some(value) = reflect_get(scope, target, key, receiver) {
                 rv.set(value);
             }
@@ -1928,7 +1927,7 @@ pub fn is_callable_object(obj: *mut jsapi::JSObject) -> bool {
         return true;
     }
     with_scope(|hs| {
-        lookup_object(obj).is_some_and(|global| v8::Local::new(hs, global).is_function())
+        object_local(hs, obj).is_some_and(|object| object.is_function())
     })
 }
 
@@ -1939,37 +1938,41 @@ fn call_page_function(
     args: jsapi::HandleValueArray,
     rval: *mut jsapi::JSVal,
 ) -> bool {
-    let Some(global) = lookup_object(function) else {
-        return false;
-    };
-    // SAFETY: HandleValueArray promises `elements_` points to `length_` values.
-    let values: Vec<jsapi::JSVal> = if args.elements_.is_null() {
-        Vec::new()
-    } else {
-        unsafe { std::slice::from_raw_parts(args.elements_, args.length_) }.to_vec()
-    };
-    with_scope(|hs| {
-        let local = v8::Local::new(hs, global);
-        let Some(context) = local.get_creation_context(hs) else {
+    // Servo entered the callback object's realm. V8 enters the function's realm
+    // itself, but errors before invocation (e.g. a revoked proxy) belong here.
+    with_scope(|cs| {
+        let Some(local) = object_local(cs, function) else {
             return false;
         };
-        let cs = &mut v8::ContextScope::new(hs, context);
         let Ok(function) = v8::Local::<v8::Function>::try_from(local) else {
             return false;
         };
         let Some(receiver) = crate::bindings_bridge::jsval_to_v8(cs, this) else {
             return false;
         };
-        let mut argv = Vec::with_capacity(values.len());
-        for value in &values {
-            let Some(value) = crate::bindings_bridge::jsval_to_v8(cs, *value) else {
+        let values = if args.elements_.is_null() {
+            &[][..]
+        } else {
+            // SAFETY: HandleValueArray keeps its elements live through conversion.
+            unsafe { std::slice::from_raw_parts(args.elements_, args.length_) }
+        };
+        let mut inline = [receiver; 3];
+        let mut heap;
+        let argv = if values.len() <= inline.len() {
+            &mut inline[..values.len()]
+        } else {
+            heap = vec![receiver; values.len()];
+            &mut heap[..]
+        };
+        for (out, &value) in argv.iter_mut().zip(values) {
+            let Some(value) = crate::bindings_bridge::jsval_to_v8(cs, value) else {
                 return false;
             };
-            argv.push(value);
+            *out = value;
         }
         // Servo's callback setup decides whether to report or rethrow this value.
         v8::tc_scope!(try_catch, cs);
-        match function.call(try_catch, receiver, &argv) {
+        match function.call(try_catch, receiver, argv) {
             Some(result) => {
                 if !rval.is_null() {
                     // SAFETY: the out-param is a valid `JSVal` or null.

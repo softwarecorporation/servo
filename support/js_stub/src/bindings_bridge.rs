@@ -377,7 +377,6 @@ fn binding_callback(
             let function = v8::Local::new(scope, template).get_function(scope)?;
             let handle = handle_for_object(scope, function.into())?;
             FUNCTIONS.with_borrow_mut(|f| f.insert(handle as usize, *info));
-            v8_glue::register_native(handle, Some(*op));
             Some((*op, handle))
         }) else {
             return;
