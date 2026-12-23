@@ -1674,11 +1674,11 @@ impl HTMLInputElement {
                     },
                     // Step 5.8.2: Otherwise, for each file in selected files, create an entry with name and a File object representing the file, and append it to entry list.
                     Some(fl) => {
-                        for f in fl.iter_files() {
+                        for f in fl.rooted_files() {
                             datums.push(FormDatum {
                                 ty: ty.clone(),
                                 name: name.clone(),
-                                value: FormDatumValue::File(DomRoot::from_ref(f)),
+                                value: FormDatumValue::File(f),
                             });
                         }
                     },

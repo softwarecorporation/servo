@@ -16,7 +16,7 @@ use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx
 use crate::dom::bindings::codegen::Bindings::DataTransferBinding::DataTransferMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{Dom, DomRoot};
+use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::datatransferitemlist::DataTransferItemList;
 use crate::dom::element::Element;
@@ -45,8 +45,8 @@ pub(crate) struct DataTransfer {
     drop_effect: DomRefCell<DOMString>,
     effect_allowed: DomRefCell<DOMString>,
     items: Dom<DataTransferItemList>,
+    files: MutNullableDom<FileList>,
     #[conditional_malloc_size_of]
-    #[no_trace]
     data_store: Rc<RefCell<Option<DragDataStore>>>,
 }
 
@@ -60,6 +60,7 @@ impl DataTransfer {
             drop_effect: DomRefCell::new(DOMString::from("none")),
             effect_allowed: DomRefCell::new(DOMString::from("none")),
             items: Dom::from_ref(item_list),
+            files: Default::default(),
             data_store,
         }
     }
@@ -261,15 +262,12 @@ impl DataTransferMethods<crate::DomTypeHolder> for DataTransfer {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-datatransfer-files>
     fn Files(&self, cx: &mut js::context::JSContext) -> DomRoot<FileList> {
-        // Step 1 Start with an empty list.
-        let mut files = Vec::new();
-
-        // Step 2 If the DataTransfer is not associated with a data store return the empty list.
-        if let Some(data_store) = self.data_store.borrow().as_ref() {
-            data_store.files(cx, &self.global(), &mut files);
-        }
-
-        // Step 5
-        FileList::new(self.global().as_window(), files, CanGc::from_cx(cx))
+        self.files.or_init(|| {
+            FileList::from_data_store(
+                self.global().as_window(),
+                Rc::clone(&self.data_store),
+                CanGc::from_cx(cx),
+            )
+        })
     }
 }

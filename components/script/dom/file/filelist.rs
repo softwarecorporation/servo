@@ -2,7 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::slice::Iter;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
@@ -17,13 +18,20 @@ use crate::dom::bindings::structuredclone::StructuredData;
 use crate::dom::file::File;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::window::Window;
+use crate::drag_data_store::DragDataStore;
 use crate::script_runtime::CanGc;
+
+#[derive(JSTraceable, MallocSizeOf)]
+enum FileListSource {
+    Snapshot(Vec<Dom<File>>),
+    DataTransfer(#[conditional_malloc_size_of] Rc<RefCell<Option<DragDataStore>>>),
+}
 
 // https://w3c.github.io/FileAPI/#dfn-filelist
 #[dom_struct]
 pub(crate) struct FileList {
     reflector_: Reflector,
-    list: Vec<Dom<File>>,
+    source: FileListSource,
 }
 
 impl FileList {
@@ -31,7 +39,7 @@ impl FileList {
     fn new_inherited(files: Vec<Dom<File>>) -> FileList {
         FileList {
             reflector_: Reflector::new(),
-            list: files,
+            source: FileListSource::Snapshot(files),
         }
     }
 
@@ -63,8 +71,32 @@ impl FileList {
         )
     }
 
-    pub(crate) fn iter_files(&self) -> Iter<'_, Dom<File>> {
-        self.list.iter()
+    pub(crate) fn from_data_store(
+        window: &Window,
+        store: Rc<RefCell<Option<DragDataStore>>>,
+        can_gc: CanGc,
+    ) -> DomRoot<FileList> {
+        reflect_dom_object(
+            Box::new(FileList {
+                reflector_: Reflector::new(),
+                source: FileListSource::DataTransfer(store),
+            }),
+            window,
+            can_gc,
+        )
+    }
+
+    // Keep the store borrow local: callers can retain the files across mutations.
+    pub(crate) fn rooted_files(&self) -> Vec<DomRoot<File>> {
+        match &self.source {
+            FileListSource::Snapshot(files) => files.iter().map(Dom::as_rooted).collect(),
+            FileListSource::DataTransfer(store) => store
+                .borrow()
+                .iter()
+                .flat_map(DragDataStore::files)
+                .map(Dom::as_rooted)
+                .collect(),
+        }
     }
 }
 
@@ -75,8 +107,8 @@ impl Serializable for FileList {
     /// <https://html.spec.whatwg.org/multipage/#serialization-steps>
     fn serialize(&self) -> Result<(FileListId, SerializableFileList), ()> {
         let files = self
-            .list
-            .iter()
+            .rooted_files()
+            .into_iter()
             .map(|file| file.serialized_data())
             .collect::<Result<Vec<_>, _>>()?;
         Ok((FileListId::new(), SerializableFileList { files }))
@@ -109,15 +141,26 @@ impl Serializable for FileList {
 impl FileListMethods<crate::DomTypeHolder> for FileList {
     /// <https://w3c.github.io/FileAPI/#dfn-length>
     fn Length(&self) -> u32 {
-        self.list.len() as u32
+        match &self.source {
+            FileListSource::Snapshot(files) => files.len() as u32,
+            FileListSource::DataTransfer(store) => store
+                .borrow()
+                .as_ref()
+                .map_or(0, |store| store.files().count() as u32),
+        }
     }
 
     /// <https://w3c.github.io/FileAPI/#dfn-item>
     fn Item(&self, index: u32) -> Option<DomRoot<File>> {
-        if (index as usize) < self.list.len() {
-            Some(DomRoot::from_ref(&*(self.list[index as usize])))
-        } else {
-            None
+        let index = index as usize;
+        match &self.source {
+            FileListSource::Snapshot(files) => files.get(index).map(Dom::as_rooted),
+            FileListSource::DataTransfer(store) => store
+                .borrow()
+                .as_ref()?
+                .files()
+                .nth(index)
+                .map(Dom::as_rooted),
         }
     }
 

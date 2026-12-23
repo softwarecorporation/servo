@@ -14,7 +14,7 @@ use crate::dom::bindings::codegen::Bindings::DataTransferItemListBinding::DataTr
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::frozenarray::CachedFrozenArray;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::datatransferitem::DataTransferItem;
 use crate::dom::file::File;
@@ -25,7 +25,6 @@ use crate::drag_data_store::{DragDataStore, Kind, Mode};
 pub(crate) struct DataTransferItemList {
     reflector_: Reflector,
     #[conditional_malloc_size_of]
-    #[no_trace]
     data_store: Rc<RefCell<Option<DragDataStore>>>,
     #[ignore_malloc_size_of = "mozjs"]
     frozen_types: CachedFrozenArray,
@@ -67,6 +66,11 @@ impl DataTransferItemList {
 
     pub(crate) fn invalidate_frozen_types(&self) {
         self.frozen_types.clear();
+    }
+
+    fn added_item(&self, cx: &mut JSContext, id: u16) -> DomRoot<DataTransferItem> {
+        self.frozen_types.clear();
+        DataTransferItem::new(cx, &self.global(), Rc::clone(&self.data_store), id)
     }
 }
 
@@ -118,18 +122,9 @@ impl DataTransferItemListMethods<crate::DomTypeHolder> for DataTransferItemList 
         // whose type string is equal to the value of the method's second argument, converted to ASCII lowercase,
         // and whose data is the string given by the method's first argument.
         type_.make_ascii_lowercase();
-        data_store.add(Kind::Text { data, type_ }).map(|id| {
-            self.frozen_types.clear();
-
-            // Step 3 Determine the value of the indexed property corresponding to the newly added item,
-            // and return that value (a newly created DataTransferItem object).
-            Some(DataTransferItem::new(
-                cx,
-                &self.global(),
-                Rc::clone(&self.data_store),
-                id,
-            ))
-        })
+        let id = data_store.add(Kind::Text { data, type_ })?;
+        drop(option);
+        Ok(Some(self.added_item(cx, id)))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-datatransferitemlist-add>
@@ -145,26 +140,14 @@ impl DataTransferItemListMethods<crate::DomTypeHolder> for DataTransferItemList 
             _ => return Ok(None),
         };
 
-        // Add an item to the drag data store item list whose kind is File,
-        // whose type string is the type of the File, converted to ASCII lowercase,
-        // and whose data is the same as the File's data.
         let mut type_ = data.file_type();
         type_.make_ascii_lowercase();
-        let bytes = data.file_bytes().unwrap_or_default();
-        let name = data.name().clone();
-
-        data_store.add(Kind::File { bytes, name, type_ }).map(|id| {
-            self.frozen_types.clear();
-
-            // Step 3 Determine the value of the indexed property corresponding to the newly added item,
-            // and return that value (a newly created DataTransferItem object).
-            Some(DataTransferItem::new(
-                cx,
-                &self.global(),
-                Rc::clone(&self.data_store),
-                id,
-            ))
-        })
+        let id = data_store.add(Kind::File {
+            file: Dom::from_ref(data),
+            type_,
+        })?;
+        drop(option);
+        Ok(Some(self.added_item(cx, id)))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-datatransferitemlist-remove>

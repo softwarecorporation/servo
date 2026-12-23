@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
+mod indexed;
 mod strings;
 pub mod unscopables;
 pub mod window_properties;
@@ -1193,15 +1194,21 @@ pub fn new_proxy_object(
                 let proxies = std::rc::Rc::new(DomProxies {
                     template: v8::Global::new(scope, template),
                     traps: RefCell::new(HashMap::new()),
+                    indexed: RefCell::new(HashMap::new()),
                 });
                 context.set_slot(proxies.clone());
                 proxies
             });
+            // SAFETY: registered handlers are allocated by create_proxy_handler and never freed.
+            let handler = unsafe { &*handler.cast::<DomProxyHandler>() };
+            if handler.traps.indexed == Some(false) && handler.traps.named.is_none() {
+                return indexed::create(scope, &proxies, handler);
+            }
             let template = v8::Local::new(scope, &proxies.template);
             let target = template.new_instance(scope).expect("create DOM proxy target");
             // Only the proxy escapes to JS. Its private target carries the same
             // handle for traps without a second entry in the V8 identity map.
-            let traps = dom_proxy_traps(scope, handler.cast()).expect("create DOM proxy traps");
+            let traps = dom_proxy_traps(scope, handler).expect("create DOM proxy traps");
             let proxy = v8::Proxy::new(scope, target, traps).expect("create DOM proxy");
             let handle = store_object(scope, proxy.into());
             let data = v8::External::new(scope, handle.cast());
@@ -1231,6 +1238,7 @@ pub fn new_proxy_object(
 struct DomProxies {
     template: v8::Global<v8::ObjectTemplate>,
     traps: RefCell<HashMap<usize, v8::Global<v8::Object>>>,
+    indexed: RefCell<HashMap<usize, v8::Global<v8::ObjectTemplate>>>,
 }
 
 fn dom_proxy_traps<'s>(
@@ -1458,7 +1466,7 @@ fn proxy_get(
         let traps = unsafe { &(*handler).traps };
         let ordinary = if key.is_symbol() {
             true
-        } else if traps.indexed.is_some() && traps.named.is_none() {
+        } else if traps.indexed == Some(true) && traps.named.is_none() {
             !shadows()
         } else if traps.override_builtins {
             v8::Local::<v8::Name>::try_from(key).is_ok_and(|name| {
@@ -1716,6 +1724,29 @@ fn proxy_delete(
     });
 }
 
+fn binding_keys(
+    scope: &v8::PinScope,
+    handle: *mut jsapi::JSObject,
+    traps: &crate::glue::ProxyTraps,
+) -> Option<Vec<jsapi::jsid>> {
+    let mut ids = Vec::new();
+    if let Some(own_keys) = traps.ownPropertyKeys {
+        // SAFETY: the handle and vector live through the binding call.
+        let ok = unsafe {
+            own_keys(
+                crate::bindings_bridge::dummy_cx(),
+                jsapi::Handle::from_raw(&raw const handle),
+                &mut ids,
+            )
+        };
+        if !ok {
+            crate::bindings_bridge::throw_pending(scope);
+            return None;
+        }
+    }
+    Some(ids)
+}
+
 fn proxy_own_keys(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -1724,21 +1755,7 @@ fn proxy_own_keys(
     in_caller_scope(scope, || {
         let target = v8::Local::<v8::Object>::try_from(args.get(0)).ok()?;
         let (handle, handler) = proxy_trap_data(scope, &args)?;
-        let mut ids = Vec::new();
-        // SAFETY: make_dom_proxy installs a live handler; the outputs live through the call.
-        if let Some(own_keys) = (unsafe { &*handler }).traps.ownPropertyKeys {
-            let ok = unsafe {
-                own_keys(
-                    crate::bindings_bridge::dummy_cx(),
-                    jsapi::Handle::from_raw(&raw const handle),
-                    &mut ids,
-                )
-            };
-            if !ok {
-                crate::bindings_bridge::throw_pending(scope);
-                return None;
-            }
-        }
+        let ids = binding_keys(scope, handle, unsafe { &(*handler).traps })?;
         // Keep WebIDL order, coalescing numeric names with indices and preserving symbols.
         let keys = v8::Set::new(scope);
         for id in ids {
@@ -1760,6 +1777,31 @@ fn proxy_own_keys(
     });
 }
 
+fn binding_descriptor(
+    scope: &v8::PinScope,
+    handle: *mut jsapi::JSObject,
+    traps: &crate::glue::ProxyTraps,
+    id: jsapi::jsid,
+) -> Option<jsapi::PropertyDescriptor> {
+    let mut desc = jsapi::PropertyDescriptor::default();
+    let mut is_none = true;
+    // SAFETY: all handles and outputs live through the binding call.
+    let ok = unsafe {
+        (traps.getOwnPropertyDescriptor?)(
+            crate::bindings_bridge::dummy_cx(),
+            jsapi::Handle::from_raw(&raw const handle),
+            jsapi::Handle::from_raw(&raw const id),
+            jsapi::MutableHandle::from_raw(&raw mut desc),
+            &mut is_none,
+        )
+    };
+    if !ok {
+        crate::bindings_bridge::throw_pending(scope);
+        return None;
+    }
+    (!is_none).then_some(desc)
+}
+
 fn proxy_descriptor(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -1775,26 +1817,7 @@ fn proxy_descriptor(
         }
         let (handle, handler) = proxy_trap_data(scope, &args)?;
         let id = property_id(scope, key.into())?;
-        // SAFETY: make_dom_proxy installs a live handler; all handles live through the call.
-        let get_descriptor = (unsafe { &*handler }).traps.getOwnPropertyDescriptor?;
-        let mut desc = jsapi::PropertyDescriptor::default();
-        let mut is_none = true;
-        let ok = unsafe {
-            get_descriptor(
-                crate::bindings_bridge::dummy_cx(),
-                jsapi::Handle::from_raw(&raw const handle),
-                jsapi::Handle::from_raw(&raw const id),
-                jsapi::MutableHandle::from_raw(&raw mut desc),
-                &mut is_none,
-            )
-        };
-        if !ok {
-            crate::bindings_bridge::throw_pending(scope);
-            return None;
-        }
-        if is_none {
-            return None;
-        }
+        let desc = binding_descriptor(scope, handle, unsafe { &(*handler).traps }, id)?;
         let descriptor = v8::Object::with_prototype_and_properties(
             scope,
             v8::null(scope).into(),

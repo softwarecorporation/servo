@@ -5,29 +5,18 @@
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use js::context::JSContext;
 use pixels::RasterImage;
-use servo_constellation_traits::BlobImpl;
 
 use crate::dom::bindings::error::{Error, Fallible};
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::Dom;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::file::File;
-use crate::dom::globalscope::GlobalScope;
-use crate::script_runtime::CanGc;
 
 /// <https://html.spec.whatwg.org/multipage/#the-drag-data-item-kind>
-#[derive(MallocSizeOf)]
+#[derive(JSTraceable, MallocSizeOf)]
 pub(crate) enum Kind {
-    Text {
-        data: DOMString,
-        type_: DOMString,
-    },
-    File {
-        bytes: Vec<u8>,
-        name: DOMString,
-        type_: String,
-    },
+    Text { data: DOMString, type_: DOMString },
+    File { file: Dom<File>, type_: String },
 }
 
 impl Kind {
@@ -45,22 +34,10 @@ impl Kind {
         }
     }
 
-    // TODO for now we create a new BlobImpl
-    // since File constructor requires moving it.
-    pub(crate) fn as_file(
-        &self,
-        cx: &mut JSContext,
-        global: &GlobalScope,
-    ) -> Option<DomRoot<File>> {
+    pub(crate) fn as_file(&self) -> Option<&Dom<File>> {
         match self {
             Kind::Text { .. } => None,
-            Kind::File { bytes, name, type_ } => Some(File::new(
-                global,
-                BlobImpl::new_from_bytes(bytes.clone(), type_.clone()),
-                name.clone(),
-                None,
-                CanGc::from_cx(cx),
-            )),
+            Kind::File { file, .. } => Some(file),
         }
     }
 
@@ -83,7 +60,7 @@ struct Bitmap {
 }
 
 /// Control the behaviour of the drag data store
-#[derive(Clone, Copy, Eq, MallocSizeOf, PartialEq)]
+#[derive(Clone, Copy, Eq, JSTraceable, MallocSizeOf, PartialEq)]
 pub(crate) enum Mode {
     /// <https://html.spec.whatwg.org/multipage/#concept-dnd-rw>
     ReadWrite,
@@ -93,13 +70,15 @@ pub(crate) enum Mode {
     Protected,
 }
 
-#[derive(MallocSizeOf)]
+#[derive(JSTraceable, MallocSizeOf)]
 pub(crate) struct DragDataStore {
     /// <https://html.spec.whatwg.org/multipage/#drag-data-store-item-list>
+    #[custom_trace]
     item_list: IndexMap<u16, Kind>,
     next_item_id: u16,
     /// <https://html.spec.whatwg.org/multipage/#drag-data-store-default-feedback>
     default_feedback: Option<String>,
+    #[no_trace]
     bitmap: Option<Bitmap>,
     mode: Mode,
     /// <https://html.spec.whatwg.org/multipage/#drag-data-store-allowed-effects-state>
@@ -235,22 +214,12 @@ impl DragDataStore {
         was_modified
     }
 
-    pub(crate) fn files(
-        &self,
-        cx: &mut JSContext,
-        global: &GlobalScope,
-        file_list: &mut Vec<DomRoot<File>>,
-    ) {
-        // Step 3 If the data store is in the protected mode return the empty list.
-        if self.mode == Mode::Protected {
-            return;
-        }
-
-        // Step 4 For each item in the drag data store item list whose kind is File, add the item's data to the list L.
-        self.item_list
-            .values()
-            .filter_map(|item| item.as_file(cx, global))
-            .for_each(|file| file_list.push(file));
+    pub(crate) fn files(&self) -> impl Iterator<Item = &Dom<File>> {
+        (self.mode != Mode::Protected)
+            .then(|| self.item_list.values())
+            .into_iter()
+            .flatten()
+            .filter_map(Kind::as_file)
     }
 
     pub(crate) fn list_len(&self) -> usize {

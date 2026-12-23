@@ -54,7 +54,11 @@ impl v8::ValueSerializerImpl for Writer<'_> {
         scope: &mut v8::PinScope<'s, '_>,
         object: v8::Local<'s, v8::Object>,
     ) -> Option<bool> {
-        Some(object_handle(scope, object).is_some_and(crate::rust::is_dom_object))
+        // Indexed V8 objects still use Servo's proxy class for native unwrapping.
+        Some(object_handle(scope, object).is_some_and(|handle| {
+            crate::rust::is_dom_object(handle)
+                || !crate::v8_glue::get_proxy_handler_extra(handle).is_null()
+        }))
     }
 
     fn write_host_object<'s>(
