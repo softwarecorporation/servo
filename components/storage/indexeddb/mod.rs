@@ -282,7 +282,15 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
             if transaction.requests.is_empty() {
                 continue;
             }
-            if !self.can_start_by_spec(txn) {
+            // Keep the first replies of overlapping readers in dispatch order. Later
+            // batches can interleave; never wait for another reader to commit.
+            let current = &self.txn_info[&txn];
+            let waiting_for_first_reply = current.next_unhandled == 0
+                && self.running_readonly.iter().any(|running| {
+                    let other = &self.txn_info[running];
+                    other.next_unhandled == 0 && Self::scopes_overlap(current, other)
+                });
+            if waiting_for_first_reply || !self.can_start_by_spec(txn) {
                 if self.queued_readonly_set.insert(txn) {
                     self.queued_readonly.push_back(txn);
                 }
