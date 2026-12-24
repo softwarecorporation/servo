@@ -1950,7 +1950,13 @@ impl GlobalScope {
         let origin = self.origin().immutable().clone();
 
         let (tx, rx) = profile_generic_channel::channel(self.time_profiler_chan().clone()).unwrap();
-        let msg = FileManagerThreadMsg::AddSlicedURLEntry(*parent_file_id, *rel_pos, tx, origin);
+        let msg = FileManagerThreadMsg::AddSlicedURLEntry(
+            *parent_file_id,
+            *rel_pos,
+            blob_info.blob_impl.type_string(),
+            tx,
+            origin,
+        );
         self.send_to_file_manager(msg);
         match rx.recv().expect("File manager thread is down.") {
             Ok(new_id) => {
@@ -1995,7 +2001,7 @@ impl GlobalScope {
 
     /// Promote non-Slice blob:
     /// 1. Memory-based: The bytes in data slice will be transferred to file manager thread.
-    /// 2. File-based: If set_valid, then activate the FileID so it can serve as URL
+    /// 2. File-based: If set_valid, register a new URL sharing the file's bytes.
     ///    Depending on set_valid, the returned FileID can be part of
     ///    valid or invalid Blob URL.
     pub(crate) fn promote(&self, blob_info: &mut BlobInfo, set_valid: bool) -> Uuid {
@@ -2007,23 +2013,11 @@ impl GlobalScope {
             },
             BlobData::File(f) => {
                 if set_valid {
-                    // File blobs with cached byte data (converted from Memory)
-                    // need a unique UUID per URL.createObjectURL call.
-                    if let Some(cached_bytes) = f.get_cache(RelativePos::full_range()) {
-                        return self.promote_memory_entry(blob_info, &cached_bytes, true);
-                    }
-
+                    let id = Uuid::new_v4();
                     let origin = self.origin().immutable().clone();
-                    let (tx, rx) = profile_ipc::channel(self.time_profiler_chan().clone()).unwrap();
-
-                    let msg = FileManagerThreadMsg::ActivateBlobURL(f.get_id(), tx, origin);
+                    let msg = FileManagerThreadMsg::CreateBlobURL(f.get_id(), id, origin);
                     self.send_to_file_manager(msg);
-
-                    match rx.recv().unwrap() {
-                        Ok(_) => return f.get_id(),
-                        // Return a dummy id on error
-                        Err(_) => return Uuid::new_v4(),
-                    }
+                    return id;
                 } else {
                     // no need to activate
                     return f.get_id();

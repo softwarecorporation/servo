@@ -12,6 +12,7 @@ use http::header::{HeaderName, HeaderValue};
 use http::method::InvalidMethod;
 use js::rust::HandleObject;
 use net_traits::ReferrerPolicy as MsgReferrerPolicy;
+use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::headers::is_forbidden_method;
 use net_traits::request::{
     CacheMode, CredentialsMode, Destination, Origin, RedirectMode, Referrer,
@@ -62,39 +63,28 @@ pub(crate) struct Request {
 }
 
 impl Request {
-    fn new_inherited(global: &GlobalScope, url: ServoUrl) -> Request {
+    fn new_inherited(request: NetTraitsRequest) -> Request {
         Request {
             reflector_: Reflector::new(),
-            request: DomRefCell::new(net_request_from_global(global, url)),
+            request: DomRefCell::new(request),
             body_stream: MutNullableDom::new(None),
             headers: Default::default(),
             signal: MutNullableDom::new(None),
         }
     }
 
-    fn new(
+    fn from_net_request(
         global: &GlobalScope,
         proto: Option<HandleObject>,
-        url: ServoUrl,
+        request: NetTraitsRequest,
         can_gc: CanGc,
     ) -> DomRoot<Request> {
         reflect_dom_object_with_proto(
-            Box::new(Request::new_inherited(global, url)),
+            Box::new(Request::new_inherited(request)),
             global,
             proto,
             can_gc,
         )
-    }
-
-    fn from_net_request(
-        global: &GlobalScope,
-        proto: Option<HandleObject>,
-        net_request: NetTraitsRequest,
-        can_gc: CanGc,
-    ) -> DomRoot<Request> {
-        let r = Request::new(global, proto, net_request.current_url(), can_gc);
-        *r.request.borrow_mut() = net_request;
-        r
     }
 
     // https://fetch.spec.whatwg.org/#dom-request
@@ -135,6 +125,7 @@ impl Request {
                     return Err(Error::Type(c"Url includes credentials".to_owned()));
                 }
                 // Step 5.4. Set request to a new request whose URL is parsedURL.
+                let url = ensure_blob_referenced_by_url_is_kept_alive(global, url);
                 temporary_request = net_request_from_global(global, url);
                 // Step 5.5. Set fallbackMode to "cors".
                 fallback_mode = Some(NetTraitsRequestMode::CorsMode);
@@ -174,8 +165,8 @@ impl Request {
         }
 
         // Step 12. Set request to a new request with the following properties:
-        let mut request: NetTraitsRequest;
-        request = net_request_from_global(global, temporary_request.current_url());
+        let mut request =
+            net_request_from_global(global, temporary_request.current_url_with_blob_claim());
         request.method = temporary_request.method;
         request.headers = temporary_request.headers.clone();
         request.unsafe_request = true;
@@ -543,26 +534,16 @@ impl Request {
 
     /// <https://fetch.spec.whatwg.org/#concept-request-clone>
     fn clone_from(cx: &mut js::context::JSContext, r: &Request) -> Fallible<DomRoot<Request>> {
-        let req = r.request.borrow();
-        let url = req.url();
         let headers_guard = r.Headers(cx).get_guard();
 
         // Step 1. Let newRequest be a copy of request, except for its body.
-        let mut new_req_inner = req.clone();
-        let body = new_req_inner.body.take();
-
-        let r_clone = Request::new(&r.global(), None, url, CanGc::from_cx(cx));
-        *r_clone.request.borrow_mut() = new_req_inner;
-
-        // Step 2. If request’s body is non-null, set newRequest’s body
-        // to the result of cloning request’s body.
-        if let Some(body) = body {
-            r_clone.request.borrow_mut().body = Some(body);
-        }
+        let r_clone =
+            Request::from_net_request(&r.global(), None, r.get_request(), CanGc::from_cx(cx));
 
         r_clone.Headers(cx).copy_from_headers(r.Headers(cx))?;
         r_clone.Headers(cx).set_guard(headers_guard);
 
+        // Step 2. Clone the body stream if present.
         clone_body_stream_for_dom_body(cx, &r.body_stream, &r_clone.body_stream)?;
 
         // Step 3. Return newRequest.
@@ -574,8 +555,7 @@ impl Request {
     }
 }
 
-fn net_request_from_global(global: &GlobalScope, url: ServoUrl) -> NetTraitsRequest {
-    let url = ensure_blob_referenced_by_url_is_kept_alive(global, url);
+fn net_request_from_global(global: &GlobalScope, url: UrlWithBlobClaim) -> NetTraitsRequest {
     RequestBuilder::new(global.webview_id(), url, global.get_referrer())
         .with_global_scope(global)
         .build()

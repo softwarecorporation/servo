@@ -5,10 +5,9 @@
 use std::future::{Future, ready};
 use std::pin::Pin;
 
-use headers::{HeaderMapExt, Range};
-use http::Method;
+use http::{Method, header};
 use log::debug;
-use net_traits::blob_url_store::{BlobURLStoreError, parse_blob_url};
+use net_traits::blob_url_store::parse_blob_url;
 use net_traits::http_status::HttpStatus;
 use net_traits::request::Request;
 use net_traits::response::{Response, ResponseBody};
@@ -16,7 +15,7 @@ use net_traits::{NetworkError, ResourceFetchTiming};
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::fetch::methods::{Data, DoneChannel, FetchContext};
-use crate::protocols::{ProtocolHandler, partial_content, range_not_satisfiable_error};
+use crate::protocols::{ProtocolHandler, partial_content};
 
 #[derive(Default)]
 pub struct BlobProtocolHander {}
@@ -36,8 +35,13 @@ impl ProtocolHandler for BlobProtocolHander {
             return Box::pin(ready(Response::network_error(NetworkError::InvalidMethod)));
         }
 
-        let range_header = request.headers.typed_get::<Range>();
-        let is_range_request = range_header.is_some();
+        let mut ranges = request.headers.get_all(header::RANGE).iter();
+        let range_header = ranges.next();
+        if ranges.next().is_some() {
+            return Box::pin(ready(Response::network_error(
+                NetworkError::ResourceLoadError("Multiple blob ranges".into()),
+            )));
+        }
 
         let (file_id, origin) = if let Some(token) = url_and_blob_claim.token() {
             (token.file_id, token.origin.clone())
@@ -57,7 +61,7 @@ impl ProtocolHandler for BlobProtocolHander {
         );
         response.status = HttpStatus::default();
 
-        if is_range_request {
+        if range_header.is_some() {
             response.range_requested = true;
             partial_content(&mut response);
         }
@@ -76,15 +80,8 @@ impl ProtocolHandler for BlobProtocolHander {
             range_header,
         ) {
             let _ = done_sender.send(Data::Done);
-            let err = match err {
-                BlobURLStoreError::InvalidRange => {
-                    range_not_satisfiable_error(&mut response);
-                    return Box::pin(ready(response));
-                },
-                _ => format!("{:?}", err),
-            };
             return Box::pin(ready(Response::network_error(
-                NetworkError::BlobURLStoreError(err),
+                NetworkError::BlobURLStoreError(format!("{err:?}")),
             )));
         };
 

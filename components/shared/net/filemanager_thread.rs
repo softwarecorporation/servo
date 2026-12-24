@@ -143,6 +143,7 @@ pub enum FileManagerThreadMsg {
     AddSlicedURLEntry(
         Uuid,
         RelativePos,
+        String,
         GenericSender<Result<Uuid, BlobURLStoreError>>,
         ImmutableOrigin,
     ),
@@ -154,12 +155,8 @@ pub enum FileManagerThreadMsg {
         GenericSender<Result<(), BlobURLStoreError>>,
     ),
 
-    /// Activate an internal FileID so it becomes valid as part of a Blob URL
-    ActivateBlobURL(
-        Uuid,
-        IpcSender<Result<(), BlobURLStoreError>>,
-        ImmutableOrigin,
-    ),
+    /// Register a separate URL for an existing file without copying its bytes.
+    CreateBlobURL(Uuid, Uuid, ImmutableOrigin),
 
     /// Revoke Blob URL and send back the acknowledgement
     RevokeBlobURL(
