@@ -467,6 +467,26 @@ impl Layout for LayoutThread {
     }
 
     #[servo_tracing::instrument(skip_all)]
+    fn query_text_rects(
+        &self,
+        node: TrustedNodeAddress,
+        start: usize,
+        end: usize,
+    ) -> CSSPixelRectVec {
+        with_layout_state(|| {
+            if start > end || self.fragment_tree.borrow().is_none() {
+                return Vec::new();
+            }
+            let tree = self.stacking_context_tree.borrow();
+            let Some(tree) = tree.as_ref() else {
+                return Vec::new();
+            };
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            crate::query::process_text_rects_request(tree, node, start, end)
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
     fn query_client_rect(&self, node: TrustedNodeAddress) -> Rect<i32, CSSPixel> {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };

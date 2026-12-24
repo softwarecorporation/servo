@@ -352,11 +352,10 @@ impl InlineFormattingContextBuilder {
 
     pub(crate) fn push_text<'dom>(&mut self, text: Cow<'dom, str>, info: &NodeAndStyleInfo<'dom>) {
         let white_space_collapse = info.style.clone_white_space_collapse();
-        let collapsed = WhitespaceCollapse::new(
-            text.chars(),
-            white_space_collapse,
-            self.last_inline_box_ended_with_collapsible_white_space,
-        );
+        let trim = self.last_inline_box_ended_with_collapsible_white_space;
+        let boundary = self.on_word_boundary;
+        let start = self.current_character_offset;
+        let collapsed = WhitespaceCollapse::new(text.chars(), white_space_collapse, trim);
 
         // TODO: Not all text transforms are about case, this logic should stop ignoring
         // TextTransform::FULL_WIDTH and TextTransform::FULL_SIZE_KANA.
@@ -467,7 +466,7 @@ impl InlineFormattingContextBuilder {
                 }
             }
 
-            box_slot.set(LayoutBox::Text(text_run.clone()));
+            box_slot.set(LayoutBox::Text(text_run.clone(), start, trim, boundary));
             return;
         }
 
@@ -485,7 +484,7 @@ impl InlineFormattingContextBuilder {
             .push(InlineItem::TextRun(text_run.clone()));
 
         if let Some(box_slot) = box_slot {
-            box_slot.set(LayoutBox::Text(text_run));
+            box_slot.set(LayoutBox::Text(text_run, start, trim, boundary));
         }
     }
 

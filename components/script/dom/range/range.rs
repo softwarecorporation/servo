@@ -338,17 +338,88 @@ impl Range {
     }
 
     fn client_rects(&self) -> impl Iterator<Item = Rect<Au, CSSPixel>> {
-        // FIXME: For text nodes that are only partially selected, this should return the client
-        // rect of the selected part, not the whole text node.
         let start = self.start_container();
         let end = self.end_container();
-        let document = start.owner_doc();
-        let end_clone = end.clone();
-        start
-            .following_nodes(document.upcast::<Node>(), ShadowIncluding::No)
-            .take_while(move |node| node != &end)
-            .chain(iter::once(end_clone))
-            .flat_map(move |node| node.border_boxes())
+        let root = if start == end {
+            start.clone()
+        } else {
+            self.CommonAncestorContainer()
+        };
+        let boundary = |node: &DomRoot<Node>, offset: u32| {
+            node.children().nth(offset as usize).or_else(|| {
+                node.following_nodes(&root, ShadowIncluding::No)
+                    .next_skipping_children()
+            })
+        };
+        let first = if !start.is_connected_with_browsing_context()
+            || (self.collapsed() && !start.is::<Text>())
+        {
+            None
+        } else if start.is::<Text>() {
+            Some(start.clone())
+        } else {
+            boundary(&start, self.start_offset())
+        };
+        let stop = if first.is_none() || end.is::<Text>() {
+            None
+        } else {
+            boundary(&end, self.end_offset())
+        };
+        let mut covered: Option<DomRoot<Node>> = None;
+        let last_text = end.is::<Text>().then(|| end.clone());
+        iter::successors(first, move |node| {
+            if Some(node) == last_text.as_ref() {
+                return None;
+            }
+            node.following_nodes(&root, ShadowIncluding::No).next()
+        })
+        .take_while(move |node| Some(node) != stop.as_ref())
+        .flat_map(move |node| {
+            if let Some(text) = node.downcast::<Text>() {
+                let data = text.upcast::<CharacterData>().data();
+                let from = if node == start {
+                    self.start_offset()
+                } else {
+                    0
+                };
+                let to = if node == end {
+                    self.end_offset()
+                } else {
+                    node.len()
+                };
+                // A boundary inside a surrogate pair includes the entire character.
+                let mut units = 0;
+                let mut begin = 0;
+                let mut finish = 0;
+                for ch in data.chars() {
+                    if units >= to {
+                        break;
+                    }
+                    units += ch.len_utf16() as u32;
+                    if units <= from {
+                        begin += 1;
+                    }
+                    finish += 1;
+                }
+                drop(data);
+                return node.owner_window().text_rects_query(&node, begin, finish);
+            }
+            // Count only the outermost contained element boxes. Text inside
+            // them contributes independently, including overflowing lines.
+            if !node.is::<Element>()
+                || covered
+                    .as_ref()
+                    .is_some_and(|parent| parent.is_ancestor_of(&node))
+                || node.is_inclusive_ancestor_of(&end)
+            {
+                return Default::default();
+            }
+            let rects = node.border_boxes();
+            if !rects.is_empty() {
+                covered = Some(node);
+            }
+            rects
+        })
     }
 
     /// <https://dom.spec.whatwg.org/#concept-range-bp-set>
@@ -1246,7 +1317,15 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         // Step 3. If all rectangles in list have zero width or height, return the first rectangle in list.
         // Step 4. Otherwise, return a DOMRect object describing the smallest rectangle that includes all
         // of the rectangles in list of which the height or width is not zero.
-        let bounding_rect = list.fold(euclid::Rect::zero(), |acc, rect| acc.union(&rect));
+        let bounding_rect = list
+            .reduce(|acc, rect| {
+                if rect.is_empty() {
+                    acc
+                } else {
+                    acc.union(&rect)
+                }
+            })
+            .unwrap_or_else(Rect::zero);
 
         DOMRect::new(
             cx,

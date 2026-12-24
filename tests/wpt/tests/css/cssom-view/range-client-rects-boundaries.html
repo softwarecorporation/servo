@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Range rectangles respect element boundaries and adjacent text nodes</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-range-getclientrects">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="boxes"><div style="height:29px"></div><div style="height:13px"></div><div style="height:31px"></div></div>
+<div id="row" style="font:20px monospace;white-space:pre">abcdef</div>
+<script>
+const boxes = document.getElementById('boxes');
+const row = document.getElementById('row');
+
+test(() => {
+  const range = document.createRange();
+  range.setStart(boxes, 1);
+  range.collapse(true);
+  assert_equals(range.getClientRects().length, 0);
+  assert_equals(range.getBoundingClientRect().height, 0);
+  range.setEnd(boxes, 2);
+  assert_equals(range.getClientRects().length, 1);
+  assert_equals(range.getBoundingClientRect().height, 13);
+  range.setEnd(boxes.lastChild, 0);
+  assert_equals(range.getClientRects().length, 1);
+  assert_equals(range.getBoundingClientRect().height, 13);
+}, 'A collapsed element boundary has no box and an unselected sibling adds no rectangles');
+
+test(() => {
+  const range = document.createRange();
+  range.setStart(row.firstChild, 2);
+  range.collapse(true);
+  const caret = range.getBoundingClientRect();
+  assert_equals(caret.width, 0);
+  assert_greater_than(caret.height, 0);
+  assert_greater_than(caret.left, row.getBoundingClientRect().left);
+}, 'A collapsed text boundary retains the position and height of the caret');
+
+test(() => {
+  const range = document.createRange();
+  range.setStart(row.firstChild, 1);
+  range.setEnd(row.firstChild, 5);
+  const before = range.getBoundingClientRect();
+  assert_greater_than(before.width, 0);
+  row.firstChild.splitText(3);
+  const rects = range.getClientRects();
+  assert_equals(rects.length, 2);
+  assert_approx_equals(rects[0].left, before.left, 1);
+  assert_approx_equals(rects[1].right, before.right, 1);
+  assert_approx_equals(rects[0].right, rects[1].left, 1);
+}, 'Splitting a selected text node preserves the bounds and returns both selected portions');
+</script>

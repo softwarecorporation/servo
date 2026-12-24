@@ -1568,6 +1568,7 @@ impl InlineFormattingContextLayout<'_> {
         glyph_store: Arc<ShapedTextSlice>,
         text_run: &TextRun,
         info: &Arc<FontAndScriptInfo>,
+        character_start: usize,
         offsets: Option<TextRunOffsets>,
     ) {
         let inline_advance = glyph_store.total_advance();
@@ -1618,6 +1619,7 @@ impl InlineFormattingContextLayout<'_> {
         if let Some(LineItem::TextRun(inline_box_identifier, line_item)) =
             self.current_line_segment.line_items.last_mut() &&
             *inline_box_identifier == current_inline_box_identifier &&
+            line_item.base_fragment_info.tag == text_run.base_fragment_info.tag &&
             line_item.merge_if_possible(info, &glyph_store, &offsets, &text_run.inline_styles)
         {
             return;
@@ -1630,6 +1632,7 @@ impl InlineFormattingContextLayout<'_> {
                 base_fragment_info: text_run.base_fragment_info,
                 inline_styles: text_run.inline_styles.clone(),
                 info: info.clone(),
+                character_start,
                 offsets: offsets.map(Box::new),
                 is_empty_for_text_cursor: false,
             },
@@ -1672,6 +1675,7 @@ impl InlineFormattingContextLayout<'_> {
                 base_fragment_info: BaseFragmentInfo::anonymous(),
                 inline_styles: self.ifc.shared_inline_styles.clone(),
                 info: Arc::new(FontAndScriptInfo::simple_for_font(font)),
+                character_start: line_start_offset,
                 offsets: Some(Box::new(offsets)),
                 is_empty_for_text_cursor: true,
             },

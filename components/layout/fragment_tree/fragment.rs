@@ -97,6 +97,9 @@ pub(crate) struct TextFragment {
     pub glyphs: Vec<Arc<ShapedTextSlice>>,
     /// Extra space to add for each justification opportunity.
     pub justification_adjustment: Au,
+    /// IFC scalar offset after line trimming. Independent of editable selection data.
+    pub character_start: usize,
+    pub is_rtl: bool,
     /// When necessary, this field store the [`TextRunOffsets`] for a particular
     /// [`TextRunLineItem`]. This is currently only used inside of text inputs.
     pub offsets: Option<Box<TextRunOffsets>>,

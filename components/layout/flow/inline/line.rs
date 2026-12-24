@@ -614,6 +614,8 @@ impl LineItemLayout<'_, '_> {
                 font_key,
                 glyphs: text_item.text,
                 justification_adjustment: self.justification_adjustment,
+                character_start: text_item.character_start,
+                is_rtl: text_item.info.bidi_level.is_rtl(),
                 offsets: text_item.offsets,
                 is_empty_for_text_cursor: text_item.is_empty_for_text_cursor,
             })),
@@ -867,6 +869,8 @@ pub(super) struct TextRunLineItem {
     pub base_fragment_info: BaseFragmentInfo,
     pub inline_styles: SharedInlineStyles,
     pub text: Vec<Arc<ShapedTextSlice>>,
+    /// IFC scalar offset of the first surviving shaped slice.
+    pub character_start: usize,
     /// When necessary, this field store the [`TextRunOffsets`] for a particular
     /// [`TextRunLineItem`]. This is currently only used inside of text inputs.
     pub offsets: Option<Box<TextRunOffsets>>,
@@ -927,6 +931,7 @@ impl TextRunLineItem {
         *whitespace_trimmed += self
             .text
             .drain(0..index_of_first_non_whitespace)
+            .inspect(|slice| self.character_start += slice.character_count())
             .map(|glyph| glyph.total_advance())
             .sum();
 

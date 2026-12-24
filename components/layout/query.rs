@@ -21,6 +21,7 @@ use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
 use servo_geometry::{FastLayoutTransform, au_rect_to_f32_rect, f32_rect_to_au_rect};
 use servo_url::ServoUrl;
+use style::Zero;
 use style::computed_values::display::T as Display;
 use style::computed_values::position::T as Position;
 use style::computed_values::visibility::T as Visibility;
@@ -48,10 +49,12 @@ use style_traits::{CSSPixel, ParsingMode, ToCss};
 
 use crate::cell::RefOrAtomicRef;
 use crate::display_list::{StackingContextTree, au_rect_to_length_rect};
-use crate::dom::NodeExt;
+use crate::dom::{LayoutBox, NodeExt};
 use crate::flow::inline::construct::{TextTransformation, WhitespaceCollapse, capitalize_string};
+use crate::flow::inline::text_run::TextRunItem;
 use crate::fragment_tree::{
-    BoxFragment, Fragment, FragmentFlags, FragmentTree, SpecificLayoutInfo, TextFragment,
+    BoxFragment, ContainingBlockCalculation, Fragment, FragmentFlags, FragmentTree,
+    SpecificLayoutInfo, TextFragment,
 };
 use crate::layout_impl::LayoutThread;
 use crate::style_ext::ComputedValuesExt;
@@ -147,6 +150,238 @@ pub(crate) fn process_box_areas_request(
     fragments
         .filter_map(move |rect| transform_au_rectangle(rect, transform))
         .collect()
+}
+
+pub(crate) fn process_text_rects_request(
+    tree: &StackingContextTree,
+    node: ServoLayoutNode<'_>,
+    start: usize,
+    end: usize,
+) -> CSSPixelRectVec {
+    let Some(data) = node.inner_layout_data() else {
+        return Vec::new();
+    };
+    let slot = data.self_box.borrow();
+    let Some(LayoutBox::Text(run, origin, trim, boundary)) = slot.as_ref() else {
+        return Vec::new();
+    };
+    let run = run.borrow();
+    let Some(parent) = run.parent_box.as_ref().and_then(|parent| parent.upgrade()) else {
+        return Vec::new();
+    };
+
+    // Replay only the requested node's prefixes, not the other nodes sharing
+    // this run. WhitespaceCollapse::count counts the *input* iterator.
+    let text = node.text_content();
+    let style = run.inline_styles.style.borrow();
+    let collapse = style.clone_white_space_collapse();
+    let case = style.clone_text_transform().case();
+    let to_ifc = |offset| {
+        let chars = WhitespaceCollapse::new(text.chars().take(offset), collapse, *trim);
+        let length = if case == TextTransformCase::Capitalize {
+            capitalize_string(&chars.collect::<String>(), *boundary)
+                .chars()
+                .count()
+        } else {
+            TextTransformation::new(chars, case).count()
+        };
+        (*origin + length).min(run.character_range.end)
+    };
+    let from = to_ifc(start);
+    let end = if start == end { from } else { to_ifc(end) };
+    let start = from;
+    let caret = start == end;
+    let breaks: Vec<_> = run.items.iter().filter_map(|item| match item {
+        TextRunItem::LineBreak { character_index } if (start..end).contains(character_index) => {
+            Some(*character_index)
+        },
+        _ => None,
+    }).collect();
+    let mut nearest = None;
+    let mut line_breaks = Vec::new();
+
+    // Text boxes don't own a fragment list. Their parent's fragments contain
+    // text directly (inline boxes) or in a single layer of anonymous line boxes.
+    let mut results = Vec::new();
+    parent.with_base(|base| {
+        for fragment in base.fragments().iter() {
+            let Some(container) = fragment.retrieve_box_fragment() else {
+                continue;
+            };
+            let Some(spatial) = container
+                .generated_scroll_tree_node_id()
+                .or_else(|| container.spatial_tree_node())
+            else {
+                continue;
+            };
+            let transform = tree
+                .paint_info
+                .scroll_tree
+                .cumulative_node_to_root_transform(spatial);
+            let content = container.cumulative_content_box_rect(
+                ContainingBlockCalculation::AlreadyDoneWithStackingContextTree,
+            );
+            // Shaping splits a line at font changes and soft wrap opportunities.
+            // Join touching pieces before applying the viewport transform.
+            let mut pending: Option<(usize, bool, Rect<Au, CSSPixel>)> = None;
+            let mut flush = |pending: &mut Option<(usize, bool, Rect<Au, CSSPixel>)>| {
+                if let Some((offset, _, rect)) = pending.take() &&
+                    let Some(rect) = transform_au_rectangle(rect, transform)
+                {
+                    results.push((offset, rect));
+                }
+            };
+            let mut visit = |child: &Fragment, origin: Point2D<Au, CSSPixel>, new_line: bool| {
+                if new_line {
+                    flush(&mut pending);
+                }
+                let Fragment::Text(text) = child else { return };
+                if text.base.tag != run.base_fragment_info.tag || text.is_empty_for_text_cursor {
+                    return;
+                }
+                if !breaks.is_empty() || collapse == WhiteSpaceCollapseValue::Collapse {
+                    let first = text.character_start;
+                    let last = first + text.glyphs.iter().map(|s| s.character_count()).sum::<usize>();
+                    let caret_at = |offset| {
+                        let rect = text_range_rect(text, offset, offset)?;
+                        transform_au_rectangle(rect.translate(origin.to_vector()), transform)
+                    };
+                    if breaks.binary_search(&last).is_ok() && let Some(rect) = caret_at(last) {
+                        line_breaks.push((last, rect));
+                    }
+                    // A selection wholly in trimmed spaces has no glyphs. Use
+                    // the closest rendered caret if no other fragment matches.
+                    let point = start.clamp(first, last);
+                    let distance = start.abs_diff(point);
+                    if collapse == WhiteSpaceCollapseValue::Collapse &&
+                        (end <= first || start >= last) &&
+                        nearest.is_none_or(|(best, _)| distance < best) &&
+                        let Some(rect) = caret_at(point)
+                    {
+                        nearest = Some((distance, rect));
+                    }
+                }
+                let Some(rect) = text_range_rect(text, start, end) else {
+                    return;
+                };
+                let rect = rect.translate(origin.to_vector());
+                if !caret && let Some((offset, rtl, previous)) = &mut pending &&
+                    *rtl == text.is_rtl &&
+                    (if text.base.style().writing_mode.is_horizontal() {
+                        previous.max_x() == rect.min_x() || previous.min_x() == rect.max_x()
+                    } else {
+                        previous.max_y() == rect.min_y() || previous.min_y() == rect.max_y()
+                    })
+                {
+                    *offset = (*offset).min(text.character_start);
+                    *previous = previous.union(&rect);
+                    return;
+                }
+                flush(&mut pending);
+                pending = Some((text.character_start, text.is_rtl, rect));
+            };
+            for child in &container.children {
+                if let Fragment::Positioning(line) = child &&
+                    line.is_line_box()
+                {
+                    let origin = content.origin + line.base.rect().origin.to_vector();
+                    for (index, item) in line.children.iter().enumerate() {
+                        visit(item, origin, index == 0);
+                    }
+                } else {
+                    visit(child, content.origin, false);
+                }
+            }
+            flush(&mut pending);
+        }
+    });
+    results.extend(line_breaks);
+    if results.is_empty() && let Some((_, rect)) = nearest {
+        return vec![rect];
+    }
+    // Visual order can differ from content order. At a shared boundary return
+    // just the upstream caret, not a second one on the next line.
+    results.sort_unstable_by_key(|&(offset, _)| offset);
+    if caret {
+        results.truncate(1);
+    }
+    results.into_iter().map(|(_, rect)| rect).collect()
+}
+
+fn text_range_rect(text: &TextFragment, start: usize, end: usize) -> Option<Rect<Au, CSSPixel>> {
+    let mut index = text.character_start;
+    if end < index || (end == index && start != end) {
+        return None;
+    }
+    let mut advance = Au::zero();
+    let mut bounds: Option<(Au, Au)> = None;
+    for slice in &text.glyphs {
+        let next = index + slice.character_count();
+        if start > next || (start == next && start != end) {
+            advance += slice.total_advance() +
+                text.justification_adjustment
+                    .scale_by(slice.total_word_separators() as f32);
+            index = next;
+            continue;
+        }
+        // Slices are in logical order, but glyphs within a slice are stored
+        // left-to-right. Include every glyph of a partially selected cluster.
+        let mut cursor = if text.is_rtl { next } else { index };
+        let mut glyphs = slice.glyphs().peekable();
+        while let Some(glyph) = glyphs.next() {
+            let before = advance;
+            let count = glyph.character_count();
+            let mut current = glyph;
+            loop {
+                advance += current.advance();
+                if current.char_is_word_separator() {
+                    advance += text.justification_adjustment;
+                }
+                let Some(extra) = glyphs.next_if(|g| g.character_count() == 0) else {
+                    break;
+                };
+                current = extra;
+            }
+            let (low, high) = if text.is_rtl {
+                cursor -= count;
+                (cursor, cursor + count)
+            } else {
+                cursor += count;
+                (cursor - count, cursor)
+            };
+            if start == end && (low..=high).contains(&start) {
+                // A ligature has no interior caret positions in ShapedText.
+                let point = if (start == high) != text.is_rtl {
+                    advance
+                } else {
+                    before
+                };
+                bounds = Some((point, point));
+                break;
+            }
+            if start < high && end > low {
+                let (left, right) = bounds.unwrap_or((before, before));
+                bounds = Some((
+                    left.min(before).min(advance),
+                    right.max(before).max(advance),
+                ));
+            }
+        }
+        if end <= next {
+            break;
+        }
+        index = next;
+    }
+    let (left, right) = bounds?;
+    let mut rect = text.base.rect();
+    if text.base.style().writing_mode.is_horizontal() {
+        rect.origin.x += left;
+        rect.size.width = right - left;
+    } else {
+        rect.origin.y += left;
+        rect.size.height = right - left;
+    }
+    Some(rect)
 }
 
 pub fn process_client_rect_request(node: ServoLayoutNode<'_>) -> Rect<i32, CSSPixel> {

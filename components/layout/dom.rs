@@ -124,7 +124,9 @@ pub(super) enum LayoutBox {
     FlexLevel(ArcRefCell<FlexLevelBox>),
     TableLevelBox(TableLevelBox),
     TaffyItemBox(ArcRefCell<TaffyItemBox>),
-    Text(ArcRefCell<TextRun>),
+    /// Adjacent nodes can share a run. Keep each node's IFC scalar start and
+    /// initial whitespace and capitalization state inline in its existing slot.
+    Text(ArcRefCell<TextRun>, usize, bool, bool),
 }
 
 impl LayoutBox {
@@ -230,7 +232,9 @@ impl LayoutBox {
             Self::TaffyItemBox(taffy_item_box) => {
                 WeakLayoutBox::TaffyItemBox(taffy_item_box.downgrade())
             },
-            Self::Text(text_run) => WeakLayoutBox::Text(text_run.downgrade()),
+            Self::Text(run, start, trim, boundary) => {
+                WeakLayoutBox::Text(run.downgrade(), *start, *trim, *boundary)
+            },
         }
     }
 }
@@ -243,7 +247,7 @@ pub(super) enum WeakLayoutBox {
     FlexLevel(WeakRefCell<FlexLevelBox>),
     TableLevelBox(WeakTableLevelBox),
     TaffyItemBox(WeakRefCell<TaffyItemBox>),
-    Text(WeakRefCell<TextRun>),
+    Text(WeakRefCell<TextRun>, usize, bool, bool),
 }
 
 impl WeakLayoutBox {
@@ -261,7 +265,9 @@ impl WeakLayoutBox {
             Self::TaffyItemBox(taffy_item_box) => {
                 LayoutBox::TaffyItemBox(taffy_item_box.upgrade()?)
             },
-            Self::Text(text_run) => LayoutBox::Text(text_run.upgrade()?),
+            Self::Text(run, start, trim, boundary) => {
+                LayoutBox::Text(run.upgrade()?, *start, *trim, *boundary)
+            },
         })
     }
 }
@@ -310,7 +316,7 @@ impl BoxSlot<'_> {
     /// the [`BoxSlot`].
     pub(crate) fn take_layout_box_as_text_run(&self) -> Option<ArcRefCell<TextRun>> {
         match self.take_layout_box()? {
-            LayoutBox::Text(old_text_run) => Some(old_text_run),
+            LayoutBox::Text(old_text_run, ..) => Some(old_text_run),
             _ => None,
         }
     }
