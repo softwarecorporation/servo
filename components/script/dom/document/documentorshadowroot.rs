@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fmt;
@@ -9,11 +10,16 @@ use std::fmt;
 use embedder_traits::UntrustedNodeAddress;
 use js::context::JSContext;
 use js::conversions::FromJSValConvertible;
+use js::jsapi::{Heap, JSObject};
+use js::jsval::JSVal;
 use js::rust::HandleValue;
+use js::v8_glue::observable;
+use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::error::{Error, ErrorResult};
+use script_bindings::reflector::DomObject;
 use servo_arc::Arc;
 use servo_config::pref;
 use style::media_queries::MediaList;
@@ -25,7 +31,8 @@ use webrender_api::units::LayoutPoint;
 use crate::dom::Document;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::GetRootNodeOptions;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
-use crate::dom::bindings::conversions::ConversionResult;
+use crate::dom::bindings::conversions::{ConversionResult, root_from_object};
+use crate::dom::bindings::error::throw_dom_exception;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
@@ -33,7 +40,7 @@ use crate::dom::css::stylesheetlist::StyleSheetListOwner;
 use crate::dom::customelementregistry::CustomElementRegistry;
 use crate::dom::element::Element;
 use crate::dom::node::{self, Node};
-use crate::dom::types::{CSSStyleSheet, EventTarget, ShadowRoot};
+use crate::dom::types::{CSSStyleSheet, EventTarget, GlobalScope, ShadowRoot};
 use crate::dom::window::Window;
 use crate::stylesheet_set::StylesheetSetRef;
 
@@ -122,6 +129,10 @@ impl ::style::stylesheets::StylesheetInDocument for ServoStylesheetInDocument {
 pub(crate) struct DocumentOrShadowRoot {
     window: Dom<Window>,
     custom_element_registry: MutNullableDom<CustomElementRegistry>,
+    adopted_stylesheets: DomRefCell<Vec<Dom<CSSStyleSheet>>>,
+    pub(crate) distinct_adopted_sheets: Cell<usize>,
+    #[ignore_malloc_size_of = "JS heap"]
+    adopted_proxy: Heap<JSVal>,
 }
 
 impl DocumentOrShadowRoot {
@@ -129,6 +140,9 @@ impl DocumentOrShadowRoot {
         Self {
             window: Dom::from_ref(window),
             custom_element_registry: MutNullableDom::new(None),
+            adopted_stylesheets: Default::default(),
+            distinct_adopted_sheets: Cell::new(0),
+            adopted_proxy: Heap::default(),
         }
     }
 
@@ -359,39 +373,146 @@ impl DocumentOrShadowRoot {
         }
     }
 
-    /// Inner part of adopted stylesheet. We are setting it by, assuming it is a FrozenArray
-    /// instead of an ObservableArray. Thus, it would have a completely different workflow
-    /// compared to the spec. The workflow here is actually following Gecko's implementation
-    /// of AdoptedStylesheet before the implementation of ObservableArray.
-    ///
-    /// The main purpose from this function is to set the `&mut adopted_stylesheet` to match
-    /// `incoming_stylesheet` and update the corresponding Styleset in a Document or a ShadowRoot.
-    /// In case of duplicates, the setter will respect the last duplicates.
-    ///
-    /// <https://drafts.csswg.org/cssom/#dom-documentorshadowroot-adoptedstylesheets>
-    // TODO: Handle duplicated adoptedstylesheet correctly, Stylo is preventing duplicates inside a
-    //       Stylesheet Set. But this is not ideal. https://bugzilla.mozilla.org/show_bug.cgi?id=1978755
-    fn set_adopted_stylesheet(
+    fn adopted_objects(&self) -> Vec<*mut JSObject> {
+        self.adopted_stylesheets
+            .borrow()
+            .iter()
+            .map(|sheet| sheet.reflector().get_jsobject().get())
+            .collect()
+    }
+
+    pub(crate) fn adopted_stylesheets(&self, owner: &impl DomObject) -> JSVal {
+        if !self.adopted_proxy.get().is_object() {
+            self.adopted_proxy.set(observable::new(
+                owner.reflector().get_jsobject().get(),
+                &self.adopted_objects(),
+                Self::apply_adopted_stylesheets,
+            ));
+        }
+        self.adopted_proxy.get()
+    }
+
+    // The proxy commits its own target only after this callback succeeds.
+    #[expect(unsafe_code)]
+    fn apply_adopted_stylesheets(
         cx: &mut JSContext,
-        adopted_stylesheets: &mut Vec<Dom<CSSStyleSheet>>,
-        incoming_stylesheets: &[Dom<CSSStyleSheet>],
+        owner: *mut JSObject,
+        edit: observable::Edit,
+    ) -> bool {
+        // SAFETY: the observable keeps the owner and proposed objects alive for this call.
+        let result = (|| {
+            let (index, sheet) = match edit {
+                observable::Edit::Set(index, item) => {
+                    let sheet = unsafe { root_from_object::<CSSStyleSheet>(item, cx.raw_cx()) }
+                        .map_err(|_| Error::Type(c"Expected a CSSStyleSheet".to_owned()))?;
+                    (index, Some(sheet))
+                },
+                observable::Edit::Truncate(len) => (len, None),
+            };
+            if let Ok(doc) = unsafe { root_from_object::<Document>(owner, cx.raw_cx()) } {
+                doc.document_or_shadow_root().edit_adopted_stylesheets(
+                    cx,
+                    index,
+                    sheet,
+                    &StyleSheetListOwner::Document(doc.as_traced()),
+                )
+            } else {
+                let root = unsafe { root_from_object::<ShadowRoot>(owner, cx.raw_cx()) }
+                    .map_err(|_| Error::Type(c"Invalid adoptedStyleSheets owner".to_owned()))?;
+                root.document_or_shadow_root().edit_adopted_stylesheets(
+                    cx,
+                    index,
+                    sheet,
+                    &StyleSheetListOwner::ShadowRoot(root.as_traced()),
+                )
+            }
+        })();
+        if let Err(error) = result {
+            let global = unsafe { GlobalScope::from_object(owner) };
+            throw_dom_exception(cx, &global, error);
+            return false;
+        }
+        true
+    }
+
+    // Stylo keeps the last occurrence of each sheet. Only rebuild the cascade when
+    // replacing an entry or when a duplicate could change that ordering.
+    fn edit_adopted_stylesheets(
+        &self,
+        cx: &mut JSContext,
+        index: usize,
+        sheet: Option<DomRoot<CSSStyleSheet>>,
+        owner: &StyleSheetListOwner,
+    ) -> ErrorResult {
+        let mut current = self.adopted_stylesheets.borrow_mut();
+        let distinct = self.distinct_adopted_sheets.get();
+        match sheet {
+            Some(sheet) if current.get(index).is_some_and(|s| *s == &*sheet) => return Ok(()),
+            Some(sheet) if index == current.len() && !current.iter().any(|s| *s == &*sheet) => {
+                Self::validate_sheet(&sheet, owner)?;
+                sheet.add_adopter(owner.clone());
+                owner.append_constructed_stylesheet(cx, &sheet);
+                current.push(sheet.as_traced());
+                self.distinct_adopted_sheets.set(distinct + 1);
+            },
+            None if distinct == current.len() => {
+                for removed in current.drain(index..) {
+                    owner.remove_stylesheet(
+                        StylesheetSource::Constructed(removed.clone()),
+                        &removed.style_stylesheet(),
+                    );
+                    removed.remove_adopter(owner);
+                }
+                self.distinct_adopted_sheets.set(index);
+            },
+            _ => {
+                let mut next: Vec<_> = current.iter().map(|s| s.as_rooted()).collect();
+                drop(current);
+                match sheet {
+                    Some(sheet) if index == next.len() => next.push(sheet),
+                    Some(sheet) => next[index] = sheet,
+                    None => next.truncate(index),
+                }
+                return self.set_adopted_stylesheet(cx, &next, owner);
+            },
+        }
+        owner.invalidate_stylesheets();
+        Ok(())
+    }
+
+    fn validate_sheet(sheet: &CSSStyleSheet, owner: &StyleSheetListOwner) -> ErrorResult {
+        let doc = match owner {
+            StyleSheetListOwner::Document(doc) => doc.as_rooted(),
+            StyleSheetListOwner::ShadowRoot(root) => root.upcast::<Node>().owner_doc(),
+        };
+        if !sheet.constructor_document_matches(&doc) {
+            return Err(Error::NotAllowed(None));
+        }
+        Ok(())
+    }
+
+    /// <https://drafts.csswg.org/cssom/#dom-documentorshadowroot-adoptedstylesheets>
+    fn set_adopted_stylesheet(
+        &self,
+        cx: &mut JSContext,
+        incoming_stylesheets: &[DomRoot<CSSStyleSheet>],
         owner: &StyleSheetListOwner,
     ) -> ErrorResult {
         if !pref!(dom_adoptedstylesheet_enabled) {
             return Ok(());
         }
 
-        let owner_doc = match owner {
-            StyleSheetListOwner::Document(doc) => doc,
-            StyleSheetListOwner::ShadowRoot(root) => root.owner_doc(),
-        };
+        for sheet in incoming_stylesheets {
+            Self::validate_sheet(sheet, owner)?;
+        }
 
-        for sheet in incoming_stylesheets.iter() {
-            // > If value’s constructed flag is not set, or its constructor document is not equal
-            // > to this DocumentOrShadowRoot’s node document, throw a "NotAllowedError" DOMException.
-            if !sheet.constructor_document_matches(owner_doc) {
-                return Err(Error::NotAllowed(None));
-            }
+        let mut adopted_stylesheets = self.adopted_stylesheets.borrow_mut();
+        if adopted_stylesheets
+            .iter()
+            .cloned()
+            .eq(incoming_stylesheets.iter().map(|s| &**s))
+        {
+            return Ok(());
         }
 
         // The set to check for the duplicates when removing the old stylesheets.
@@ -399,8 +520,6 @@ impl DocumentOrShadowRoot {
 
         // Remove the old stylesheets from the StyleSet. This workflow is limited by utilities
         // Stylo StyleSet given to us.
-        // TODO(stevennovaryo): we could optimize this by maintaining the longest common prefix
-        //                      but we should consider the implementation of ObservableArray as well.
         for sheet_to_remove in adopted_stylesheets.iter() {
             // Check for duplicates, only proceed with the removal if the stylesheet is not removed yet.
             if stylesheet_remove_set.insert(sheet_to_remove) {
@@ -424,7 +543,7 @@ impl DocumentOrShadowRoot {
                 // old sheet from the styles and append it later rather than the other way
                 // around.
                 owner.remove_stylesheet(
-                    StylesheetSource::Constructed(sheet.clone()),
+                    StylesheetSource::Constructed(sheet.as_traced()),
                     &sheet.style_stylesheet(),
                 );
             } else {
@@ -434,37 +553,42 @@ impl DocumentOrShadowRoot {
             owner.append_constructed_stylesheet(cx, sheet);
         }
 
-        *adopted_stylesheets = incoming_stylesheets.to_vec();
+        self.distinct_adopted_sheets.set(stylesheet_add_set.len());
+        *adopted_stylesheets = incoming_stylesheets.iter().map(|s| s.as_traced()).collect();
+        owner.invalidate_stylesheets();
 
         Ok(())
     }
 
-    /// Set adoptedStylesheet given a js value by converting and passing the converted
-    /// values to the inner [DocumentOrShadowRoot::set_adopted_stylesheet].
-    pub(crate) fn set_adopted_stylesheet_from_jsval(
+    pub(crate) fn clear_adopted_stylesheets(&self, cx: &mut JSContext, root: &ShadowRoot) {
+        if self.adopted_stylesheets.borrow().is_empty() {
+            return;
+        }
+        self.set_adopted_stylesheet(cx, &[], &StyleSheetListOwner::ShadowRoot(Dom::from_ref(root)))
+            .expect("an empty stylesheet list is always valid");
+        let proxy = self.adopted_proxy.get();
+        if proxy.is_object() {
+            observable::replace(proxy, &[]);
+        }
+    }
+
+    /// Sequence conversion can run script and reenter this setter.
+    pub(crate) fn assign_adopted_stylesheets(
+        &self,
         cx: &mut JSContext,
-        adopted_stylesheets: &mut Vec<Dom<CSSStyleSheet>>,
         incoming_value: HandleValue,
         owner: &StyleSheetListOwner,
     ) -> ErrorResult {
-        let maybe_stylesheets =
-            Vec::<DomRoot<CSSStyleSheet>>::safe_from_jsval(cx, incoming_value, ());
-
-        match maybe_stylesheets {
-            Ok(ConversionResult::Success(stylesheets)) => {
-                rooted_vec!(let stylesheets <- stylesheets.iter().map(|s| s.as_traced()));
-
-                DocumentOrShadowRoot::set_adopted_stylesheet(
-                    cx,
-                    adopted_stylesheets,
-                    &stylesheets,
-                    owner,
-                )
-            },
-            Ok(ConversionResult::Failure(msg)) => Err(Error::Type(msg.into_owned())),
-            Err(_) => Err(Error::Type(
-                c"The provided value is not a sequence of 'CSSStylesheet'.".to_owned(),
-            )),
+        let sheets = match Vec::<DomRoot<CSSStyleSheet>>::safe_from_jsval(cx, incoming_value, ()) {
+            Ok(ConversionResult::Success(sheets)) => sheets,
+            Ok(ConversionResult::Failure(msg)) => return Err(Error::Type(msg.into_owned())),
+            Err(_) => return Err(Error::JSFailed),
+        };
+        self.set_adopted_stylesheet(cx, &sheets, owner)?;
+        let proxy = self.adopted_proxy.get();
+        if proxy.is_object() {
+            observable::replace(proxy, &self.adopted_objects());
         }
+        Ok(())
     }
 }

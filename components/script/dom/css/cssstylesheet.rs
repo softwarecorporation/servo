@@ -315,9 +315,10 @@ impl CSSStyleSheet {
 
         let _span = profile_traits::trace_span!("ParseStylesheet").entered();
         let sheet = self.style_stylesheet();
+        let url_data = sheet.contents(&self.style_shared_lock.read()).url_data.clone();
         let new_contents = StylesheetContents::from_str(
             &text,
-            UrlExtraData(window.get_url().get_arc()),
+            url_data,
             Origin::Author,
             &self.style_shared_lock,
             None,
@@ -333,9 +334,11 @@ impl CSSStyleSheet {
         }
 
         // Step 4. Set sheet’s CSS rules to rules.
-        // We reset our rule list, which will be initialized properly
-        // at the next getter access.
-        self.rule_list.set(None);
+        if let Some(list) = self.rule_list.get() {
+            let guard = self.style_shared_lock.read();
+            let rules = &sheet.contents(&guard).rules;
+            list.replace_rules(rules.clone(), rules.read_with(&guard).0.len());
+        }
 
         // Notify invalidation to update the styles immediately.
         self.notify_invalidations();
@@ -349,8 +352,15 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
         window: &Window,
         proto: Option<HandleObject>,
         options: &CSSStyleSheetInit,
-    ) -> DomRoot<Self> {
+    ) -> Fallible<DomRoot<Self>> {
         let doc = window.Document();
+        let base_url = doc.base_url();
+        let base_url = match &options.baseURL {
+            Some(url) => base_url.join(&url.str()).map_err(|_| {
+                Error::NotAllowed(Some("Invalid stylesheet base URL".to_string()))
+            })?,
+            None => base_url,
+        };
         let shared_lock = doc.style_shared_author_lock().clone();
         let media = Arc::new(shared_lock.wrap(match &options.media {
             Some(media) => match media {
@@ -361,7 +371,7 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
         }));
         let stylesheet = Arc::new(StyleStyleSheet::from_str(
             "",
-            UrlExtraData(window.get_url().get_arc()),
+            UrlExtraData(base_url.get_arc()),
             Origin::Author,
             media,
             shared_lock,
@@ -373,7 +383,7 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
         if options.disabled {
             stylesheet.set_disabled(true);
         }
-        Self::new_with_proto(
+        Ok(Self::new_with_proto(
             cx,
             window,
             proto,
@@ -382,8 +392,8 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
             None, // href
             None, // title
             stylesheet,
-            Some(&window.Document()), // constructor_document
-        )
+            Some(&doc), // constructor_document
+        ))
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-cssrules>

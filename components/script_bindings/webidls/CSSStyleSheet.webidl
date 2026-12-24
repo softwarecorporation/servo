@@ -5,7 +5,7 @@
 // https://drafts.csswg.org/cssom/#the-cssstylesheet-interface
 [Exposed=Window]
 interface CSSStyleSheet : StyleSheet {
-  constructor(optional CSSStyleSheetInit options = {});
+  [Throws] constructor(optional CSSStyleSheetInit options = {});
 
   // readonly attribute CSSRule? ownerRule;
   [Throws, SameObject] readonly attribute CSSRuleList cssRules;
@@ -17,7 +17,7 @@ interface CSSStyleSheet : StyleSheet {
 };
 
 dictionary CSSStyleSheetInit {
-  // DOMString baseURL = null;
+  DOMString? baseURL = null;
   (MediaList or DOMString) media;
   boolean disabled = false;
 };

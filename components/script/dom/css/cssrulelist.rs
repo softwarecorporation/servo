@@ -259,6 +259,15 @@ impl CSSRuleList {
         self.dom_rules.borrow_mut().push(MutNullableDom::new(None));
     }
 
+    pub(super) fn replace_rules(&self, rules: Arc<Locked<CssRules>>, len: usize) {
+        // Unlike copy-on-write, replacement detaches even same-position rules.
+        self.deparent_all();
+        let mut slots = self.dom_rules.borrow_mut();
+        slots.clear();
+        slots.resize_with(len, || MutNullableDom::new(None));
+        *self.rules.borrow_mut() = RulesSource::Rules(rules);
+    }
+
     pub(super) fn update_rules(&self, rules: RulesSource, guard: &SharedRwLockReadGuard) {
         let dom_rules = self.dom_rules.borrow();
         match rules {

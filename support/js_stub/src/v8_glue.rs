@@ -13,6 +13,7 @@ use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
 mod indexed;
+pub mod observable;
 mod strings;
 pub mod unscopables;
 pub mod window_properties;
