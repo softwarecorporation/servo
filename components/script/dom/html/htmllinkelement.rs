@@ -161,6 +161,13 @@ impl HTMLLinkElement {
         self.request_generation_id.get()
     }
 
+    fn advance_stylesheet_generation(&self) {
+        self.request_generation_id
+            .set(self.request_generation_id.get().increment());
+        self.pending_loads.set(0);
+        self.any_failed_load.set(false);
+    }
+
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     fn remove_stylesheet(&self) {
         if let Some(stylesheet) = self.stylesheet.borrow_mut().take() {
@@ -267,7 +274,7 @@ impl VirtualMethods for HTMLLinkElement {
                 return;
             },
             local_name!("disabled") => {
-                self.handle_disabled_attribute_change(is_removal);
+                self.handle_disabled_attribute_change(cx, is_removal);
                 return;
             },
             local_name!("rel") | local_name!("rev") => {
@@ -673,7 +680,7 @@ impl HTMLLinkElement {
     /// <https://html.spec.whatwg.org/multipage/#concept-link-obtain>
     fn handle_stylesheet_url(&self, cx: &mut js::context::JSContext) {
         let document = self.owner_document();
-        if document.browsing_context().is_none() {
+        if self.Disabled() || document.browsing_context().is_none() {
             return;
         }
 
@@ -718,9 +725,7 @@ impl HTMLLinkElement {
             .get_attribute_string_value(&local_name!("integrity"))
             .unwrap_or_default();
 
-        self.request_generation_id
-            .set(self.request_generation_id.get().increment());
-        self.pending_loads.set(0);
+        self.advance_stylesheet_generation();
 
         ElementStylesheetLoader::load_with_element(
             cx,
@@ -734,15 +739,20 @@ impl HTMLLinkElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#attr-link-disabled>
-    fn handle_disabled_attribute_change(&self, is_removal: bool) {
+    fn handle_disabled_attribute_change(&self, cx: &mut JSContext, is_removal: bool) {
         // > Whenever the disabled attribute is removed, set the link element's explicitly enabled attribute to true.
         if is_removal {
             self.is_explicitly_enabled.set(true);
-        }
-        if let Some(stylesheet) = self.get_stylesheet() &&
-            stylesheet.set_disabled(!is_removal)
-        {
-            self.stylesheet_list_owner().invalidate_stylesheets();
+            if self.upcast::<Node>().is_connected() &&
+                self.relations.get().contains(LinkRelations::STYLESHEET)
+            {
+                self.handle_stylesheet_url(cx);
+            }
+        } else {
+            if self.pending_loads.get() != 0 {
+                self.advance_stylesheet_generation();
+            }
+            self.remove_stylesheet();
         }
     }
 

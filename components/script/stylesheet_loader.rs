@@ -112,13 +112,18 @@ struct StylesheetContext {
     document: Trusted<Document>,
     shadow_root: Option<Trusted<ShadowRoot>>,
     origin_clean: bool,
-    /// A token which must match the generation id of the `HTMLLinkElement` for it to load the stylesheet.
-    /// This is ignored for `HTMLStyleElement` and imports.
+    /// A link and its imports share one generation. Style elements have none.
     request_generation_id: Option<RequestGenerationId>,
     /// <https://html.spec.whatwg.org/multipage/#contributes-a-script-blocking-style-sheet>
     is_script_blocking: bool,
     /// <https://html.spec.whatwg.org/multipage/#render-blocking>
     is_render_blocking: bool,
+}
+
+fn stylesheet_generation(element: &HTMLElement) -> Option<RequestGenerationId> {
+    element
+        .downcast::<HTMLLinkElement>()
+        .map(HTMLLinkElement::get_request_generation_id)
 }
 
 impl StylesheetContext {
@@ -207,22 +212,8 @@ impl StylesheetContext {
     }
 
     fn contributes_to_the_styling_processing_model(&self, element: &HTMLElement) -> bool {
-        if !element.upcast::<Element>().is_connected() {
-            return false;
-        }
-
-        // Whether or not this `StylesheetContext` is for a `<link>` element that comes
-        // from a previous generation. This prevents processing of earlier stylsheet URLs
-        // when the URL has changed.
-        //
-        // TODO(mrobinson): Shouldn't we also exit early if this is an import that was originally
-        // imported from a `<link>` element that has advanced a generation as well?
-        if !matches!(&self.source, StylesheetContextSource::LinkElement) {
-            return true;
-        }
-        let link = element.downcast::<HTMLLinkElement>().unwrap();
-        self.request_generation_id
-            .is_none_or(|generation| generation == link.get_request_generation_id())
+        element.upcast::<Element>().is_connected() &&
+            self.request_generation_id == stylesheet_generation(element)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#contributes-a-script-blocking-style-sheet>
@@ -275,6 +266,12 @@ impl StylesheetContext {
     ) {
         let element = self.element.root();
         let document = self.document.root();
+        // Failures can skip the response check, and parallel parsing can outlive
+        // the generation whose pending load count includes this request.
+        if self.request_generation_id != stylesheet_generation(&element) {
+            self.decrement_blockers_and_finish_load(&document, cx);
+            return;
+        }
         let owner = element
             .upcast::<Element>()
             .as_stylesheet_owner()
@@ -286,16 +283,6 @@ impl StylesheetContext {
                 let link = element
                     .downcast::<HTMLLinkElement>()
                     .expect("Should be HTMLinkElement due to StylesheetContextSource");
-                // For failed requests, we should bail out if it is from a previous generation.
-                // Since we can reissue another failed request, which resets the pending load counter
-                // in a link element.
-                if self
-                    .request_generation_id
-                    .is_some_and(|generation| generation != link.get_request_generation_id())
-                {
-                    self.decrement_blockers_and_finish_load(&document, cx);
-                    return;
-                }
                 // Step 3. If el has an associated CSS style sheet, remove the CSS style sheet.
                 // Step 4. If success is true, then:
                 // Step 4.1. Create a CSS style sheet with the following properties:
@@ -500,9 +487,6 @@ impl ElementStylesheetLoader<'_> {
         let shadow_root = element
             .containing_shadow_root()
             .map(|shadow_root| Trusted::new(&*shadow_root));
-        let generation = element
-            .downcast::<HTMLLinkElement>()
-            .map(HTMLLinkElement::get_request_generation_id);
         let mut context = StylesheetContext {
             id: StylesheetContextId::next(),
             element: Trusted::new(element),
@@ -514,7 +498,7 @@ impl ElementStylesheetLoader<'_> {
             document: Trusted::new(&*document),
             shadow_root,
             origin_clean: true,
-            request_generation_id: generation,
+            request_generation_id: stylesheet_generation(element),
             is_script_blocking: false,
             is_render_blocking: false,
         };
@@ -679,17 +663,24 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
             },
             ElementStylesheetLoader::Asynchronous(AsynchronousStylesheetLoader {
                 element,
+                request_generation_id,
                 main_thread_sender,
                 pipeline_id,
             }) => {
                 let element = element.clone();
+                let generation = *request_generation_id;
                 let task = task!(load_import_stylesheet_on_main_thread: move || {
+                    let element = element.root();
+                    // Do not count an old parser's import against a new load.
+                    if generation != stylesheet_generation(&element) {
+                        return;
+                    }
                     // TODO: https://github.com/servo/servo/issues/44685
                     #[expect(unsafe_code)]
                     let mut cx = unsafe { script_bindings::script_runtime::temp_cx() };
                     Self::load_with_element(
                         &mut cx,
-                        &element.root(),
+                        &element,
                         source,
                         media,
                         resolved_url.into(),
@@ -713,6 +704,7 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
 
 pub(crate) struct AsynchronousStylesheetLoader {
     element: Trusted<HTMLElement>,
+    request_generation_id: Option<RequestGenerationId>,
     main_thread_sender: Sender<MainThreadScriptMsg>,
     pipeline_id: PipelineId,
 }
@@ -722,6 +714,7 @@ impl AsynchronousStylesheetLoader {
         let window = element.owner_window();
         Self {
             element: Trusted::new(element),
+            request_generation_id: stylesheet_generation(element),
             main_thread_sender: window.main_thread_script_chan().clone(),
             pipeline_id: window.pipeline_id(),
         }
