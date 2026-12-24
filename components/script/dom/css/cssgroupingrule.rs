@@ -51,6 +51,7 @@ impl CSSGroupingRule {
                 cx,
                 self.global().as_window(),
                 parent_stylesheet,
+                Some(&self.css_rule),
                 RulesSource::Rules(rules),
             )
         })

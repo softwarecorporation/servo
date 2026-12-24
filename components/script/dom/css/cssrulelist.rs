@@ -47,6 +47,7 @@ impl Convert<Error> for RulesMutateError {
 pub(crate) struct CSSRuleList {
     reflector_: Reflector,
     parent_stylesheet: Dom<CSSStyleSheet>,
+    parent_rule: Option<Dom<CSSRule>>,
     #[ignore_malloc_size_of = "Stylo"]
     rules: RefCell<RulesSource>,
     dom_rules: DomRefCell<Vec<MutNullableDom<CSSRule>>>,
@@ -61,6 +62,7 @@ impl CSSRuleList {
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub(crate) fn new_inherited(
         parent_stylesheet: &CSSStyleSheet,
+        parent_rule: Option<&CSSRule>,
         rules: RulesSource,
     ) -> CSSRuleList {
         let guard = parent_stylesheet.shared_lock().read();
@@ -82,6 +84,7 @@ impl CSSRuleList {
         CSSRuleList {
             reflector_: Reflector::new(),
             parent_stylesheet: Dom::from_ref(parent_stylesheet),
+            parent_rule: parent_rule.map(Dom::from_ref),
             rules: RefCell::new(rules),
             dom_rules: DomRefCell::new(dom_rules),
         }
@@ -91,10 +94,15 @@ impl CSSRuleList {
         cx: &mut JSContext,
         window: &Window,
         parent_stylesheet: &CSSStyleSheet,
+        parent_rule: Option<&CSSRule>,
         rules: RulesSource,
     ) -> DomRoot<CSSRuleList> {
         reflect_dom_object_with_cx(
-            Box::new(CSSRuleList::new_inherited(parent_stylesheet, rules)),
+            Box::new(CSSRuleList::new_inherited(
+                parent_stylesheet,
+                parent_rule,
+                rules,
+            )),
             window,
             cx,
         )
@@ -199,21 +207,12 @@ impl CSSRuleList {
         }
     }
 
-    /// Remove parent stylesheets from all children
-    pub(crate) fn deparent_all(&self) {
-        for rule in self.dom_rules.borrow().iter() {
-            if let Some(r) = rule.get() {
-                DomRoot::upcast(r).deparent()
-            }
-        }
-    }
-
     pub(crate) fn item(&self, cx: &mut JSContext, idx: u32) -> Option<DomRoot<CSSRule>> {
         self.dom_rules.borrow().get(idx as usize).map(|rule| {
             rule.or_init(|| {
                 let parent_stylesheet = &self.parent_stylesheet;
                 let lock = parent_stylesheet.shared_lock();
-                match *self.rules.borrow() {
+                let dom_rule = match *self.rules.borrow() {
                     RulesSource::Rules(ref rules) => {
                         let rule = {
                             let guard = lock.read();
@@ -238,7 +237,9 @@ impl CSSRuleList {
                             rule,
                         ))
                     },
-                }
+                };
+                dom_rule.set_parent_rule(self.parent_rule.as_deref());
+                dom_rule
             })
         })
     }
@@ -257,8 +258,12 @@ impl CSSRuleList {
 
     pub(super) fn replace_rules(&self, rules: Arc<Locked<CssRules>>, len: usize) {
         // Unlike copy-on-write, replacement detaches even same-position rules.
-        self.deparent_all();
         let mut slots = self.dom_rules.borrow_mut();
+        for slot in slots.iter() {
+            if let Some(rule) = slot.get() {
+                rule.detach();
+            }
+        }
         slots.clear();
         slots.resize_with(len, || MutNullableDom::new(None));
         *self.rules.borrow_mut() = RulesSource::Rules(rules);

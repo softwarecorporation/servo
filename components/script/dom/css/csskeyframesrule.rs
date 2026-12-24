@@ -70,6 +70,7 @@ impl CSSKeyframesRule {
                 cx,
                 self.global().as_window(),
                 parent_stylesheet,
+                Some(&self.css_rule),
                 RulesSource::Keyframes(self.keyframes_rule.borrow().clone()),
             )
         })
@@ -203,11 +204,5 @@ impl SpecificCSSRule for CSSKeyframesRule {
             .read_with(&guard)
             .to_css_string(&guard)
             .into()
-    }
-
-    fn deparent_children(&self) {
-        if let Some(list) = self.rule_list.get() {
-            list.deparent_all()
-        }
     }
 }

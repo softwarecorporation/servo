@@ -25,16 +25,17 @@ use super::cssstylesheet::CSSStyleSheet;
 use super::csssupportsrule::CSSSupportsRule;
 use crate::dom::bindings::codegen::Bindings::CSSRuleBinding::CSSRuleMethods;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::{Dom, DomRoot};
+use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::window::Window;
 
 #[dom_struct]
 pub(crate) struct CSSRule {
     reflector_: Reflector,
+    parent_rule: MutNullableDom<CSSRule>,
     parent_stylesheet: Dom<CSSStyleSheet>,
 
-    /// Whether the parentStyleSheet attribute should return null.
+    /// Whether this rule was removed from its containing list.
     /// We keep parent_stylesheet in that case because insertRule needs it
     /// for the stylesheet’s base URL and namespace prefixes.
     parent_stylesheet_removed: Cell<bool>,
@@ -44,6 +45,7 @@ impl CSSRule {
     pub(crate) fn new_inherited(parent_stylesheet: &CSSStyleSheet) -> CSSRule {
         CSSRule {
             reflector_: Reflector::new(),
+            parent_rule: MutNullableDom::new(None),
             parent_stylesheet: Dom::from_ref(parent_stylesheet),
             parent_stylesheet_removed: Cell::new(false),
         }
@@ -138,19 +140,13 @@ impl CSSRule {
         }
     }
 
-    /// Sets owner sheet/rule to null
-    pub(crate) fn detach(&self) {
-        self.deparent();
-        // should set parent rule to None when we add parent rule support
+    pub(super) fn set_parent_rule(&self, parent: Option<&CSSRule>) {
+        self.parent_rule.set(parent);
     }
 
-    /// Sets owner sheet to null (and does the same for all children)
-    pub(crate) fn deparent(&self) {
+    pub(super) fn detach(&self) {
+        self.parent_rule.set(None);
         self.parent_stylesheet_removed.set(true);
-        // https://github.com/w3c/csswg-drafts/issues/722
-        // Spec doesn't ask us to do this, but it makes sense
-        // and browsers implement this behavior
-        self.as_specific().deparent_children();
     }
 
     pub(crate) fn parent_stylesheet(&self) -> &CSSStyleSheet {
@@ -244,9 +240,20 @@ impl CSSRuleMethods<crate::DomTypeHolder> for CSSRule {
         if rule_type > 15 { 0 } else { rule_type }
     }
 
+    /// <https://drafts.csswg.org/cssom/#dom-cssrule-parentrule>
+    fn GetParentRule(&self) -> Option<DomRoot<CSSRule>> {
+        self.parent_rule.get()
+    }
+
     /// <https://drafts.csswg.org/cssom/#dom-cssrule-parentstylesheet>
     fn GetParentStyleSheet(&self) -> Option<DomRoot<CSSStyleSheet>> {
-        if self.parent_stylesheet_removed.get() {
+        // Descendants keep their parent rules when a subtree is removed,
+        // even if their wrappers are first created after removal.
+        let mut root = DomRoot::from_ref(self);
+        while let Some(parent) = root.parent_rule.get() {
+            root = parent;
+        }
+        if root.parent_stylesheet_removed.get() {
             None
         } else {
             Some(DomRoot::from_ref(&*self.parent_stylesheet))
@@ -267,8 +274,4 @@ impl CSSRuleMethods<crate::DomTypeHolder> for CSSRule {
 pub(crate) trait SpecificCSSRule {
     fn ty(&self) -> CssRuleType;
     fn get_css(&self) -> DOMString;
-    /// Remove parentStylesheet from all transitive children
-    fn deparent_children(&self) {
-        // most CSSRules do nothing here
-    }
 }

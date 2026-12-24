@@ -186,6 +186,7 @@ impl CSSStyleSheet {
                 cx,
                 self.global().as_window(),
                 self,
+                None,
                 RulesSource::Rules(rules),
             )
         })
