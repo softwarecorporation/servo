@@ -79,7 +79,7 @@ enum DOMStringType {
     Rust(String),
     /// Thread-local interner index, never a pointer into the V8 heap.
     #[zeroize(skip)]
-    Latin1(NonNull<JSString>),
+    Interned(NonNull<JSString>),
     #[cfg(test)]
     /// This is used for testing of the bindings to give
     /// a raw u8 Latin1 encoded string without having a js engine.
@@ -100,7 +100,7 @@ impl DOMStringType {
     fn as_raw_bytes(&self) -> &[u8] {
         match self {
             DOMStringType::Rust(s) => s.as_bytes(),
-            DOMStringType::Latin1(handle) => {
+            DOMStringType::Interned(handle) => {
                 let mut length = 0;
                 let chars = v8_glue::latin1_chars_and_len(handle.as_ptr(), &mut length);
                 assert!(!chars.is_null());
@@ -115,8 +115,8 @@ impl DOMStringType {
     fn ensure_rust_string(&mut self) -> &mut String {
         let new_string = match self {
             DOMStringType::Rust(string) => return string,
-            DOMStringType::Latin1(handle) => {
-                v8_glue::string_text(handle.as_ptr()).expect("interned Latin1 string")
+            DOMStringType::Interned(handle) => {
+                v8_glue::string_text(handle.as_ptr()).expect("interned JS string")
             },
             #[cfg(test)]
             DOMStringType::Latin1Vec(items) => {
@@ -207,7 +207,7 @@ impl malloc_size_of::MallocSizeOf for DOMStringType {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         match self {
             DOMStringType::Rust(s) => s.size_of(ops),
-            DOMStringType::Latin1(_) => 0,
+            DOMStringType::Interned(_) => 0,
             #[cfg(test)]
             DOMStringType::Latin1Vec(s) => s.size_of(ops),
         }
@@ -218,7 +218,7 @@ impl std::fmt::Debug for DOMStringType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DOMStringType::Rust(s) => f.debug_struct("DOMString").field("rust_string", s).finish(),
-            DOMStringType::Latin1(_) => f.debug_struct("DOMString").finish(),
+            DOMStringType::Interned(_) => f.debug_struct("DOMString").finish(),
             #[cfg(test)]
             DOMStringType::Latin1Vec(s) => f
                 .debug_struct("DOMString")
@@ -244,19 +244,9 @@ impl std::fmt::Debug for DOMStringType {
 /// what to do with values being passed from JavaScript to Rust that contain
 /// unpaired surrogates.
 ///
-/// The hypothesis is that it does not matter much how exactly those values are
-/// transformed, because  passing unpaired surrogates into the DOM is very rare.
-/// Instead Servo withh replace the unpaired surrogate by a U+FFFD replacement
-/// character.
-///
-/// Currently, the lack of crash reports about this issue provides some
-/// evidence to support the hypothesis. This evidence will hopefully be used to
-/// convince other browser vendors that it would be safe to replace unpaired
-/// surrogates at the boundary between JavaScript and native code. (This would
-/// unify the `DOMString` and `USVString` types, both in the WebIDL standard
-/// and in Servo.)
-///
-/// This string holds either an interned Latin1 handle or a Rust string.
+/// Interned JS strings retain their original code units. Requesting a Rust
+/// string replaces unpaired surrogates with U+FFFD. Code-unit operations must
+/// therefore read the wide representation before requesting UTF-8.
 /// We currently default to doing most of the string operation on the rust side.
 /// You should use `str()` to get the Rust string (represented by a `StringView`
 /// which you can deref to a `&str`). You should assume that this conversion is
@@ -268,7 +258,10 @@ pub struct DOMString(RefCell<DOMStringType>);
 
 impl Clone for DOMString {
     fn clone(&self) -> Self {
-        self.ensure_rust_string().clone().into()
+        if let DOMStringType::Interned(handle) = *self.0.borrow() {
+            return Self(RefCell::new(DOMStringType::Interned(handle)));
+        }
+        self.str().to_string().into()
     }
 }
 
@@ -282,21 +275,36 @@ impl DOMString {
         Default::default()
     }
 
-    /// Keep Latin1 values in the V8 bridge's interner until a caller needs UTF-8.
+    /// Keep V8 strings in the bridge's interner until a caller needs UTF-8.
     pub fn from_js_string(
         cx: &mut JSContext,
         value: HandleValue,
     ) -> Result<DOMString, DOMStringErrorType> {
         let handle = NonNull::new(unsafe { js::rust::ToString(cx, value) })
             .ok_or(DOMStringErrorType::JSConversionError)?;
-        let inner = if v8_glue::has_latin1_chars(handle.as_ptr()) {
-            DOMStringType::Latin1(handle)
-        } else {
-            DOMStringType::Rust(
-                v8_glue::string_text(handle.as_ptr()).ok_or(DOMStringErrorType::JSConversionError)?,
-            )
-        };
-        Ok(DOMString(RefCell::new(inner)))
+        Ok(Self(RefCell::new(DOMStringType::Interned(handle))))
+    }
+
+    pub fn from_code_units(units: &[u16]) -> Self {
+        let handle = v8_glue::intern_utf16(units);
+        Self(RefCell::new(DOMStringType::Interned(handle)))
+    }
+
+    pub fn wide_units(&self) -> Option<Ref<'_, [u16]>> {
+        Ref::filter_map(self.0.borrow(), |inner| {
+            let DOMStringType::Interned(handle) = inner else {
+                return None;
+            };
+            if v8_glue::has_latin1_chars(handle.as_ptr()) {
+                return None;
+            }
+            let mut len = 0;
+            let units = v8_glue::two_byte_chars_and_len(handle.as_ptr(), &mut len);
+            assert!(!units.is_null());
+            // The interner owns immutable boxed slices for the life of this thread.
+            Some(unsafe { slice::from_raw_parts(units, len) })
+        })
+        .ok()
     }
 
     /// Transforms the internal storage of this [`DOMString`] into a Rust string if it is not
@@ -322,9 +330,12 @@ impl DOMString {
         self.str()
     }
 
-    /// Return the [`EncodedBytes`] of this [`DOMString`]. This returns the original encoded
-    /// bytes of the string without doing any conversions.
+    /// Return Latin-1 bytes directly, converting wide strings to UTF-8 on demand.
     pub fn encoded_bytes(&self) -> EncodedBytes<'_> {
+        if matches!(*self.0.borrow(), DOMStringType::Interned(h) if !v8_glue::has_latin1_chars(h.as_ptr()))
+        {
+            self.ensure_rust_string();
+        }
         let inner = self.0.borrow();
         match &*inner {
             DOMStringType::Rust(..) => {
@@ -344,6 +355,9 @@ impl DOMString {
     }
 
     pub fn is_empty(&self) -> bool {
+        if let DOMStringType::Interned(handle) = *self.0.borrow() {
+            return v8_glue::string_len(handle.as_ptr()) == 0;
+        }
         self.encoded_bytes().is_empty()
     }
 
@@ -370,6 +384,9 @@ impl DOMString {
     /// Note: This is different than the number of Unicode characters (or code points). A
     /// character may require multiple UTF-16 code units.
     pub fn len_utf16(&self) -> Utf16CodeUnitLength {
+        if let DOMStringType::Interned(handle) = *self.0.borrow() {
+            return Utf16CodeUnitLength(v8_glue::string_len(handle.as_ptr()));
+        }
         Utf16CodeUnitLength(self.str().chars().map(char::len_utf16).sum())
     }
 
@@ -451,9 +468,16 @@ impl DOMString {
         // > points from the string.
         // CR and LF have the same bytes in both encodings. Keep an unchanged
         // V8 string in its original representation until a caller needs UTF-8.
-        let inner = self.0.get_mut();
-        if inner.as_raw_bytes().iter().any(|&b| matches!(b, ASCII_CR | ASCII_NEWLINE)) {
-            inner.ensure_rust_string().retain(|c| c != '\r' && c != '\n');
+        if self
+            .encoded_bytes()
+            .bytes()
+            .iter()
+            .any(|&b| matches!(b, ASCII_CR | ASCII_NEWLINE))
+        {
+            self.0
+                .get_mut()
+                .ensure_rust_string()
+                .retain(|c| c != '\r' && c != '\n');
         }
     }
 
@@ -462,9 +486,8 @@ impl DOMString {
         // > To normalize newlines in a string, replace every U+000D CR U+000A LF code point
         // > pair with a single U+000A LF code point, and then replace every remaining
         // > U+000D CR code point with a U+000A LF code point.
-        let inner = self.0.get_mut();
-        if inner.as_raw_bytes().contains(&ASCII_CR) {
-            let string = inner.ensure_rust_string();
+        if self.encoded_bytes().bytes().contains(&ASCII_CR) {
+            let string = self.0.get_mut().ensure_rust_string();
             *string = string.replace("\r\n", "\n").replace('\r', "\n");
         }
     }
@@ -723,7 +746,7 @@ impl ToJSValConvertible for DOMString {
             DOMStringType::Rust(ref s) => unsafe {
                 s.to_jsval(cx, rval);
             },
-            DOMStringType::Latin1(handle) => {
+            DOMStringType::Interned(handle) => {
                 rval.set(JSVal::from_string(handle.as_ptr()));
             },
             #[cfg(test)]
@@ -859,7 +882,7 @@ impl From<DOMString> for String {
         let inner = val.0.take();
         match inner {
             DOMStringType::Rust(s) => s,
-            DOMStringType::Latin1(_) => unreachable!(),
+            DOMStringType::Interned(_) => unreachable!(),
             #[cfg(test)]
             DOMStringType::Latin1Vec(items) => String::from_utf8(items).expect("Not valid latin1"),
         }
@@ -872,7 +895,7 @@ impl From<DOMString> for Vec<u8> {
         let inner = value.0.take();
         match inner {
             DOMStringType::Rust(s) => s.into_bytes(),
-            DOMStringType::Latin1(_) => unreachable!(),
+            DOMStringType::Interned(_) => unreachable!(),
             #[cfg(test)]
             DOMStringType::Latin1Vec(items) => items,
         }

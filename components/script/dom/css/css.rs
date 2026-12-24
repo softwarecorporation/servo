@@ -30,6 +30,30 @@ pub(crate) struct CSS {
 impl CSSMethods<crate::DomTypeHolder> for CSS {
     /// <https://drafts.csswg.org/cssom/#the-css.escape()-method>
     fn Escape(_: &Window, ident: DOMString) -> Fallible<DOMString> {
+        if let Some(units) = ident.wide_units() {
+            // CSSOM escapes only ASCII. Copy every non-ASCII run, including lone
+            // surrogates, without passing it through Rust's Unicode conversion.
+            let mut result = Vec::with_capacity(units.len());
+            let mut ascii = String::new();
+            let mut escaped = String::new();
+            for run in units.chunk_by(|a, b| (*a < 128) == (*b < 128)) {
+                if run[0] >= 128 {
+                    result.extend_from_slice(run);
+                    continue;
+                }
+                ascii.clear();
+                ascii.extend(run.iter().map(|&unit| char::from(unit as u8)));
+                escaped.clear();
+                // A dash before a wide character is not a lone dash.
+                if result.is_empty() && (ascii != "-" || units.len() == 1) {
+                    serialize_identifier(&ascii, &mut escaped).unwrap();
+                } else {
+                    cssparser::serialize_name(&ascii, &mut escaped).unwrap();
+                }
+                result.extend(escaped.encode_utf16());
+            }
+            return Ok(DOMString::from_code_units(&result));
+        }
         let mut escaped = String::new();
         serialize_identifier(&ident.str(), &mut escaped).unwrap();
         Ok(DOMString::from(escaped))

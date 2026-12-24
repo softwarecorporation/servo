@@ -18,8 +18,8 @@ mod strings;
 pub mod unscopables;
 pub mod window_properties;
 pub use strings::{
-    byte_string, has_latin1_chars, latin1_chars_and_len, linear_string_char_at, string_len, string_text,
-    two_byte_chars_and_len,
+    byte_string, has_latin1_chars, intern_utf16, latin1_chars_and_len, linear_string_char_at,
+    string_len, string_text, two_byte_chars_and_len,
 };
 pub(crate) use strings::{store_string, string_value};
 

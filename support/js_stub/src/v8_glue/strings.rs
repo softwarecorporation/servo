@@ -82,6 +82,10 @@ pub fn byte_string(bytes: &[u8]) -> crate::jsapi::JSVal {
     crate::jsapi::JSVal::from_string(latin(bytes))
 }
 
+pub fn intern_utf16(units: &[u16]) -> ptr::NonNull<JSString> {
+    ptr::NonNull::new(wide(units)).expect("wide handles start at two")
+}
+
 pub(crate) fn store_string(scope: &v8::PinScope, value: v8::Local<v8::String>) -> *mut JSString {
     let len = value.length();
     if value.contains_only_onebyte() {
