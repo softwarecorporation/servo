@@ -346,31 +346,31 @@ impl RequestListener {
             request.set_error(cx, None);
 
             // https://w3c.github.io/IndexedDB/#fire-success-event
-            // Step 1: Let event be the result of creating an event using Event.
-            // Step 2: Set event’s type attribute to "success".
-            // Step 3: Set event’s bubbles and cancelable attributes to false.
-            let event = Event::new(
-                cx,
-                &global,
-                Atom::from("success"),
-                EventBubbles::DoesNotBubble,
-                EventCancelable::NotCancelable,
-            );
-
             // Step 5: Let legacyOutputDidListenersThrowFlag be initially false.
             let did_listeners_throw = Cell::new(false);
             // Step 6: If transaction’s state is inactive, then set transaction’s state to active.
             if transaction.is_inactive() {
                 transaction.set_active_flag(true);
             }
-            // Step 7: Dispatch event at request with legacyOutputDidListenersThrowFlag.
-            event
-                .upcast::<Event>()
+            // Non-bubbling success still reaches capture listeners on both ancestors.
+            let success = Atom::from("success");
+            if request.upcast::<EventTarget>().has_listeners_for(&success)
+                || transaction.upcast::<EventTarget>().has_listeners_for(&success)
+                || transaction.get_db().upcast::<EventTarget>().has_listeners_for(&success)
+            {
+                Event::new(
+                    cx,
+                    &global,
+                    success,
+                    EventBubbles::DoesNotBubble,
+                    EventCancelable::NotCancelable,
+                )
                 .fire_with_legacy_output_did_listeners_throw(
                     cx,
                     request.upcast(),
                     &did_listeners_throw,
                 );
+            }
             // Step 8: If transaction’s state is active, then:
             if transaction.is_active() {
                 // Step 8.1: Set transaction’s state to inactive.

@@ -506,14 +506,11 @@ impl IDBObjectStore {
         Ok(request)
     }
 
-    fn bulk_query(
-        &self,
+    pub(super) fn bulk_query(
         cx: &mut JSContext,
         query: HandleValue,
         count: Option<u32>,
-    ) -> Fallible<(indexeddb::IndexedDBKeyRange, Option<u32>, bool)> {
-        self.verify_not_deleted()?;
-        self.check_transaction_active()?;
+    ) -> Fallible<(indexeddb::IndexedDBKeyRange, Option<u32>, bool, bool)> {
         if query.is_object() {
             let obj = query.to_object();
             // Invalid Dates, detached buffers and sparse arrays are still keys,
@@ -534,19 +531,24 @@ impl IDBObjectStore {
                 return Self::bulk_options(cx, &options);
             }
         }
-        Ok((convert_value_to_key_range(cx, query, None)?, count, false))
+        let range = convert_value_to_key_range(cx, query, None)?;
+        Ok((range, count, false, false))
     }
 
-    fn bulk_options(
+    pub(super) fn bulk_options(
         cx: &mut JSContext,
         options: &IDBGetAllOptions,
-    ) -> Fallible<(indexeddb::IndexedDBKeyRange, Option<u32>, bool)> {
+    ) -> Fallible<(indexeddb::IndexedDBKeyRange, Option<u32>, bool, bool)> {
         let range = convert_value_to_key_range(cx, options.query.handle(), None)?;
         let reverse = matches!(
             options.direction,
             IDBCursorDirection::Prev | IDBCursorDirection::Prevunique
         );
-        Ok((range, options.count, reverse))
+        let unique = matches!(
+            options.direction,
+            IDBCursorDirection::Nextunique | IDBCursorDirection::Prevunique
+        );
+        Ok((range, options.count, reverse, unique))
     }
 
     pub(super) fn verify_index(&self, index: &IDBIndex, name: &DOMString) -> ErrorResult {
@@ -663,7 +665,7 @@ impl IDBObjectStore {
         let index = IDBIndex::new(
             cx,
             &self.global(),
-            DomRoot::from_ref(self),
+            self,
             name.clone(),
             options.multiEntry,
             options.unique,
@@ -824,13 +826,17 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         query: HandleValue,
         count: Option<u32>,
     ) -> Fallible<DomRoot<IDBRequest>> {
-        let (key_range, count, reverse) = self.bulk_query(cx, query, count)?;
+        self.verify_not_deleted()?;
+        self.check_transaction_active()?;
+        let (key_range, count, reverse, _) = Self::bulk_query(cx, query, count)?;
         IDBRequest::execute_async(
             cx,
             self,
             |callback| {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllItems {
                     callback,
+                    index: None,
+                    unique: false,
                     key_range,
                     count,
                     reverse,
@@ -848,13 +854,17 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         query: HandleValue,
         count: Option<u32>,
     ) -> Fallible<DomRoot<IDBRequest>> {
-        let (key_range, count, reverse) = self.bulk_query(cx, query, count)?;
+        self.verify_not_deleted()?;
+        self.check_transaction_active()?;
+        let (key_range, count, reverse, _) = Self::bulk_query(cx, query, count)?;
         IDBRequest::execute_async(
             cx,
             self,
             |callback| {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllKeys {
                     callback,
+                    index: None,
+                    unique: false,
                     key_range,
                     count,
                     reverse,
@@ -873,13 +883,15 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
     ) -> Fallible<DomRoot<IDBRequest>> {
         self.verify_not_deleted()?;
         self.check_transaction_active()?;
-        let (key_range, count, reverse) = Self::bulk_options(cx, &options)?;
+        let (key_range, count, reverse, _) = Self::bulk_options(cx, &options)?;
         IDBRequest::execute_async(
             cx,
             self,
             |callback| {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllRecords {
                     callback,
+                    index: None,
+                    unique: false,
                     key_range,
                     count,
                     reverse,

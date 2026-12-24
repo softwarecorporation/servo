@@ -313,18 +313,24 @@ pub enum AsyncReadOnlyOperation {
     },
 
     GetAllKeys {
+        index: Option<String>,
+        unique: bool,
         callback: GenericCallback<BackendResult<Vec<IndexedDBKeyType>>>,
         key_range: IndexedDBKeyRange,
         count: Option<u32>,
         reverse: bool,
     },
     GetAllItems {
+        index: Option<String>,
+        unique: bool,
         callback: GenericCallback<BackendResult<Vec<Vec<u8>>>>,
         key_range: IndexedDBKeyRange,
         count: Option<u32>,
         reverse: bool,
     },
     GetAllRecords {
+        index: Option<String>,
+        unique: bool,
         callback: GenericCallback<BackendResult<Vec<IndexedDBRecord>>>,
         key_range: IndexedDBKeyRange,
         count: Option<u32>,

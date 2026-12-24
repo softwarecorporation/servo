@@ -7,27 +7,30 @@ use js::gc::MutableHandleValue;
 use js::jsapi::Heap;
 use js::jsval::JSVal;
 use js::rust::HandleValue;
+use profile_traits::generic_callback::GenericCallback;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::IDBIndexBinding::IDBIndexMethods;
+use script_bindings::codegen::GenericBindings::IDBObjectStoreBinding::IDBGetAllOptions;
 use script_bindings::error::{ErrorResult, Fallible};
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 use script_bindings::str::DOMString;
+use serde::{Deserialize, Serialize};
 use storage_traits::indexeddb::{
-    AsyncOperation, AsyncReadOnlyOperation, IndexKey, IndexedDBKeyType,
+    AsyncOperation, AsyncReadOnlyOperation, BackendResult, IndexKey, IndexedDBKeyType,
 };
 
 use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::IDBCursorDirection;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::idbobjectstore::KeyPath;
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
-use crate::dom::indexeddb::idbrequest::IDBRequest;
+use crate::dom::indexeddb::idbrequest::{IDBRequest, IdbResult};
 use crate::indexeddb::{ExtractionResult, convert_value_to_key_range, extract_key};
 
 #[dom_struct]
 pub(crate) struct IDBIndex {
     reflector_: Reflector,
-    object_store: DomRoot<IDBObjectStore>,
+    object_store: Dom<IDBObjectStore>,
     name: DomRefCell<DOMString>,
     multi_entry: bool,
     unique: bool,
@@ -38,7 +41,7 @@ pub(crate) struct IDBIndex {
 
 impl IDBIndex {
     pub fn new_inherited(
-        object_store: DomRoot<IDBObjectStore>,
+        object_store: &IDBObjectStore,
         name: DOMString,
         multi_entry: bool,
         unique: bool,
@@ -46,7 +49,7 @@ impl IDBIndex {
     ) -> IDBIndex {
         IDBIndex {
             reflector_: Reflector::new(),
-            object_store,
+            object_store: Dom::from_ref(object_store),
             name: DomRefCell::new(name),
             multi_entry,
             unique,
@@ -58,7 +61,7 @@ impl IDBIndex {
     pub fn new(
         cx: &mut JSContext,
         global: &GlobalScope,
-        object_store: DomRoot<IDBObjectStore>,
+        object_store: &IDBObjectStore,
         name: DOMString,
         multi_entry: bool,
         unique: bool,
@@ -83,6 +86,31 @@ impl IDBIndex {
 
     pub(super) fn store(&self) -> &IDBObjectStore {
         &self.object_store
+    }
+
+    fn verify(&self) -> ErrorResult {
+        self.object_store.verify_index(self, &self.name.borrow())
+    }
+
+    fn read<T>(
+        &self,
+        cx: &mut JSContext,
+        operation: impl FnOnce(String, GenericCallback<BackendResult<T>>) -> AsyncReadOnlyOperation,
+    ) -> Fallible<DomRoot<IDBRequest>>
+    where
+        T: Into<IdbResult> + for<'a> Deserialize<'a> + Serialize + Send + Sync + 'static,
+    {
+        // Query conversion can run getters that rename or delete the index.
+        self.verify()?;
+        let request = IDBRequest::execute_async(
+            cx,
+            &self.object_store,
+            |callback| AsyncOperation::ReadOnly(operation(self.Name().into(), callback)),
+            None,
+            None,
+        )?;
+        request.set_index_source(self);
+        Ok(request)
     }
 
     /// Extract from a decoded record. Only pending writes can have a generated inline path.
@@ -110,14 +138,14 @@ impl IDBIndex {
                         parts.push(Some(key));
                     }
                     return Ok(vec![IndexKey::Compound(parts)]);
-                },
-                _ => {},
+                }
+                _ => {}
             }
         }
         match extract_key(cx, value, &self.key_path, Some(self.multi_entry))? {
             ExtractionResult::Key(IndexedDBKeyType::Array(keys)) if self.multi_entry => {
                 Ok(keys.into_iter().map(IndexKey::Key).collect())
-            },
+            }
             ExtractionResult::Key(key) => Ok(vec![IndexKey::Key(key)]),
             ExtractionResult::Invalid | ExtractionResult::Failure => Ok(Vec::new()),
         }
@@ -146,66 +174,89 @@ impl IDBIndexMethods<crate::DomTypeHolder> for IDBIndex {
     }
 
     fn Count(&self, cx: &mut JSContext, query: HandleValue) -> Fallible<DomRoot<IDBRequest>> {
-        let name = self.Name();
-        self.object_store.verify_index(self, &name)?;
+        self.verify()?;
         let range = convert_value_to_key_range(cx, query, None)?;
-        let request = IDBRequest::execute_async(
-            cx,
-            &self.object_store,
-            |callback| {
-                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::IndexCount {
-                    callback,
-                    name: name.into(),
-                    range,
-                })
-            },
-            None,
-            None,
-        )?;
-        request.set_index_source(self);
-        Ok(request)
+        self.read(cx, |name, callback| AsyncReadOnlyOperation::IndexCount {
+            callback,
+            name,
+            range,
+        })
     }
 
     fn Get(&self, cx: &mut JSContext, query: HandleValue) -> Fallible<DomRoot<IDBRequest>> {
-        let name = self.Name();
-        self.object_store.verify_index(self, &name)?;
+        self.verify()?;
         let range = convert_value_to_key_range(cx, query, Some(true))?;
-        let request = IDBRequest::execute_async(
-            cx,
-            &self.object_store,
-            |callback| {
-                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::IndexGet {
-                    callback,
-                    name: name.into(),
-                    range,
-                })
-            },
-            None,
-            None,
-        )?;
-        request.set_index_source(self);
-        Ok(request)
+        self.read(cx, |name, callback| AsyncReadOnlyOperation::IndexGet {
+            callback,
+            name,
+            range,
+        })
     }
 
     fn GetKey(&self, cx: &mut JSContext, query: HandleValue) -> Fallible<DomRoot<IDBRequest>> {
-        let name = self.Name();
-        self.object_store.verify_index(self, &name)?;
+        self.verify()?;
         let range = convert_value_to_key_range(cx, query, Some(true))?;
-        let request = IDBRequest::execute_async(
-            cx,
-            &self.object_store,
-            |callback| {
-                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::IndexGetKey {
-                    callback,
-                    name: name.into(),
-                    range,
-                })
-            },
-            None,
-            None,
-        )?;
-        request.set_index_source(self);
-        Ok(request)
+        self.read(cx, |name, callback| AsyncReadOnlyOperation::IndexGetKey {
+            callback,
+            name,
+            range,
+        })
+    }
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbindex-getall>
+    fn GetAll(
+        &self,
+        cx: &mut JSContext,
+        query: HandleValue,
+        count: Option<u32>,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        self.verify()?;
+        let (key_range, count, reverse, unique) = IDBObjectStore::bulk_query(cx, query, count)?;
+        self.read(cx, |name, callback| AsyncReadOnlyOperation::GetAllItems {
+            callback,
+            index: Some(name),
+            key_range,
+            count,
+            reverse,
+            unique,
+        })
+    }
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbindex-getallkeys>
+    fn GetAllKeys(
+        &self,
+        cx: &mut JSContext,
+        query: HandleValue,
+        count: Option<u32>,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        self.verify()?;
+        let (key_range, count, reverse, unique) = IDBObjectStore::bulk_query(cx, query, count)?;
+        self.read(cx, |name, callback| AsyncReadOnlyOperation::GetAllKeys {
+            callback,
+            index: Some(name),
+            key_range,
+            count,
+            reverse,
+            unique,
+        })
+    }
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbindex-getallrecords>
+    fn GetAllRecords(
+        &self,
+        cx: &mut JSContext,
+        options: script_bindings::trace::RootedTraceableBox<IDBGetAllOptions>,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        self.verify()?;
+        let (key_range, count, reverse, unique) = IDBObjectStore::bulk_options(cx, &options)?;
+        self.read(cx, |name, callback| AsyncReadOnlyOperation::GetAllRecords {
+            callback,
+            index: Some(name),
+            key_range,
+            count,
+            reverse,
+            unique,
+        })
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbindex-name>
@@ -220,7 +271,7 @@ impl IDBIndexMethods<crate::DomTypeHolder> for IDBIndex {
 
     /// <https://www.w3.org/TR/IndexedDB/#dom-idbindex-objectstore>
     fn ObjectStore(&self) -> DomRoot<IDBObjectStore> {
-        self.object_store.clone()
+        self.object_store.as_rooted()
     }
 
     /// <https://www.w3.org/TR/IndexedDB/#dom-idbindex-multientry>

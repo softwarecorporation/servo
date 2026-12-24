@@ -352,6 +352,75 @@ impl SqliteEngine {
             .optional()
     }
 
+    fn index_entries(
+        db: &Connection,
+        store_id: i32,
+        name: &str,
+        range: IndexedDBKeyRange,
+        unique: bool,
+    ) -> Result<(String, Vec<rusqlite::types::Value>), Error> {
+        // Both unique directions return the lowest primary key for each value.
+        let projection = if unique {
+            "value, MIN(object_data_key) AS object_data_key"
+        } else {
+            "value, object_data_key"
+        };
+        Self::index_query(db, store_id, name, range, projection)
+    }
+
+    fn index_order(reverse: bool, unique: bool) -> &'static str {
+        match (unique, reverse) {
+            (true, true) => " ORDER BY value DESC",
+            (true, false) => " ORDER BY value",
+            (false, true) => " ORDER BY value DESC, object_data_key DESC",
+            (false, false) => " ORDER BY value, object_data_key",
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn index_get_all<T>(
+        db: &Connection,
+        store_id: i32,
+        name: &str,
+        range: IndexedDBKeyRange,
+        count: Option<u32>,
+        reverse: bool,
+        unique: bool,
+        data_projection: Option<&str>,
+        read: impl FnMut(&rusqlite::Row<'_>) -> Result<T, Error>,
+    ) -> Result<Vec<T>, Error> {
+        let (mut entries, mut args) = Self::index_entries(db, store_id, name, range, unique)?;
+        if unique {
+            entries.push_str(" GROUP BY value");
+        }
+        let mut sql = if let Some(projection) = data_projection {
+            args.push(i64::from(store_id).into());
+            format!(
+                "SELECT {projection} FROM ({entries}) i
+                 JOIN object_data d ON d.object_store_id = ? AND d.key = i.object_data_key"
+            )
+        } else {
+            format!("SELECT object_data_key FROM ({entries}) i")
+        };
+        sql.push_str(Self::index_order(reverse, unique));
+        if let Some(limit) = count.filter(|n| *n != 0) {
+            sql.push_str(" LIMIT ?");
+            args.push(i64::from(limit).into());
+        }
+        db.prepare_cached(&sql)?
+            .query_map(rusqlite::params_from_iter(args), read)?
+            .collect()
+    }
+
+    fn index_record(row: &rusqlite::Row<'_>, key_only: bool) -> Result<IndexedDBRecord, Error> {
+        Ok(IndexedDBRecord {
+            key: encoding::deserialize(row.get_ref(0)?.as_blob()?).ok_or(Error::InvalidQuery)?,
+            primary_key: encoding::deserialize(row.get_ref(1)?.as_blob()?)
+                .ok_or(Error::InvalidQuery)?,
+            value: if key_only { Vec::new() } else { row.get(2)? },
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn index_cursor_record(
         db: &Connection,
@@ -373,13 +442,7 @@ impl SqliteEngine {
             };
             start.take().map(|key| (key, primary, *open))
         });
-        // Both unique directions return the lowest primary key for each value.
-        let projection = if unique {
-            "value, MIN(object_data_key) AS object_data_key"
-        } else {
-            "value, object_data_key"
-        };
-        let (mut sql, mut args) = Self::index_query(db, store_id, name, range, projection)?;
+        let (mut sql, mut args) = Self::index_entries(db, store_id, name, range, unique)?;
         if let Some((start, primary, open)) = seek {
             sql.push_str(match (reverse, open) {
                 (true, true) => " AND (value, object_data_key) < (?, ?)",
@@ -390,12 +453,10 @@ impl SqliteEngine {
             args.push(encoding::serialize(&start).into());
             args.push(encoding::serialize(&primary).into());
         }
-        sql.push_str(match (unique, reverse) {
-            (true, true) => " GROUP BY value ORDER BY value DESC",
-            (true, false) => " GROUP BY value ORDER BY value",
-            (false, true) => " ORDER BY value DESC, object_data_key DESC",
-            (false, false) => " ORDER BY value, object_data_key",
-        });
+        if unique {
+            sql.push_str(" GROUP BY value");
+        }
+        sql.push_str(Self::index_order(reverse, unique));
         sql.push_str(" LIMIT 1 OFFSET ?");
         args.push(i64::from(offset).into());
         if !key_only {
@@ -407,13 +468,7 @@ impl SqliteEngine {
         }
         db.prepare_cached(&sql)?
             .query_row(rusqlite::params_from_iter(args), |row| {
-                Ok(IndexedDBRecord {
-                    key: encoding::deserialize(row.get_ref(0)?.as_blob()?)
-                        .ok_or(Error::InvalidQuery)?,
-                    primary_key: encoding::deserialize(row.get_ref(1)?.as_blob()?)
-                        .ok_or(Error::InvalidQuery)?,
-                    value: if key_only { Vec::new() } else { row.get(2)? },
-                })
+                Self::index_record(row, key_only)
             })
             .optional()
     }
@@ -899,48 +954,99 @@ impl KvsEngine for SqliteEngine {
                     },
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllKeys {
                         callback,
+                        index,
                         key_range,
                         count,
                         reverse,
+                        unique,
                     }) => {
-                        let _ = callback.send(
-                            Self::get_all_keys(connection, object_store, key_range, count, reverse)
-                                .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
-                        );
+                        let result = match index {
+                            Some(name) => Self::index_get_all(
+                                connection,
+                                object_store.id,
+                                &name,
+                                key_range,
+                                count,
+                                reverse,
+                                unique,
+                                None,
+                                |row| {
+                                    encoding::deserialize(row.get_ref(0)?.as_blob()?)
+                                        .ok_or(Error::InvalidQuery)
+                                },
+                            ),
+                            None => Self::get_all_keys(
+                                connection,
+                                object_store,
+                                key_range,
+                                count,
+                                reverse,
+                            ),
+                        };
+                        let _ = callback
+                            .send(result.map_err(|e| BackendError::DbErr(format!("{e:?}"))));
                     },
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllItems {
                         callback,
+                        index,
                         key_range,
                         count,
                         reverse,
+                        unique,
                     }) => {
-                        let _ = callback.send(
-                            Self::get_all_items(
+                        let result = match index {
+                            Some(name) => Self::index_get_all(
+                                connection,
+                                object_store.id,
+                                &name,
+                                key_range,
+                                count,
+                                reverse,
+                                unique,
+                                Some("d.data"),
+                                |row| row.get(0),
+                            ),
+                            None => Self::get_all_items(
                                 connection,
                                 object_store,
                                 key_range,
                                 count,
                                 reverse,
-                            )
-                            .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
-                        );
+                            ),
+                        };
+                        let _ = callback
+                            .send(result.map_err(|e| BackendError::DbErr(format!("{e:?}"))));
                     },
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllRecords {
                         callback,
+                        index,
                         key_range,
                         count,
                         reverse,
+                        unique,
                     }) => {
-                        let _ = callback.send(
-                            Self::get_all_records(
+                        let result = match index {
+                            Some(name) => Self::index_get_all(
+                                connection,
+                                object_store.id,
+                                &name,
+                                key_range,
+                                count,
+                                reverse,
+                                unique,
+                                Some("i.value, i.object_data_key, d.data"),
+                                |row| Self::index_record(row, false),
+                            ),
+                            None => Self::get_all_records(
                                 connection,
                                 object_store,
                                 key_range,
                                 count,
                                 reverse,
-                            )
-                            .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
-                        );
+                            ),
+                        };
+                        let _ = callback
+                            .send(result.map_err(|e| BackendError::DbErr(format!("{e:?}"))));
                     },
                     AsyncOperation::ReadWrite(AsyncReadWriteOperation::RemoveItem {
                         callback,
@@ -1626,6 +1732,8 @@ mod tests {
                         store_name: store_name.to_owned(),
                         operation: AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllItems {
                             callback: get_callback(get_all_items.0),
+                            index: None,
+                            unique: false,
                             key_range: IndexedDBKeyRange::lower_bound(
                                 IndexedDBKeyType::Number(0.0),
                                 false,
@@ -1762,8 +1870,7 @@ mod tests {
         db
     }
 
-    #[test]
-    fn index_cursor_seeks_duplicates_and_advances_in_direction_order() {
+    fn duplicate_tags() -> (rusqlite::Connection, i32) {
         use storage_traits::indexeddb::{IndexKey, IndexUpdate, IndexedDBKeyType::Number};
 
         let mut db = indexed_db();
@@ -1783,10 +1890,67 @@ mod tests {
             )
             .unwrap();
         }
+        (db, store.id)
+    }
+
+    #[test]
+    fn index_bulk_reads_group_before_reversing_and_limiting() {
+        use storage_traits::indexeddb::IndexedDBKeyType::Number;
+
+        let (db, store_id) = duplicate_tags();
+        for (reverse, unique, count, expected) in [
+            (false, false, None, vec![2, 4, 1, 3]),
+            (true, false, Some(2), vec![3, 1]),
+            (false, true, Some(0), vec![2, 1]),
+            (true, true, Some(1), vec![1]),
+        ] {
+            let keys = SqliteEngine::index_get_all(
+                &db,
+                store_id,
+                "tags",
+                Default::default(),
+                count,
+                reverse,
+                unique,
+                None,
+                |row| Ok(encoding::deserialize(row.get_ref(0)?.as_blob()?).unwrap()),
+            )
+            .unwrap();
+            assert_eq!(
+                keys,
+                expected
+                    .into_iter()
+                    .map(|id| Number(id.into()))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let records = SqliteEngine::index_get_all(
+            &db,
+            store_id,
+            "tags",
+            IndexedDBKeyRange::only(Number(20.)),
+            None,
+            true,
+            true,
+            Some("i.value, i.object_data_key, d.data"),
+            |row| SqliteEngine::index_record(row, false),
+        )
+        .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].key, Number(20.));
+        assert_eq!(records[0].primary_key, Number(1.));
+        assert_eq!(records[0].value, vec![1]);
+    }
+
+    #[test]
+    fn index_cursor_seeks_duplicates_and_advances_in_direction_order() {
+        use storage_traits::indexeddb::IndexedDBKeyType::Number;
+
+        let (db, store_id) = duplicate_tags();
         let read = |range, reverse, unique, key_only, offset, after: Option<f64>| {
             SqliteEngine::index_cursor_record(
                 &db,
-                store.id,
+                store_id,
                 "tags",
                 range,
                 reverse,
