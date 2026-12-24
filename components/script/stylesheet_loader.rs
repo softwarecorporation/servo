@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::io::{Read, Seek, Write};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crossbeam_channel::Sender;
@@ -25,7 +26,8 @@ use style::media_queries::MediaList;
 use style::shared_lock::{Locked, SharedRwLock};
 use style::stylesheets::import_rule::{ImportLayer, ImportSheet, ImportSupportsCondition};
 use style::stylesheets::{
-    ImportRule, Origin, Stylesheet, StylesheetLoader as StyleStylesheetLoader, UrlExtraData,
+    AllowImportRules, ImportRule, Origin, Stylesheet, StylesheetLoader as StyleStylesheetLoader,
+    UrlExtraData,
 };
 use style::values::CssUrl;
 
@@ -617,6 +619,11 @@ impl ElementStylesheetLoader<'_> {
     }
 }
 
+// Stylo stores import media only on a sheet. Mark the empty sheet by identity,
+// not URL value, so even a real about:blank response remains distinguishable.
+pub(crate) static IMPORT_PLACEHOLDER: LazyLock<UrlExtraData> =
+    LazyLock::new(|| UrlExtraData(ServoUrl::parse("about:blank").expect("valid URL").get_arc()));
+
 impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
     /// Request a stylesheet after parsing a given `@import` rule, and return
     /// the constructed `@import` rule.
@@ -629,37 +636,33 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
         supports: Option<ImportSupportsCondition>,
         layer: ImportLayer,
     ) -> Arc<Locked<ImportRule>> {
-        // Ensure the supports conditions for this @import are true, if not, refuse to load
-        if supports.as_ref().is_some_and(|s| !s.enabled) {
-            return Arc::new(lock.wrap(ImportRule {
-                url,
-                stylesheet: ImportSheet::new_refused(),
-                supports,
-                layer,
-                source_location,
-            }));
-        }
-
-        let resolved_url = match url.url().cloned() {
-            Some(url) => url,
-            None => {
-                return Arc::new(lock.wrap(ImportRule {
-                    url,
-                    stylesheet: ImportSheet::new_refused(),
-                    supports,
-                    layer,
-                    source_location,
-                }));
-            },
-        };
-
+        // Keep the parsed list live even before a response or if no fetch runs.
+        // The response sheet takes the same media Arc from StylesheetContext.
+        let placeholder = Stylesheet::from_str(
+            "",
+            IMPORT_PLACEHOLDER.clone(),
+            Origin::Author,
+            media.clone(),
+            lock.clone(),
+            None,
+            None,
+            QuirksMode::NoQuirks,
+            AllowImportRules::No,
+        );
+        let resolved_url = url
+            .url()
+            .filter(|_| supports.as_ref().is_none_or(|s| s.enabled))
+            .cloned();
         let import_rule = Arc::new(lock.wrap(ImportRule {
             url,
-            stylesheet: ImportSheet::new_pending(),
+            stylesheet: ImportSheet::Sheet(Arc::new(placeholder)),
             supports,
             layer,
             source_location,
         }));
+        let Some(resolved_url) = resolved_url else {
+            return import_rule;
+        };
 
         // TODO (mrnayak) : Whether we should use the original loader's CORS
         // setting? Fix this when spec has more details.
