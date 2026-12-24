@@ -12,6 +12,7 @@ use euclid::Rect;
 use js::context::JSContext;
 use js::jsapi::JSTracer;
 use js::rust::HandleObject;
+use layout_api::{BoxAreaType, QueryMsg};
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
 use style_traits::CSSPixel;
@@ -365,6 +366,11 @@ impl Range {
         } else {
             boundary(&end, self.end_offset())
         };
+        // All nodes share a document and the synchronous walk runs no author script.
+        let window = start.owner_window();
+        if first.is_some() && first != stop {
+            window.layout_reflow(QueryMsg::BoxAreas);
+        }
         let mut covered: Option<DomRoot<Node>> = None;
         let last_text = end.is::<Text>().then(|| end.clone());
         iter::successors(first, move |node| {
@@ -402,7 +408,9 @@ impl Range {
                     finish += 1;
                 }
                 drop(data);
-                return node.owner_window().text_rects_query(&node, begin, finish);
+                return window
+                    .layout()
+                    .query_text_rects(node.to_trusted_node_address(), begin, finish);
             }
             // Count only the outermost contained element boxes. Text inside
             // them contributes independently, including overflowing lines.
@@ -414,7 +422,9 @@ impl Range {
             {
                 return Default::default();
             }
-            let rects = node.border_boxes();
+            let rects = window
+                .layout()
+                .query_box_areas(node.to_trusted_node_address(), BoxAreaType::Border);
             if !rects.is_empty() {
                 covered = Some(node);
             }
