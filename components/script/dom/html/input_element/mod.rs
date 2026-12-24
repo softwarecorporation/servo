@@ -64,7 +64,7 @@ use crate::dom::html::htmlformelement::{
 use crate::dom::htmlinputelement::radio_input_type::{
     broadcast_radio_checked, perform_radio_group_validation,
 };
-use crate::dom::input_element::input_type::{InputActivationType, InputType};
+use crate::dom::input_element::input_type::{InputActivationType, InputType, SpecificInputType};
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::keyboardevent::KeyboardEvent;
 use crate::dom::node::virtualmethods::VirtualMethods;
@@ -1095,17 +1095,16 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-files>
     fn GetFiles(&self) -> Option<DomRoot<FileList>> {
-        self.input_type()
-            .as_specific()
-            .get_files()
-            .as_ref()
-            .cloned()
+        self.input_type().as_specific().get_files()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-files>
-    fn SetFiles(&self, _cx: &mut JSContext, files: Option<&FileList>) {
-        if let Some(files) = files {
-            self.input_type().as_specific().set_files(files)
+    fn SetFiles(&self, cx: &mut JSContext, files: Option<&FileList>) {
+        if let Some(files) = files &&
+            let InputType::File(file) = &*self.input_type()
+        {
+            file.set_files(files);
+            self.value_changed(cx);
         }
     }
 

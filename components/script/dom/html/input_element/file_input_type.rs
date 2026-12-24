@@ -1,7 +1,6 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
-use std::cell::Ref;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -10,6 +9,7 @@ use html5ever::{local_name, ns};
 use js::context::JSContext;
 use markup5ever::QualName;
 use script_bindings::cell::DomRefCell;
+use script_bindings::codegen::GenericBindings::CharacterDataBinding::CharacterDataMethods;
 use script_bindings::codegen::GenericBindings::FileListBinding::FileListMethods;
 use script_bindings::codegen::GenericBindings::HTMLButtonElementBinding::HTMLButtonElementMethods;
 use script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElementMethods;
@@ -23,6 +23,7 @@ use style::selector_parser::PseudoElement;
 use style::str::split_commas;
 
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+use crate::dom::characterdata::CharacterData;
 use crate::dom::document_embedder_controls::ControlElement;
 use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
 use crate::dom::event::{Event, EventBubbles, EventCancelable, EventComposed};
@@ -34,6 +35,7 @@ use crate::dom::htmlelement::HTMLElement;
 use crate::dom::input_element::HTMLInputElement;
 use crate::dom::input_element::input_type::{SpecificInputActivationType, SpecificInputType};
 use crate::dom::node::{Node, NodeTraits};
+use crate::dom::text::Text;
 
 const DEFAULT_FILE_INPUT_VALUE: &str = "No file chosen";
 const DEFAULT_FILE_INPUT_MULTIPLE_VALUE: &str = "No files chosen";
@@ -51,30 +53,6 @@ pub(crate) struct FileInputType {
 pub(crate) struct FileInputActivation;
 
 impl FileInputType {
-    /// Get the shadow tree for this [`HTMLInputElement`], if it is created and valid, otherwise
-    /// recreate the shadow tree and return it.
-    fn get_or_create_shadow_tree(
-        &self,
-        cx: &mut JSContext,
-        input: &HTMLInputElement,
-    ) -> Ref<'_, FileInputShadowTree> {
-        {
-            if let Ok(shadow_tree) = Ref::filter_map(self.shadow_tree.borrow(), |shadow_tree| {
-                shadow_tree.as_ref()
-            }) {
-                return shadow_tree;
-            }
-        }
-
-        let element = input.upcast::<Element>();
-        let shadow_root = element
-            .shadow_root()
-            .unwrap_or_else(|| element.attach_ua_shadow_root(cx, true));
-        let shadow_root = shadow_root.upcast();
-        *self.shadow_tree.borrow_mut() = Some(FileInputShadowTree::new(cx, shadow_root));
-        self.get_or_create_shadow_tree(cx, input)
-    }
-
     pub(crate) fn handle_file_picker_response(
         &self,
         cx: &mut js::context::JSContext,
@@ -123,6 +101,7 @@ impl FileInputType {
         }
 
         self.set_files(&FileList::new(&window, files, CanGc::from_cx(cx)));
+        input.value_changed(cx);
 
         let target = input.upcast::<EventTarget>();
         target.fire_event_with_params(
@@ -213,11 +192,22 @@ impl SpecificInputType for FileInputType {
             return;
         }
 
-        self.get_or_create_shadow_tree(cx, input).update(
-            cx,
-            self.value_for_shadow_dom(input),
-            input.Multiple(),
-        )
+        let label = if input.Multiple() {
+            SELECTOR_BUTTON_MULTIPLE_TEXT
+        } else {
+            SELECTOR_BUTTON_TEXT
+        };
+        let value = self.value_for_shadow_dom(input);
+        if let Some(tree) = self.shadow_tree.borrow().as_ref() {
+            tree.update(cx, label, value);
+            return;
+        }
+
+        let element = input.upcast::<Element>();
+        let root = element
+            .shadow_root()
+            .unwrap_or_else(|| element.attach_ua_shadow_root(cx, true));
+        *self.shadow_tree.borrow_mut() = Some(FileInputShadowTree::new(cx, root.upcast(), label, value));
     }
 }
 
@@ -257,12 +247,12 @@ fn filter_from_accept(s: &DOMString) -> Vec<FilterPattern> {
 ///
 /// The shadow tree consists of the file selector button and a span for the chosen files text.
 pub(crate) struct FileInputShadowTree {
-    selector_button: Dom<Element>,
-    value_container: Dom<Element>,
+    label: Dom<Text>,
+    value: Dom<Text>,
 }
 
 impl FileInputShadowTree {
-    pub(crate) fn new(cx: &mut JSContext, shadow_root: &Node) -> Self {
+    fn new(cx: &mut JSContext, shadow_root: &Node, label: &str, value: DOMString) -> Self {
         let selector_button = Element::create(
             cx,
             QualName::new(None, ns!(html), local_name!("button")),
@@ -283,7 +273,10 @@ impl FileInputShadowTree {
             .expect("This should be guaranteed by the element type used above")
             .SetTabIndex(cx, -1);
 
-        let _ = shadow_root.AppendChild(cx, selector_button.upcast());
+        let label = Text::new(cx, label.into(), &shadow_root.owner_document());
+        let _ = selector_button.upcast::<Node>().AppendChild(cx, label.upcast());
+        // A type change can leave another control's contents in the same UA root.
+        Node::replace_all(cx, Some(selector_button.upcast()), shadow_root);
 
         selector_button
             .upcast::<Node>()
@@ -299,30 +292,24 @@ impl FileInputShadowTree {
             None,
         );
 
+        let value = Text::new(cx, value, &shadow_root.owner_document());
+        let _ = value_container.upcast::<Node>().AppendChild(cx, value.upcast());
         let _ = shadow_root.AppendChild(cx, value_container.upcast());
 
         Self {
-            selector_button: selector_button.as_traced(),
-            value_container: value_container.as_traced(),
+            label: label.as_traced(),
+            value: value.as_traced(),
         }
     }
 
-    pub(crate) fn update(&self, cx: &mut JSContext, input_value: DOMString, multiple: bool) {
-        if multiple {
-            self.selector_button
-                .upcast::<Node>()
-                .set_text_content_for_element(
-                    cx,
-                    Some(DOMString::from(SELECTOR_BUTTON_MULTIPLE_TEXT)),
-                );
-        } else {
-            self.selector_button
-                .upcast::<Node>()
-                .set_text_content_for_element(cx, Some(DOMString::from(SELECTOR_BUTTON_TEXT)));
+    fn update(&self, cx: &mut JSContext, label: &str, value: DOMString) {
+        let button = self.label.upcast::<CharacterData>();
+        if button.data().as_str() != label {
+            button.SetData(cx, label.into());
         }
-
-        self.value_container
-            .upcast::<Node>()
-            .set_text_content_for_element(cx, Some(input_value));
+        let filename = self.value.upcast::<CharacterData>();
+        if *filename.data() != value {
+            filename.SetData(cx, value);
+        }
     }
 }
