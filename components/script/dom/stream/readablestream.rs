@@ -206,16 +206,50 @@ impl PipeTo {
     }
 }
 
+#[derive(PartialEq)]
+enum PipeStep {
+    Reaction,
+    Chunk,
+    End,
+}
+
+#[derive(JSTraceable, MallocSizeOf)]
+pub(crate) struct PipeReadMicrotask {
+    #[conditional_malloc_size_of]
+    pipe: Rc<PipeTo>,
+    #[ignore_malloc_size_of = "V8 value"]
+    chunk: Option<Box<Heap<JSVal>>>,
+}
+
+impl PipeReadMicrotask {
+    pub(crate) fn run(&self, cx: &mut JSContext) {
+        if *self.pipe.state.borrow() != PipeToState::PendingRead {
+            return;
+        }
+        let mut guard = enter_auto_realm(cx, &*self.pipe.reader);
+        let mut realm = CurrentRealm::assert(&mut guard);
+        rooted!(&in(realm) let value = self.chunk.as_ref().map_or_else(UndefinedValue, |v| v.get()));
+        let step = if self.chunk.is_some() { PipeStep::Chunk } else { PipeStep::End };
+        self.pipe.advance(&mut realm, value.handle(), step);
+    }
+}
+
 impl Callback for PipeTo {
-    /// The pipe makes progress one microtask at a time.
-    /// Note: we use one struct as the callback for all promises,
-    /// and for both of their reactions.
-    ///
-    /// The context of the callback is determined from:
-    /// - the current state.
-    /// - the type of `result`.
-    /// - the state of a stored promise(in some cases).
     fn callback(&self, cx: &mut CurrentRealm, result: SafeHandleValue) {
+        self.advance(cx, result, PipeStep::Reaction);
+    }
+}
+
+impl PipeTo {
+    pub(crate) fn deliver(self: &Rc<Self>, cx: &mut JSContext, chunk: Option<JSVal>) {
+        let task = PipeReadMicrotask {
+            pipe: self.clone(),
+            chunk: chunk.map(Heap::boxed),
+        };
+        self.reader.global().enqueue_microtask(cx, crate::microtask::Microtask::PipeRead(task));
+    }
+
+    fn advance(&self, cx: &mut CurrentRealm, result: SafeHandleValue, step: PipeStep) {
         let global = self.reader.global();
 
         // Note: we only care about the result of writes when they are rejected,
@@ -251,17 +285,12 @@ impl Callback for PipeTo {
                 // If dest.[[state]] is "writable",
                 // and ! WritableStreamCloseQueuedOrInFlight(dest) is false,
                 if dest.is_writable() && !dest.close_queued_or_in_flight() {
-                    let Ok(done) = get_read_promise_done(cx, &result) else {
-                        // This is the case that the microtask ran in reaction
-                        // to the closed promise of the reader,
-                        // so we should wait for subsequent chunks,
-                        // and skip the shutdown below
-                        // (reader is closed, but there are still pending reads).
-                        // Shutdown will happen when the last chunk has been received.
+                    if step == PipeStep::Reaction {
+                        // The reader's closed reaction can precede the final chunk.
                         return;
-                    };
+                    }
 
-                    if !done {
+                    if step == PipeStep::Chunk {
                         // If any chunks have been read but not yet written, write them to dest.
                         self.write_chunk(cx, &global, result);
                     }
@@ -288,10 +317,12 @@ impl Callback for PipeTo {
             PipeToState::Starting => unreachable!("PipeTo should not be in the Starting state."),
             PipeToState::PendingReady => {
                 // Read a chunk.
-                self.read_chunk(cx, &global);
+                self.read_chunk(cx);
             },
             PipeToState::PendingRead => {
-                // Write the chunk.
+                if step != PipeStep::Chunk {
+                    return;
+                }
                 self.write_chunk(cx, &global, result);
 
                 // An early return is necessary if the write algorithm aborted the pipe.
@@ -379,7 +410,7 @@ impl PipeTo {
 
         let ready_promise = self.writer.Ready();
         if ready_promise.is_fulfilled() {
-            self.read_chunk(cx, global);
+            self.read_chunk(cx);
         } else {
             let handler = PromiseNativeHandler::new(
                 cx,
@@ -388,54 +419,23 @@ impl PipeTo {
                 Some(Box::new(self.clone())),
             );
             ready_promise.append_native_handler(cx, &handler);
-
-            // Note: if the writer is not ready,
-            // in order to ensure progress we must
-            // also react to the closure of the source(because source may close empty).
-            let closed_promise = self.reader.Closed();
-            closed_promise.append_native_handler(cx, &handler);
         }
     }
 
     /// Read a chunk
-    fn read_chunk(&self, cx: &mut CurrentRealm, global: &GlobalScope) {
+    fn read_chunk(&self, cx: &mut CurrentRealm) {
         *self.state.borrow_mut() = PipeToState::PendingRead;
-        let chunk_promise = Promise::new(cx, global);
-        self.reader.read(cx, &ReadRequest::Pipe(chunk_promise.clone()));
-        let handler = PromiseNativeHandler::new(
-            cx,
-            global,
-            Some(Box::new(self.clone())),
-            Some(Box::new(self.clone())),
-        );
-        chunk_promise.append_native_handler(cx, &handler);
-
-        // Note: in order to ensure progress we must
-        // also react to the closure of the destination.
-        let ready_promise = self.writer.Closed();
-        ready_promise.append_native_handler(cx, &handler);
+        self.reader.read(cx, &ReadRequest::PipeTo(Rc::new(self.clone())));
     }
 
-    /// Try to write a chunk using the jsval, and returns wether it succeeded
-    // It will fail if it is the last `done` chunk, or if it is not a chunk at all.
     fn write_chunk(
         &self,
         cx: &mut JSContext,
         global: &GlobalScope,
         chunk: SafeHandleValue,
-    ) -> bool {
-        if chunk.is_object() {
-            rooted!(&in(cx) let object = chunk.to_object());
-            rooted!(&in(cx) let mut bytes = UndefinedValue());
-            get_property_jsval(cx, object.handle(), c"value", bytes.handle_mut())
-                .expect("Chunk should have a value.");
-
-            // Write the chunk.
-            let write_promise = self.writer.write(cx, global, bytes.handle());
-            self.pending_writes.borrow_mut().push_back(write_promise);
-            return true;
-        }
-        false
+    ) {
+        let write_promise = self.writer.write(cx, global, chunk);
+        self.pending_writes.borrow_mut().push_back(write_promise);
     }
 
     /// Only as part of shutting-down do we wait on pending writes
@@ -1358,7 +1358,7 @@ impl ReadableStream {
     pub(crate) fn read_a_chunk(&self, cx: &mut JSContext) -> Rc<Promise> {
         let reader = self.get_default_reader();
         let promise = Promise::new(cx, &self.global());
-        reader.read(cx, &ReadRequest::Pipe(promise.clone()));
+        reader.read(cx, &ReadRequest::Native(promise.clone()));
         promise
     }
 
@@ -1949,6 +1949,16 @@ impl ReadableStream {
 
         // If we are not closed or errored,
         if *pipe_to.state.borrow() == PipeToState::Starting {
+            // Either endpoint can close while we wait on the other. Unlike ready,
+            // both closed promises stay the same until the pipe releases its locks.
+            let handler = PromiseNativeHandler::new(
+                cx,
+                global,
+                Some(Box::new(pipe_to.clone())),
+                Some(Box::new(pipe_to.clone())),
+            );
+            reader.Closed().append_native_handler(cx, &handler);
+            writer.Closed().append_native_handler(cx, &handler);
             // Start the pipe, by waiting on the writer being ready for a chunk.
             pipe_to.wait_for_writer_ready(cx, global);
         }

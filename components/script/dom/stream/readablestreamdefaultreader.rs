@@ -27,7 +27,7 @@ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
-use crate::dom::readablestream::ReadableStream;
+use crate::dom::readablestream::{PipeTo, ReadableStream};
 use crate::dom::stream::defaultteereadrequest::DefaultTeeReadRequest;
 use crate::dom::stream::readablestreamgenericreader::ReadableStreamGenericReader;
 use crate::dom::types::ReadableStreamDefaultController;
@@ -81,7 +81,8 @@ fn read_loop(
 pub(crate) enum ReadRequest {
     /// <https://streams.spec.whatwg.org/#default-reader-read>
     Read(#[no_trace] #[ignore_malloc_size_of = "V8 persistent handle"] Rc<ReadResolver>),
-    Pipe(#[conditional_malloc_size_of] Rc<Promise>),
+    Native(#[conditional_malloc_size_of] Rc<Promise>),
+    PipeTo(#[conditional_malloc_size_of] Rc<PipeTo>),
     Iterator {
         #[conditional_malloc_size_of]
         promise: Rc<Promise>,
@@ -118,7 +119,8 @@ impl ReadRequest {
         global: &GlobalScope,
     ) {
         match self {
-            ReadRequest::Pipe(promise) | ReadRequest::Iterator { promise, .. } => {
+            ReadRequest::PipeTo(pipe) => pipe.deliver(cx, Some(chunk.get())),
+            ReadRequest::Native(promise) | ReadRequest::Iterator { promise, .. } => {
                 assert!(js::v8_glue::promises::resolve_pipe_read(
                     promise.promise_obj().get(), Some(chunk.get()),
                 ));
@@ -168,7 +170,8 @@ impl ReadRequest {
                 reader.release(cx).expect("Iterator owns the default reader");
                 promise.resolve_native(cx, &());
             },
-            ReadRequest::Pipe(promise) => {
+            ReadRequest::PipeTo(pipe) => pipe.deliver(cx, None),
+            ReadRequest::Native(promise) => {
                 assert!(js::v8_glue::promises::resolve_pipe_read(promise.promise_obj().get(), None));
             },
             ReadRequest::Read(resolver) => {
@@ -212,7 +215,9 @@ impl ReadRequest {
             ReadRequest::Read(resolver) => {
                 assert!(resolver.settle(Err(e.get())));
             },
-            ReadRequest::Pipe(promise) => {
+            // The pipe observes the reader's closed promise for errors.
+            ReadRequest::PipeTo(_) => {},
+            ReadRequest::Native(promise) => {
                 // error steps, given e
                 // Reject promise with e.
                 promise.reject_native(cx, &e)
