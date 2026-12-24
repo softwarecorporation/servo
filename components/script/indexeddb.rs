@@ -4,21 +4,18 @@
 
 use std::ffi::CString;
 use std::ptr;
+use std::sync::LazyLock;
 
-use itertools::Itertools;
 use js::context::JSContext;
 use js::conversions::{ToJSValConvertible, jsstr_to_string};
 use js::jsapi::{
     IsArrayBufferObject, IsDetachedArrayBufferObject, JS_GetArrayBufferViewBuffer,
-    JS_GetStringLength, JS_IsArrayBufferViewObject, NewArrayObject1, PropertyKey,
+    JS_GetStringLength, JS_IsArrayBufferViewObject,
 };
 use js::jsval::{DoubleValue, ObjectValue, UndefinedValue};
-use js::rust::wrappers2::{
-    GetArrayLength, IsArrayObject, JS_HasOwnPropertyById, JS_IndexToId, JS_IsIdentifier,
-    JS_NewObject, SameValue,
-};
+use js::rust::wrappers2::{IsArrayObject, JS_NewObject};
 use js::rust::{HandleValue, MutableHandleValue};
-use js::typedarray::{ArrayBuffer, ArrayBufferView, CreateWith};
+use js::typedarray::{ArrayBuffer, CreateWith};
 use storage_traits::indexeddb::{BackendError, IndexedDBKeyRange, IndexedDBKeyType};
 
 use crate::dom::bindings::codegen::Bindings::BlobBinding::BlobMethods;
@@ -68,141 +65,43 @@ pub fn key_type_to_jsval(
         },
 
         IndexedDBKeyType::Binary(b) => unsafe {
-            // Step 3.1. Let len be value’s length.
-            let len = b.len();
-
-            // Step 3.2. Let buffer be the result of executing the ECMAScript
-            // ArrayBuffer constructor with len.
+            // Initialize V8's backing store, not a mutable snapshot of its bytes.
             rooted!(&in(cx) let mut buffer = ptr::null_mut::<js::jsapi::JSObject>());
             assert!(
-                ArrayBuffer::create(cx.raw_cx(), CreateWith::Length(len), buffer.handle_mut())
+                ArrayBuffer::create(cx.raw_cx(), CreateWith::Slice(b), buffer.handle_mut())
                     .is_ok(),
                 "Failed to convert IndexedDB binary key into an ArrayBuffer"
             );
-
-            // Step 3.3. Assert: buffer is not an abrupt completion.
-
-            // Step 3.4. Set the entries in buffer’s [[ArrayBufferData]] internal slot to the
-            // entries in value.
-            let mut array_buffer = ArrayBuffer::from(buffer.get())
-                .expect("ArrayBuffer::create should create an ArrayBuffer object");
-            array_buffer.as_mut_slice().copy_from_slice(b);
-
-            // Step 3.5. Return buffer.
             result.set(ObjectValue(buffer.get()));
         },
 
-        IndexedDBKeyType::Array(a) => unsafe {
-            // Step 3.1. Let array be the result of executing the ECMAScript Array
-            // constructor with no arguments.
-            rooted!(&in(cx) let array = NewArrayObject1(cx.raw_cx(), 0));
-
-            // Step 3.2. Assert: array is not an abrupt completion.
-            assert!(
-                !array.get().is_null(),
-                "Failed to convert IndexedDB array key into an Array"
-            );
-
-            // Step 3.3. Let len be value’s size.
-            let len = a.len();
-
-            // Step 3.4. Let index be 0.
-            let mut index = 0;
-
-            // Step 3.5. While index is less than len:
-            while index < len {
-                // Step 3.5.1. Let entry be the result of converting a key to a value with
-                // value[index].
+        IndexedDBKeyType::Array(a) => {
+            let mut values = Vec::with_capacity(a.len());
+            for key in a {
                 rooted!(&in(cx) let mut entry = UndefinedValue());
-                key_type_to_jsval(cx, &a[index], entry.handle_mut());
-
-                // Step 3.5.2. Let status be CreateDataProperty(array, index, entry).
-                let index_property = CString::new(index.to_string());
-                assert!(
-                    index_property.is_ok(),
-                    "Failed to convert IndexedDB array index to CString"
-                );
-                let index_property = index_property.unwrap();
-                let status = define_dictionary_property(
-                    cx,
-                    array.handle(),
-                    index_property.as_c_str(),
-                    entry.handle(),
-                );
-
-                // Step 3.5.3. Assert: status is true.
-                assert!(
-                    status.is_ok(),
-                    "CreateDataProperty on a fresh JS array should not fail"
-                );
-
-                // Step 3.5.4. Increase index by 1.
-                index += 1;
+                key_type_to_jsval(cx, key, entry.handle_mut());
+                values.push(entry.get());
             }
-
-            // Step 3.6. Return array.
-            result.set(ObjectValue(array.get()));
+            result.set(js::v8_glue::sequence_to_jsval(values));
         },
     }
 }
 
 /// <https://www.w3.org/TR/IndexedDB-3/#valid-key-path>
-pub(crate) fn is_valid_key_path(
-    cx: &mut JSContext,
-    key_path: &StrOrStringSequence,
-) -> Result<bool, Error> {
+pub(crate) fn is_valid_key_path(key_path: &StrOrStringSequence) -> bool {
     // <https://tc39.es/ecma262/#prod-IdentifierName>
-    #[expect(unsafe_code)]
-    let is_identifier_name = |cx: &mut JSContext, name: &str| -> Result<bool, Error> {
-        rooted!(&in(cx) let mut value = UndefinedValue());
-        name.safe_to_jsval(cx, value.handle_mut());
-        rooted!(&in(cx) let string = value.to_string());
-
-        unsafe {
-            let mut is_identifier = false;
-            if !JS_IsIdentifier(cx, string.handle(), &mut is_identifier) {
-                return Err(Error::JSFailed);
-            }
-            Ok(is_identifier)
-        }
-    };
-
-    // A valid key path is one of:
-    let is_valid = |cx: &mut JSContext, path: &DOMString| -> Result<bool, Error> {
-        // An empty string.
-        let is_empty_string = path.is_empty();
-
-        // An identifier, which is a string matching the IdentifierName production from the
-        // ECMAScript Language Specification [ECMA-262].
-        let is_identifier = is_identifier_name(cx, &path.str())?;
-
-        // A string consisting of two or more identifiers separated by periods (U+002E FULL STOP).
-        let is_identifier_list = path
-            .str()
-            .split('.')
-            .map(|s| is_identifier_name(cx, s))
-            .try_collect::<bool, Vec<bool>, Error>()?
-            .iter()
-            .all(|&value| value);
-
-        Ok(is_empty_string || is_identifier || is_identifier_list)
+    static IDENTIFIER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\A[$_\p{ID_Start}][$\p{ID_Continue}\u200C\u200D]*\z").unwrap()
+    });
+    let is_valid = |path: &DOMString| {
+        path.is_empty() || path.str().split('.').all(|part| IDENTIFIER.is_match(part))
     };
 
     match key_path {
         StrOrStringSequence::StringSequence(paths) => {
-            // A non-empty list containing only strings conforming to the above requirements.
-            if paths.is_empty() {
-                Ok(false)
-            } else {
-                Ok(paths
-                    .iter()
-                    .map(|s| is_valid(cx, s))
-                    .try_collect::<bool, Vec<bool>, Error>()?
-                    .iter()
-                    .all(|&value| value))
-            }
+            !paths.is_empty() && paths.iter().all(is_valid)
         },
-        StrOrStringSequence::String(path) => is_valid(cx, path),
+        StrOrStringSequence::String(path) => is_valid(path),
     }
 }
 
@@ -225,22 +124,8 @@ impl ConversionResult {
 pub fn convert_value_to_key(
     cx: &mut JSContext,
     input: HandleValue,
-    seen: Option<Vec<HandleValue>>,
+    seen: Option<&mut Vec<*mut js::jsapi::JSObject>>,
 ) -> Result<ConversionResult, Error> {
-    // Step 1: If seen was not given, then let seen be a new empty set.
-    let mut seen = seen.unwrap_or_default();
-
-    // Step 2: If seen contains input, then return "invalid value".
-    for seen_input in &seen {
-        let mut same = false;
-        if unsafe { !SameValue(cx, *seen_input, input, &mut same) } {
-            return Err(Error::JSFailed);
-        }
-        if same {
-            return Ok(ConversionResult::Invalid);
-        }
-    }
-
     // Step 3. Jump to the appropriate step below.
 
     // If Type(input) is Number:
@@ -296,65 +181,31 @@ pub fn convert_value_to_key(
                 }
                 // 3.2. Let bytes be the result of getting a copy of the bytes held
                 // by the buffer source input.
-                let bytes = if IsArrayBufferObject(*object) {
-                    let array_buffer = ArrayBuffer::from(*object).map_err(|()| Error::JSFailed)?;
-                    array_buffer.to_vec()
-                } else {
-                    let array_buffer_view =
-                        ArrayBufferView::from(*object).map_err(|()| Error::JSFailed)?;
-                    array_buffer_view.to_vec()
-                };
+                let bytes = js::v8_glue::array_view_bytes(*object);
                 // 3.3. Return a new key with type binary and value bytes.
                 return Ok(ConversionResult::Valid(IndexedDBKeyType::Binary(bytes)));
             }
 
-            // If input is an Array exotic object:
-            let mut is_array = false;
-            if !IsArrayObject(cx, input, &mut is_array) {
-                return Err(Error::JSFailed);
-            }
-            if is_array {
-                // 3.1. Let len be ? ToLength( ? Get(input, "length")).
-                let mut len = 0;
-                if !GetArrayLength(cx, object.handle(), &mut len) {
-                    return Err(Error::JSFailed);
+            if let Some(len) = js::v8_glue::native_array_length(*object) {
+                let mut ancestors = Vec::new();
+                let seen = seen.unwrap_or(&mut ancestors);
+                // Bound recursion through getters that keep returning fresh arrays.
+                if seen.len() >= 128 || seen.iter().any(|&v| js::v8_glue::same_object(v, *object)) {
+                    return Ok(ConversionResult::Invalid);
                 }
-                // 3.2. Append input to seen.
-                seen.push(input);
-                // 3.3. Let keys be a new empty list.
+                seen.push(*object);
                 let mut keys = vec![];
-                // 3.4. Let index be 0.
-                let mut index: u32 = 0;
-                // 3.5. While index is less than len:
-                while index < len {
-                    rooted!(&in(cx) let mut id: PropertyKey);
-                    if !JS_IndexToId(cx, index, id.handle_mut()) {
-                        return Err(Error::JSFailed);
-                    }
-                    // 3.5.1. Let hop be ? HasOwnProperty(input, index).
-                    let mut hop = false;
-                    if !JS_HasOwnPropertyById(cx, object.handle(), id.handle(), &mut hop) {
-                        return Err(Error::JSFailed);
-                    }
-                    // 3.5.2. If hop is false, return "invalid value".
-                    if !hop {
+                for index in 0..len {
+                    let Some(value) = js::v8_glue::own_array_element(*object, index)
+                        .map_err(|()| Error::JSFailed)? else {
                         return Ok(ConversionResult::Invalid);
-                    }
-                    // 3.5.3. Let entry be ? Get(input, index).
-                    rooted!(&in(cx) let mut entry = UndefinedValue());
-                    if !js::rust::wrappers2::JS_GetPropertyById(
-                        cx,
-                        object.handle(),
-                        id.handle(),
-                        entry.handle_mut(),
-                    ) {
-                        return Err(Error::JSFailed);
-                    }
+                    };
+                    rooted!(&in(cx) let entry = value);
 
                     // 3.5.4. Let key be the result of converting a value to a key
                     //        with arguments entry and seen.
                     // 3.5.5. ReturnIfAbrupt(key).
-                    let key = match convert_value_to_key(cx, entry.handle(), Some(seen.clone()))? {
+                    let key = match convert_value_to_key(cx, entry.handle(), Some(seen))? {
                         ConversionResult::Valid(key) => key,
                         // 3.5.6. If key is "invalid value" or "invalid type"
                         //        abort these steps and return "invalid value".
@@ -362,9 +213,8 @@ pub fn convert_value_to_key(
                     };
                     // 3.5.7. Append key to keys.
                     keys.push(key);
-                    // 3.5.8. Increase index by 1.
-                    index += 1;
                 }
+                seen.pop();
                 // 3.6. Return a new array key with value keys.
                 return Ok(ConversionResult::Valid(IndexedDBKeyType::Array(keys)));
             }
@@ -450,12 +300,8 @@ pub(crate) fn evaluate_key_path_on_value(
     match key_path {
         // Step 1. If keyPath is a list of strings, then:
         KeyPath::StringSequence(key_path) => {
-            // Step 1.1. Let result be a new Array object created as if by the expression [].
-            rooted!(&in(cx) let mut result = unsafe { JS_NewObject(cx, ptr::null()) });
-
-            // Step 1.2. Let i be 0.
-            // Step 1.3. For each item in keyPath:
-            for (i, item) in key_path.iter().enumerate() {
+            let mut result = Vec::with_capacity(key_path.len());
+            for item in key_path {
                 // Step 1.3.1. Let key be the result of recursively running the steps to evaluate a key
                 // path on a value using item as keyPath and value as value.
                 // Step 1.3.2. Assert: key is not an abrupt completion.
@@ -470,19 +316,9 @@ pub(crate) fn evaluate_key_path_on_value(
                     return Ok(EvaluationResult::Failure);
                 };
 
-                // Step 1.3.4. Let p be ! ToString(i).
-                // Step 1.3.5. Let status be CreateDataProperty(result, p, key).
-                // Step 1.3.6. Assert: status is true.
-                let i_cstr = std::ffi::CString::new(i.to_string()).unwrap();
-                define_dictionary_property(cx, result.handle(), i_cstr.as_c_str(), key.handle())
-                    .map_err(|_| Error::JSFailed)?;
-
-                // Step 1.3.7. Increase i by 1.
-                // Done by for loop with enumerate()
+                result.push(key.get());
             }
-
-            // Step 1.4. Return result.
-            result.safe_to_jsval(cx, return_val);
+            return_val.set(js::v8_glue::sequence_to_jsval(result));
         },
         KeyPath::String(key_path) => {
             // Step 2. If keyPath is the empty string, return value and skip the remaining steps.

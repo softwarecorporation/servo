@@ -971,7 +971,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         };
 
         // Step 7. If keyPath is not a valid key path, throw a "SyntaxError" DOMException.
-        if !is_valid_key_path(cx, &js_key_path)? {
+        if !is_valid_key_path(&js_key_path) {
             return Err(Error::Syntax(None));
         }
         // Step 8. Let unique be set if options’s unique member is true, and unset otherwise.

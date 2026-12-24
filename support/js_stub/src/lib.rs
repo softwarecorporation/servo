@@ -4526,7 +4526,9 @@ pub mod rust {
         {
             let name_str = unsafe { std::ffi::CStr::from_ptr(name.to_byte_ptr() as *const std::os::raw::c_char) }
                 .to_string_lossy();
-            let result = crate::v8_glue::has_property_by_name(obj.into(), &name_str);
+            let Some(result) = crate::v8_glue::has_own_property_by_name(obj.into(), &name_str) else {
+                return false;
+            };
             if !found.is_null() {
                 unsafe { *found = result; }
             }
@@ -5747,9 +5749,6 @@ pub mod rust {
         {
             id.set_jsapi_id_out(jsapi::jsid::from_int(index.into() as i32));
             true
-        }
-        pub unsafe fn JS_IsIdentifier<C, S>(_cx: &C, _chars: S, _is_valid: *mut bool) -> bool {
-            false
         }
         pub unsafe fn JS_NewObject<C: ?Sized>(cx: &C, clasp: *const jsapi::JSClass) -> *mut jsapi::JSObject {
             jsapi::JS_NewObject(cx, clasp)

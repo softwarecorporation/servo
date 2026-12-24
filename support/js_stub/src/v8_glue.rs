@@ -3246,6 +3246,40 @@ pub fn date_value(object: *mut jsapi::JSObject) -> Option<f64> {
     })
 }
 
+pub fn native_array_length(object: *mut jsapi::JSObject) -> Option<u32> {
+    with_scope(|scope| {
+        let object = object_local(scope, object)?;
+        Some(v8::Local::<v8::Array>::try_from(object).ok()?.length())
+    })
+}
+
+pub fn same_object(a: *mut jsapi::JSObject, b: *mut jsapi::JSObject) -> bool {
+    a == b || with_scope(|scope| {
+        object_local(scope, a).zip(object_local(scope, b))
+            .is_some_and(|(a, b)| a.strict_equals(b.into()))
+    })
+}
+
+/// Read an own index without consulting inherited values for holes. A getter
+/// can throw or mutate later indices, so callers must convert one at a time.
+pub fn own_array_element(object: *mut jsapi::JSObject, index: u32) -> Result<Option<jsapi::JSVal>, ()> {
+    with_scope(|hs| {
+        v8::tc_scope!(scope, hs);
+        let array = object_local(scope, object).unwrap();
+        let key = v8::Integer::new_from_unsigned(scope, index).to_string(scope).unwrap();
+        let value = match array.has_own_property(scope, key.into()) {
+            Some(false) => return Ok(None),
+            Some(true) => array.get_index(scope, index),
+            None => None,
+        };
+        if let Some(error) = scope.exception() {
+            set_pending_exception(crate::bindings_bridge::v8_to_jsval(scope, error));
+            return Err(());
+        }
+        Ok(value.map(|value| crate::bindings_bridge::v8_to_jsval(scope, value)))
+    })
+}
+
 // ── JSVal type query ──────────────────────────────────────────────────────
 
 pub fn js_type_of_value(val: jsapi::JSVal) -> jsapi::JSType {
@@ -3320,6 +3354,23 @@ pub fn has_own_property_by_id(obj: *mut jsapi::JSObject, id: jsapi::jsid) -> boo
         });
     }
     false
+}
+
+pub fn has_own_property_by_name(obj: *mut jsapi::JSObject, name: &str) -> Option<bool> {
+    if !isolate_ready() {
+        return Some(has_property_by_name(obj, name));
+    }
+    with_scope(|hs| {
+        v8::tc_scope!(scope, hs);
+        let target = object_local(scope, obj)?;
+        let key = v8::String::new(scope, name)?;
+        let result = target.has_own_property(scope, key.into());
+        if let Some(error) = scope.exception() {
+            set_pending_exception(crate::bindings_bridge::v8_to_jsval(scope, error));
+            return None;
+        }
+        result
+    })
 }
 
 pub fn has_property_by_name(obj: *mut jsapi::JSObject, name: &str) -> bool {

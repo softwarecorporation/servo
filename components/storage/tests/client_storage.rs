@@ -65,6 +65,33 @@ fn test_exit() {
 }
 
 #[test]
+fn indexeddb_without_config_dir_uses_a_temporary_registry() {
+    install_test_namespace();
+    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(None, false);
+    let map = obtain_bottle_map(
+        &handle,
+        StorageType::Local,
+        Some(WebViewId::new(servo_base::id::TEST_PAINTER_ID)),
+        StorageIdentifier::IndexedDB,
+        ServoUrl::parse("https://example.com").unwrap().origin(),
+    );
+    let (path, _) = handle
+        .create_database(map.bottle_id, "test".to_string())
+        .recv()
+        .unwrap()
+        .unwrap();
+
+    assert!(path.starts_with(std::env::temp_dir()));
+    assert!(path.ancestors().any(|dir| dir.join("reg.sqlite").is_file()));
+
+    let (sender, receiver) = generic_channel::channel().unwrap();
+    handle
+        .send(ClientStorageThreadMessage::Exit(sender))
+        .unwrap();
+    receiver.recv().unwrap();
+}
+
+#[test]
 fn test_workflow() {
     install_test_namespace();
     let tmp_dir = tempfile::tempdir().unwrap();
