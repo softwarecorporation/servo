@@ -353,17 +353,18 @@ impl DocumentFocusHandler {
             // changed the element's value or its list of selected files while the control was
             // focused without committing that change (such that it is different to what it was
             // when the control was first focused), then:
-            // TODO: Step 2.1.1: Set entry's user validity to true.
-            // Step 2.1.2: Fire an event named change at the element, with the bubbles attribute initialized to true.
             if let Some(element) = entry.element() {
                 let changed = if let Some(input) = element.downcast::<HTMLInputElement>() {
                     input.take_user_change()
                 } else {
                     element.downcast::<HTMLTextAreaElement>()
-                        .is_some_and(HTMLTextAreaElement::take_user_change)
+                        .and_then(HTMLTextAreaElement::take_user_change)
                 };
-                if changed {
-                    element.upcast::<EventTarget>().fire_bubbling_event(cx, atom!("change"));
+                if let Some(changed) = changed {
+                    element.set_user_validity(cx, true);
+                    if changed {
+                        element.upcast::<EventTarget>().fire_bubbling_event(cx, atom!("change"));
+                    }
                 }
             }
 

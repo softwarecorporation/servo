@@ -307,10 +307,12 @@ impl<T: ClipboardProvider> TextInput<T> {
         self.was_last_change_by_set_content
     }
 
-    pub(crate) fn take_user_change(&mut self) -> bool {
+    /// None means no edit. An edit undone before blur still establishes user
+    /// validity, but does not fire change.
+    pub(crate) fn take_user_change(&mut self) -> Option<bool> {
         self.before_user_edit
             .take()
-            .is_some_and(|old| !self.rope.contents_equal(old.as_bytes()))
+            .map(|old| !self.rope.contents_equal(old.as_bytes()))
     }
 
     fn replace_from_user(&mut self, insert: &DOMString) {

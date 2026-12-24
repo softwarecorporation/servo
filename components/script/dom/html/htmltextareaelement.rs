@@ -169,7 +169,7 @@ impl HTMLTextAreaElement {
         !(self.upcast::<Element>().disabled_state() || self.ReadOnly())
     }
 
-    pub(crate) fn take_user_change(&self) -> bool {
+    pub(crate) fn take_user_change(&self) -> Option<bool> {
         self.textinput.borrow_mut().take_user_change()
     }
 

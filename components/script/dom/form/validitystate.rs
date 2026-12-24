@@ -79,6 +79,7 @@ pub(crate) struct ValidityState {
     element: Dom<Element>,
     custom_error_message: DomRefCell<DOMString>,
     invalid_flags: Cell<ValidationFlags>,
+    user_validity: Cell<bool>,
 }
 
 impl ValidityState {
@@ -88,6 +89,7 @@ impl ValidityState {
             element: Dom::from_ref(element),
             custom_error_message: DomRefCell::new(DOMString::new()),
             invalid_flags: Cell::new(ValidationFlags::empty()),
+            user_validity: Cell::new(false),
         }
     }
 
@@ -147,6 +149,19 @@ impl ValidityState {
         self.invalid_flags.get()
     }
 
+    pub(crate) fn set_user_validity(&self, value: bool) {
+        if self.user_validity.replace(value) != value {
+            self.update_user_pseudo_classes();
+        }
+    }
+
+    fn update_user_pseudo_classes(&self) {
+        let state = self.element.state();
+        let user = self.user_validity.get();
+        self.element.set_state(ElementState::USER_VALID, user && state.contains(ElementState::VALID));
+        self.element.set_state(ElementState::USER_INVALID, user && state.contains(ElementState::INVALID));
+    }
+
     pub(crate) fn update_pseudo_classes(&self, cx: &mut JSContext) {
         if self.element.is_instance_validatable() {
             let is_valid = self.invalid_flags.get().is_empty();
@@ -155,6 +170,9 @@ impl ValidityState {
         } else {
             self.element.set_state(ElementState::VALID, false);
             self.element.set_state(ElementState::INVALID, false);
+        }
+        if self.user_validity.get() {
+            self.update_user_pseudo_classes();
         }
 
         if let Some(form_control) = self.element.as_maybe_form_control() &&

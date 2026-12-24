@@ -1518,6 +1518,13 @@ impl DocumentEventHandler {
         cx: &mut JSContext,
         keyboard_event: EmbedderKeyboardEvent,
     ) -> InputEventResult {
+        // Typing between two clicks ends the multi-click sequence. Otherwise
+        // a quick return to the same field selects the word just entered.
+        if keyboard_event.event.state == KeyState::Down &&
+            matches!(keyboard_event.event.key, Key::Character(_))
+        {
+            *self.click_counting_info.borrow_mut() = ClickCountingInfo::default();
+        }
         let target = &self.target_for_events_following_focus();
         let keyevent = KeyboardEvent::new_with_platform_keyboard_event(
             cx,

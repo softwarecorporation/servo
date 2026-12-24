@@ -1948,8 +1948,11 @@ impl HTMLInputElement {
         }
     }
 
-    pub(crate) fn take_user_change(&self) -> bool {
-        self.textinput.borrow_mut().take_user_change() && self.is_textual_or_password()
+    pub(crate) fn take_user_change(&self) -> Option<bool> {
+        self.textinput
+            .borrow_mut()
+            .take_user_change()
+            .filter(|_| self.is_textual_or_password())
     }
 
     fn handle_focus_event(&self, event: &FocusEvent) {
@@ -2585,6 +2588,11 @@ impl Activatable for HTMLInputElement {
         };
 
         if let Some(input_activation_type) = input_activation_type {
+            if matches!(input_activation_type, InputActivationType::Checkbox(_) | InputActivationType::Radio(_)) &&
+                event.IsTrusted() && self.upcast::<Node>().is_connected()
+            {
+                self.validity_state(cx).set_user_validity(true);
+            }
             input_activation_type
                 .as_specific()
                 .activation_behavior(cx, self, event, target);

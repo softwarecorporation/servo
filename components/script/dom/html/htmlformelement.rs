@@ -749,7 +749,10 @@ impl HTMLFormElement {
             }
             // Step 6.2
             self.firing_submission_events.set(true);
-            // Step 6.3
+            for control in self.controls.borrow().iter() {
+                control.set_user_validity(cx, true);
+            }
+            // Interactive validation can dispatch invalid synchronously.
             if !submitter.no_validate(self) && self.interactive_validation(cx).is_err() {
                 self.firing_submission_events.set(false);
                 return;
@@ -1385,6 +1388,7 @@ impl HTMLFormElement {
             .upcast::<EventTarget>()
             .fire_bubbling_cancelable_event(cx, atom!("reset"));
         if !reset {
+            self.marked_for_reset.set(false);
             return;
         }
 
@@ -1396,6 +1400,7 @@ impl HTMLFormElement {
             .collect();
 
         for child in controls {
+            child.set_user_validity(cx, false);
             child.reset(cx);
         }
         self.marked_for_reset.set(false);
@@ -1457,6 +1462,15 @@ impl Element {
                 HTMLElementTypeId::HTMLOutputElement |
                 HTMLElementTypeId::HTMLElement
         )
+    }
+
+    pub(crate) fn set_user_validity(&self, cx: &mut JSContext, value: bool) {
+        if (self.is::<HTMLInputElement>() || self.is::<HTMLTextAreaElement>() ||
+            self.is::<HTMLSelectElement>()) &&
+            let Some(control) = self.as_maybe_validatable()
+        {
+            control.validity_state(cx).set_user_validity(value);
+        }
     }
 
     pub(crate) fn reset(&self, cx: &mut JSContext) {
