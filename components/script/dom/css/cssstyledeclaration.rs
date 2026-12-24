@@ -24,6 +24,7 @@ use style::shared_lock::Locked;
 use style::stylesheets::{CssRuleType, Origin, StylesheetInDocument, UrlExtraData};
 use style_traits::ParsingMode;
 
+use super::cssfontfacerule::CSSFontFaceRule;
 use super::cssrule::CSSRule;
 use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
@@ -55,6 +56,7 @@ pub(crate) enum CSSStyleOwner {
     /// See <https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle>
     Null,
     Element(Dom<Element>),
+    FontFace(Dom<CSSFontFaceRule>),
     CSSRule(
         Dom<CSSRule>,
         #[ignore_malloc_size_of = "Stylo"]
@@ -75,6 +77,7 @@ impl CSSStyleOwner {
         // This is somewhat complex but the complexity is encapsulated.
         let mut changed = true;
         match *self {
+            CSSStyleOwner::FontFace(_) => unreachable!("Font descriptors have no property block"),
             CSSStyleOwner::Null => unreachable!(
                 "CSSStyleDeclaration should always be read-only when CSSStyleOwner is Null"
             ),
@@ -146,6 +149,7 @@ impl CSSStyleOwner {
         F: FnOnce(&PropertyDeclarationBlock) -> R,
     {
         match *self {
+            CSSStyleOwner::FontFace(_) => unreachable!("Font descriptors have no property block"),
             CSSStyleOwner::Null => {
                 unreachable!("Should never call with_block for CSStyleOwner::Null")
             },
@@ -173,26 +177,29 @@ impl CSSStyleOwner {
                 unreachable!("Should never try to access window of CSStyleOwner::Null")
             },
             CSSStyleOwner::Element(ref el) => el.owner_window(),
+            CSSStyleOwner::FontFace(ref rule) => DomRoot::from_ref(rule.global().as_window()),
             CSSStyleOwner::CSSRule(ref rule, _) => DomRoot::from_ref(rule.global().as_window()),
         }
     }
 
     fn base_url(&self) -> ServoUrl {
-        match *self {
+        let rule: &CSSRule = match *self {
             CSSStyleOwner::Null => {
                 unreachable!("Should never try to access base URL of CSStyleOwner::Null")
             },
-            CSSStyleOwner::Element(ref el) => el.owner_document().base_url(),
-            CSSStyleOwner::CSSRule(ref rule, _) => ServoUrl::from({
-                let guard = rule.shared_lock().read();
-                rule.parent_stylesheet()
-                    .style_stylesheet()
-                    .contents(&guard)
-                    .url_data
-                    .0
-                    .clone()
-            }),
-        }
+            CSSStyleOwner::Element(ref el) => return el.owner_document().base_url(),
+            CSSStyleOwner::FontFace(ref rule) => rule.upcast(),
+            CSSStyleOwner::CSSRule(ref rule, _) => rule,
+        };
+        let guard = rule.shared_lock().read();
+        ServoUrl::from(
+            rule.parent_stylesheet()
+                .style_stylesheet()
+                .contents(&guard)
+                .url_data
+                .0
+                .clone(),
+        )
     }
 }
 
@@ -349,11 +356,20 @@ impl CSSStyleDeclaration {
             return DOMString::new();
         };
         let node = element.upcast::<Node>();
-        node.owner_window()
-            .resolved_style_query(node.to_trusted_node_address(), self.pseudo, property)
+        node.owner_window().resolved_style_query(
+            node.to_trusted_node_address(),
+            self.pseudo,
+            property,
+        )
     }
 
     fn get_property_value(&self, id: PropertyId) -> DOMString {
+        if let CSSStyleOwner::FontFace(rule) = &self.owner {
+            return match id {
+                PropertyId::NonCustom(id) => rule.descriptor_value(id.name()),
+                PropertyId::Custom(_) => DOMString::new(),
+            };
+        }
         if matches!(self.owner, CSSStyleOwner::Null) {
             return DOMString::new();
         }
@@ -397,6 +413,21 @@ impl CSSStyleDeclaration {
         // Step 1. If the readonly flag is set, then throw a NoModificationAllowedError exception.
         if self.readonly {
             return Err(Error::NoModificationAllowed(None));
+        }
+
+        if let CSSStyleOwner::FontFace(rule) = &self.owner {
+            if priority.is_empty() || value.is_empty() {
+                match id {
+                    PotentiallyParsedPropertyId::Parsed(PropertyId::NonCustom(id)) => {
+                        rule.set_descriptors(cx, Some(id.name()), &value.str());
+                    },
+                    PotentiallyParsedPropertyId::NotParsed(name) => {
+                        rule.set_descriptors(cx, Some(&name.str()), &value.str());
+                    },
+                    PotentiallyParsedPropertyId::Parsed(PropertyId::Custom(_)) => {},
+                }
+            }
+            return Ok(());
         }
 
         let id = match id {
@@ -512,6 +543,7 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
     /// <https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-parentrule>
     fn GetParentRule(&self) -> Option<DomRoot<CSSRule>> {
         match &self.owner {
+            CSSStyleOwner::FontFace(rule) => Some(DomRoot::from_ref(rule.upcast())),
             CSSStyleOwner::CSSRule(rule, _) => Some(DomRoot::from_ref(rule)),
             CSSStyleOwner::Element(_) | CSSStyleOwner::Null => None,
         }
@@ -519,6 +551,9 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
 
     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-length>
     fn Length(&self) -> u32 {
+        if let CSSStyleOwner::FontFace(rule) = &self.owner {
+            return rule.with_descriptors(|d| d.len() as u32);
+        }
         if self.readonly {
             let Some(element) = self.computed_element() else {
                 return 0;
@@ -536,6 +571,9 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
 
     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-getpropertyvalue>
     fn GetPropertyValue(&self, property: DOMString) -> DOMString {
+        if let CSSStyleOwner::FontFace(rule) = &self.owner {
+            return rule.descriptor_value(&property.str());
+        }
         let id = match PropertyId::parse_enabled_for_all_content(&property.str()) {
             Ok(id) => id,
             Err(..) => return DOMString::new(),
@@ -545,8 +583,7 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
 
     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-getpropertypriority>
     fn GetPropertyPriority(&self, property: DOMString) -> DOMString {
-        if self.readonly {
-            // Readonly style declarations are used for getComputedStyle.
+        if self.readonly || matches!(self.owner, CSSStyleOwner::FontFace(_)) {
             return DOMString::new();
         }
         let id = match PropertyId::parse_enabled_for_all_content(&property.str()) {
@@ -582,6 +619,11 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
 
     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-removeproperty>
     fn RemoveProperty(&self, cx: &mut JSContext, property: DOMString) -> Fallible<DOMString> {
+        if let CSSStyleOwner::FontFace(rule) = &self.owner {
+            let previous = rule.descriptor_value(&property.str());
+            rule.set_descriptors(cx, Some(&property.str()), "");
+            return Ok(previous);
+        }
         // Step 1
         if self.readonly {
             return Err(Error::NoModificationAllowed(None));
@@ -619,13 +661,18 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
 
     /// <https://dev.w3.org/csswg/cssom/#the-cssstyledeclaration-interface>
     fn IndexedGetter(&self, index: u32) -> Option<DOMString> {
+        if let CSSStyleOwner::FontFace(rule) = &self.owner {
+            return rule
+                .with_descriptors(|d| d.at(index as usize).map(|id| DOMString::from(id.name())));
+        }
         if self.readonly {
             let element = self.computed_element()?;
             if let Some(longhand) = ENABLED_LONGHAND_PROPERTIES.get(index as usize) {
                 return Some(DOMString::from(longhand.name()));
             }
             return self.with_custom_names(element, |names| {
-                names.get(index as usize - ENABLED_LONGHAND_PROPERTIES.len())
+                names
+                    .get(index as usize - ENABLED_LONGHAND_PROPERTIES.len())
                     .map(|name| DOMString::from(format!("--{name}")))
             });
         }
@@ -637,6 +684,10 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-csstext>
     fn CssText(&self) -> DOMString {
+        if let CSSStyleOwner::FontFace(rule) = &self.owner {
+            use style_traits::ToCss;
+            return rule.with_descriptors(|d| DOMString::from(d.to_css_string().trim_end()));
+        }
         if self.readonly {
             // Readonly style declarations are used for getComputedStyle.
             return DOMString::new();
@@ -650,6 +701,10 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-csstext>
     fn SetCssText(&self, cx: &mut JSContext, value: DOMString) -> ErrorResult {
+        if let CSSStyleOwner::FontFace(rule) = &self.owner {
+            rule.set_descriptors(cx, None, &value.str());
+            return Ok(());
+        }
         let window = self.owner.window();
 
         // Step 1
