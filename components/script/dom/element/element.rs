@@ -1714,7 +1714,9 @@ impl Element {
     }
 
     pub(crate) fn parsed_name(&self, mut name: DOMString) -> LocalName {
-        if self.html_element_in_html_document() {
+        if self.html_element_in_html_document() &&
+            name.encoded_bytes().bytes().iter().any(u8::is_ascii_uppercase)
+        {
             name.make_ascii_lowercase();
         }
         LocalName::from(name)
@@ -2129,6 +2131,11 @@ impl Element {
         Some(self.attrs.ensure_dom(cx, idx, self))
     }
 
+    /// Qualified names can match prefixed attributes, unlike a null-namespace lookup.
+    fn attribute_index_by_name(&self, name: &LocalName) -> Option<usize> {
+        self.attrs.borrow().iter().position(|attr| attr.name() == name)
+    }
+
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-get-by-name>
     pub(crate) fn get_attribute_by_name(
         &self,
@@ -2136,7 +2143,7 @@ impl Element {
         name: DOMString,
     ) -> Option<DomRoot<Attr>> {
         let name = &self.parsed_name(name);
-        let idx = self.attrs.borrow().iter().position(|a| a.name() == name)?;
+        let idx = self.attribute_index_by_name(name)?;
         let attr_dom = Some(self.attrs.ensure_dom(cx, idx, self));
         fn id_and_name_must_be_atoms(name: &LocalName, maybe_attr: &Option<DomRoot<Attr>>) -> bool {
             if *name == local_name!("id") || *name == local_name!("name") {
@@ -2974,19 +2981,23 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-getattribute>
-    fn GetAttribute(&self, cx: &mut JSContext, name: DOMString) -> Option<DOMString> {
-        self.GetAttributeNode(cx, name).map(|s| s.Value())
+    fn GetAttribute(&self, _cx: &mut JSContext, name: DOMString) -> Option<DOMString> {
+        let index = self.attribute_index_by_name(&self.parsed_name(name))?;
+        self.attrs.borrow().get(index).map(|attr| attr.to_dom_string())
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-getattributens>
     fn GetAttributeNS(
         &self,
-        cx: &mut JSContext,
+        _cx: &mut JSContext,
         namespace: Option<DOMString>,
         local_name: DOMString,
     ) -> Option<DOMString> {
-        self.GetAttributeNodeNS(cx, namespace, local_name)
-            .map(|attr| attr.Value())
+        self.with_attribute(
+            &namespace_from_domstring(namespace),
+            &LocalName::from(local_name),
+            |attr| attr.to_dom_string(),
+        )
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-getattributenode>
@@ -3018,12 +3029,9 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             return Err(Error::InvalidCharacter(None));
         }
 
-        // Step 3.
-        let attribute = self.GetAttribute(cx, name.clone());
-
-        // Step 2.
+        // Steps 2 and 3.
         let name = self.parsed_name(name);
-        match attribute {
+        match self.attribute_index_by_name(&name) {
             // Step 4
             None => match force {
                 // Step 4.1.
@@ -3179,18 +3187,23 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-hasattribute>
-    fn HasAttribute(&self, cx: &mut JSContext, name: DOMString) -> bool {
-        self.GetAttribute(cx, name).is_some()
+    fn HasAttribute(&self, _cx: &mut JSContext, name: DOMString) -> bool {
+        self.attribute_index_by_name(&self.parsed_name(name)).is_some()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-hasattributens>
     fn HasAttributeNS(
         &self,
-        cx: &mut JSContext,
+        _cx: &mut JSContext,
         namespace: Option<DOMString>,
         local_name: DOMString,
     ) -> bool {
-        self.GetAttributeNS(cx, namespace, local_name).is_some()
+        self.with_attribute(
+            &namespace_from_domstring(namespace),
+            &LocalName::from(local_name),
+            |_| (),
+        )
+        .is_some()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-getelementsbytagname>
