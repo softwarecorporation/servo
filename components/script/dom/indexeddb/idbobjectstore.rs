@@ -1,7 +1,6 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
-use std::cell::Cell;
 use std::collections::HashMap;
 
 use dom_struct::dom_struct;
@@ -49,7 +48,7 @@ use crate::dom::indexeddb::idbrequest::IDBRequest;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
 use crate::indexeddb::{
     ExtractionResult, can_inject_key_into_value, convert_value_to_key, convert_value_to_key_range,
-    extract_key, inject_key_into_value, is_valid_key_path,
+    extract_key, is_valid_key_path,
 };
 
 #[derive(Clone, JSTraceable, MallocSizeOf)]
@@ -114,7 +113,6 @@ struct IDBObjectStoreRollbackState {
     rollback_name: Option<DOMString>,
     #[no_trace]
     rollback_indexes: Vec<indexeddb::IndexedDBIndex>,
-    key_generator_current_number: Option<i64>,
 }
 
 #[dom_struct]
@@ -128,7 +126,6 @@ pub struct IDBObjectStore {
     abort_state_on_abort: DomRefCell<Option<IDBObjectStoreRollbackState>>,
     transaction: Dom<IDBTransaction>,
     has_key_generator: bool,
-    key_generator_current_number: Cell<Option<i64>>,
 
     // We store the db name in the object store to address backend operations
     // that are keyed by (origin, database name, object store name).
@@ -138,7 +135,6 @@ pub struct IDBObjectStore {
 pub(crate) struct IDBObjectStoreAbortState {
     pub(crate) newly_created_during_transaction: bool,
     pub(crate) rollback_indexes_on_abort: Vec<indexeddb::IndexedDBIndex>,
-    pub(crate) key_generator_current_number: Option<i64>,
 }
 
 impl IDBObjectStore {
@@ -162,13 +158,7 @@ impl IDBObjectStore {
         let IDBObjectStoreAbortState {
             newly_created_during_transaction,
             rollback_indexes_on_abort,
-            key_generator_current_number,
         } = abort_state;
-        let key_generator_current_number = if has_key_generator {
-            Some(key_generator_current_number.unwrap_or(1))
-        } else {
-            None
-        };
 
         IDBObjectStore {
             reflector_: Reflector::new(),
@@ -180,11 +170,9 @@ impl IDBObjectStore {
                 newly_created_during_transaction,
                 rollback_name: None,
                 rollback_indexes: rollback_indexes_on_abort,
-                key_generator_current_number,
             })),
             transaction: Dom::from_ref(transaction),
             has_key_generator,
-            key_generator_current_number: Cell::new(key_generator_current_number),
             db_name,
         }
     }
@@ -243,12 +231,6 @@ impl IDBObjectStore {
                 index.key_path.clone().into(),
             );
         }
-
-        // Restore key generator state for existing object store handles.
-        if self.has_key_generator && !abort_state.newly_created_during_transaction {
-            self.key_generator_current_number
-                .set(abort_state.key_generator_current_number);
-        }
     }
 
     pub(crate) fn transaction(&self) -> DomRoot<IDBTransaction> {
@@ -282,30 +264,6 @@ impl IDBObjectStore {
 
     fn has_key_generator(&self) -> bool {
         self.has_key_generator
-    }
-
-    /// <https://w3c.github.io/IndexedDB/#generate-a-key>
-    fn generate_key_for_put(&self) -> Option<(IndexedDBKeyType, i64)> {
-        let current = self.key_generator_current_number.get()?;
-        // Check before conversion: 2^53 + 1 rounds back to 2^53 as an f64.
-        if current > indexeddb::MAX_GENERATED_KEY {
-            return None;
-        }
-        Some((IndexedDBKeyType::Number(current as f64), current + 1))
-    }
-
-    /// <https://w3c.github.io/IndexedDB/#possibly-update-the-key-generator>
-    fn possibly_update_the_key_generator(&self, key: &IndexedDBKeyType) -> Option<i64> {
-        // Step 1. If the type of key is not number, abort these steps.
-        let IndexedDBKeyType::Number(number) = key else {
-            return None;
-        };
-
-        // Clamp only the generator, not the explicit key. Increment in integer
-        // space so even +Infinity advances the counter to exactly 2^53 + 1.
-        let value = number.min(indexeddb::MAX_GENERATED_KEY as f64).floor() as i64;
-        let current_number = self.key_generator_current_number.get()?;
-        (value >= current_number).then_some(value + 1)
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#object-store-in-line-keys>
@@ -397,86 +355,55 @@ impl IDBObjectStore {
         mut serialized_key: Option<IndexedDBKeyType>,
         no_overwrite: bool,
     ) -> Fallible<DomRoot<IDBRequest>> {
-        let mut key_generator_current_number_for_put = serialized_key
-            .as_ref()
-            .and_then(|key| self.possibly_update_the_key_generator(key));
         let serialized = self.serialize_value(cx, value)?;
+        let serialized_value =
+            postcard::to_stdvec(&serialized).map_err(|_| Error::InvalidState(None))?;
 
         // Step 11. If store uses in-line keys, then:
-        let cloned_value = match self.key_path.as_ref() {
-            Some(key_path) => {
-                rooted!(&in(cx) let mut cloned_js_value = NullValue());
-                self.transaction.set_active_flag(false);
-                let result = structuredclone::read(
-                    cx,
-                    &self.global(),
-                    serialized,
-                    cloned_js_value.handle_mut(),
-                );
-                self.transaction.set_active_flag(true);
-                result?;
-                // Step 11.1. Let kpk be the result of extracting a key from a value using a key
-                // path with clone and store’s key path. Rethrow any exceptions.
-                match extract_key(cx, cloned_js_value.handle(), key_path, None)? {
-                    // Step 11.2. If kpk is invalid, throw a "DataError" DOMException.
-                    ExtractionResult::Invalid => return Err(Error::Data(None)),
-                    // Step 11.3. If kpk is not failure, let key be kpk.
-                    ExtractionResult::Key(kpk) => {
-                        // Only cursor.update supplies a key to an inline store.
-                        if serialized_key.as_ref().is_some_and(|key| key != &kpk) {
-                            return Err(Error::Data(None));
-                        }
-                        key_generator_current_number_for_put =
-                            self.possibly_update_the_key_generator(&kpk);
-                        serialized_key = Some(kpk);
-                    },
-                    // Step 11.4. Otherwise (kpk is failure):
-                    ExtractionResult::Failure => {
-                        // Step 11.4.1. If store does not have a key generator, throw a
-                        // "DataError" DOMException.
-                        if serialized_key.is_some() || !self.has_key_generator() {
-                            return Err(Error::Data(None));
-                        }
-                        let KeyPath::String(key_path) = key_path else {
-                            return Err(Error::Data(None));
-                        };
-                        // Step 11.4.2. If check that a key could be injected into a value with
-                        // clone and store’s key path return false, throw a "DataError"
-                        // DOMException.
-                        if !can_inject_key_into_value(cx, cloned_js_value.handle(), key_path)? {
-                            return Err(Error::Data(None));
-                        }
+        if let Some(key_path) = self.key_path.as_ref() {
+            rooted!(&in(cx) let mut cloned_js_value = NullValue());
+            self.transaction.set_active_flag(false);
+            let result =
+                structuredclone::read(cx, &self.global(), serialized, cloned_js_value.handle_mut());
+            self.transaction.set_active_flag(true);
+            result?;
+            // Step 11.1. Let kpk be the result of extracting a key from a value using a key
+            // path with clone and store’s key path. Rethrow any exceptions.
+            match extract_key(cx, cloned_js_value.handle(), key_path, None)? {
+                // Step 11.2. If kpk is invalid, throw a "DataError" DOMException.
+                ExtractionResult::Invalid => return Err(Error::Data(None)),
+                // Step 11.3. If kpk is not failure, let key be kpk.
+                ExtractionResult::Key(kpk) => {
+                    // Only cursor.update supplies a key to an inline store.
+                    if serialized_key.as_ref().is_some_and(|key| key != &kpk) {
+                        return Err(Error::Data(None));
+                    }
+                    serialized_key = Some(kpk);
+                },
+                // Step 11.4. Otherwise (kpk is failure):
+                ExtractionResult::Failure => {
+                    // Step 11.4.1. If store does not have a key generator, throw a
+                    // "DataError" DOMException.
+                    if serialized_key.is_some() || !self.has_key_generator() {
+                        return Err(Error::Data(None));
+                    }
+                    let KeyPath::String(key_path) = key_path else {
+                        return Err(Error::Data(None));
+                    };
+                    // Step 11.4.2. If check that a key could be injected into a value with
+                    // clone and store’s key path return false, throw a "DataError"
+                    // DOMException.
+                    if !can_inject_key_into_value(cx, cloned_js_value.handle(), key_path)? {
+                        return Err(Error::Data(None));
+                    }
 
-                        // On exhaustion queue the request without an inline key.
-                        // Storage must report ConstraintError asynchronously, in order.
-                        if let Some((generated_key, next_current_number)) =
-                            self.generate_key_for_put()
-                        {
-                            if !inject_key_into_value(
-                                cx,
-                                cloned_js_value.handle(),
-                                &generated_key,
-                                key_path,
-                            )? {
-                                return Err(Error::Data(None));
-                            }
-                            serialized_key = Some(generated_key);
-                            key_generator_current_number_for_put = Some(next_current_number);
-                        }
-                    },
-                }
-
-                structuredclone::write(cx, cloned_js_value.handle(), None)?
-            },
-            // Out-of-line keys never inspect or modify the cloned value.
-            None => serialized,
-        };
-        let Ok(serialized_value) = postcard::to_stdvec(&cloned_value) else {
-            return Err(Error::InvalidState(None));
-        };
+                    // Only the scheduled writer sees the preceding transaction's final counter.
+                },
+            }
+        }
         // Step 12. Let operation be an algorithm to run store a record into an object store with
         // store, clone, key, and no-overwrite flag.
-        let request = IDBRequest::execute_async(
+        IDBRequest::execute_async(
             cx,
             self,
             |callback| {
@@ -485,20 +412,11 @@ impl IDBObjectStore {
                     key: serialized_key,
                     value: serialized_value,
                     should_overwrite: !no_overwrite,
-                    key_generator_current_number: key_generator_current_number_for_put,
                 })
             },
             None,
             None,
-        )?;
-        // Keep the in-memory key generator in sync with the queued put request.
-        if let Some(next_key_generator_current_number) = key_generator_current_number_for_put {
-            self.key_generator_current_number
-                .set(Some(next_key_generator_current_number));
-        }
-        // Step 13. Return the result (an IDBRequest) of running asynchronously execute a request
-        // with handle and operation.
-        Ok(request)
+        )
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-opencursor>

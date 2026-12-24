@@ -233,6 +233,10 @@ impl IDBTransaction {
         self.committing.get()
     }
 
+    pub(crate) fn is_aborting(&self) -> bool {
+        self.abort_initiated.get()
+    }
+
     pub(crate) fn is_finished(&self) -> bool {
         self.finished.get()
     }
@@ -326,6 +330,7 @@ impl IDBTransaction {
                         Ok(()) => {
                             this.finalize_commit();
                         }
+                        Err(_) if this.abort_requested.get() => {},
                         Err(_err) => {
                              // TODO: Map backend commit/rollback failure to an appropriate DOMException
                             this.initiate_abort(cx, Error::Operation(None));
@@ -333,8 +338,6 @@ impl IDBTransaction {
                             this.finalize_abort();
                         }
                     }
-                    // TODO: https://w3c.github.io/IndexedDB/#commit-a-transaction
-                    // Backend commit/rollback is not yet atomic.
                 }));
             },
         )
@@ -686,7 +689,7 @@ impl IDBTransaction {
     fn object_store_parameters(
         &self,
         object_store_name: &DOMString,
-    ) -> Option<(IDBObjectStoreParameters, Vec<IndexedDBIndex>, Option<i64>)> {
+    ) -> Option<(IDBObjectStoreParameters, Vec<IndexedDBIndex>)> {
         let global = self.global();
         let idb_sender = global.storage_threads().sender();
         let (sender, receiver) =
@@ -718,7 +721,6 @@ impl IDBTransaction {
                 keyPath: key_path,
             },
             object_store.indexes,
-            object_store.key_generator_current_number,
         ))
     }
 }
@@ -765,24 +767,21 @@ impl IDBTransactionMethods<crate::DomTypeHolder> for IDBTransaction {
             &self.global(),
             self.db.get_name(),
             name.clone(),
-            parameters.as_ref().map(|(params, _, _)| params),
+            parameters.as_ref().map(|(params, _)| params),
             IDBObjectStoreAbortState {
                 newly_created_during_transaction: false,
                 rollback_indexes_on_abort: if self.mode == IDBTransactionMode::Versionchange {
                     parameters
                         .as_ref()
-                        .map(|(_, indexes, _)| indexes.clone())
+                        .map(|(_, indexes)| indexes.clone())
                         .unwrap_or_default()
                 } else {
                     Vec::new()
                 },
-                key_generator_current_number: parameters
-                    .as_ref()
-                    .and_then(|(_, _, key_generator_current_number)| *key_generator_current_number),
             },
             self,
         );
-        if let Some(indexes) = parameters.map(|(_, indexes, _)| indexes) {
+        if let Some(indexes) = parameters.map(|(_, indexes)| indexes) {
             for index in indexes {
                 store.add_index(
                     cx,
@@ -816,11 +815,13 @@ impl IDBTransactionMethods<crate::DomTypeHolder> for IDBTransaction {
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbtransaction-abort>
     fn Abort(&self, cx: &mut JSContext) -> Fallible<()> {
-        if self.finished.get() || self.committing.get() {
+        if !self.is_usable() {
             return Err(Error::InvalidState(None));
         }
         self.active.set(false);
         self.initiate_abort(cx, Error::Abort(None));
+        // Explicit abort leaves transaction.error null, unlike request failure.
+        self.error.set(None);
         self.request_backend_abort();
 
         Ok(())

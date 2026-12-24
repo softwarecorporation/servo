@@ -491,6 +491,26 @@ impl IDBFactory {
         Ok(())
     }
 
+    pub(crate) fn abandon_transactions(&self, global: &GlobalScope) {
+        for (name, transactions) in self.indexeddb_transactions.borrow().iter() {
+            let operation = SyncOperation::AbandonTransactions {
+                origin: global.origin().immutable().clone(),
+                db_name: name.0.clone(),
+                txns: transactions
+                    .iter()
+                    .map(|txn| txn.get_serial_number())
+                    .collect(),
+            };
+            if global
+                .storage_threads()
+                .send(IndexedDBThreadMsg::Sync(operation))
+                .is_err()
+            {
+                error!("Failed to abandon IndexedDB transactions during global shutdown");
+            }
+        }
+    }
+
     pub(crate) fn abort_pending_upgrades(&self) {
         let global = self.global();
         let pending = self.connections.borrow();

@@ -3633,7 +3633,13 @@ mod tests {
         let before = roots();
         let mut rows = StoredArray::default();
         for _ in 0..128 {
-            structured_clone::read(&bytes, &mut Plain, ReadTarget::Array(&mut rows)).unwrap();
+            structured_clone::read(
+                &bytes,
+                &mut Plain,
+                ReadTarget::Array(&mut rows),
+                Some(("meta.id", 42.0)),
+            )
+            .unwrap();
         }
         assert_eq!(roots(), before);
         collect_garbage();
@@ -3644,6 +3650,18 @@ mod tests {
             let first = array.get_index(scope, 0).unwrap();
             let last = array.get_index(scope, 127).unwrap();
             assert!(!first.strict_equals(last));
+            let meta = v8::String::new(scope, "meta").unwrap();
+            let id = v8::String::new(scope, "id").unwrap();
+            let row = first.to_object(scope).unwrap();
+            let nested = row
+                .get(scope, meta.into())
+                .unwrap()
+                .to_object(scope)
+                .unwrap();
+            assert_eq!(
+                nested.get(scope, id.into()).unwrap().number_value(scope),
+                Some(42.0)
+            );
             let weak = v8::Weak::new(scope, first);
             assert_eq!(array.delete_index(scope, 0), Some(true));
             weak

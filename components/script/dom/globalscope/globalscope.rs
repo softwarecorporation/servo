@@ -933,6 +933,10 @@ impl GlobalScope {
     /// Remove the routers for ports and broadcast-channels.
     /// Drain the list of workers.
     pub(crate) fn remove_web_messaging_and_dedicated_workers_infra(&self) {
+        // Both window and worker teardown reach here, including Worker.terminate().
+        if let Some(factory) = self.get_existing_indexeddb() {
+            factory.abandon_transactions(self);
+        }
         self.remove_message_ports_router();
         self.remove_broadcast_channel_router();
 

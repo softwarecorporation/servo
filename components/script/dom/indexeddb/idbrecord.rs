@@ -11,11 +11,11 @@ use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 use storage_traits::indexeddb::IndexedDBRecord;
 
 use crate::dom::bindings::codegen::Bindings::IDBRecordBinding::IDBRecordMethods;
-use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::root::DomRoot;
-use crate::dom::bindings::structuredclone;
 use crate::dom::globalscope::GlobalScope;
 use crate::indexeddb::key_type_to_jsval;
+use js::structured_clone::{Destination, ReadTarget};
 
 #[dom_struct]
 pub(crate) struct IDBRecord {
@@ -34,9 +34,13 @@ impl IDBRecord {
         global: &GlobalScope,
         record: IndexedDBRecord,
     ) -> Fallible<DomRoot<Self>> {
-        let data = postcard::from_bytes(&record.value).map_err(|_| Error::Data(None))?;
         rooted!(&in(cx) let mut value = UndefinedValue());
-        structuredclone::read(cx, global, data, value.handle_mut())?;
+        super::idbrequest::read_record(
+            cx,
+            global,
+            &record.value,
+            ReadTarget::Value(value.handle_mut(), Destination::Stored),
+        )?;
         rooted!(&in(cx) let mut key = UndefinedValue());
         rooted!(&in(cx) let mut primary_key = UndefinedValue());
         key_type_to_jsval(cx, &record.key, key.handle_mut());

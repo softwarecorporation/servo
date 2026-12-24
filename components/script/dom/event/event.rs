@@ -442,17 +442,15 @@ impl Event {
                 // touchTarget against parent to touchTargets.
                 // TODO
 
-                // Step 6.9.6. If parent is a Window object, or parent is a node and target’s root is a
-                // shadow-including inclusive ancestor of parent:
-                let root_is_shadow_inclusive_ancestor = parent
-                    .downcast::<Node>()
-                    .zip(target.downcast::<Node>())
-                    .is_some_and(|(parent, target)| {
+                // Non-node parents (Window and IndexedDB targets) never cross a shadow boundary.
+                let keep_target = parent.downcast::<Node>().is_none_or(|parent| {
+                    target.downcast::<Node>().is_some_and(|target| {
                         target
                             .GetRootNode(&GetRootNodeOptions::empty())
                             .is_shadow_including_inclusive_ancestor_of(parent)
-                    });
-                if parent.is::<Window>() || root_is_shadow_inclusive_ancestor {
+                    })
+                });
+                if keep_target {
                     // Step 6.9.6.1. If isActivationEvent is true, event’s bubbles attribute is true, activationTarget
                     // is null, and parent has activation behavior, then set activationTarget to parent.
                     if is_activation_event &&

@@ -511,6 +511,7 @@ pub(crate) fn read_worker(
         global,
         message.data,
         ReadTarget::Value(rval, Destination::Worker(message.buffers)),
+        None,
     )
 }
 
@@ -523,7 +524,7 @@ pub(crate) fn clone_into(
 ) -> Fallible<()> {
     let mut destination = Destination::NativeReturn(Vec::new());
     let data = write_with_transfers(cx, message, Some(transfer), &mut destination)?;
-    read_into(cx, global, data, ReadTarget::Value(rval, destination))?;
+    read_into(cx, global, data, ReadTarget::Value(rval, destination), None)?;
     Ok(())
 }
 
@@ -578,7 +579,13 @@ pub(crate) fn read(
     data: StructuredSerializedData,
     rval: MutableHandleValue,
 ) -> Fallible<Vec<DomRoot<MessagePort>>> {
-    read_into(cx, global, data, ReadTarget::Value(rval, Destination::Stored))
+    read_into(
+        cx,
+        global,
+        data,
+        ReadTarget::Value(rval, Destination::Stored),
+        None,
+    )
 }
 
 pub(crate) fn read_into(
@@ -586,6 +593,7 @@ pub(crate) fn read_into(
     global: &GlobalScope,
     mut data: StructuredSerializedData,
     target: ReadTarget<'_>,
+    inline_key: Option<(&str, f64)>,
 ) -> Fallible<Vec<DomRoot<MessagePort>>> {
     // AutoRealm switches globals, but its context token is not the caller's context.
     let mut context = *cx;
@@ -617,7 +625,7 @@ pub(crate) fn read_into(
         data: &mut sc_reader,
         ports: Vec::new(),
     };
-    let Some(()) = structured_clone::read(&data.serialized, &mut host, target) else {
+    let Some(()) = structured_clone::read(&data.serialized, &mut host, target, inline_key) else {
         return Err(if unsafe { JS_IsExceptionPending(host.cx) } {
             Error::JSFailed
         } else {

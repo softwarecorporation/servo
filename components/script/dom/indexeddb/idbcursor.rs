@@ -23,13 +23,13 @@ use crate::dom::bindings::codegen::UnionTypes::IDBObjectStoreOrIDBIndex;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
-use crate::dom::bindings::structuredclone;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::indexeddb::idbindex::IDBIndex;
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
 use crate::dom::indexeddb::idbrequest::IDBRequest;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
 use crate::indexeddb::{convert_value_to_key, key_type_to_jsval};
+use js::structured_clone::{Destination, ReadTarget};
 
 #[derive(JSTraceable, MallocSizeOf)]
 #[expect(unused)]
@@ -387,8 +387,12 @@ pub(crate) fn iterate_cursor(
     };
     if !cursor.key_only {
         rooted!(&in(cx) let mut value = UndefinedValue());
-        let data = postcard::from_bytes(&record.value).map_err(|_| Error::Data(None))?;
-        structuredclone::read(cx, global, data, value.handle_mut())?;
+        super::idbrequest::read_record(
+            cx,
+            global,
+            &record.value,
+            ReadTarget::Value(value.handle_mut(), Destination::Stored),
+        )?;
         cursor.value.set(value.get());
     }
     if matches!(cursor.source, ObjectStoreOrIndex::Index(_)) {

@@ -9,6 +9,7 @@ use js::context::JSContext;
 use js::jsapi::Heap;
 use js::jsval::{DoubleValue, JSVal, NullValue, ObjectValue, UndefinedValue};
 use js::rust::HandleValue;
+use js::structured_clone::{Destination, ReadTarget, StoredArray};
 use profile_traits::generic_callback::GenericCallback;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{DomObject, reflect_dom_object_with_cx};
@@ -42,6 +43,30 @@ use crate::dom::indexeddb::idbrecord::IDBRecord;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
 use crate::indexeddb::key_type_to_jsval;
 use crate::realms::enter_auto_realm;
+
+pub(super) fn read_record(
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    bytes: &[u8],
+    target: ReadTarget<'_>,
+) -> Fallible<()> {
+    let (data, suffix) = postcard::take_from_bytes(bytes).map_err(|_| Error::Data(None))?;
+    let path;
+    let inline_key = if suffix.is_empty() {
+        None
+    } else {
+        let (key, encoded_path) = suffix.split_first_chunk::<8>().ok_or(Error::Data(None))?;
+        let storage_traits::indexeddb::KeyPath::String(name) =
+            postcard::from_bytes(encoded_path).map_err(|_| Error::Data(None))?
+        else {
+            return Err(Error::Data(None));
+        };
+        path = name;
+        Some((path.as_str(), i64::from_le_bytes(*key) as f64))
+    };
+    structuredclone::read_into(cx, global, data, target, inline_key)?;
+    Ok(())
+}
 
 #[derive(Clone)]
 struct RequestListener {
@@ -173,6 +198,18 @@ impl RequestListener {
 
         let mut realm = enter_auto_realm(cx, &*request);
         let cx: &mut JSContext = &mut realm;
+        // A batch can finish on the storage thread before script calls abort().
+        // Its pending requests must still dispatch AbortError rather than success.
+        if transaction.is_aborting() {
+            Self::handle_async_request_error(
+                &global,
+                cx,
+                request,
+                Error::Abort(None),
+                self.request_id,
+            );
+            return;
+        }
         rooted!(&in(cx) let mut answer = UndefinedValue());
 
         if let Ok(data) = result {
@@ -205,14 +242,17 @@ impl RequestListener {
                             .handle_mut_at(i)
                             .set(ObjectValue(*record.reflector().get_jsobject()));
                     }
-                    answer.handle_mut().set(js::v8_glue::sequence_to_jsval(array.take()));
+                    answer
+                        .handle_mut()
+                        .set(js::v8_glue::sequence_to_jsval(array.take()));
                 },
                 IdbResult::Value(serialized_data) => {
-                    let result = postcard::from_bytes(&serialized_data)
-                        .map_err(|_| Error::Data(None))
-                        .and_then(|data| {
-                            structuredclone::read(cx, &global, data, answer.handle_mut())
-                        });
+                    let result = read_record(
+                        cx,
+                        &global,
+                        &serialized_data,
+                        ReadTarget::Value(answer.handle_mut(), Destination::Stored),
+                    );
                     if let Err(e) = result {
                         warn!("Error reading structuredclone data");
                         Self::handle_async_request_error(&global, cx, request, e, self.request_id);
@@ -220,14 +260,14 @@ impl RequestListener {
                     };
                 },
                 IdbResult::Values(serialized_values) => {
-                    use js::structured_clone::{ReadTarget, StoredArray};
                     let mut values = StoredArray::default();
                     for serialized_data in serialized_values {
-                        let result = postcard::from_bytes(&serialized_data)
-                            .map_err(|_| Error::Data(None))
-                            .and_then(|data| {
-                                structuredclone::read_into(cx, &global, data, ReadTarget::Array(&mut values))
-                            });
+                        let result = read_record(
+                            cx,
+                            &global,
+                            &serialized_data,
+                            ReadTarget::Array(&mut values),
+                        );
                         if let Err(e) = result {
                             warn!("Error reading structuredclone data");
                             Self::handle_async_request_error(

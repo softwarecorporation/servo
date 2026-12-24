@@ -258,7 +258,12 @@ pub enum ReadTarget<'a> {
     Array(&'a mut StoredArray),
 }
 
-pub fn read(data: &[u8], host: &mut impl HostReader, mut target: ReadTarget<'_>) -> Option<()> {
+pub fn read(
+    data: &[u8],
+    host: &mut impl HostReader,
+    mut target: ReadTarget<'_>,
+    inline_key: Option<(&str, f64)>,
+) -> Option<()> {
     // V8 forbids even Map builtins during ReadHostObject. Construct reflectors
     // before borrowing the isolate, including for asynchronous message delivery.
     let (body, len) = data.split_last_chunk::<8>()?;
@@ -333,6 +338,29 @@ pub fn read(data: &[u8], host: &mut impl HostReader, mut target: ReadTarget<'_>)
             graph.transfer_array_buffer(id, buffer);
         }
         let value = graph.read_value(context)?;
+        // Inject a generated IndexedDB key before the clone leaves its V8 scope.
+        // Only follow own properties: inherited setters must never run here.
+        if let Some((path, number)) = inline_key {
+            let mut object = v8::Local::<v8::Object>::try_from(value).ok()?;
+            let mut parts = path.split('.');
+            let last = parts.next_back()?;
+            for part in parts {
+                let name = v8::String::new(scope, part)?;
+                object = if object.has_own_property(scope, name.into())? {
+                    v8::Local::<v8::Object>::try_from(object.get(scope, name.into())?).ok()?
+                } else {
+                    let child = v8::Object::new(scope);
+                    object
+                        .create_data_property(scope, name.into(), child.into())?
+                        .then_some(child)?
+                };
+            }
+            let key = v8::Number::new(scope, number);
+            let name = v8::String::new(scope, last)?;
+            object
+                .create_data_property(scope, name.into(), key.into())?
+                .then_some(())?;
+        }
         let (mut out, destination) = match target {
             ReadTarget::Value(out, destination) => (out, destination),
             ReadTarget::Array(array) => {

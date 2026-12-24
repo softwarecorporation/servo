@@ -353,8 +353,6 @@ pub enum AsyncReadWriteOperation {
         key: Option<IndexedDBKeyType>,
         value: Vec<u8>,
         should_overwrite: bool,
-        /// New object store key generator current number to persist if the put succeeds.
-        key_generator_current_number: Option<i64>,
     },
 
     /// Removes the key/value pair for the given key in the associated idb data
@@ -542,6 +540,13 @@ pub enum SyncOperation {
         origin: ImmutableOrigin,
         db_name: String,
         txn: u64,
+    },
+    /// The owning global has stopped processing callbacks. Unlike a normal
+    /// connection close, no TransactionFinished messages will follow.
+    AbandonTransactions {
+        origin: ImmutableOrigin,
+        db_name: String,
+        txns: Vec<u64>,
     },
 
     /// Creates a new index for the database
