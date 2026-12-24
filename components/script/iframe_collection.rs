@@ -131,8 +131,8 @@ impl IFrameCollection {
                 // to filter asynchronously through the `Constellation`. This allows the new value
                 // to be reflected immediately in layout.
                 let viewport_details = iframe_size.viewport_details;
-                with_script_thread(|script_thread| {
-                    script_thread.handle_resize_message(
+                let notified_pipeline = with_script_thread(|script_thread| {
+                    let delivered = script_thread.handle_resize_message(
                         iframe_size.pipeline_id,
                         viewport_details,
                         WindowSizeType::Resize,
@@ -146,7 +146,8 @@ impl IFrameCollection {
                         // Theoritically it wouldn't do GC since it is impossible to initialize
                         // the `VisualViewport` interface here.
                         CanGc::deprecated_note(),
-                    )
+                    );
+                    delivered.then_some(iframe_size.pipeline_id)
                 });
 
                 let old_viewport_details =
@@ -164,6 +165,7 @@ impl IFrameCollection {
 
                 Some(IFrameSizeMsg {
                     browsing_context_id,
+                    notified_pipeline,
                     size: viewport_details,
                     type_: size_type,
                 })

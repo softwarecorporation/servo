@@ -551,6 +551,8 @@ pub struct WorkerScriptLoadOrigin {
 pub struct IFrameSizeMsg {
     /// The child browsing context for this iframe.
     pub browsing_context_id: BrowsingContextId,
+    /// A local pipeline already notified by layout, if any.
+    pub notified_pipeline: Option<PipelineId>,
     /// The size and scale factor of the iframe.
     pub size: ViewportDetails,
     /// The kind of sizing operation.

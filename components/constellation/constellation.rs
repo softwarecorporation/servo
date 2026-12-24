@@ -3419,11 +3419,12 @@ where
     fn handle_iframe_size_msg(&mut self, iframe_sizes: Vec<IFrameSizeMsg>) {
         for IFrameSizeMsg {
             browsing_context_id,
+            notified_pipeline,
             size,
             type_,
         } in iframe_sizes
         {
-            self.resize_browsing_context(size, type_, browsing_context_id);
+            self.resize_browsing_context(size, type_, browsing_context_id, notified_pipeline);
         }
     }
 
@@ -5331,7 +5332,7 @@ where
         );
 
         let browsing_context_id = BrowsingContextId::from(webview_id);
-        self.resize_browsing_context(new_viewport_details, size_type, browsing_context_id);
+        self.resize_browsing_context(new_viewport_details, size_type, browsing_context_id, None);
     }
 
     /// Called when the window exits from fullscreen mode
@@ -5506,6 +5507,7 @@ where
         new_viewport_details: ViewportDetails,
         size_type: WindowSizeType,
         browsing_context_id: BrowsingContextId,
+        notified_pipeline: Option<PipelineId>,
     ) {
         if let Some(browsing_context) = self.browsing_contexts.get_mut(&browsing_context_id) {
             browsing_context.viewport_details = new_viewport_details;
@@ -5514,11 +5516,14 @@ where
             let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
                 return warn!("{}: Resized after closing", pipeline_id);
             };
-            let _ = pipeline.event_loop.send(ScriptThreadMessage::Resize(
-                pipeline.id,
-                new_viewport_details,
-                size_type,
-            ));
+            // An asynchronous echo can overwrite a newer size applied by parent layout.
+            if notified_pipeline != Some(pipeline.id) {
+                let _ = pipeline.event_loop.send(ScriptThreadMessage::Resize(
+                    pipeline.id,
+                    new_viewport_details,
+                    size_type,
+                ));
+            }
             let pipeline_ids = browsing_context
                 .pipelines
                 .iter()
@@ -5545,7 +5550,9 @@ where
                 warn!("{}: Pending pipeline is closed", pipeline_id);
                 continue;
             };
-            if pipeline.browsing_context_id == browsing_context_id {
+            if pipeline.browsing_context_id == browsing_context_id &&
+                notified_pipeline != Some(pipeline.id)
+            {
                 let _ = pipeline.event_loop.send(ScriptThreadMessage::Resize(
                     pipeline.id,
                     new_viewport_details,

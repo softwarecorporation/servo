@@ -2719,22 +2719,25 @@ impl ScriptThread {
 
     /// Batch window resize operations into a single "update the rendering" task,
     /// or, if a load is in progress, set the window size directly.
+    /// Return whether this script thread delivered the resize.
     pub(crate) fn handle_resize_message(
         &self,
         id: PipelineId,
         viewport_details: ViewportDetails,
         size_type: WindowSizeType,
-    ) {
+    ) -> bool {
         self.profile_event(ScriptThreadEventCategory::Resize, Some(id), || {
             let window = self.documents.borrow().find_window(id);
             if let Some(ref window) = window {
                 window.add_resize_event(viewport_details, size_type);
-                return;
+                return true;
             }
             let mut loads = self.incomplete_loads.borrow_mut();
             if let Some(ref mut load) = loads.iter_mut().find(|load| load.pipeline_id == id) {
                 load.viewport_details = viewport_details;
+                return true;
             }
+            false
         })
     }
 
