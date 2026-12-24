@@ -25,6 +25,7 @@ pub use transferable::*;
 #[derive(Debug, Default, Deserialize, MallocSizeOf, Serialize)]
 pub struct StructuredSerializedData {
     /// Structured clone bytes produced by the JavaScript engine.
+    #[serde(with = "serde_bytes")]
     pub serialized: Vec<u8>,
     /// Serialized in a structured callback,
     pub blobs: Option<FxHashMap<BlobId, BlobImpl>>,
@@ -117,5 +118,34 @@ impl StructuredSerializedData {
         }
 
         cloned
+    }
+}
+
+#[test]
+fn structured_data_preserves_legacy_postcard_encoding() {
+    // Postcard encodes structs and fixed arrays without framing. The legacy
+    // Vec<u8> is followed by sixteen absent optional maps in this fixture.
+    type Legacy = (Vec<u8>, [Option<()>; 16]);
+    const SUFFIX: &[u8] = &[0xa5, 0x00, 0xff];
+
+    for len in [0, 127, 128, 16_383, 16_384] {
+        let data = StructuredSerializedData {
+            serialized: (0..=u8::MAX).cycle().take(len).collect(),
+            ..Default::default()
+        };
+        let mut current = postcard::to_stdvec(&data).unwrap();
+        let legacy: Legacy = (data.serialized, [None; 16]);
+        let mut old = postcard::to_stdvec(&legacy).unwrap();
+        assert_eq!(current, old, "length {len}");
+
+        old.extend_from_slice(SUFFIX);
+        let (decoded, rest) = postcard::take_from_bytes::<StructuredSerializedData>(&old).unwrap();
+        assert_eq!(decoded.serialized, legacy.0);
+        assert_eq!(rest, SUFFIX);
+
+        current.extend_from_slice(SUFFIX);
+        let (decoded, rest) = postcard::take_from_bytes::<Legacy>(&current).unwrap();
+        assert_eq!(decoded, legacy);
+        assert_eq!(rest, SUFFIX);
     }
 }
