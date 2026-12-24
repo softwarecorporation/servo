@@ -296,12 +296,6 @@ impl StylesheetContext {
                     self.decrement_blockers_and_finish_load(&document, cx);
                     return;
                 }
-                // https://html.spec.whatwg.org/multipage/#link-type-stylesheet
-                // > When the disabled attribute of a link element with a stylesheet keyword is set,
-                // > disable the associated CSS style sheet.
-                if link.is_effectively_disabled() {
-                    stylesheet.set_disabled(true);
-                }
                 // Step 3. If el has an associated CSS style sheet, remove the CSS style sheet.
                 // Step 4. If success is true, then:
                 // Step 4.1. Create a CSS style sheet with the following properties:

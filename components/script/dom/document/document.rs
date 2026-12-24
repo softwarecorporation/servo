@@ -433,6 +433,7 @@ pub(crate) struct Document {
     #[custom_trace]
     stylesheets: DomRefCell<DocumentStylesheetSet<ServoStylesheetInDocument>>,
     stylesheet_list: MutNullableDom<StyleSheetList>,
+    preferred_stylesheet_set: DomRefCell<Option<DOMString>>,
     ready_state: Cell<DocumentReadyState>,
     /// Whether the DOMContentLoaded event has already been dispatched.
     /// TODO(43149): Remove when document replacement is implemented
@@ -3836,6 +3837,7 @@ impl Document {
             clean_imports: Default::default(),
             stylesheets: DomRefCell::new(DocumentStylesheetSet::new()),
             stylesheet_list: MutNullableDom::new(None),
+            preferred_stylesheet_set: DomRefCell::new(None),
             ready_state: Cell::new(ready_state),
             domcontentloaded_dispatched: Cell::new(domcontentloaded_dispatched),
             current_script: Default::default(),
@@ -4620,6 +4622,20 @@ impl Document {
 
     pub(crate) fn stylesheet_count(&self) -> usize {
         self.stylesheets.borrow().len()
+    }
+
+    /// <https://drafts.csswg.org/cssom/#add-a-css-style-sheet>
+    /// Select on first installation, not in tree order or on copy-on-write.
+    pub(crate) fn select_stylesheet_set(&self, title: DOMString, alternate: bool) -> bool {
+        let mut preferred = self.preferred_stylesheet_set.borrow_mut();
+        if let Some(name) = preferred.as_ref() {
+            return *name == title;
+        }
+        if alternate {
+            return false;
+        }
+        *preferred = Some(title);
+        true
     }
 
     pub(crate) fn stylesheet_at(&self, index: usize) -> Option<DomRoot<CSSStyleSheet>> {

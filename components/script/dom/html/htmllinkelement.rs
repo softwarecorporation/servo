@@ -188,7 +188,14 @@ impl HTMLLinkElement {
                 StylesheetSource::Element(Dom::from_ref(self.upcast())),
                 &old_stylesheet,
             );
+            self.clean_stylesheet_ownership();
         }
+        let unselected = DOMStyleSheet::owner_title(self.upcast()).is_some_and(|title| {
+            let alternate = self.relations.get().contains(LinkRelations::ALTERNATE);
+            !self.owner_document().select_stylesheet_set(title, alternate)
+        });
+        new_stylesheet
+            .set_disabled(self.Disabled() || (unselected && !self.is_explicitly_enabled.get()));
         owner.add_owned_stylesheet(cx, self.upcast(), new_stylesheet);
     }
 
@@ -204,7 +211,7 @@ impl HTMLLinkElement {
                     Some(self.upcast::<Element>()),
                     "text/css".into(),
                     Some(self.Href().into()),
-                    None, // todo handle title
+                    DOMStyleSheet::owner_title(self.upcast()),
                     sheet,
                     None, // constructor_document
                     can_gc,
@@ -253,6 +260,12 @@ impl VirtualMethods for HTMLLinkElement {
         let local_name = attr.local_name();
         let is_removal = mutation.is_removal();
         match *local_name {
+            local_name!("title") => {
+                if let Some(sheet) = self.cssom_stylesheet.get() {
+                    sheet.upcast::<DOMStyleSheet>().update_title(self.upcast());
+                }
+                return;
+            },
             local_name!("disabled") => {
                 self.handle_disabled_attribute_change(is_removal);
                 return;

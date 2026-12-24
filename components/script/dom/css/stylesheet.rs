@@ -3,7 +3,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+use html5ever::local_name;
 use js::context::JSContext;
+use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::Reflector;
 
 use super::cssstylesheet::CSSStyleSheet;
@@ -13,13 +15,14 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::element::Element;
 use crate::dom::medialist::MediaList;
+use crate::dom::node::Node;
 
 #[dom_struct]
 pub(crate) struct StyleSheet {
     reflector_: Reflector,
     type_: DOMString,
     href: Option<DOMString>,
-    title: Option<DOMString>,
+    title: DomRefCell<Option<DOMString>>,
 }
 
 impl StyleSheet {
@@ -32,8 +35,22 @@ impl StyleSheet {
             reflector_: Reflector::new(),
             type_,
             href,
-            title,
+            title: DomRefCell::new(title),
         }
+    }
+
+    pub(crate) fn owner_title(owner: &Element) -> Option<DOMString> {
+        if owner.upcast::<Node>().is_in_a_shadow_tree() {
+            return None;
+        }
+        let title = owner.get_string_attribute(&local_name!("title"));
+        (!title.is_empty()).then_some(title)
+    }
+
+    // Keep the last title when the sheet loses its owner. A rename does not
+    // rerun stylesheet selection or change the sheet's disabled flag.
+    pub(crate) fn update_title(&self, owner: &Element) {
+        *self.title.borrow_mut() = Self::owner_title(owner);
     }
 }
 
@@ -68,7 +85,7 @@ impl StyleSheetMethods<crate::DomTypeHolder> for StyleSheet {
 
     /// <https://drafts.csswg.org/cssom/#dom-stylesheet-title>
     fn GetTitle(&self) -> Option<DOMString> {
-        self.title.clone()
+        self.title.borrow().clone()
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-stylesheet-disabled>

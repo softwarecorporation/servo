@@ -167,11 +167,13 @@ impl HTMLStyleElement {
             self.upcast(),
         );
 
+        let disabled = DOMStyleSheet::owner_title(self.upcast())
+            .is_some_and(|title| !doc.select_stylesheet_set(title, false));
         let sheet = Arc::new(Stylesheet {
             contents: shared_lock.wrap(contents),
             shared_lock,
             media: mq,
-            disabled: AtomicBool::new(false),
+            disabled: AtomicBool::new(disabled),
         });
 
         // From here we differ from the spec. Since we have a cache,
@@ -254,7 +256,7 @@ impl HTMLStyleElement {
                     Some(self.upcast::<Element>()),
                     "text/css".into(),
                     None, // todo handle location
-                    None, // todo handle title
+                    DOMStyleSheet::owner_title(self.upcast()),
                     sheet,
                     None, // constructor_document
                     CanGc::deprecated_note(),
@@ -383,7 +385,11 @@ impl VirtualMethods for HTMLStyleElement {
             return;
         }
 
-        if attr.name() == "type" {
+        if attr.name() == "title" {
+            if let Some(sheet) = self.cssom_stylesheet.get() {
+                sheet.upcast::<DOMStyleSheet>().update_title(self.upcast());
+            }
+        } else if attr.name() == "type" {
             if let AttributeMutation::Set(Some(old_value), _) = mutation &&
                 **old_value == **attr.value()
             {
