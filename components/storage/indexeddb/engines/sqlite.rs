@@ -192,12 +192,13 @@ impl SqliteEngine {
                 .optional();
         }
 
-        let (sql, values) = Self::read_query(store.id, key_range, Some(1), false)
+        // query_row stops at the first primary-key match without a bound LIMIT.
+        let (sql, values) = Self::read_query(store.id, key_range, None, false)
             .column(column)
             .build_rusqlite(SqliteQueryBuilder);
         connection
             .prepare_cached(&sql)?
-            .query_one(&*values.as_params(), |row| row.get(0))
+            .query_row(&*values.as_params(), |row| row.get(0))
             .optional()
     }
 
@@ -286,14 +287,17 @@ impl SqliteEngine {
 
         // Seek on the (object_store_id, key) primary key. Reissue the query at
         // each step so writes earlier in the transaction remain visible.
-        let mut query = Self::read_query(store.id, key_range, Some(1), reverse);
+        let mut query = Self::read_query(store.id, key_range, None, reverse);
         query.column(Column::Key);
         if !key_only {
             query.column(Column::Data);
         }
-        let (sql, values) = query
-            .offset(u64::from(offset))
-            .build_rusqlite(SqliteQueryBuilder);
+        // SQLite requires LIMIT with OFFSET. Keep ordinary continue() seeks
+        // free of the bound LIMIT that triggers a recompile on every step.
+        if offset != 0 {
+            query.limit(1).offset(u64::from(offset));
+        }
+        let (sql, values) = query.build_rusqlite(SqliteQueryBuilder);
         connection
             .prepare_cached(&sql)?
             .query_row(&*values.as_params(), |row| {
@@ -2248,6 +2252,17 @@ mod tests {
             SqliteEngine::get_item(&connection, &store, range()).unwrap(),
             Some(payload(2)),
         );
+        for (reverse, offset, expected) in [
+            (false, 0, Some(2)),
+            (true, 0, Some(4)),
+            (false, 2, Some(4)),
+            (true, 2, Some(2)),
+            (true, 3, None),
+        ] {
+            let row = SqliteEngine::cursor_record(&connection, &store, range(), reverse, false, offset)
+                .unwrap();
+            assert_eq!(row.map(|record| record.value), expected.map(payload));
+        }
         let missing = || IndexedDBKeyRange::only(IndexedDBKeyType::Number(9.0));
         assert_eq!(
             SqliteEngine::get_key(&connection, &store, missing()).unwrap(),
