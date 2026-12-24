@@ -2098,6 +2098,13 @@ impl Element {
 
         // Step 3. Run the attribute change steps with element, attribute’s local name, oldValue, newValue, and attribute’s namespace.
         if is_relevant_attribute(attr.namespace(), attr.local_name()) {
+            // The old ID is no longer available from the element after replacement or removal.
+            if name == local_name!("form") && namespace == ns!() &&
+                let Some(old) = old_value && !old.is_empty() && self.is_connected() &&
+                let Some(control) = self.as_maybe_form_control() && control.is_listed()
+            {
+                self.owner_document().unregister_form_id_listener(DOMString::from(&**old), control);
+            }
             let attribute_mutation = if has_new_value {
                 AttributeMutation::Set(old_value, reason)
             } else {
@@ -2933,7 +2940,7 @@ impl Element {
     pub(crate) fn register_current_id_and_name_attribute(&self, cx: &mut JSContext) {
         if let Some(shadow_root) = self.containing_shadow_root() {
             if let Some(ref id) = *self.id_attribute.borrow() {
-                shadow_root.register_element_id(self, id, CanGc::from_cx(cx));
+                shadow_root.register_element_id(cx, self, id);
             }
         } else {
             let document = self.owner_document();
@@ -2955,7 +2962,7 @@ impl Element {
                 return;
             }
             if let Some(ref id) = *self.id_attribute.borrow() {
-                shadow_root.unregister_element_id(id);
+                shadow_root.unregister_element_id(cx, id);
             }
         } else {
             let document = self.owner_document();
@@ -4782,18 +4789,14 @@ impl VirtualMethods for Element {
                             if let Some(old_value) = old_value {
                                 let old_value = old_value.as_atom();
                                 if let Some(ref shadow_root) = containing_shadow_root {
-                                    shadow_root.unregister_element_id(old_value);
+                                    shadow_root.unregister_element_id(cx, old_value);
                                 } else {
                                     doc.unregister_element_id(cx, old_value);
                                 }
                             }
                             if value != atom!("") {
                                 if let Some(ref shadow_root) = containing_shadow_root {
-                                    shadow_root.register_element_id(
-                                        self,
-                                        &value,
-                                        CanGc::from_cx(cx),
-                                    );
+                                    shadow_root.register_element_id(cx, self, &value);
                                 } else {
                                     doc.register_element_id(cx, self, &value);
                                 }
@@ -4802,7 +4805,7 @@ impl VirtualMethods for Element {
                         AttributeMutation::Removed => {
                             if value != atom!("") {
                                 if let Some(ref shadow_root) = containing_shadow_root {
-                                    shadow_root.unregister_element_id(&value);
+                                    shadow_root.unregister_element_id(cx, &value);
                                 } else {
                                     doc.unregister_element_id(cx, &value);
                                 }

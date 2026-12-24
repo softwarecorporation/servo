@@ -1748,13 +1748,8 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
 
     /// <https://html.spec.whatwg.org/multipage/#association-of-controls-and-forms>
     fn form_attribute_mutated(&self, cx: &mut JSContext, mutation: AttributeMutation) {
-        match mutation {
-            AttributeMutation::Set(..) => {
-                self.register_if_necessary();
-            },
-            AttributeMutation::Removed => {
-                self.unregister_if_necessary();
-            },
+        if !mutation.is_removal() {
+            self.register_if_necessary();
         }
 
         self.reset_form_owner(cx);

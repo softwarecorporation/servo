@@ -1187,13 +1187,13 @@ impl Document {
     /// Remove any existing association between the provided id and any elements in this document.
     pub(crate) fn unregister_element_id(&self, cx: &mut JSContext, id: &Atom) {
         self.id_map.remove(id);
-        self.reset_form_owner_for_listeners(cx, id);
+        self.reset_form_owner_for_listeners(cx, id, None);
     }
 
     /// Associate an element present in this document with the provided id.
     pub(crate) fn register_element_id(&self, cx: &mut JSContext, element: &Element, id: &Atom) {
         self.id_map.add(id, element);
-        self.reset_form_owner_for_listeners(cx, id);
+        self.reset_form_owner_for_listeners(cx, id, None);
     }
 
     /// Remove any existing association between the provided name and any elements in this document.
@@ -4663,10 +4663,18 @@ impl Document {
         self.fullscreen_element.set(element);
     }
 
-    fn reset_form_owner_for_listeners(&self, cx: &mut JSContext, id: &Atom) {
+    pub(crate) fn reset_form_owner_for_listeners(
+        &self,
+        cx: &mut JSContext,
+        id: &Atom,
+        root: Option<&ShadowRoot>,
+    ) {
         let map = self.form_id_listener_map.borrow();
         if let Some(listeners) = map.get(id) {
             for listener in listeners {
+                if listener.containing_shadow_root().as_deref() != root {
+                    continue;
+                }
                 listener
                     .as_maybe_form_control()
                     .expect("Element must be a form control")

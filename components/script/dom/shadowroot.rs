@@ -278,13 +278,15 @@ impl ShadowRoot {
 
     /// Remove any existing association between the provided id and any elements
     /// in this shadow tree.
-    pub(crate) fn unregister_element_id(&self, id: &Atom) {
+    pub(crate) fn unregister_element_id(&self, cx: &mut JSContext, id: &Atom) {
         self.document_fragment.id_map().remove(id);
+        self.document.reset_form_owner_for_listeners(cx, id, Some(self));
     }
 
     /// Associate an element present in this shadow tree with the provided id.
-    pub(crate) fn register_element_id(&self, element: &Element, id: &Atom, _can_gc: CanGc) {
-        self.document_fragment.id_map().add(id, element)
+    pub(crate) fn register_element_id(&self, cx: &mut JSContext, element: &Element, id: &Atom) {
+        self.document_fragment.id_map().add(id, element);
+        self.document.reset_form_owner_for_listeners(cx, id, Some(self));
     }
 
     pub(crate) fn register_slot(&self, slot: &HTMLSlotElement) {
