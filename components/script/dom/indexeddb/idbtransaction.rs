@@ -15,7 +15,7 @@ use script_bindings::reflector::reflect_dom_object_with_cx;
 use servo_base::generic_channel::{GenericSend, GenericSender};
 use servo_base::id::ScriptEventLoopId;
 use storage_traits::indexeddb::{
-    IndexedDBIndex, IndexedDBThreadMsg, IndexedDBTxnMode, KeyPath, SyncOperation, TxnCompleteMsg,
+    IndexedDBThreadMsg, IndexedDBTxnMode, KeyPath, SyncOperation, TxnCompleteMsg,
 };
 use stylo_atoms::Atom;
 
@@ -52,6 +52,7 @@ pub struct IDBTransaction {
     error: MutNullableDom<DOMException>,
 
     store_handles: DomRefCell<HashMap<String, Dom<IDBObjectStore>>>,
+    deleted_handles: DomRefCell<Vec<Dom<IDBObjectStore>>>,
     // https://www.w3.org/TR/IndexedDB-3/#transaction-request-list
     requests: DomRefCell<Vec<Dom<IDBRequest>>>,
     // https://www.w3.org/TR/IndexedDB-3/#transaction-active-flag
@@ -100,6 +101,7 @@ impl IDBTransaction {
             error: Default::default(),
 
             store_handles: Default::default(),
+            deleted_handles: Default::default(),
             requests: Default::default(),
             active: Cell::new(true),
             finished: Cell::new(false),
@@ -271,6 +273,13 @@ impl IDBTransaction {
             .insert(name.to_string(), Dom::from_ref(store));
     }
 
+    pub(super) fn delete_store_handle(&self, name: &DOMString) {
+        if let Some(store) = self.store_handles.borrow_mut().remove(&*name.str()) {
+            store.mark_deleted();
+            self.deleted_handles.borrow_mut().push(store);
+        }
+    }
+
     pub(crate) fn rename_object_store_handle_cache(
         &self,
         old_name: &DOMString,
@@ -291,6 +300,7 @@ impl IDBTransaction {
             .store_handles
             .borrow()
             .values()
+            .chain(self.deleted_handles.borrow().iter())
             .map(|store| DomRoot::from_ref(&**store))
             .collect::<Vec<_>>();
         for store in stores {
@@ -668,43 +678,6 @@ impl IDBTransaction {
         self.global().storage_threads().sender()
     }
 
-    fn object_store_parameters(
-        &self,
-        object_store_name: &DOMString,
-    ) -> Option<(IDBObjectStoreParameters, Vec<IndexedDBIndex>)> {
-        let global = self.global();
-        let idb_sender = global.storage_threads().sender();
-        let (sender, receiver) =
-            channel(global.time_profiler_chan().clone()).expect("failed to create channel");
-
-        let origin = global.origin().immutable().clone();
-        let db_name = String::from(self.db.get_name());
-        let object_store_name = object_store_name.to_string();
-
-        let operation = SyncOperation::GetObjectStore(sender, origin, db_name, object_store_name);
-
-        let _ = idb_sender.send(IndexedDBThreadMsg::Sync(operation));
-
-        // First unwrap for ipc
-        // Second unwrap will never happen unless this db gets manually deleted somehow
-        let object_store = receiver.recv().ok()?.ok()?;
-
-        // First unwrap for ipc
-        // Second unwrap will never happen unless this db gets manually deleted somehow
-        let key_path = object_store.key_path.map(|key_path| match key_path {
-            KeyPath::String(string) => StringOrStringSequence::String(string.into()),
-            KeyPath::Sequence(seq) => {
-                StringOrStringSequence::StringSequence(seq.into_iter().map(Into::into).collect())
-            },
-        });
-        Some((
-            IDBObjectStoreParameters {
-                autoIncrement: object_store.has_key_generator,
-                keyPath: key_path,
-            },
-            object_store.indexes,
-        ))
-    }
 }
 
 impl IDBTransactionMethods<crate::DomTypeHolder> for IDBTransaction {
@@ -743,38 +716,42 @@ impl IDBTransactionMethods<crate::DomTypeHolder> for IDBTransaction {
             return Ok(DomRoot::from_ref(store));
         }
 
-        let parameters = self.object_store_parameters(&name);
+        let definition = self.db.store_definition(&name)?;
+        let parameters = IDBObjectStoreParameters {
+            autoIncrement: definition.has_key_generator,
+            keyPath: definition.key_path.map(|path| match path {
+                KeyPath::String(string) => StringOrStringSequence::String(string.into()),
+                KeyPath::Sequence(seq) => {
+                    StringOrStringSequence::StringSequence(seq.into_iter().map(Into::into).collect())
+                },
+            }),
+        };
         let store = IDBObjectStore::new(
             cx,
             &self.global(),
             self.db.get_name(),
             name.clone(),
-            parameters.as_ref().map(|(params, _)| params),
+            &parameters,
             IDBObjectStoreAbortState {
                 newly_created_during_transaction: false,
                 rollback_indexes_on_abort: if self.mode == IDBTransactionMode::Versionchange {
-                    parameters
-                        .as_ref()
-                        .map(|(_, indexes)| indexes.clone())
-                        .unwrap_or_default()
+                    definition.indexes.clone()
                 } else {
                     Vec::new()
                 },
             },
             self,
         );
-        if let Some(indexes) = parameters.map(|(_, indexes)| indexes) {
-            for index in indexes {
-                store.add_index(
-                    cx,
-                    index.name.into(),
-                    &IDBIndexParameters {
-                        multiEntry: index.multi_entry,
-                        unique: index.unique,
-                    },
-                    index.key_path.into(),
-                );
-            }
+        for index in definition.indexes {
+            store.add_index(
+                cx,
+                index.name.into(),
+                &IDBIndexParameters {
+                    multiEntry: index.multi_entry,
+                    unique: index.unique,
+                },
+                index.key_path.into(),
+            );
         }
         self.register_object_store_handle(&name, &store);
         Ok(store)

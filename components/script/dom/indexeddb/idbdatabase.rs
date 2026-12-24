@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
@@ -11,7 +12,7 @@ use profile_traits::generic_channel::channel;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::reflect_dom_object_with_cx;
 use servo_base::generic_channel::{GenericSend, GenericSender};
-use storage_traits::indexeddb::{IndexedDBThreadMsg, KeyPath, SyncOperation};
+use storage_traits::indexeddb::{IndexedDBObjectStore, IndexedDBThreadMsg, KeyPath, SyncOperation};
 use stylo_atoms::Atom;
 use uuid::Uuid;
 
@@ -44,6 +45,8 @@ pub struct IDBDatabase {
     // Each getter returns a fresh list, but existing snapshots keep the old names.
     #[conditional_malloc_size_of]
     object_store_names: DomRefCell<Rc<Vec<DOMString>>>,
+    #[no_trace]
+    store_definitions: DomRefCell<HashMap<String, IndexedDBObjectStore>>,
     /// <https://w3c.github.io/IndexedDB/#database-upgrade-transaction>
     upgrade_transaction: MutNullableDom<IDBTransaction>,
 
@@ -71,6 +74,7 @@ impl IDBDatabase {
             id,
             version: Cell::new(version),
             object_store_names: DomRefCell::new(Rc::new(names)),
+            store_definitions: DomRefCell::default(),
             upgrade_transaction: Default::default(),
             close_pending: Cell::new(false),
         }
@@ -108,6 +112,33 @@ impl IDBDatabase {
         self.close_pending.get()
     }
 
+    pub(super) fn store_definition(&self, name: &DOMString) -> Fallible<IndexedDBObjectStore> {
+        // A connection cannot outlive a schema change. During its own initial
+        // upgrade, definitions are mutable and must come from the live transaction.
+        let stable = self.upgrade_transaction.get().is_none();
+        if stable && let Some(store) = self.store_definitions.borrow().get(&*name.str()) {
+            return Ok(store.clone());
+        }
+        let global = self.global();
+        let (sender, receiver) = channel(global.time_profiler_chan().clone())
+            .ok_or(Error::Operation(None))?;
+        let operation = SyncOperation::GetObjectStore(
+            sender,
+            global.origin().immutable().clone(),
+            self.name.to_string(),
+            name.to_string(),
+        );
+        self.get_idb_thread()
+            .send(IndexedDBThreadMsg::Sync(operation))
+            .map_err(|_| Error::Operation(None))?;
+        let store = receiver.recv().map_err(|_| Error::Operation(None))?
+            .map_err(crate::indexeddb::map_backend_error_to_dom_error)?;
+        if stable {
+            self.store_definitions.borrow_mut().insert(name.to_string(), store.clone());
+        }
+        Ok(store)
+    }
+
     pub fn object_stores(&self, cx: &mut JSContext) -> DomRoot<DOMStringList> {
         DOMStringList::new(cx, &self.global(), self.object_store_names.borrow().clone())
     }
@@ -118,13 +149,37 @@ impl IDBDatabase {
         *self.object_store_names.borrow_mut() = names.snapshot();
     }
 
-    pub(crate) fn rename_object_store_name(&self, old_name: &DOMString, new_name: DOMString) {
+    pub(super) fn rename_object_store(
+        &self,
+        txn: u64,
+        old_name: &DOMString,
+        new_name: DOMString,
+    ) -> Fallible<()> {
+        let (sender, receiver) = channel(self.global().time_profiler_chan().clone())
+            .ok_or(Error::Operation(None))?;
+        let operation = SyncOperation::RenameObjectStore {
+            sender,
+            origin: self.global().origin().immutable().clone(),
+            db_name: self.name.to_string(),
+            txn,
+            old_name: old_name.to_string(),
+            new_name: new_name.to_string(),
+        };
+        self.get_idb_thread()
+            .send(IndexedDBThreadMsg::Sync(operation))
+            .map_err(|_| Error::Operation(None))?;
+        receiver
+            .recv()
+            .map_err(|_| Error::Operation(None))?
+            .map_err(crate::indexeddb::map_backend_error_to_dom_error)?;
+
         let mut object_store_names = self.object_store_names.borrow_mut();
         if let Some(position) = object_store_names.iter().position(|name| name == old_name) {
             let names = Rc::make_mut(&mut object_store_names);
             names.remove(position);
             Self::insert_name(names, new_name);
         }
+        Ok(())
     }
 
     fn insert_name(names: &mut Vec<DOMString>, name: DOMString) {
@@ -322,7 +377,7 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
             &self.global(),
             self.name.clone(),
             name.clone(),
-            Some(options),
+            options,
             IDBObjectStoreAbortState {
                 newly_created_during_transaction: true,
                 rollback_indexes_on_abort: vec![],
@@ -342,6 +397,7 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
             sender,
             self.global().origin().immutable().clone(),
             self.name.to_string(),
+            transaction.get_serial_number(),
             name.to_string(),
             key_paths,
             auto_increment,
@@ -389,35 +445,27 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
             return Err(Error::NotFound(None));
         }
 
-        // Step 5
-        Rc::make_mut(&mut self.object_store_names.borrow_mut())
-            .retain(|store_name| *store_name != name);
-
-        // Step 6
-        // FIXME:(arihant2math) Remove from index set ...
-
-        // Step 7
-        let (sender, receiver) = channel(self.global().time_profiler_chan().clone()).unwrap();
+        let (sender, receiver) = channel(self.global().time_profiler_chan().clone())
+            .ok_or(Error::Operation(None))?;
 
         let operation = SyncOperation::DeleteObjectStore(
             sender,
             self.global().origin().immutable().clone(),
             self.name.to_string(),
-            String::from(name),
+            transaction.get_serial_number(),
+            name.to_string(),
         );
 
         self.get_idb_thread()
             .send(IndexedDBThreadMsg::Sync(operation))
-            .unwrap();
-
-        if receiver
+            .map_err(|_| Error::Operation(None))?;
+        receiver
             .recv()
-            .expect("Could not receive object store deletion status")
-            .is_err()
-        {
-            warn!("Object store deletion failed in idb thread");
-            return Err(Error::InvalidState(None));
-        };
+            .map_err(|_| Error::Operation(None))?
+            .map_err(crate::indexeddb::map_backend_error_to_dom_error)?;
+        Rc::make_mut(&mut self.object_store_names.borrow_mut())
+            .retain(|store_name| *store_name != name);
+        transaction.delete_store_handle(&name);
         Ok(())
     }
 

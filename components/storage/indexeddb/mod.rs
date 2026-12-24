@@ -26,7 +26,7 @@ use servo_url::origin::ImmutableOrigin;
 use storage_traits::client_storage::StorageProxyMap;
 use storage_traits::indexeddb::{
     AsyncOperation, BackendError, BackendResult, ConnectionMsg, CreateObjectResult, DatabaseInfo,
-    DbResult, IndexedDBIndex, IndexedDBObjectStore, IndexedDBThreadMsg, IndexedDBTxnMode, KeyPath,
+    DbResult, IndexedDBThreadMsg, IndexedDBTxnMode, KeyPath,
     SyncOperation, TxnCompleteMsg,
 };
 use uuid::Uuid;
@@ -509,23 +509,14 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
         self.pending_commit_callbacks.remove(&txn);
     }
 
+    #[cfg(test)]
     fn key_generator_current_number(&self, store_name: &str) -> Option<i64> {
         self.engine.key_generator_current_number(store_name)
-    }
-
-    fn key_path(&self, store_name: &str) -> Option<KeyPath> {
-        self.engine.key_path(store_name)
     }
 
     fn object_store_names(&self) -> DbResult<Vec<String>> {
         self.engine
             .object_store_names()
-            .map_err(|err| format!("{err:?}"))
-    }
-
-    fn indexes(&self, store_name: &str) -> DbResult<Vec<IndexedDBIndex>> {
-        self.engine
-            .indexes(store_name)
             .map_err(|err| format!("{err:?}"))
     }
 
@@ -562,27 +553,20 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
     fn delete_object_store(&mut self, store_name: &str) -> DbResult<()> {
         // https://www.w3.org/TR/IndexedDB-3/#dom-idbdatabase-deleteobjectstore
         // Step 7. Destroy store.
-        let indexes = self
-            .engine
-            .indexes(store_name)
-            .map_err(|err| format!("{err:?}"))?;
-        for index in indexes {
-            self.engine
-                .delete_index(store_name, index.name)
-                .map_err(|err| format!("{err:?}"))?;
-        }
         self.engine
             .delete_store(store_name)
             .map_err(|err| format!("{err:?}"))
     }
 
-    // Schema messages carry no transaction ID. They are valid only while the
-    // database's exclusive upgrade is live. Never commit a partial store deletion.
+    // A delayed message from an abandoned upgrade must not affect a later one.
     fn change_schema<T>(
         &mut self,
+        txn: u64,
         change: impl FnOnce(&mut Self) -> DbResult<T>,
     ) -> BackendResult<T> {
-        let txn = self.engine.active_upgrade().ok_or(BackendError::Abort)?;
+        if self.engine.active_upgrade() != Some(txn) {
+            return Err(BackendError::Abort);
+        }
         change(self).map_err(|error| {
             self.abort_transaction(txn);
             BackendError::from(error)
@@ -2112,22 +2096,16 @@ impl IndexedDBManager {
                 self.start_delete_database(idb_description, id, proxy_map, callback);
             },
             SyncOperation::GetObjectStore(sender, origin, db_name, store_name) => {
-                // FIXME:(arihant2math) Should we error out more aggressively here?
-                let result = self.get_database(origin, db_name).map(|db| {
-                    let key_generator_current_number = db.key_generator_current_number(&store_name);
-                    IndexedDBObjectStore {
-                        key_path: db.key_path(&store_name),
-                        has_key_generator: key_generator_current_number.is_some(),
-                        key_generator_current_number,
-                        indexes: db.indexes(&store_name).unwrap_or_default(),
-                        name: store_name,
-                    }
-                });
-                let _ = sender.send(result.ok_or(BackendError::DbNotFound));
+                let result = self.get_database(origin, db_name)
+                    .ok_or(BackendError::DbNotFound)
+                    .and_then(|db| db.engine.store_definition(&store_name)
+                        .map_err(|err| BackendError::DbErr(err.to_string())));
+                let _ = sender.send(result);
             },
             SyncOperation::CreateIndex(
                 origin,
                 db_name,
+                txn,
                 store_name,
                 index_name,
                 key_path,
@@ -2135,14 +2113,14 @@ impl IndexedDBManager {
                 multi_entry,
             ) => {
                 if let Some(db) = self.get_database_mut(origin, db_name) {
-                    let _ = db.change_schema(|db| {
+                    let _ = db.change_schema(txn, |db| {
                         db.create_index(&store_name, index_name, key_path, unique, multi_entry)
                     });
                 }
             },
-            SyncOperation::DeleteIndex(origin, db_name, store_name, index_name) => {
+            SyncOperation::DeleteIndex(origin, db_name, txn, store_name, index_name) => {
                 if let Some(db) = self.get_database_mut(origin, db_name) {
-                    let _ = db.change_schema(|db| db.delete_index(&store_name, index_name));
+                    let _ = db.change_schema(txn, |db| db.delete_index(&store_name, index_name));
                 }
             },
             SyncOperation::Commit(callback, origin, db_name, txn) => {
@@ -2296,11 +2274,7 @@ impl IndexedDBManager {
             },
             SyncOperation::UpgradeVersion(sender, origin, db_name, txn, version) => {
                 if let Some(db) = self.get_database_mut(origin, db_name) {
-                    if db.engine.active_upgrade() != Some(txn) {
-                        let _ = sender.send(Err(BackendError::Abort));
-                        return;
-                    }
-                    let result = db.change_schema(|db| {
+                    let result = db.change_schema(txn, |db| {
                         let current = db.version().map_err(|err| format!("{err:?}"))?;
                         if version > current {
                             db.set_version(version)?;
@@ -2316,12 +2290,13 @@ impl IndexedDBManager {
                 sender,
                 origin,
                 db_name,
+                txn,
                 store_name,
                 key_paths,
                 auto_increment,
             ) => {
                 if let Some(db) = self.get_database_mut(origin, db_name) {
-                    let result = db.change_schema(|db| {
+                    let result = db.change_schema(txn, |db| {
                         db.create_object_store(&store_name, key_paths, auto_increment)
                     });
                     let _ = sender.send(result);
@@ -2329,9 +2304,29 @@ impl IndexedDBManager {
                     let _ = sender.send(Err(BackendError::DbNotFound));
                 }
             },
-            SyncOperation::DeleteObjectStore(sender, origin, db_name, store_name) => {
+            SyncOperation::RenameObjectStore {
+                sender,
+                origin,
+                db_name,
+                txn,
+                old_name,
+                new_name,
+            } => {
+                let result = self
+                    .get_database_mut(origin, db_name)
+                    .ok_or(BackendError::DbNotFound)
+                    .and_then(|db| {
+                        db.change_schema(txn, |db| {
+                            db.engine
+                                .rename_store(&old_name, &new_name)
+                                .map_err(|err| format!("{err:?}"))
+                        })
+                    });
+                let _ = sender.send(result);
+            },
+            SyncOperation::DeleteObjectStore(sender, origin, db_name, txn, store_name) => {
                 if let Some(db) = self.get_database_mut(origin, db_name) {
-                    let result = db.change_schema(|db| db.delete_object_store(&store_name));
+                    let result = db.change_schema(txn, |db| db.delete_object_store(&store_name));
                     let _ = sender.send(result);
                 } else {
                     let _ = sender.send(Err(BackendError::DbNotFound));
@@ -2486,9 +2481,13 @@ mod tests {
         // No callback or batch completion is consumed between the requests and DDL.
         let second = add(&mut env, 2, 0, 8);
         let before_delete = read(&mut env, 2, 1, 2.0);
-        env.change_schema(|db| db.delete_object_store("books"))
+        assert!(
+            env.change_schema(1, |db| db.delete_object_store("books"))
+                .is_err()
+        );
+        env.change_schema(2, |db| db.delete_object_store("books"))
             .unwrap();
-        env.change_schema(|db| db.create_object_store("books", None, true))
+        env.change_schema(2, |db| db.create_object_store("books", None, true))
             .unwrap();
         let replacement = add(&mut env, 2, 2, 9);
         assert_eq!(
@@ -2506,14 +2505,14 @@ mod tests {
         env.abort_transaction(2);
         assert_eq!(env.version().unwrap(), 1);
         assert!(
-            env.change_schema(|db| db.delete_object_store("books"))
+            env.change_schema(2, |db| db.delete_object_store("books"))
                 .is_err()
         );
         drop(env);
 
         let mut env = open(false);
         assert_eq!(env.version().unwrap(), 1);
-        assert_eq!(env.indexes("books").unwrap()[0].name, "by_author");
+        assert_eq!(env.engine.store_definition("books").unwrap().indexes[0].name, "by_author");
         env.begin_upgrade(3, 2, vec!["books".into()]).unwrap();
         assert_eq!(
             read(&mut env, 3, 0, 1.0)

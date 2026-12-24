@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use malloc_size_of::MallocSizeOf;
 use malloc_size_of_derive::MallocSizeOf;
 use storage_traits::indexeddb::{
-    AsyncOperation, CreateObjectResult, IndexedDBIndex, IndexedDBTxnMode, KeyPath,
+    AsyncOperation, CreateObjectResult, IndexedDBObjectStore, IndexedDBTxnMode, KeyPath,
 };
 
 pub use self::sqlite::SqliteEngine;
@@ -40,6 +40,8 @@ pub trait KvsEngine: MallocSizeOf {
 
     fn delete_store(&self, store_name: &str) -> Result<(), Self::Error>;
 
+    fn rename_store(&self, old_name: &str, new_name: &str) -> Result<(), Self::Error>;
+
     #[expect(dead_code)]
     fn close_store(&self, store_name: &str) -> Result<(), Self::Error>;
 
@@ -55,10 +57,10 @@ pub trait KvsEngine: MallocSizeOf {
     fn commit_transaction(&mut self, txn: u64) -> Result<(), Self::Error>;
     fn abort_transaction(&mut self, txn: u64);
 
+    #[cfg(test)]
     fn key_generator_current_number(&self, store_name: &str) -> Option<i64>;
-    fn key_path(&self, store_name: &str) -> Option<KeyPath>;
+    fn store_definition(&self, store_name: &str) -> Result<IndexedDBObjectStore, Self::Error>;
     fn object_store_names(&self) -> Result<Vec<String>, Self::Error>;
-    fn indexes(&self, store_name: &str) -> Result<Vec<IndexedDBIndex>, Self::Error>;
 
     fn create_index(
         &self,

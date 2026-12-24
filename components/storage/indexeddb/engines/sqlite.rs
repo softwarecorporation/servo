@@ -14,7 +14,7 @@ use servo_base::threadpool::ThreadPool;
 use storage_traits::indexeddb::{
     AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, BackendError,
     CreateObjectResult, IndexedDBIndex, IndexedDBKeyRange, IndexedDBKeyType, IndexedDBRecord,
-    IndexedDBTxnMode, KeyPath, MAX_GENERATED_KEY, PutItemResult,
+    IndexedDBObjectStore, IndexedDBTxnMode, KeyPath, MAX_GENERATED_KEY, PutItemResult,
 };
 
 use crate::indexeddb::IndexedDBDescription;
@@ -395,6 +395,18 @@ impl KvsEngine for SqliteEngine {
         Ok(CreateObjectResult::Created)
     }
 
+    fn rename_store(&self, old_name: &str, new_name: &str) -> Result<(), Error> {
+        // Rows and indexes refer to the store by ID, so only its name changes.
+        match self.connection.execute(
+            "UPDATE object_store SET name = ? WHERE name = ?",
+            params![new_name, old_name],
+        )? {
+            1 => Ok(()),
+            0 => Err(Error::QueryReturnedNoRows),
+            _ => Err(Error::QueryReturnedMoreThanOneRow),
+        }
+    }
+
     fn delete_store(&self, store_name: &str) -> Result<(), Self::Error> {
         // https://www.w3.org/TR/IndexedDB-3/#dom-idbdatabase-deleteobjectstore
         // Step 7. Destroy store.
@@ -735,6 +747,7 @@ impl KvsEngine for SqliteEngine {
         });
     }
 
+    #[cfg(test)]
     fn key_generator_current_number(&self, store_name: &str) -> Option<i64> {
         self.connection
             .prepare("SELECT * FROM object_store WHERE name = ?")
@@ -749,35 +762,19 @@ impl KvsEngine for SqliteEngine {
             .and_then(|current_number| (current_number != 0).then_some(current_number))
     }
 
-    fn key_path(&self, store_name: &str) -> Option<KeyPath> {
-        self.connection
-            .prepare("SELECT * FROM object_store WHERE name = ?")
-            .and_then(|mut stmt| {
-                stmt.query_row(params![store_name.to_string()], |r| {
-                    let object_store = object_store_model::Model::try_from(r).unwrap();
-                    Ok(object_store
-                        .key_path
-                        .map(|key_path| postcard::from_bytes(&key_path).unwrap()))
-                })
-            })
-            .optional()
-            .unwrap()
-            // TODO: Wrong, same issues as has_key_generator
-            .unwrap_or_default()
-    }
-
     fn object_store_names(&self) -> Result<Vec<String>, Self::Error> {
         let mut stmt = self.connection.prepare("SELECT name FROM object_store")?;
         stmt.query_map([], |row| row.get(0))?
             .collect::<Result<Vec<_>, _>>()
     }
 
-    fn indexes(&self, store_name: &str) -> Result<Vec<IndexedDBIndex>, Self::Error> {
-        let object_store = self.connection.query_row(
-            "SELECT * FROM object_store WHERE name = ?",
-            params![store_name.to_string()],
-            |row| object_store_model::Model::try_from(row),
-        )?;
+    fn store_definition(&self, store_name: &str) -> Result<IndexedDBObjectStore, Self::Error> {
+        let object_store = Self::object_store_by_name(&self.connection, store_name)?;
+        let decode = |bytes: &[u8]| {
+            postcard::from_bytes(bytes).map_err(|err| {
+                Error::FromSqlConversionFailure(2, rusqlite::types::Type::Blob, Box::new(err))
+            })
+        };
 
         let mut stmt = self
             .connection
@@ -787,13 +784,17 @@ impl KvsEngine for SqliteEngine {
                 let model = object_store_index_model::Model::try_from(row)?;
                 Ok(IndexedDBIndex {
                     name: model.name,
-                    key_path: postcard::from_bytes(&model.key_path).unwrap(),
+                    key_path: decode(&model.key_path)?,
                     unique: model.unique_index,
                     multi_entry: model.multi_entry_index,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(indexes)
+        Ok(IndexedDBObjectStore {
+            key_path: object_store.key_path.as_deref().map(decode).transpose()?,
+            has_key_generator: object_store.auto_increment != 0,
+            indexes,
+        })
     }
 
     fn create_index(
@@ -1107,7 +1108,7 @@ mod tests {
         let result = db.create_store(store_name, Some(KeyPath::String("test".to_string())), true);
         assert!(result.is_ok());
         assert_eq!(
-            db.key_path(store_name),
+            db.store_definition(store_name).unwrap().key_path,
             Some(KeyPath::String("test".to_string()))
         );
     }

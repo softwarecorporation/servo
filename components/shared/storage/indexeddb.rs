@@ -269,10 +269,8 @@ pub struct IndexedDBIndex {
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct IndexedDBObjectStore {
-    pub name: String,
     pub key_path: Option<KeyPath>,
     pub has_key_generator: bool,
-    pub key_generator_current_number: Option<i64>,
     pub indexes: Vec<IndexedDBIndex>,
 }
 
@@ -553,6 +551,7 @@ pub enum SyncOperation {
     CreateIndex(
         ImmutableOrigin,
         String,  // Database
+        u64,     // Upgrade transaction
         String,  // Store
         String,  // Index name
         KeyPath, // key path
@@ -563,6 +562,7 @@ pub enum SyncOperation {
     DeleteIndex(
         ImmutableOrigin,
         String, // Database
+        u64,    // Upgrade transaction
         String, // Store
         String, // Index name
     ),
@@ -572,6 +572,7 @@ pub enum SyncOperation {
         GenericSender<BackendResult<CreateObjectResult>>,
         ImmutableOrigin,
         String,          // Database
+        u64,             // Upgrade transaction
         String,          // Store
         Option<KeyPath>, // Key Path
         bool,
@@ -581,8 +582,18 @@ pub enum SyncOperation {
         GenericSender<BackendResult<()>>,
         ImmutableOrigin,
         String, // Database
+        u64,    // Upgrade transaction
         String, // Store
     ),
+
+    RenameObjectStore {
+        sender: GenericSender<BackendResult<()>>,
+        origin: ImmutableOrigin,
+        db_name: String,
+        txn: u64,
+        old_name: String,
+        new_name: String,
+    },
 
     CloseDatabase(
         ImmutableOrigin,

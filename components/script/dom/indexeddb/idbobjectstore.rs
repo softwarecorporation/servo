@@ -1,6 +1,7 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use dom_struct::dom_struct;
@@ -123,6 +124,7 @@ pub struct IDBObjectStore {
     #[ignore_malloc_size_of = "V8"]
     key_path_array: Heap<JSVal>,
     index_set: DomRefCell<HashMap<DOMString, Dom<IDBIndex>>>,
+    deleted: Cell<bool>,
     abort_state_on_abort: DomRefCell<Option<IDBObjectStoreRollbackState>>,
     transaction: Dom<IDBTransaction>,
     has_key_generator: bool,
@@ -141,20 +143,15 @@ impl IDBObjectStore {
     pub fn new_inherited(
         db_name: DOMString,
         name: DOMString,
-        options: Option<&IDBObjectStoreParameters>,
+        options: &IDBObjectStoreParameters,
         abort_state: IDBObjectStoreAbortState,
         transaction: &IDBTransaction,
     ) -> IDBObjectStore {
-        let key_path: Option<KeyPath> = match options {
-            Some(options) => options.keyPath.as_ref().map(|path| match path {
-                StrOrStringSequence::String(inner) => KeyPath::String(inner.clone()),
-                StrOrStringSequence::StringSequence(inner) => {
-                    KeyPath::StringSequence(inner.clone())
-                },
-            }),
-            None => None,
-        };
-        let has_key_generator = options.is_some_and(|options| options.autoIncrement);
+        let key_path = options.keyPath.as_ref().map(|path| match path {
+            StrOrStringSequence::String(inner) => KeyPath::String(inner.clone()),
+            StrOrStringSequence::StringSequence(inner) => KeyPath::StringSequence(inner.clone()),
+        });
+        let has_key_generator = options.autoIncrement;
         let IDBObjectStoreAbortState {
             newly_created_during_transaction,
             rollback_indexes_on_abort,
@@ -166,6 +163,7 @@ impl IDBObjectStore {
             key_path,
             key_path_array: Heap::default(),
             index_set: DomRefCell::new(HashMap::new()),
+            deleted: Cell::new(false),
             abort_state_on_abort: DomRefCell::new(Some(IDBObjectStoreRollbackState {
                 newly_created_during_transaction,
                 rollback_name: None,
@@ -182,7 +180,7 @@ impl IDBObjectStore {
         global: &GlobalScope,
         db_name: DOMString,
         name: DOMString,
-        options: Option<&IDBObjectStoreParameters>,
+        options: &IDBObjectStoreParameters,
         abort_state: IDBObjectStoreAbortState,
         transaction: &IDBTransaction,
     ) -> DomRoot<IDBObjectStore> {
@@ -205,9 +203,10 @@ impl IDBObjectStore {
 
     /// <https://w3c.github.io/IndexedDB/#abort-an-upgrade-transaction>
     pub(crate) fn restore_metadata_after_abort(&self, cx: &mut JSContext) {
-        let Some(abort_state) = self.abort_state_on_abort.borrow().as_ref().cloned() else {
+        let Some(abort_state) = self.abort_state_on_abort.borrow_mut().take() else {
             return;
         };
+        self.deleted.set(abort_state.newly_created_during_transaction);
 
         // Step 5.1. If handle’s object store was not newly created during transaction,
         // set handle’s name to its object store’s name.
@@ -271,9 +270,13 @@ impl IDBObjectStore {
         self.key_path.is_some()
     }
 
+    pub(super) fn mark_deleted(&self) {
+        self.deleted.set(true);
+        self.index_set.borrow_mut().clear();
+    }
+
     pub(super) fn verify_not_deleted(&self) -> ErrorResult {
-        let db = self.transaction.Db();
-        if !db.object_store_exists(&self.name.borrow()) {
+        if self.deleted.get() {
             return Err(Error::InvalidState(None));
         }
         Ok(())
@@ -863,16 +866,17 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         }
 
         let old_name = self.name.borrow().clone();
+        transaction.Db().rename_object_store(
+            transaction.get_serial_number(),
+            &old_name,
+            name.clone(),
+        )?;
         if let Some(abort_state) = self.abort_state_on_abort.borrow_mut().as_mut() &&
             abort_state.rollback_name.is_none()
         {
             abort_state.rollback_name = Some(old_name.clone());
         }
 
-        // Step 9. Set store’s name to name.
-        transaction
-            .Db()
-            .rename_object_store_name(&old_name, name.clone());
         // Step 10. Set this’s name to name.
         *self.name.borrow_mut() = name.clone();
         transaction.rename_object_store_handle_cache(&old_name, &name, self);
@@ -948,6 +952,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         let create_index_operation = SyncOperation::CreateIndex(
             self.global().origin().immutable().clone(),
             self.db_name.to_string(),
+            self.transaction.get_serial_number(),
             self.name.borrow().to_string(),
             name.to_string(),
             key_path.clone().into(),
@@ -990,6 +995,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         let delete_index_operation = SyncOperation::DeleteIndex(
             self.global().origin().immutable().clone(),
             self.db_name.to_string(),
+            self.transaction.get_serial_number(),
             self.name.borrow().to_string(),
             String::from(name),
         );
