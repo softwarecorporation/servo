@@ -650,6 +650,8 @@ pub(crate) struct Document {
     #[conditional_malloc_size_of]
     custom_element_reaction_stack: Rc<CustomElementReactionStack>,
     #[no_trace]
+    custom_element_candidates: DomRefCell<Option<(u64, FxHashSet<LocalName>)>>,
+    #[no_trace]
     /// <https://html.spec.whatwg.org/multipage/#active-sandboxing-flag-set>,
     active_sandboxing_flag_set: Cell<SandboxingFlagSet>,
     #[no_trace]
@@ -2988,6 +2990,49 @@ impl Document {
         registry.lookup_definition(local_name, is)
     }
 
+    pub(crate) fn enqueue_custom_element_upgrades(&self, definition: &Rc<CustomElementDefinition>) {
+        // The document version also advances for mutations inside shadow roots. Cache
+        // names only: a possible hit still walks the live tree in shadow-including order.
+        let root = self.upcast::<Node>();
+        let version = root.inclusive_descendants_version();
+        let cache = self.custom_element_candidates.borrow();
+        let current = cache.as_ref().filter(|(v, _)| *v == version);
+        if let Some((_, names)) = current
+            && !names.contains(&definition.name)
+        {
+            return;
+        }
+        let mut names = current.is_none().then(FxHashSet::default);
+        drop(cache);
+        for candidate in root
+            .traverse_preorder(ShadowIncluding::Yes)
+            .filter_map(DomRoot::downcast::<Element>)
+        {
+            if *candidate.namespace() != ns!(html) {
+                continue;
+            }
+            let local = candidate.local_name();
+            let is = candidate.get_is();
+            if let Some(names) = &mut names {
+                if local.contains('-') {
+                    names.insert(local.clone());
+                }
+                if let Some(name) = &is {
+                    names.insert(name.clone());
+                }
+            }
+            if *local == definition.local_name
+                && (definition.is_autonomous() || is.as_ref() == Some(&definition.name))
+            {
+                self.custom_element_reaction_stack
+                    .enqueue_upgrade_reaction(&candidate, definition.clone());
+            }
+        }
+        if let Some(names) = names {
+            *self.custom_element_candidates.borrow_mut() = Some((version, names));
+        }
+    }
+
     pub(crate) fn custom_element_registry(&self) -> Option<DomRoot<CustomElementRegistry>> {
         self.document_or_shadow_root.custom_element_registry()
     }
@@ -3914,6 +3959,7 @@ impl Document {
             root_removal_noted: Cell::new(true),
             current_rendering_epoch: Default::default(),
             custom_element_reaction_stack,
+            custom_element_candidates: Default::default(),
             active_sandboxing_flag_set: Cell::new(creation_sandboxing_flag_set),
             creation_sandboxing_flag_set: Cell::new(creation_sandboxing_flag_set),
             favicon: RefCell::new(None),

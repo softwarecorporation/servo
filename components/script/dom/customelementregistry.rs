@@ -516,7 +516,7 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
         // and disable shadow disableShadow.
         let definition = Rc::new(CustomElementDefinition::new(
             name.clone(),
-            local_name.clone(),
+            local_name,
             constructor_,
             observed_attributes,
             callbacks,
@@ -542,21 +542,7 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
             // Step 18: Otherwise, upgrade particular elements within a document given
             // this, this's relevant global object's associated Document, definition,
             // localName, and name.
-            let document = self.window.Document();
-
-            for candidate in document
-                .upcast::<Node>()
-                .traverse_preorder(ShadowIncluding::Yes)
-                .filter_map(DomRoot::downcast::<Element>)
-            {
-                let is = candidate.get_is();
-                if *candidate.local_name() == local_name &&
-                    *candidate.namespace() == ns!(html) &&
-                    (extends.is_none() || is.as_ref() == Some(&name))
-                {
-                    ScriptThread::enqueue_upgrade_reaction(&candidate, definition.clone());
-                }
-            }
+            self.window.Document().enqueue_custom_element_upgrades(&definition);
         }
 
         // Step 19: If this's when-defined promise map[name] exists:

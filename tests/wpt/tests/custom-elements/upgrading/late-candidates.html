@@ -1,0 +1,31 @@
+<!doctype html>
+<title>Late custom element definitions after unrelated registrations</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/custom-elements.html#upgrades">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="host"></div><x-after id="light"></x-after>
+<script>
+test(() => {
+  const root = document.getElementById('host').attachShadow({mode: 'closed'});
+  customElements.define('x-unrelated', class extends HTMLElement {});
+  root.innerHTML = '<x-after id="shadow"></x-after><x-in-shadow></x-in-shadow>';
+  const order = [];
+  customElements.define('x-in-shadow', class extends HTMLElement {
+    connectedCallback() { order.push('only in shadow'); }
+  });
+  customElements.define('x-after', class extends HTMLElement {
+    connectedCallback() { order.push(this.id); }
+  });
+  assert_array_equals(order, ['only in shadow', 'shadow', 'light']);
+}, 'A mutation in a closed shadow root introduces new upgrade candidates in tree order');
+
+test(() => {
+  const button = document.createElement('button', {is: 'x-action'});
+  button.setAttribute('is', 'x-other');
+  document.body.append(button);
+  customElements.define('x-unrelated-again', class extends HTMLElement {});
+  class Action extends HTMLButtonElement {}
+  customElements.define('x-action', Action, {extends: 'button'});
+  assert_true(button instanceof Action);
+}, 'A customized built-in upgrades by its original is value, not the current content attribute');
+</script>
