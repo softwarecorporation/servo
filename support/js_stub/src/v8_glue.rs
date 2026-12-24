@@ -380,12 +380,15 @@ pub(crate) fn in_caller_scope<R>(scope: *mut v8::PinScope<'_, '_>, f: impl FnOnc
     f()
 }
 
-/// A promise job can enter the DOM after Servo popped its script settings.
-/// Read V8's job context before `with_scope` enters the receiver's realm.
-pub fn caller_global() -> Option<*mut jsapi::JSObject> {
+/// A job can resume in another realm before the resolving callback returns.
+/// Outside a checkpoint, keep Servo's explicit callback settings when present.
+pub fn caller_global(has_settings: bool) -> Option<*mut jsapi::JSObject> {
     // SAFETY: in_caller_scope installs this pointer only for a live callback.
     let scope = unsafe { CALLER_SCOPE.get().as_ref()? };
     let context = scope.get_entered_or_microtask_context();
+    if has_settings && !context.get_microtask_queue()?.is_running_microtasks() {
+        return None;
+    }
     object_handle(scope, context.global(scope))
 }
 

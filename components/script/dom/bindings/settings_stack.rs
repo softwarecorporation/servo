@@ -51,14 +51,13 @@ pub(crate) fn incumbent_global() -> Option<DomRoot<GlobalScope>> {
     // https://html.spec.whatwg.org/multipage/#incumbent-settings-object
 
     Runtime::get()?;
-    STACK.with(|stack| {
+    let settings = STACK.with(|stack| {
         stack
             .borrow()
             .last()
             .map(|entry| DomRoot::from_ref(&*entry.global))
-    })
-    .or_else(|| {
-        let global = js::v8_glue::caller_global()?;
-        Some(unsafe { GlobalScope::from_object(global) })
-    })
+    });
+    js::v8_glue::caller_global(settings.is_some())
+        .map(|global| unsafe { GlobalScope::from_object(global) })
+        .or(settings)
 }
