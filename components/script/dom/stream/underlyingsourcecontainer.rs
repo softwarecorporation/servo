@@ -13,6 +13,7 @@ use js::rust::{Handle as SafeHandle, HandleObject, HandleValue as SafeHandleValu
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 
 use super::byteteeunderlyingsource::ByteTeeUnderlyingSource;
+use super::iteratorsource::IteratorSource;
 use crate::dom::bindings::callback::ExceptionHandling;
 use crate::dom::bindings::codegen::Bindings::UnderlyingSourceBinding::UnderlyingSource as JsUnderlyingSource;
 use crate::dom::bindings::codegen::UnionTypes::ReadableStreamDefaultControllerOrReadableByteStreamController as Controller;
@@ -34,6 +35,7 @@ enum UnderlyingSource {
     Blob(usize),
     FetchResponse,
     Js(JsUnderlyingSource, Heap<*mut JSObject>),
+    Iterator(IteratorSource),
     Tee(Dom<DefaultTeeUnderlyingSource>),
     Transfer(Dom<MessagePort>),
     Transform(Dom<TransformStream>, Rc<Promise>),
@@ -54,6 +56,7 @@ impl From<UnderlyingSourceType<'_>> for UnderlyingSource {
             UnderlyingSourceType::Blob(size) => UnderlyingSource::Blob(size),
             UnderlyingSourceType::FetchResponse => UnderlyingSource::FetchResponse,
             UnderlyingSourceType::Js(source) => UnderlyingSource::Js(source, Heap::default()),
+            UnderlyingSourceType::Iterator(source) => UnderlyingSource::Iterator(source),
             UnderlyingSourceType::Tee(source) => UnderlyingSource::Tee(Dom::from_ref(source)),
             UnderlyingSourceType::Transfer(port) => UnderlyingSource::Transfer(Dom::from_ref(port)),
             UnderlyingSourceType::Transform(stream, promise) => {
@@ -81,6 +84,7 @@ pub(crate) enum UnderlyingSourceType<'a> {
     /// A struct representing a JS object as underlying source,
     /// and the actual JS object for use as `thisArg` in callbacks.
     Js(JsUnderlyingSource),
+    Iterator(IteratorSource),
     /// Tee
     Tee(&'a DefaultTeeUnderlyingSource),
     /// Transfer, with the port used in some of the algorithms.
@@ -155,6 +159,7 @@ impl UnderlyingSourceContainer {
         reason: SafeHandleValue,
     ) -> Option<Result<Rc<Promise>, Error>> {
         match &self.underlying_source_type {
+            UnderlyingSource::Iterator(source) => Some(source.cancel(cx, global, reason)),
             UnderlyingSource::Js(source, this_obj) => {
                 if let Some(algo) = &source.cancel {
                     let result = unsafe {
@@ -215,6 +220,12 @@ impl UnderlyingSourceContainer {
         controller: Controller,
     ) -> Option<Result<Rc<Promise>, Error>> {
         match &self.underlying_source_type {
+            UnderlyingSource::Iterator(source) => {
+                let Controller::ReadableStreamDefaultController(controller) = controller else {
+                    unreachable!("iterator sources create only default streams");
+                };
+                Some(source.pull(cx, &controller))
+            },
             UnderlyingSource::Js(source, this_obj) => {
                 if let Some(algo) = &source.pull {
                     let result = unsafe {

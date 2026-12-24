@@ -4731,13 +4731,6 @@ pub mod rust {
         {
             crate::v8_glue::id_to_value(id.into(), vp)
         }
-        #[cfg(feature = "v8")]
-        pub unsafe fn CallOriginalPromiseReject<C, V>(_cx: &C, value: V) -> *mut jsapi::JSObject
-        where
-            V: Into<jsapi::JSVal>,
-        {
-            crate::v8_glue::promises::settled(Err(value.into()))
-        }
         pub unsafe fn JS_DefineUCProperty2<C: ?Sized, O, N, V>(
             _cx: &C,
             _obj: O,
@@ -5523,7 +5516,7 @@ pub mod rust {
             JS_GetTwoByteStringCharsAndLength, JS_NewPlainObject,
         };
         pub use super::wrappers::{
-            AppendToIdVector, CallOriginalPromiseReject,
+            AppendToIdVector,
             DetachArrayBuffer,
             GetBuiltinClass, GetPropertyKeys, IsPromiseObject,
             JS_AlreadyHasOwnPropertyById, JS_CallFunctionName, JS_CopyOwnPropertiesAndPrivateFields,
@@ -7432,9 +7425,9 @@ pub mod conversions {
         }
     }
 
-    impl<T> ToJSValConvertible for std::ptr::NonNull<T> {
+    impl ToJSValConvertible for std::ptr::NonNull<jsapi::JSObject> {
         unsafe fn to_jsval(&self, _cx: *mut jsapi::JSContext, mut rval: jsapi::MutableHandleValue) {
-            rval.set(jsapi::JSVal::default());
+            rval.set(jsapi::JSVal::from_object(self.as_ptr()));
         }
     }
 

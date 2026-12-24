@@ -51,6 +51,7 @@ fn object_classes() -> &'static Mutex<FxHashMap<usize, usize>> {
 mod buffers;
 pub use buffers::*;
 pub mod frozen;
+pub mod iterator;
 pub mod record;
 pub mod stream_buffers;
 pub mod json;
@@ -766,12 +767,16 @@ pub fn get_realm_error_prototype() -> *mut jsapi::JSObject {
     })
 }
 
-pub fn define_iterator_alias(prototype: *mut jsapi::JSObject, method: jsapi::JSVal) -> bool {
+pub fn define_iterator_alias(prototype: *mut jsapi::JSObject, method: jsapi::JSVal, asynchronous: bool) -> bool {
     with_scope(|scope| {
         let Some(object) = lookup_object(prototype) else { return false };
         let Some(value) = crate::bindings_bridge::jsval_to_v8(scope, method) else { return false };
         let object = v8::Local::new(scope, object);
-        let key = v8::Symbol::get_iterator(scope);
+        let key = if asynchronous {
+            v8::Symbol::get_async_iterator(scope)
+        } else {
+            v8::Symbol::get_iterator(scope)
+        };
         object.define_own_property(scope, key.into(), value, v8::PropertyAttribute::DONT_ENUM)
             == Some(true)
     })

@@ -2055,10 +2055,12 @@ class MethodDefiner(PropertyDefiner):
 
     @staticmethod
     def methodData(m: IDLMethod, descriptor: Descriptor, crossorigin: bool) -> dict[str, Any]:
+        # WebIDL gives async iterator return() length 1 even though value is optional.
+        iterator_return = descriptor.interface.isAsyncIteratorInterface() and m.identifier.name == "return"
         return {
             "name": m.identifier.name,
             "methodInfo": not m.isStatic(),
-            "length": methodLength(m),
+            "length": 1 if iterator_return else methodLength(m),
             "flags": "JSPROP_READONLY" if crossorigin else "JSPROP_ENUMERATE",
             "condition": PropertyDefiner.getControllingCondition(m, descriptor),
             "allowCrossOriginThis": m.getExtendedAttribute("CrossOriginCallable") is not None,
@@ -3800,6 +3802,8 @@ class CGCreateInterfaceObjectsMethod(CGAbstractMethod):
                 protoGetter = "InitType::RealmErrorPrototype"
             elif self.descriptor.interface.isIteratorInterface():
                 protoGetter = "InitType::RealmIteratorPrototype"
+            elif self.descriptor.interface.isAsyncIteratorInterface():
+                protoGetter = "InitType::RealmAsyncIteratorPrototype"
             else:
                 protoGetter = "InitType::RealmObjectPrototype"
         else:
@@ -3901,10 +3905,11 @@ assert!((*cache)[PrototypeList::Constructor::{properties['id']} as usize].is_nul
         aliasedMembers = [m for m in self.descriptor.interface.members if m.isMethod() and m.aliases]
         if aliasedMembers:
             def defineAlias(alias: str) -> CGThing:
-                if alias == "@@iterator":
-                    return CGGeneric("assert!(js::v8_glue::define_iterator_alias(prototype.get(), aliasedVal.get()));\n")
+                if alias in ("@@iterator", "@@asyncIterator"):
+                    asynchronous = toStringBool(alias == "@@asyncIterator")
+                    return CGGeneric(f"assert!(js::v8_glue::define_iterator_alias(prototype.get(), aliasedVal.get(), {asynchronous}));\n")
                 if alias.startswith("@@"):
-                    raise TypeError("Can't handle any well-known Symbol other than @@iterator")
+                    raise TypeError(f"Unsupported well-known symbol alias: {alias}")
                 return CGGeneric(f'assert!(JS_DefineProperty(cx, prototype.handle(), "{alias}", '
                                  'aliasedVal.handle(), JSPROP_ENUMERATE as u32));\n')
 
@@ -4352,7 +4357,8 @@ class CGPerSignatureCall(CGThing):
         if self.isFallible():
             errorResult = " false"
 
-        if isinstance(idlNode, IDLMethod) and idlNode.isMethod() and idlNode.isMaplikeOrSetlikeOrIterableMethod():
+        if (isinstance(idlNode, IDLMethod) and idlNode.isMaplikeOrSetlikeOrIterableMethod()
+                and not descriptor.interface.isAsyncIterable()):
             assert idlNode.maplikeOrSetlikeOrIterable is not None
             if idlNode.maplikeOrSetlikeOrIterable.isMaplike() or \
                idlNode.maplikeOrSetlikeOrIterable.isSetlike():
@@ -4606,7 +4612,7 @@ class CGMethodPromiseWrapper(CGAbstractExternMethod):
             let cx = &mut cx;
             return exception_to_promise(cx, (*args).rval());
             """,
-            methodName=self.method.identifier.name,
+            methodName=CGDictionary.makeMemberName(self.method.identifier.name),
             args=", ".join(arg.name for arg in self.args),
         ))
 
@@ -7057,7 +7063,7 @@ class CGInterfaceTrait(CGThing):
 
             for m in descriptor.interface.members:
                 if (m.isMethod()
-                        and not m.isMaplikeOrSetlikeOrIterableMethod()
+                        and (not m.isMaplikeOrSetlikeOrIterableMethod() or descriptor.interface.isAsyncIterable())
                         and (not m.isIdentifierLess() or (m.isStringifier() and not m.underlyingAttr))
                         and not m.isDefaultToJSON()):
                     name = CGSpecializedMethod.makeNativeName(descriptor, m)

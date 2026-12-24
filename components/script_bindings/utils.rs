@@ -8,11 +8,11 @@ use std::ptr::{self, NonNull};
 use std::slice;
 
 use js::context::{JSContext, RawJSContext};
-use js::conversions::{ToJSValConvertible, jsstr_to_string};
+use js::conversions::jsstr_to_string;
 use js::gc::Handle;
 use js::glue::{AppendToIdVector, JS_GetReservedSlot, RUST_FUNCTION_VALUE_TO_JITINFO};
 use js::jsapi::{
-    AtomToLinearString, CallArgs, ExceptionStackBehavior, GetLinearStringCharAt,
+    AtomToLinearString, CallArgs, GetLinearStringCharAt,
     GetLinearStringLength, GetNonCCWObjectGlobal, HandleId as RawHandleId,
     HandleObject as RawHandleObject, Heap, JS_AtomizeStringN, JS_DeprecatedStringHasLatin1Chars,
     JS_GetLatin1StringCharsAndLength, JS_IsGlobalObject, JS_MayResolveStandardClass,
@@ -23,10 +23,10 @@ use js::jsapi::{
 use js::jsid::StringId;
 use js::jsval::{JSVal, UndefinedValue};
 use js::rust::wrappers2::{
-    CallJitGetterOp, CallJitMethodOp, CallJitSetterOp, CallOriginalPromiseReject,
-    JS_ClearPendingException, JS_DefineProperty, JS_ForwardGetPropertyTo, JS_GetPendingException,
+    CallJitGetterOp, CallJitMethodOp, CallJitSetterOp,
+    JS_DefineProperty, JS_ForwardGetPropertyTo,
     JS_GetPrototype, JS_HasOwnProperty, JS_HasPropertyById,
-    JS_IsExceptionPending, JS_SetPendingException, JS_SetProperty,
+    JS_IsExceptionPending, JS_SetProperty,
 };
 use js::rust::{
     HandleId, HandleObject, HandleValue, MutableHandleValue, Runtime, ToString, get_object_class,
@@ -678,25 +678,20 @@ pub(crate) unsafe extern "C" fn generic_static_promise_method(
     exception_to_promise(cx, args.rval())
 }
 
-/// Coverts exception to promise rejection
+/// Convert a WebIDL exception to a rejected promise in the current realm.
 ///
 /// <https://searchfox.org/mozilla-central/rev/b220e40ff2ee3d10ce68e07d8a8a577d5558e2a2/dom/bindings/BindingUtils.cpp#3315>
-pub(crate) fn exception_to_promise(cx: &mut JSContext, rval: RawMutableHandleValue) -> bool {
-    unsafe {
-        rooted!(&in(cx) let mut exception = UndefinedValue());
-        if !JS_GetPendingException(cx, exception.handle_mut()) {
-            return false;
-        }
-        JS_ClearPendingException(cx);
-        if let Some(promise) = NonNull::new(CallOriginalPromiseReject(cx, exception.handle())) {
-            promise.safe_to_jsval(cx, MutableHandleValue::from_raw(rval));
-            true
-        } else {
-            // We just give up. Put the exception back.
-            JS_SetPendingException(cx, exception.handle(), ExceptionStackBehavior::Capture);
-            false
-        }
+pub(crate) fn exception_to_promise(_cx: &mut JSContext, mut rval: RawMutableHandleValue) -> bool {
+    let Some(exception) = js::v8_glue::take_pending_exception() else {
+        return false;
+    };
+    let promise = js::v8_glue::promises::settled(Err(exception));
+    if promise.is_null() {
+        js::v8_glue::set_pending_exception(exception);
+        return false;
     }
+    rval.set(JSVal::from_object(promise));
+    true
 }
 
 /// Trace the resources held by reserved slots of a global object

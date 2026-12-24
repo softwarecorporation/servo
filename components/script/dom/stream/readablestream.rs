@@ -25,7 +25,7 @@ use rustc_hash::FxHashMap;
 
 use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategy;
 use crate::dom::bindings::codegen::Bindings::ReadableStreamBinding::{
-    ReadableStreamGetReaderOptions, ReadableStreamMethods, ReadableStreamReaderMode,
+    ReadableStreamGetReaderOptions, ReadableStreamIteratorOptions, ReadableStreamMethods, ReadableStreamReaderMode,
     ReadableWritablePair, StreamPipeOptions,
 };
 use script_bindings::str::DOMString;
@@ -55,6 +55,7 @@ use crate::dom::stream::readablestreamgenericreader::ReadableStreamGenericReader
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::{wait_for_all_promise, Promise};
 use crate::dom::stream::readablebytestreamcontroller::ReadableByteStreamController;
+use crate::dom::stream::readablestreamasynciterator::ReadableStreamAsyncIterator;
 use crate::dom::stream::readablestreambyobreader::ReadableStreamBYOBReader;
 use crate::dom::stream::readablestreamdefaultcontroller::ReadableStreamDefaultController;
 use crate::dom::stream::readablestreamdefaultreader::{ReadRequest, ReadableStreamDefaultReader};
@@ -607,11 +608,17 @@ impl PipeTo {
 
                 // Wait until every chunk that has been read has been written
                 // (i.e. the corresponding promises have settled).
-                if let Some(write) = self.pending_writes.borrow_mut().front() {
-                    *self.state.borrow_mut() = PipeToState::ShuttingDownWithPendingWrites(action);
-                    self.wait_on_pending_write(cx, global, write.clone());
-                    return;
-                }
+                // Even without writes, continue asynchronously so the destination's
+                // queued start reaction runs before abort and cancel are invoked.
+                let write = self
+                    .pending_writes
+                    .borrow()
+                    .front()
+                    .cloned()
+                    .unwrap_or_else(|| Promise::new_resolved(cx, global, ()));
+                *self.state.borrow_mut() = PipeToState::ShuttingDownWithPendingWrites(action);
+                self.wait_on_pending_write(cx, global, write);
+                return;
             }
 
             // Note: error is stored in `self.shutdown_error`.
@@ -1479,36 +1486,14 @@ impl ReadableStream {
         chunk: SafeHandleValue,
         done: bool,
     ) {
-        // step 1 - Assert: ! ReadableStreamHasDefaultReader(stream) is true.
-        assert!(self.has_default_reader());
-
-        match self.reader.borrow().as_ref() {
-            Some(ReaderType::Default(reader)) => {
-                // step 2 - Let reader be stream.[[reader]].
-                let reader = reader
-                    .get()
-                    .expect("Stream must have a reader when a read request is fulfilled.");
-                // step 3 - Assert: reader.[[readRequests]] is not empty.
-                assert_ne!(reader.get_num_read_requests(), 0);
-                // step 4 & 5
-                // Let readRequest be reader.[[readRequests]][0]. & Remove readRequest from reader.[[readRequests]].
-                let request = reader.remove_read_request();
-
-                if done {
-                    // step 6 - If done is true, perform readRequest’s close steps.
-                    request.close_steps(cx);
-                } else {
-                    // step 7 - Otherwise, perform readRequest’s chunk steps, given chunk.
-                    let result = RootedTraceableBox::new(Heap::default());
-                    result.set(*chunk);
-                    request.chunk_steps(cx, result, &self.global());
-                }
-            },
-            _ => {
-                unreachable!(
-                    "Stream must have a default reader when fulfill read requests is called into."
-                );
-            },
+        // Drop the reader borrow before close steps or a then getter can release it.
+        let request = self.get_default_reader().remove_read_request();
+        if done {
+            request.close_steps(cx);
+        } else {
+            let result = RootedTraceableBox::new(Heap::default());
+            result.set(*chunk);
+            request.chunk_steps(cx, result, &self.global());
         }
     }
 
@@ -2097,6 +2082,31 @@ impl ReadableStream {
 }
 
 impl ReadableStreamMethods<crate::DomTypeHolder> for ReadableStream {
+    /// <https://streams.spec.whatwg.org/#rs-asynciterator>
+    fn Values(
+        &self,
+        cx: &mut JSContext,
+        options: &ReadableStreamIteratorOptions,
+    ) -> Fallible<DomRoot<ReadableStreamAsyncIterator>> {
+        ReadableStreamAsyncIterator::new(cx, self, options.preventCancel)
+    }
+
+    /// <https://streams.spec.whatwg.org/#rs-from>
+    fn From(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        iterable: SafeHandleValue,
+    ) -> Fallible<DomRoot<Self>> {
+        let source = super::iteratorsource::IteratorSource::acquire(iterable)?;
+        Ok(create_readable_stream(
+            cx,
+            global,
+            UnderlyingSourceType::Iterator(source),
+            SizeAlgorithm::Count,
+            Some(0.0),
+        ))
+    }
+
     /// <https://streams.spec.whatwg.org/#rs-constructor>
     fn Constructor(
         cx: &mut JSContext,

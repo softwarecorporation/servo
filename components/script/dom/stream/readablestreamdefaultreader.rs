@@ -20,9 +20,7 @@ use script_bindings::reflector::{
 
 use super::byteteereadrequest::ByteTeeReadRequest;
 use super::readablebytestreamcontroller::ReadableByteStreamController;
-use crate::dom::bindings::codegen::Bindings::ReadableStreamDefaultReaderBinding::{
-    ReadableStreamDefaultReaderMethods, ReadableStreamReadResult,
-};
+use crate::dom::bindings::codegen::Bindings::ReadableStreamDefaultReaderBinding::ReadableStreamDefaultReaderMethods;
 use crate::dom::bindings::error::{Error, ErrorToJsval, Fallible};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
@@ -88,6 +86,11 @@ pub(crate) enum ReadRequest {
     /// <https://streams.spec.whatwg.org/#default-reader-read>
     Read(#[conditional_malloc_size_of] Rc<Promise>),
     Pipe(#[conditional_malloc_size_of] Rc<Promise>),
+    Iterator {
+        #[conditional_malloc_size_of]
+        promise: Rc<Promise>,
+        reader: Dom<ReadableStreamDefaultReader>,
+    },
     /// <https://streams.spec.whatwg.org/#ref-for-read-request%E2%91%A2>
     DefaultTee {
         tee_read_request: Dom<DefaultTeeReadRequest>,
@@ -119,21 +122,16 @@ impl ReadRequest {
         global: &GlobalScope,
     ) {
         match self {
-            ReadRequest::Pipe(promise) => {
+            ReadRequest::Pipe(promise) | ReadRequest::Iterator { promise, .. } => {
                 assert!(js::v8_glue::promises::resolve_pipe_read(
                     promise.promise_obj().get(), Some(chunk.get()),
                 ));
             },
             ReadRequest::Read(promise) => {
-                // chunk steps, given chunk
-                // Resolve promise with «[ "value" → chunk, "done" → false ]».
-                promise.resolve_native(
-                    cx,
-                    &ReadableStreamReadResult {
-                        done: Some(false),
-                        value: chunk,
-                    },
-                );
+                let _realm = enter_auto_realm(cx, &**promise);
+                assert!(js::v8_glue::promises::resolve_read(
+                    promise.promise_obj().get(), Some(chunk.get()),
+                ));
             },
             ReadRequest::DefaultTee { tee_read_request } => {
                 tee_read_request.enqueue_chunk_steps(cx, chunk);
@@ -191,21 +189,16 @@ impl ReadRequest {
     /// <https://streams.spec.whatwg.org/#read-request-close-steps>
     pub(crate) fn close_steps(&self, cx: &mut js::context::JSContext) {
         match self {
+            ReadRequest::Iterator { promise, reader } => {
+                reader.release(cx).expect("Iterator owns the default reader");
+                promise.resolve_native(cx, &());
+            },
             ReadRequest::Pipe(promise) => {
                 assert!(js::v8_glue::promises::resolve_pipe_read(promise.promise_obj().get(), None));
             },
             ReadRequest::Read(promise) => {
-                // close steps
-                // Resolve promise with «[ "value" → undefined, "done" → true ]».
-                let result = RootedTraceableBox::new(Heap::default());
-                result.set(UndefinedValue());
-                promise.resolve_native(
-                    cx,
-                    &ReadableStreamReadResult {
-                        done: Some(true),
-                        value: result,
-                    },
-                );
+                let _realm = enter_auto_realm(cx, &**promise);
+                assert!(js::v8_glue::promises::resolve_read(promise.promise_obj().get(), None));
             },
             ReadRequest::DefaultTee { tee_read_request } => {
                 tee_read_request.close_steps(cx);
@@ -236,6 +229,10 @@ impl ReadRequest {
     /// <https://streams.spec.whatwg.org/#read-request-error-steps>
     pub(crate) fn error_steps(&self, cx: &mut js::context::JSContext, e: SafeHandleValue) {
         match self {
+            ReadRequest::Iterator { promise, reader } => {
+                reader.release(cx).expect("Iterator owns the default reader");
+                promise.reject_native(cx, &e);
+            },
             ReadRequest::Read(promise) | ReadRequest::Pipe(promise) => {
                 // error steps, given e
                 // Reject promise with e.

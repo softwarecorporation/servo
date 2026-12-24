@@ -93,6 +93,21 @@ pub fn settle(object: *mut JSObject, result: Result<JSVal, JSVal>) -> bool {
     })
 }
 
+/// Keep public read results local to V8. Unlike private pipe records these
+/// inherit Object.prototype, including any then getter installed by the page.
+pub fn resolve_read(object: *mut JSObject, chunk: Option<JSVal>) -> bool {
+    settle_with(object, |scope, resolver| {
+        let record = v8::Object::new(scope);
+        let done = v8::String::new(scope, "done")?;
+        let value = v8::String::new(scope, "value")?;
+        let closed = v8::Boolean::new(scope, chunk.is_none());
+        let chunk = jsval_to_v8(scope, chunk.unwrap_or_else(JSVal::undefined))?;
+        record.create_data_property(scope, done.into(), closed.into())?;
+        record.create_data_property(scope, value.into(), chunk)?;
+        resolver.resolve(scope, record.into())
+    })
+}
+
 /// The pipe's private read record must not inherit a page's `Object.prototype.then`.
 pub fn resolve_pipe_read(object: *mut JSObject, chunk: Option<JSVal>) -> bool {
     settle_with(object, |scope, resolver| {

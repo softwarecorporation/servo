@@ -90,6 +90,7 @@ pub(crate) struct CallbackInit {
 pub(crate) enum InitType {
     RealmErrorPrototype,
     RealmIteratorPrototype,
+    RealmAsyncIteratorPrototype,
     RealmObjectPrototype,
     Parent(ParentFn),
 }
@@ -179,6 +180,9 @@ pub(crate) unsafe fn create_interface<D: DomTypes>(
         },
         InitType::RealmIteratorPrototype => {
             prototype_proto.set(GetRealmIteratorPrototype(cx));
+        },
+        InitType::RealmAsyncIteratorPrototype => {
+            prototype_proto.set(js::v8_glue::iterator::async_prototype());
         },
         InitType::RealmObjectPrototype => {
             prototype_proto.set(GetRealmObjectPrototype(cx));
