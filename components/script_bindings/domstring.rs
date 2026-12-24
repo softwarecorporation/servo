@@ -407,13 +407,21 @@ impl DOMString {
     /// Note: This is different than the number of Unicode characters (or code points). A
     /// character may require multiple UTF-16 code units.
     pub fn len_utf16(&self) -> Utf16CodeUnitLength {
-        if let DOMStringType::Wide(units) = &*self.0.borrow() {
-            return Utf16CodeUnitLength(units.len());
+        self.known_utf16_length()
+            .unwrap_or_else(|| Utf16CodeUnitLength(self.str().chars().map(char::len_utf16).sum()))
+    }
+
+    /// Return the code-unit count only if the representation already stores it.
+    pub fn known_utf16_length(&self) -> Option<Utf16CodeUnitLength> {
+        match &*self.0.borrow() {
+            DOMStringType::Wide(units) => Some(Utf16CodeUnitLength(units.len())),
+            DOMStringType::Interned(handle) => {
+                Some(Utf16CodeUnitLength(v8_glue::string_len(handle.as_ptr())))
+            },
+            #[cfg(test)]
+            DOMStringType::Latin1Vec(bytes) => Some(Utf16CodeUnitLength(bytes.len())),
+            DOMStringType::Rust(_) => None,
         }
-        if let DOMStringType::Interned(handle) = *self.0.borrow() {
-            return Utf16CodeUnitLength(v8_glue::string_len(handle.as_ptr()));
-        }
-        Utf16CodeUnitLength(self.str().chars().map(char::len_utf16).sum())
     }
 
     pub fn make_ascii_lowercase(&mut self) {

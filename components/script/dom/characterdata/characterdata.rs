@@ -123,8 +123,8 @@ impl CharacterData {
     pub(crate) fn new_inherited(data: DOMString, document: &Document) -> CharacterData {
         CharacterData {
             node: Node::new_inherited(document),
+            utf16_length: Cell::new(data.known_utf16_length().map(|len| len.0 as u32)),
             data: DomRefCell::new(data.into()),
-            utf16_length: Cell::new(None),
         }
     }
 
@@ -168,18 +168,18 @@ impl CharacterData {
     pub(crate) fn append_sibling(&self, cx: &mut JSContext, sibling: &Self) {
         self.queue_mutation_record();
         sibling.append_to(&mut self.data.borrow_mut());
-        self.content_changed(cx);
+        self.content_changed(cx, None);
     }
 
     #[inline]
     pub(crate) fn append_data(&self, cx: &mut JSContext, data: &str) {
         self.queue_mutation_record();
         self.data.borrow_mut().push_str(data);
-        self.content_changed(cx);
+        self.content_changed(cx, None);
     }
 
-    fn content_changed(&self, cx: &mut JSContext) {
-        self.utf16_length.set(None);
+    fn content_changed(&self, cx: &mut JSContext, length: Option<u32>) {
+        self.utf16_length.set(length);
         let node = self.upcast::<Node>();
         node.dirty(NodeDamage::Other);
 
@@ -216,12 +216,13 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
     /// <https://dom.spec.whatwg.org/#dom-characterdata-data>
     fn SetData(&self, cx: &mut JSContext, data: DOMString) {
         self.queue_mutation_record();
+        let length = data.known_utf16_length().map(|len| len.0 as u32);
         *self.data.borrow_mut() = data.into();
         let node = self.upcast::<Node>();
         if !node.ranges_is_empty() {
             node.ranges().reset_offsets(node);
         }
-        self.content_changed(cx);
+        self.content_changed(cx, length);
     }
 
     /// <https://dom.spec.whatwg.org/#dom-characterdata-length>
@@ -266,7 +267,7 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
     fn AppendData(&self, cx: &mut JSContext, data: DOMString) {
         self.queue_mutation_record();
         self.data.borrow_mut().append(&data.into());
-        self.content_changed(cx);
+        self.content_changed(cx, None);
     }
 
     /// <https://dom.spec.whatwg.org/#dom-characterdata-insertdata>
@@ -325,7 +326,7 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
                 arg.len_utf16().0 as u32,
             );
         }
-        self.content_changed(cx);
+        self.content_changed(cx, None);
         Ok(())
     }
 
