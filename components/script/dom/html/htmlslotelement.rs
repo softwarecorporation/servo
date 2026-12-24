@@ -15,7 +15,7 @@ use crate::ScriptThread;
 use crate::dom::bindings::codegen::Bindings::HTMLSlotElementBinding::{
     AssignedNodesOptions, HTMLSlotElementMethods,
 };
-use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
+use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeConstants, NodeMethods};
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
     ShadowRootMode, SlotAssignmentMode,
@@ -102,6 +102,8 @@ impl HTMLSlotElementMethods<crate::DomTypeHolder> for HTMLSlotElement {
 
         // Step 2. Let nodesSet be a new ordered set.
         rooted_vec!(let mut nodes_set);
+        rooted_vec!(let mut affected_slots);
+        affected_slots.push(Dom::from_ref(self));
 
         // Step 3. For each node of nodes:
         for element_or_text in nodes.into_iter() {
@@ -120,6 +122,10 @@ impl HTMLSlotElementMethods<crate::DomTypeHolder> for HTMLSlotElement {
                 {
                     manually_assigned_nodes.remove(position);
                 }
+                let previous_slot = Dom::from_ref(&*slot);
+                if !affected_slots.contains(&previous_slot) {
+                    affected_slots.push(previous_slot);
+                }
             }
 
             // Step 3.2 Set node's manual slot assignment to this.
@@ -134,10 +140,20 @@ impl HTMLSlotElementMethods<crate::DomTypeHolder> for HTMLSlotElement {
         // Step 4. Set this's manually assigned nodes to nodesSet.
         *self.manually_assigned_nodes.borrow_mut() = nodes_set.iter().cloned().collect();
 
-        // Step 5. Run assign slottables for a tree for this's root.
-        self.upcast::<Node>()
-            .GetRootNode(&GetRootNodeOptions::empty())
-            .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Force);
+        // Signal changes in tree order, regardless of the order of assign() arguments.
+        affected_slots.sort_by(|a, b| {
+            let position = a.upcast::<Node>().CompareDocumentPosition(b.upcast());
+            if position & NodeConstants::DOCUMENT_POSITION_FOLLOWING != 0 {
+                std::cmp::Ordering::Less
+            } else if position & NodeConstants::DOCUMENT_POSITION_PRECEDING != 0 {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        });
+        for slot in affected_slots.iter() {
+            slot.assign_slottables(cx);
+        }
     }
 }
 
@@ -416,7 +432,9 @@ impl Slottable {
         // Step 5. If shadow’s slot assignment is "manual", then return the slot in shadow’s descendants whose
         // manually assigned nodes contains slottable, if any; otherwise null.
         if shadow_root.SlotAssignment() == SlotAssignmentMode::Manual {
-            return self.assigned_slot();
+            let slot = self.manual_slot_assignment()?;
+            let slot_root = slot.upcast::<Node>().containing_shadow_root()?;
+            return (&*slot_root == &*shadow_root).then_some(slot);
         }
 
         // Step 6. Return the first slot in tree order in shadow’s descendants whose

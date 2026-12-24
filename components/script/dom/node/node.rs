@@ -65,9 +65,7 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::{
 };
 use crate::dom::bindings::codegen::Bindings::NodeListBinding::NodeListMethods;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
-use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
-    ShadowRootMode, SlotAssignmentMode,
-};
+use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRootMode;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::NodeOrString;
 use crate::dom::bindings::conversions::{self, DerivedFrom};
@@ -1523,12 +1521,11 @@ impl Node {
         // Step 20. Otherwise, insert node into newParent’s children before child’s index.
         new_parent.add_child(cx, node, child);
 
-        // Step 21. If newParent is a shadow host whose shadow root’s slot assignment is "named" and
-        // node is a slottable, then assign a slot for node.
-        if let Some(shadow_root) = new_parent
+        // Step 21. If newParent is a shadow host and node is a slottable, then assign a slot for node.
+        if new_parent
             .downcast::<Element>()
-            .and_then(Element::shadow_root) &&
-            shadow_root.SlotAssignment() == SlotAssignmentMode::Named &&
+            .and_then(Element::shadow_root)
+            .is_some() &&
             (node.is::<Element>() || node.is::<Text>())
         {
             rooted!(&in(cx) let slottable = Slottable(Dom::from_ref(node)));
@@ -2609,12 +2606,8 @@ impl Node {
             // Step 7.3. Otherwise, insert node into parent’s children before child’s index.
             parent.add_child(cx, kid, child);
 
-            // Step 7.4 If parent is a shadow host whose shadow root’s slot assignment is "named"
-            // and node is a slottable, then assign a slot for node.
-            if let Some(ref shadow_root) = parent_shadow_root &&
-                shadow_root.SlotAssignment() == SlotAssignmentMode::Named &&
-                (kid.is::<Element>() || kid.is::<Text>())
-            {
+            // Step 7.4 If parent is a shadow host and node is a slottable, then assign a slot for node.
+            if parent_shadow_root.is_some() && (kid.is::<Element>() || kid.is::<Text>()) {
                 rooted!(&in(cx) let slottable = Slottable(Dom::from_ref(kid)));
                 slottable.assign_a_slot(cx);
             }
