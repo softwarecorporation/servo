@@ -216,11 +216,19 @@ impl RequestListener {
             match data {
                 IdbResult::Key(key) => key_type_to_jsval(cx, &key, answer.handle_mut()),
                 IdbResult::Keys(keys) => {
-                    rooted!(&in(cx) let mut array = vec![JSVal::default(); keys.len()]);
-                    for (i, key) in keys.into_iter().enumerate() {
-                        key_type_to_jsval(cx, &key, array.handle_mut_at(i));
+                    let numbers = keys.iter().map(|key| match key {
+                        IndexedDBKeyType::Number(n) => Some(*n),
+                        _ => None,
+                    });
+                    if let Some(array) = js::v8_glue::try_number_array(numbers) {
+                        answer.handle_mut().set(array);
+                    } else {
+                        rooted!(&in(cx) let mut array = vec![JSVal::default(); keys.len()]);
+                        for (i, key) in keys.into_iter().enumerate() {
+                            key_type_to_jsval(cx, &key, array.handle_mut_at(i));
+                        }
+                        answer.handle_mut().set(js::v8_glue::sequence_to_jsval(array.take()));
                     }
-                    answer.handle_mut().set(js::v8_glue::sequence_to_jsval(array.take()));
                 },
                 IdbResult::Records(records) => {
                     rooted!(&in(cx) let mut array = vec![JSVal::default(); records.len()]);

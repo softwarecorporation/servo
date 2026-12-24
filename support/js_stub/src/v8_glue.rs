@@ -1204,6 +1204,24 @@ pub fn get_non_ccw_object_global(obj: *mut jsapi::JSObject) -> *mut jsapi::JSObj
     obj
 }
 
+/// Build a native array in one pass. Leave mixed sequences and threads without
+/// an isolate to the caller's ordinary JSVal conversion.
+pub fn try_number_array(
+    numbers: impl ExactSizeIterator<Item = Option<f64>>,
+) -> Option<jsapi::JSVal> {
+    if !isolate_ready() {
+        return None;
+    }
+    with_scope(|scope| {
+        let mut values = Vec::with_capacity(numbers.len());
+        for number in numbers {
+            values.push(v8::Number::new(scope, number?).into());
+        }
+        let array = v8::Array::new_with_elements(scope, &values);
+        Some(crate::bindings_bridge::v8_to_jsval(scope, array.into()))
+    })
+}
+
 /// A script value for a sequence: an array with `values` in order. Without a
 /// V8 isolate, which a thread that runs no script has, the value is an object
 /// that holds them in the shim's tables.
@@ -3596,6 +3614,33 @@ mod tests {
         assert_eq!(get_reserved_slot(object, 0), jsapi::JSVal::from_uint32(42));
         assert_eq!(get_reserved_slot(page, 0), jsapi::JSVal::default());
         assert_eq!(get_reserved_slot(object, 0), jsapi::JSVal::from_uint32(42));
+    }
+
+    #[test]
+    fn number_arrays_preserve_values_and_have_fresh_identity() {
+        create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let numbers = [f64::NEG_INFINITY, -2.5, -0.0, 0.0, 42.0, 1e20, f64::INFINITY];
+        let make = || try_number_array(numbers.into_iter().map(Some)).unwrap().to_object();
+        let array = make();
+        assert!(!same_object(array, make()));
+        assert_eq!(native_array_length(array), Some(numbers.len() as u32));
+        for (i, expected) in numbers.into_iter().enumerate() {
+            let value = own_array_element(array, i as u32).unwrap().unwrap();
+            assert!(value.is_number());
+            assert_eq!(value.to_number().to_bits(), expected.to_bits());
+        }
+        let empty = try_number_array(std::iter::empty()).unwrap();
+        assert_eq!(native_array_length(empty.to_object()), Some(0));
+    }
+
+    #[test]
+    fn number_arrays_decline_missing_isolates_and_mixed_sequences() {
+        assert!(try_number_array([Some(1.0)].into_iter()).is_none());
+        assert!(!isolate_ready());
+        create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let mut mixed = [Some(1.0), None, Some(3.0)].into_iter();
+        assert!(try_number_array(&mut mixed).is_none());
+        assert_eq!(mixed.next(), Some(Some(3.0)));
     }
 
     #[test]
