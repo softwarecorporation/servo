@@ -19,7 +19,7 @@ use js::jsval::{BooleanValue, JSVal, NullValue, ObjectValue, UndefinedValue};
 use js::realm::{AutoRealm, CurrentRealm};
 use js::rust::wrappers2::{Construct1, JS_GetProperty, SameValue};
 use js::rust::{HandleObject, MutableHandleValue};
-use rustc_hash::FxBuildHasher;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use script_bindings::cell::DomRefCell;
 use script_bindings::conversions::SafeToJSValConvertible;
 use script_bindings::reflector::{DomObject, Reflector, reflect_dom_object_with_proto_and_cx};
@@ -92,6 +92,10 @@ pub(crate) struct CustomElementRegistry {
     /// <https://html.spec.whatwg.org/multipage/#custom-element-definition-set>
     definitions:
         DomRefCell<HashMapTracedValues<LocalName, Rc<CustomElementDefinition>, FxBuildHasher>>,
+
+    // Definitions root their callbacks. These are stable bridge handles, not moving V8 addresses.
+    #[no_trace]
+    constructor_names: DomRefCell<FxHashMap<usize, LocalName>>,
 }
 
 impl CustomElementRegistry {
@@ -103,6 +107,7 @@ impl CustomElementRegistry {
             element_definition_is_running: Cell::new(false),
             is_scoped: Cell::new(false),
             definitions: DomRefCell::new(HashMapTracedValues::new_fx()),
+            constructor_names: DomRefCell::new(FxHashMap::default()),
         }
     }
 
@@ -157,12 +162,9 @@ impl CustomElementRegistry {
         &self,
         constructor: HandleObject,
     ) -> Option<Rc<CustomElementDefinition>> {
-        self.definitions
-            .borrow()
-            .0
-            .values()
-            .find(|definition| definition.constructor.callback() == constructor.get())
-            .cloned()
+        let names = self.constructor_names.borrow();
+        let name = names.get(&(constructor.get() as usize))?;
+        self.definitions.borrow().get(name).cloned()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#look-up-a-custom-element-registry>
@@ -355,10 +357,9 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
         // Step 4. If this's custom element definition set contains an
         // item with constructor constructor, then throw a "NotSupportedError" DOMException.
         if self
-            .definitions
+            .constructor_names
             .borrow()
-            .iter()
-            .any(|(_, def)| def.constructor == constructor_)
+            .contains_key(&(constructor.get() as usize))
         {
             return Err(Error::NotSupported(None));
         }
@@ -525,6 +526,9 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
         ));
 
         // Step 16: Append definition to this's custom element definition set.
+        self.constructor_names
+            .borrow_mut()
+            .insert(constructor.get() as usize, name.clone());
         self.definitions
             .borrow_mut()
             .insert(name.clone(), definition.clone());
@@ -579,12 +583,10 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
 
     /// <https://html.spec.whatwg.org/multipage/#dom-customelementregistry-getname>
     fn GetName(&self, constructor: Rc<CustomElementConstructor>) -> Option<DOMString> {
-        self.definitions
+        self.constructor_names
             .borrow()
-            .0
-            .values()
-            .find(|definition| definition.constructor == constructor)
-            .map(|definition| DOMString::from(definition.name.to_string()))
+            .get(&(constructor.callback() as usize))
+            .map(|name| DOMString::from(name.to_string()))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-customelementregistry-whendefined>
