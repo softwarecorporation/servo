@@ -30,6 +30,7 @@ type ProtoObjectFn = fn(&mut js::context::JSContext, HandleObject, MutableHandle
 
 /// TODO: unforgeable is missing
 pub(crate) struct WrapConfig {
+    pub(crate) exception_message: Option<String>,
     pub(crate) is_maybe_cross_origin_object: bool,
     pub(crate) is_proxy: bool,
     pub(crate) weak_referenceable: bool,
@@ -104,11 +105,12 @@ pub(crate) unsafe fn wrap<T: MutDomObject, D: DomTypes>(
             } else {
                 proto.set(*canonical_proto);
             }
-            obj.set(JS_NewObjectWithGivenProto(
-                cx,
-                config.class.unwrap(),
-                proto.handle(),
-            ));
+            let class = config.class.unwrap();
+            obj.set(if let Some(message) = config.exception_message {
+                js::v8_glue::new_dom_exception(class, proto.get(), &message)
+            } else {
+                JS_NewObjectWithGivenProto(cx, class, proto.handle())
+            });
             assert!(!obj.is_null());
             JS_SetReservedSlot(
                 obj.get(),

@@ -582,6 +582,8 @@ pub fn create_agent_global(
         let function_proto = prototype("Function");
         let error_proto = prototype("Error");
         let iterator_proto = prototype("Iterator");
+        let error_prototype = object_local(cs, error_proto).unwrap();
+        install_error_stack(cs, error_prototype);
         let reflect_get = store_object(cs, reflect_function(cs, "get").unwrap().into());
         let reflect_set = store_object(cs, reflect_function(cs, "set").unwrap().into());
         let reflect_define = store_object(cs, reflect_function(cs, "defineProperty").unwrap().into());
@@ -729,10 +731,74 @@ pub fn js_new_object_with_proto(
     class: *const jsapi::JSClass,
     proto: *mut jsapi::JSObject,
 ) -> *mut jsapi::JSObject {
+    new_wrapper(class, proto, None)
+}
+
+fn set_stack(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
+    let receiver = args.this();
+    if receiver.strict_equals(args.data()) {
+        return;
+    }
+    let key = v8::String::new(scope, "stack").unwrap();
+    if receiver.create_data_property(scope, key.into(), args.get(0)) == Some(false) {
+        let message = v8::String::new(scope, "Cannot define stack").unwrap();
+        let error = v8::Exception::type_error(scope, message);
+        scope.throw_exception(error);
+    }
+}
+
+// V8 keeps captured frames in a private slot. Share its lazy getter instead
+// of formatting a stack at construction or consulting page-owned functions.
+fn install_error_stack(scope: &mut v8::PinScope, prototype: v8::Local<v8::Object>) {
+    let key = v8::String::new(scope, "stack").unwrap();
+    if prototype.has_own_property(scope, key.into()) == Some(true) {
+        return;
+    }
+    let sample = v8::Exception::error(scope, v8::String::empty(scope));
+    let sample = sample.to_object(scope).unwrap();
+    let descriptor = sample.get_own_property_descriptor(scope, key.into()).unwrap();
+    let get = v8::String::new(scope, "get").unwrap();
+    let getter = descriptor.to_object(scope).unwrap().get(scope, get.into()).unwrap();
+    let setter = v8::Function::builder(set_stack)
+        .data(prototype.into())
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .length(1)
+        .build(scope)
+        .unwrap();
+    setter.set_name(v8::String::new(scope, "set stack").unwrap());
+    let mut stack = v8::PropertyDescriptor::new_from_get_set(getter, setter.into());
+    stack.set_configurable(true);
+    stack.set_enumerable(false);
+    assert_eq!(prototype.define_property(scope, key.into(), &stack), Some(true));
+}
+
+pub fn new_dom_exception(
+    class: *const jsapi::JSClass,
+    proto: *mut jsapi::JSObject,
+    message: &str,
+) -> *mut jsapi::JSObject {
+    new_wrapper(class, proto, Some(message))
+}
+
+fn new_wrapper(
+    class: *const jsapi::JSClass,
+    proto: *mut jsapi::JSObject,
+    exception_message: Option<&str>,
+) -> *mut jsapi::JSObject {
     let obj = with_scope(|scope| {
-        // Object::with_prototype_and_properties uses dictionary properties even
-        // for an empty wrapper. Start from V8's shared fast object shape.
-        let object = v8::Object::new(scope);
+        let object = if let Some(message) = exception_message {
+            let message = v8::String::new(scope, message).unwrap();
+            let error = v8::Exception::error(scope, message).to_object(scope).unwrap();
+            // Both properties are inherited on DOM exceptions.
+            for name in ["message", "stack"] {
+                let key = v8::String::new(scope, name).unwrap();
+                assert_eq!(error.delete(scope, key.into()), Some(true));
+            }
+            error
+        } else {
+            // Start from V8's shared fast shape, not a dictionary object.
+            v8::Object::new(scope)
+        };
         if let Some(parent) = object_local(scope, proto) {
             let _ = object.set_prototype(scope, parent.into());
         }

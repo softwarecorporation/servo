@@ -3406,6 +3406,9 @@ class CGWrapMethod(CGAbstractMethod):
             proxy_handler = "None"
         prototype_id = f"PrototypeList::ID::{self.descriptor.name}"
         proto_object_fn = "GetProtoObject::<D>"
+        exception_message = "None"
+        if "DOMException" in self.descriptor.prototypeChain:
+            exception_message = "Some(crate::codegen::GenericBindings::DOMExceptionBinding::DOMExceptionMethods::<D>::Message(object.upcast::<D::DOMException>()).into())"
         if self.descriptor.proxy:
             c = "None"
         else:
@@ -3413,6 +3416,7 @@ class CGWrapMethod(CGAbstractMethod):
 
         return CGGeneric(f"""
                 let init = crate::wrap::WrapConfig {{
+                    exception_message: {exception_message},
                     is_maybe_cross_origin_object: {cross_origin},
                     is_proxy: {is_proxy},
                     weak_referenceable: {weak_referenceable},

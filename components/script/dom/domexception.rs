@@ -270,11 +270,10 @@ impl Serializable for DOMException {
     where
         Self: Sized,
     {
-        Ok(Self::new_with_custom_message(
-            cx,
+        Ok(reflect_dom_object_with_cx(
+            Box::new(Self::new_inherited(serialized.message.into(), serialized.name.into())),
             owner,
-            DOMErrorName::from(&DOMString::from(serialized.name)).ok_or(())?,
-            serialized.message,
+            cx,
         ))
     }
 
