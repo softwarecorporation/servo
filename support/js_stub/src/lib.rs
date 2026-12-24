@@ -6386,14 +6386,6 @@ pub mod gc {
         pub fn set(&mut self, val: T) {
             self.value = val;
         }
-        pub fn safe_to_jsval<C, G>(
-            &self,
-            _cx: C,
-            mut rval: jsapi::MutableHandleValue<'_>,
-            _can_gc: G,
-        ) {
-            rval.set(jsapi::JSVal::default());
-        }
     }
     impl<'a> RootedGuard<'a, Vec<jsapi::JSVal>> {
         pub fn handle_mut_at(&mut self, index: usize) -> jsapi::MutableHandle<'_, jsapi::JSVal> {

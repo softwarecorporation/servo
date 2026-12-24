@@ -6,6 +6,36 @@ use super::{object_value, store_object, with_scope};
 use crate::jsapi::JSObject;
 use rusty_v8 as v8;
 
+pub enum QueuingStrategy {
+    Count,
+    ByteLength,
+}
+
+pub fn size_function(strategy: QueuingStrategy) -> *mut JSObject {
+    fn count(_: &mut v8::PinScope, _: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+        rv.set_int32(1);
+    }
+
+    fn byte_length(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+        let key = v8::String::new(scope, "byteLength").unwrap();
+        if let Some(value) = super::iterator::get_v(scope, args.get(0), key.into()) {
+            rv.set(value);
+        }
+    }
+
+    with_scope(|scope| {
+        let function = match strategy {
+            QueuingStrategy::Count => v8::Function::builder(count).length(0),
+            QueuingStrategy::ByteLength => v8::Function::builder(byte_length).length(1),
+        }
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+        .expect("create queuing strategy function");
+        function.set_name(v8::String::new(scope, "size").unwrap());
+        store_object(scope, function.into())
+    })
+}
+
 pub fn chunk_bytes(value: crate::jsapi::JSVal) -> Option<Vec<u8>> {
     with_scope(|scope| {
         let value = crate::bindings_bridge::jsval_to_v8(scope, value)?;

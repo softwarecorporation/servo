@@ -121,8 +121,8 @@ impl Callback for StartAlgorithmRejectionHandler {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct ValueWithSize {
     /// <https://streams.spec.whatwg.org/#value-with-size-value>
-    #[ignore_malloc_size_of = "Heap is measured by mozjs"]
-    pub(crate) value: Box<Heap<JSVal>>,
+    #[ignore_malloc_size_of = "Inline value; V8 owns any referenced object"]
+    pub(crate) value: JSVal,
     /// <https://streams.spec.whatwg.org/#value-with-size-size>
     pub(crate) size: f64,
 }
@@ -156,7 +156,7 @@ impl EnqueuedValue {
                 rooted!(&in(cx) let mut array_buffer_ptr = ptr::null_mut::<JSObject>());
                 create_buffer_source::<Uint8>(cx, chunk, array_buffer_ptr.handle_mut())
                     .expect("failed to create buffer source for native chunk.");
-                array_buffer_ptr.safe_to_jsval(cx, rval, ());
+                array_buffer_ptr.safe_to_jsval(cx, rval);
             },
             EnqueuedValue::Js(value_with_size) => value_with_size.value.safe_to_jsval(cx, rval),
             EnqueuedValue::CloseSentinel => {
@@ -674,7 +674,7 @@ impl ReadableStreamDefaultController {
                 let res = self
                     .queue
                     .enqueue_value_with_size(EnqueuedValue::Js(ValueWithSize {
-                        value: Heap::boxed(chunk.get()),
+                        value: chunk.get(),
                         size,
                     }));
                 if let Err(error) = res {

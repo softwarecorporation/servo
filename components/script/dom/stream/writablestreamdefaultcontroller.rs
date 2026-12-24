@@ -967,7 +967,7 @@ impl WritableStreamDefaultController {
         let enqueue_result = self
             .queue
             .enqueue_value_with_size(EnqueuedValue::Js(ValueWithSize {
-                value: Heap::boxed(chunk.get()),
+                value: chunk.get(),
                 size: chunk_size,
             }));
 

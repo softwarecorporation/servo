@@ -67,10 +67,10 @@ fn callable(value: v8::Local<v8::Value>) -> Option<v8::Local<v8::Object>> {
     object.is_callable().then_some(object)
 }
 
-fn get_symbol<'s>(
+pub(super) fn get_v<'s>(
     scope: &v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
-    key: v8::Local<'s, v8::Symbol>,
+    key: v8::Local<'s, v8::Name>,
 ) -> Option<v8::Local<'s, v8::Value>> {
     let object = value.to_object(scope)?;
     if value.is_object() {
@@ -109,10 +109,10 @@ fn get_symbol<'s>(
 pub fn acquire(value: JSVal) -> Result<(JSVal, JSVal, bool), ()> {
     checked("Expected an iterable with an iterator object", |scope| {
         let value = jsval_to_v8(scope, value)?;
-        let mut method = get_symbol(scope, value, v8::Symbol::get_async_iterator(scope))?;
+        let mut method = get_v(scope, value, v8::Symbol::get_async_iterator(scope).into())?;
         let is_sync = method.is_null_or_undefined();
         if is_sync {
-            method = get_symbol(scope, value, v8::Symbol::get_iterator(scope))?;
+            method = get_v(scope, value, v8::Symbol::get_iterator(scope).into())?;
         }
         let iterator = callable(method)?.call_as_function(scope, value, &[])?;
         let object = v8::Local::<v8::Object>::try_from(iterator).ok()?;

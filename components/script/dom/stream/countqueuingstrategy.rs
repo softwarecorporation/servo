@@ -6,9 +6,8 @@ use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::jsapi::CallArgs;
-use js::jsval::{Int32Value, JSVal};
 use js::rust::{HandleObject, HandleValue};
+use js::v8_glue::stream_buffers::{self, QueuingStrategy as Strategy};
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx};
 
 use crate::dom::bindings::callback::ExceptionHandling;
@@ -20,7 +19,7 @@ use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::types::GlobalScope;
-use crate::native_fn;
+use crate::realms::enter_auto_realm;
 
 #[dom_struct]
 pub(crate) struct CountQueuingStrategy {
@@ -71,25 +70,18 @@ impl CountQueuingStrategyMethods<crate::DomTypeHolder> for CountQueuingStrategy 
             return Ok(fun);
         }
 
-        // Step 1. Let steps be the following steps, given chunk
-        // Note: See ByteLengthQueuingStrategySize instead.
-
-        // Step 2. Let F be !CreateBuiltinFunction(steps, 1, "size", « »,
-        // globalObject’s relevant Realm).
-        let fun = native_fn!(cx, count_queuing_strategy_size, c"size", 0, 0);
-        // Step 3. Set globalObject’s count queuing strategy size function to
-        // a Function that represents a reference to F,
-        // with callback context equal to globalObject’s relevant settings object.
+        let fun = size_function(cx, &global, Strategy::Count);
         global.set_count_queuing_strategy_size(fun.clone());
         Ok(fun)
     }
 }
 
-/// <https://streams.spec.whatwg.org/#count-queuing-strategy-size-function>
-pub(crate) fn count_queuing_strategy_size(_cx: &mut JSContext, args: CallArgs) -> bool {
-    // Step 1.1. Return 1.
-    args.rval().set(Int32Value(1));
-    true
+#[expect(unsafe_code)]
+pub(super) fn size_function(cx: &mut JSContext, global: &GlobalScope, strategy: Strategy) -> Rc<Function> {
+    let mut realm = enter_auto_realm(cx, global);
+    let function = stream_buffers::size_function(strategy);
+    // SAFETY: V8 created and rooted this callable in the strategy's realm.
+    unsafe { Function::new(&mut realm.current_realm(), function) }
 }
 
 /// Extract the high water mark from a QueuingStrategy.
