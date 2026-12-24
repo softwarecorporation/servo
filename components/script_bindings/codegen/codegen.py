@@ -2187,9 +2187,9 @@ class AttrDefiner(PropertyDefiner):
         self.unforgeable = unforgeable
         self.crossorigin = crossorigin
 
-        if not static and not unforgeable and not crossorigin and not (
-                descriptor.interface.isNamespace() or descriptor.interface.isCallback()
-        ):
+        # A namespace owns its tag directly; an interface puts it on the prototype.
+        if (not unforgeable and not crossorigin and not descriptor.interface.isCallback()
+                and static == descriptor.interface.isNamespace()):
             self.regular.append({
                 "name": "@@toStringTag",
                 "attr": None,
