@@ -6,7 +6,6 @@ use std::cell::Cell;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::conversions::ToJSValConvertible;
 use js::jsapi::Heap;
 use js::jsval::{DoubleValue, JSVal, NullValue, ObjectValue, UndefinedValue};
 use js::rust::HandleValue;
@@ -39,6 +38,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::indexeddb::idbcursor::{IDBCursor, iterate_cursor};
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
+use crate::dom::indexeddb::idbrecord::IDBRecord;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
 use crate::indexeddb::key_type_to_jsval;
 use crate::realms::enter_auto_realm;
@@ -55,6 +55,7 @@ pub enum IdbResult {
     Keys(Vec<IndexedDBKeyType>),
     Value(Vec<u8>),
     Values(Vec<Vec<u8>>),
+    Records(Vec<IndexedDBRecord>),
     Count(u64),
     Iterate(Option<IndexedDBRecord>),
     Error(Error),
@@ -70,6 +71,12 @@ impl From<IndexedDBKeyType> for IdbResult {
 impl From<Vec<IndexedDBKeyType>> for IdbResult {
     fn from(value: Vec<IndexedDBKeyType>) -> Self {
         IdbResult::Keys(value)
+    }
+}
+
+impl From<Vec<IndexedDBRecord>> for IdbResult {
+    fn from(records: Vec<IndexedDBRecord>) -> Self {
+        Self::Records(records)
     }
 }
 
@@ -176,7 +183,29 @@ impl RequestListener {
                     for (i, key) in keys.into_iter().enumerate() {
                         key_type_to_jsval(cx, &key, array.handle_mut_at(i));
                     }
-                    array.safe_to_jsval(cx, answer.handle_mut());
+                    answer.handle_mut().set(js::v8_glue::sequence_to_jsval(array.take()));
+                },
+                IdbResult::Records(records) => {
+                    rooted!(&in(cx) let mut array = vec![JSVal::default(); records.len()]);
+                    for (i, record) in records.into_iter().enumerate() {
+                        let record = match IDBRecord::new(cx, &global, record) {
+                            Ok(record) => record,
+                            Err(e) => {
+                                Self::handle_async_request_error(
+                                    &global,
+                                    cx,
+                                    request,
+                                    e,
+                                    self.request_id,
+                                );
+                                return;
+                            },
+                        };
+                        array
+                            .handle_mut_at(i)
+                            .set(ObjectValue(*record.reflector().get_jsobject()));
+                    }
+                    answer.handle_mut().set(js::v8_glue::sequence_to_jsval(array.take()));
                 },
                 IdbResult::Value(serialized_data) => {
                     let result = postcard::from_bytes(&serialized_data)
@@ -210,7 +239,7 @@ impl RequestListener {
                             return;
                         };
                     }
-                    values.safe_to_jsval(cx, answer.handle_mut());
+                    answer.handle_mut().set(js::v8_glue::sequence_to_jsval(values.take()));
                 },
                 IdbResult::Count(count) => {
                     answer.handle_mut().set(DoubleValue(count as f64));

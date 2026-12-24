@@ -4,8 +4,9 @@
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::gc::MutableHandleValue;
+use js::jsapi::Heap;
+use js::jsval::JSVal;
 use script_bindings::codegen::GenericBindings::IDBIndexBinding::IDBIndexMethods;
-use script_bindings::conversions::SafeToJSValConvertible;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 use script_bindings::str::DOMString;
 
@@ -22,6 +23,8 @@ pub(crate) struct IDBIndex {
     multi_entry: bool,
     unique: bool,
     key_path: KeyPath,
+    #[ignore_malloc_size_of = "V8"]
+    key_path_array: Heap<JSVal>,
 }
 
 impl IDBIndex {
@@ -39,6 +42,7 @@ impl IDBIndex {
             multi_entry,
             unique,
             key_path,
+            key_path_array: Heap::default(),
         }
     }
 
@@ -83,13 +87,6 @@ impl IDBIndexMethods<crate::DomTypeHolder> for IDBIndex {
 
     /// <https://www.w3.org/TR/IndexedDB/#dom-idbindex-keypath>
     fn KeyPath(&self, cx: &mut JSContext, retval: MutableHandleValue) {
-        match &self.key_path {
-            KeyPath::String(string) => {
-                string.safe_to_jsval(cx, retval);
-            },
-            KeyPath::StringSequence(sequence) => {
-                sequence.safe_to_jsval(cx, retval);
-            },
-        }
+        self.key_path.reflect(cx, &self.key_path_array, retval);
     }
 }

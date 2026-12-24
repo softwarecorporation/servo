@@ -135,27 +135,39 @@ impl SqliteEngine {
         Ok(connection)
     }
 
+    fn read_query(
+        store_id: i32,
+        key_range: IndexedDBKeyRange,
+        count: Option<u32>,
+        reverse: bool,
+    ) -> sea_query::SelectStatement {
+        use object_data_model::Column;
+        use sea_query::Order;
+
+        let mut query = sea_query::Query::select();
+        query
+            .from(Column::Table)
+            .and_where(range_to_query(key_range).and(Expr::col(Column::ObjectStoreId).is(store_id)))
+            .order_by(Column::Key, if reverse { Order::Desc } else { Order::Asc });
+        // IndexedDB treats an omitted count and a count of zero as unlimited.
+        if let Some(count) = count.filter(|count| *count != 0) {
+            query.limit(u64::from(count));
+        }
+        query
+    }
+
     fn get(
         connection: &Connection,
         store: object_store_model::Model,
         key_range: IndexedDBKeyRange,
-    ) -> Result<Option<object_data_model::Model>, Error> {
-        let query = range_to_query(key_range);
-        let (sql, values) = sea_query::Query::select()
-            .from(object_data_model::Column::Table)
-            .columns(vec![
-                object_data_model::Column::ObjectStoreId,
-                object_data_model::Column::Key,
-                object_data_model::Column::Data,
-            ])
-            .and_where(query.and(Expr::col(object_data_model::Column::ObjectStoreId).is(store.id)))
-            .limit(1)
+        column: object_data_model::Column,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let (sql, values) = Self::read_query(store.id, key_range, Some(1), false)
+            .column(column)
             .build_rusqlite(SqliteQueryBuilder);
         connection
             .prepare(&sql)?
-            .query_one(&*values.as_params(), |row| {
-                object_data_model::Model::try_from(row)
-            })
+            .query_one(&*values.as_params(), |row| row.get(0))
             .optional()
     }
 
@@ -164,7 +176,7 @@ impl SqliteEngine {
         store: object_store_model::Model,
         key_range: IndexedDBKeyRange,
     ) -> Result<Option<Vec<u8>>, Error> {
-        Self::get(connection, store, key_range).map(|opt| opt.map(|model| model.key))
+        Self::get(connection, store, key_range, object_data_model::Column::Key)
     }
 
     fn get_item(
@@ -172,37 +184,7 @@ impl SqliteEngine {
         store: object_store_model::Model,
         key_range: IndexedDBKeyRange,
     ) -> Result<Option<Vec<u8>>, Error> {
-        Self::get(connection, store, key_range).map(|opt| opt.map(|model| model.data))
-    }
-
-    fn get_all(
-        connection: &Connection,
-        store: object_store_model::Model,
-        key_range: IndexedDBKeyRange,
-        count: Option<u32>,
-    ) -> Result<Vec<object_data_model::Model>, Error> {
-        let query = range_to_query(key_range);
-        let mut sql_query = sea_query::Query::select();
-        sql_query
-            .from(object_data_model::Column::Table)
-            .columns(vec![
-                object_data_model::Column::ObjectStoreId,
-                object_data_model::Column::Key,
-                object_data_model::Column::Data,
-            ])
-            .and_where(query.and(Expr::col(object_data_model::Column::ObjectStoreId).is(store.id)))
-            .order_by(object_data_model::Column::Key, sea_query::Order::Asc);
-        if let Some(count) = count {
-            sql_query.limit(count as u64);
-        }
-        let (sql, values) = sql_query.build_rusqlite(SqliteQueryBuilder);
-        let mut stmt = connection.prepare(&sql)?;
-        let models = stmt
-            .query_and_then(&*values.as_params(), |row| {
-                object_data_model::Model::try_from(row)
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(models)
+        Self::get(connection, store, key_range, object_data_model::Column::Data)
     }
 
     fn get_all_keys(
@@ -210,9 +192,16 @@ impl SqliteEngine {
         store: object_store_model::Model,
         key_range: IndexedDBKeyRange,
         count: Option<u32>,
-    ) -> Result<Vec<Vec<u8>>, Error> {
-        Self::get_all(connection, store, key_range, count)
-            .map(|models| models.into_iter().map(|m| m.key).collect())
+        reverse: bool,
+    ) -> Result<Vec<IndexedDBKeyType>, Error> {
+        let (sql, values) = Self::read_query(store.id, key_range, count, reverse)
+            .column(object_data_model::Column::Key)
+            .build_rusqlite(SqliteQueryBuilder);
+        let mut stmt = connection.prepare_cached(&sql)?;
+        stmt.query_map(&*values.as_params(), |row| {
+            encoding::deserialize(row.get_ref(0)?.as_blob()?).ok_or(Error::InvalidQuery)
+        })?
+        .collect()
     }
 
     fn get_all_items(
@@ -220,9 +209,39 @@ impl SqliteEngine {
         store: object_store_model::Model,
         key_range: IndexedDBKeyRange,
         count: Option<u32>,
+        reverse: bool,
     ) -> Result<Vec<Vec<u8>>, Error> {
-        Self::get_all(connection, store, key_range, count)
-            .map(|models| models.into_iter().map(|m| m.data).collect())
+        let (sql, values) = Self::read_query(store.id, key_range, count, reverse)
+            .column(object_data_model::Column::Data)
+            .build_rusqlite(SqliteQueryBuilder);
+        let mut stmt = connection.prepare_cached(&sql)?;
+        stmt.query_map(&*values.as_params(), |row| row.get(0))?
+            .collect()
+    }
+
+    fn get_all_records(
+        connection: &Connection,
+        store: object_store_model::Model,
+        key_range: IndexedDBKeyRange,
+        count: Option<u32>,
+        reverse: bool,
+    ) -> Result<Vec<IndexedDBRecord>, Error> {
+        use object_data_model::Column;
+
+        let (sql, values) = Self::read_query(store.id, key_range, count, reverse)
+            .columns([Column::Key, Column::Data])
+            .build_rusqlite(SqliteQueryBuilder);
+        let mut stmt = connection.prepare(&sql)?;
+        stmt.query_map(&*values.as_params(), |row| {
+            let key =
+                encoding::deserialize(row.get_ref(0)?.as_blob()?).ok_or(Error::InvalidQuery)?;
+            Ok(IndexedDBRecord {
+                primary_key: key.clone(),
+                key,
+                value: row.get(1)?,
+            })
+        })?
+        .collect()
     }
 
     fn cursor_record(
@@ -234,19 +253,15 @@ impl SqliteEngine {
         offset: u32,
     ) -> Result<Option<IndexedDBRecord>, Error> {
         use object_data_model::Column;
-        use sea_query::Order;
 
         // Seek on the (object_store_id, key) primary key. Reissue the query at
         // each step so writes earlier in the transaction remain visible.
-        let mut query = sea_query::Query::select();
-        query.from(Column::Table).column(Column::Key);
+        let mut query = Self::read_query(store.id, key_range, Some(1), reverse);
+        query.column(Column::Key);
         if !key_only {
             query.column(Column::Data);
         }
         let (sql, values) = query
-            .and_where(range_to_query(key_range).and(Expr::col(Column::ObjectStoreId).is(store.id)))
-            .order_by(Column::Key, if reverse { Order::Desc } else { Order::Asc })
-            .limit(1)
             .offset(u64::from(offset))
             .build_rusqlite(SqliteQueryBuilder);
         connection
@@ -507,14 +522,10 @@ impl KvsEngine for SqliteEngine {
                         callback,
                         key_range,
                         count,
+                        reverse,
                     }) => {
                         let _ = callback.send(
-                            Self::get_all_keys(&connection, object_store, key_range, count)
-                                .map(|keys| {
-                                    keys.into_iter()
-                                        .map(|k| encoding::deserialize(&k).unwrap())
-                                        .collect()
-                                })
+                            Self::get_all_keys(&connection, object_store, key_range, count, reverse)
                                 .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
                         );
                     },
@@ -522,9 +533,21 @@ impl KvsEngine for SqliteEngine {
                         callback,
                         key_range,
                         count,
+                        reverse,
                     }) => {
                         let _ = callback.send(
-                            Self::get_all_items(&connection, object_store, key_range, count)
+                            Self::get_all_items(&connection, object_store, key_range, count, reverse)
+                                .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
+                        );
+                    },
+                    AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllRecords {
+                        callback,
+                        key_range,
+                        count,
+                        reverse,
+                    }) => {
+                        let _ = callback.send(
+                            Self::get_all_records(&connection, object_store, key_range, count, reverse)
                                 .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
                         );
                     },
@@ -1192,6 +1215,7 @@ mod tests {
                                 false,
                             ),
                             count: None,
+                            reverse: false,
                         }),
                     },
                     KvsOperation {
@@ -1250,6 +1274,176 @@ mod tests {
     }
 
     #[test]
+    fn test_read_projections_respect_count_direction_and_record_order() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        super::create::create_tables(&connection).unwrap();
+        connection
+            .execute(
+                "INSERT INTO object_store (name) VALUES ('store'), ('other')",
+                [],
+            )
+            .unwrap();
+        let store = SqliteEngine::object_store_by_name(&connection, "store").unwrap();
+        let other = SqliteEngine::object_store_by_name(&connection, "other").unwrap();
+        let payload = |number: i32| postcard::to_stdvec(&vec![number as u8, 0x80]).unwrap();
+        for number in [4, 1, 5, 2, 3] {
+            SqliteEngine::put_item(
+                &connection,
+                store.clone(),
+                IndexedDBKeyType::Number(f64::from(number)),
+                payload(number),
+                false,
+                None,
+            )
+            .unwrap();
+        }
+        SqliteEngine::put_item(
+            &connection,
+            other,
+            IndexedDBKeyType::Number(2.0),
+            payload(99),
+            false,
+            None,
+        )
+        .unwrap();
+        let range = || {
+            IndexedDBKeyRange::new(
+                Some(IndexedDBKeyType::Number(1.0)),
+                Some(IndexedDBKeyType::Number(5.0)),
+                true,
+                true,
+            )
+        };
+        for (count, reverse, expected) in [
+            (None, false, vec![2, 3, 4]),
+            (Some(0), false, vec![2, 3, 4]),
+            (Some(2), false, vec![2, 3]),
+            (Some(10), false, vec![2, 3, 4]),
+            (None, true, vec![4, 3, 2]),
+            (Some(0), true, vec![4, 3, 2]),
+            (Some(2), true, vec![4, 3]),
+            (Some(10), true, vec![4, 3, 2]),
+        ] {
+            let keys = SqliteEngine::get_all_keys(
+                &connection,
+                store.clone(),
+                range(),
+                count,
+                reverse,
+            )
+            .unwrap();
+            assert_eq!(
+                keys,
+                expected
+                    .iter()
+                    .map(|&number| IndexedDBKeyType::Number(f64::from(number)))
+                    .collect::<Vec<_>>(),
+                "keys: count={count:?}, reverse={reverse}",
+            );
+            let values = SqliteEngine::get_all_items(
+                &connection,
+                store.clone(),
+                range(),
+                count,
+                reverse,
+            )
+            .unwrap();
+            assert_eq!(
+                values,
+                expected.iter().map(|&number| payload(number)).collect::<Vec<_>>(),
+                "values: count={count:?}, reverse={reverse}",
+            );
+            let records = SqliteEngine::get_all_records(
+                &connection,
+                store.clone(),
+                range(),
+                count,
+                reverse,
+            )
+            .unwrap();
+            assert_eq!(
+                records
+                    .into_iter()
+                    .map(|record| (record.key, record.primary_key, record.value))
+                    .collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .map(|&number| {
+                        let key = IndexedDBKeyType::Number(f64::from(number));
+                        (key.clone(), key, payload(number))
+                    })
+                    .collect::<Vec<_>>(),
+                "records: count={count:?}, reverse={reverse}",
+            );
+        }
+        assert_eq!(
+            SqliteEngine::get_key(&connection, store.clone(), range()).unwrap(),
+            Some(encoding::serialize(&IndexedDBKeyType::Number(2.0))),
+        );
+        assert_eq!(
+            SqliteEngine::get_item(&connection, store.clone(), range()).unwrap(),
+            Some(payload(2)),
+        );
+        let missing = || IndexedDBKeyRange::only(IndexedDBKeyType::Number(9.0));
+        assert_eq!(
+            SqliteEngine::get_key(&connection, store.clone(), missing()).unwrap(),
+            None,
+        );
+        assert_eq!(
+            SqliteEngine::get_item(&connection, store.clone(), missing()).unwrap(),
+            None,
+        );
+        assert!(
+            SqliteEngine::get_all_keys(&connection, store.clone(), missing(), Some(0), true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            SqliteEngine::get_all_items(&connection, store.clone(), missing(), Some(0), true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            SqliteEngine::get_all_records(&connection, store, missing(), Some(0), true)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_key_projections_do_not_materialize_values() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        super::create::create_tables(&connection).unwrap();
+        connection
+            .execute("INSERT INTO object_store (name) VALUES ('store')", [])
+            .unwrap();
+        let store = SqliteEngine::object_store_by_name(&connection, "store").unwrap();
+        let key = encoding::serialize(&IndexedDBKeyType::Number(1.0));
+        // A non-blob value makes an accidental Vec<u8> read fail in rusqlite.
+        connection
+            .execute(
+                "INSERT INTO object_data (object_store_id, key, data) VALUES (?, ?, 'not a blob')",
+                rusqlite::params![store.id, key],
+            )
+            .unwrap();
+        assert_eq!(
+            SqliteEngine::get_key(&connection, store.clone(), IndexedDBKeyRange::default()).unwrap(),
+            Some(key.clone()),
+        );
+        assert_eq!(
+            SqliteEngine::get_all_keys(
+                &connection,
+                store,
+                IndexedDBKeyRange::default(),
+                Some(0),
+                false,
+            )
+            .unwrap(),
+            vec![IndexedDBKeyType::Number(1.0)],
+        );
+    }
+
+    #[test]
     fn test_delete_item_range_respects_open_bounds() {
         fn remaining_keys_after_delete(
             lower: i32,
@@ -1299,10 +1493,10 @@ mod tests {
             )
             .expect("Failed to delete key range");
 
-            SqliteEngine::get_all_keys(&db.connection, store, IndexedDBKeyRange::default(), None)
+            SqliteEngine::get_all_keys(&db.connection, store, IndexedDBKeyRange::default(), None, false)
                 .expect("Failed to read remaining keys")
                 .into_iter()
-                .map(|raw_key| match encoding::deserialize(&raw_key).unwrap() {
+                .map(|key| match key {
                     IndexedDBKeyType::Number(number) => number as i32,
                     other => panic!("Expected numeric key, got {other:?}"),
                 })

@@ -8,10 +8,13 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::conversions::ToJSValConvertible;
 use js::gc::MutableHandleValue;
-use js::jsval::NullValue;
+use js::jsapi::Heap;
+use js::jsval::{JSVal, NullValue};
 use js::rust::HandleValue;
 use script_bindings::cell::DomRefCell;
-use script_bindings::codegen::GenericBindings::IDBObjectStoreBinding::IDBIndexParameters;
+use script_bindings::codegen::GenericBindings::IDBObjectStoreBinding::{
+    IDBGetAllOptions, IDBIndexParameters,
+};
 use script_bindings::codegen::GenericUnionTypes::StringOrStringSequence;
 use script_bindings::error::ErrorResult;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
@@ -29,6 +32,7 @@ use crate::dom::bindings::codegen::Bindings::IDBTransactionBinding::{
 };
 // We need to alias this name, otherwise test-tidy complains at &String reference.
 use crate::dom::bindings::codegen::UnionTypes::StringOrStringSequence as StrOrStringSequence;
+use crate::dom::bindings::conversions::{ConversionResult, root_from_handlevalue};
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
@@ -37,6 +41,7 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::structuredclone;
 use crate::dom::domstringlist::DOMStringList;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::idbkeyrange::IDBKeyRange;
 use crate::dom::indexeddb::idbcursor::{IDBCursor, ObjectStoreOrIndex};
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
 use crate::dom::indexeddb::idbindex::IDBIndex;
@@ -51,6 +56,25 @@ use crate::indexeddb::{
 pub enum KeyPath {
     String(DOMString),
     StringSequence(Vec<DOMString>),
+}
+
+impl KeyPath {
+    pub(super) fn reflect(
+        &self,
+        cx: &mut JSContext,
+        cached: &Heap<JSVal>,
+        mut out: MutableHandleValue,
+    ) {
+        // Mutating the exposed array must not change the path used to extract keys.
+        match self {
+            Self::String(path) => path.safe_to_jsval(cx, out),
+            Self::StringSequence(_) if cached.get().is_object() => out.set(cached.get()),
+            Self::StringSequence(paths) => {
+                paths.safe_to_jsval(cx, out.reborrow());
+                cached.set(out.get());
+            },
+        }
+    }
 }
 
 impl From<StringOrStringSequence> for KeyPath {
@@ -98,6 +122,8 @@ pub struct IDBObjectStore {
     reflector_: Reflector,
     name: DomRefCell<DOMString>,
     key_path: Option<KeyPath>,
+    #[ignore_malloc_size_of = "V8"]
+    key_path_array: Heap<JSVal>,
     index_set: DomRefCell<HashMap<DOMString, Dom<IDBIndex>>>,
     abort_state_on_abort: DomRefCell<Option<IDBObjectStoreRollbackState>>,
     transaction: Dom<IDBTransaction>,
@@ -148,6 +174,7 @@ impl IDBObjectStore {
             reflector_: Reflector::new(),
             name: DomRefCell::new(name),
             key_path,
+            key_path_array: Heap::default(),
             index_set: DomRefCell::new(HashMap::new()),
             abort_state_on_abort: DomRefCell::new(Some(IDBObjectStoreRollbackState {
                 newly_created_during_transaction,
@@ -551,6 +578,49 @@ impl IDBObjectStore {
         .inspect(|request| cursor.set_request(request))
     }
 
+    fn bulk_query(
+        &self,
+        cx: &mut JSContext,
+        query: HandleValue,
+        count: Option<u32>,
+    ) -> Fallible<(indexeddb::IndexedDBKeyRange, Option<u32>, bool)> {
+        self.verify_not_deleted()?;
+        self.check_transaction_active()?;
+        if query.is_object() {
+            let obj = query.to_object();
+            // Invalid Dates, detached buffers and sparse arrays are still keys,
+            // so conversion must reject them rather than read dictionary members.
+            if js::v8_glue::date_value(obj).is_none()
+                && js::v8_glue::native_array_length(obj).is_none()
+                && !js::v8_glue::is_array_buffer(obj)
+                && !js::v8_glue::is_array_buffer_view(obj)
+                && root_from_handlevalue::<IDBKeyRange>(query, cx.into()).is_err()
+            {
+                let options = match IDBGetAllOptions::new(cx, query) {
+                    Ok(ConversionResult::Success(options)) => options,
+                    Ok(ConversionResult::Failure(error)) => {
+                        return Err(Error::Type(error.into_owned()));
+                    },
+                    Err(()) => return Err(Error::JSFailed),
+                };
+                return Self::bulk_options(cx, &options);
+            }
+        }
+        Ok((convert_value_to_key_range(cx, query, None)?, count, false))
+    }
+
+    fn bulk_options(
+        cx: &mut JSContext,
+        options: &IDBGetAllOptions,
+    ) -> Fallible<(indexeddb::IndexedDBKeyRange, Option<u32>, bool)> {
+        let range = convert_value_to_key_range(cx, options.query.handle(), None)?;
+        let reverse = matches!(
+            options.direction,
+            IDBCursorDirection::Prev | IDBCursorDirection::Prevunique
+        );
+        Ok((range, options.count, reverse))
+    }
+
     pub(crate) fn add_index(
         &self,
         cx: &mut JSContext,
@@ -715,80 +785,77 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         })
     }
 
-    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-getall>
+    /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-getall>
     fn GetAll(
         &self,
         cx: &mut JSContext,
         query: HandleValue,
         count: Option<u32>,
     ) -> Fallible<DomRoot<IDBRequest>> {
-        // Step 1. Let transaction be this’s transaction.
-        // Step 2. Let store be this's object store.
-        // Step 3. If store has been deleted, throw an "InvalidStateError" DOMException.
-        self.verify_not_deleted()?;
-
-        // Step 4. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-        self.check_transaction_active()?;
-
-        // Step 5. Let range be the result of converting a value to a key range with query and true. Rethrow any exceptions.
-        let serialized_query = convert_value_to_key_range(cx, query, None);
-
-        // Step 6. Run the steps to asynchronously execute a request and return the IDBRequest created by these steps.
-        // The steps are run with this object store handle as source and the steps to retrieve a key from an object
-        // store as operation, using store and range.
-        serialized_query.and_then(|q| {
-            IDBRequest::execute_async(
-                cx,
-                self,
-                |callback| {
-                    AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllItems {
-                        callback,
-                        key_range: q,
-                        count,
-                    })
-                },
-                None,
-                None,
-            )
-        })
+        let (key_range, count, reverse) = self.bulk_query(cx, query, count)?;
+        IDBRequest::execute_async(
+            cx,
+            self,
+            |callback| {
+                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllItems {
+                    callback,
+                    key_range,
+                    count,
+                    reverse,
+                })
+            },
+            None,
+            None,
+        )
     }
 
-    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-getallkeys>
+    /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-getallkeys>
     fn GetAllKeys(
         &self,
         cx: &mut JSContext,
         query: HandleValue,
         count: Option<u32>,
     ) -> Fallible<DomRoot<IDBRequest>> {
-        // Step 1. Let transaction be this’s transaction.
-        // Step 2. Let store be this's object store.
-        // Step 3. If store has been deleted, throw an "InvalidStateError" DOMException.
+        let (key_range, count, reverse) = self.bulk_query(cx, query, count)?;
+        IDBRequest::execute_async(
+            cx,
+            self,
+            |callback| {
+                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllKeys {
+                    callback,
+                    key_range,
+                    count,
+                    reverse,
+                })
+            },
+            None,
+            None,
+        )
+    }
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-getallrecords>
+    fn GetAllRecords(
+        &self,
+        cx: &mut JSContext,
+        options: script_bindings::trace::RootedTraceableBox<IDBGetAllOptions>,
+    ) -> Fallible<DomRoot<IDBRequest>> {
         self.verify_not_deleted()?;
-
-        // Step 4. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
         self.check_transaction_active()?;
-
-        // Step 5. Let range be the result of converting a value to a key range with query and true. Rethrow any exceptions.
-        let serialized_query = convert_value_to_key_range(cx, query, None);
-
-        // Step 6. Run the steps to asynchronously execute a request and return the IDBRequest created by these steps.
-        // The steps are run with this object store handle as source and the steps to retrieve a key from an object
-        // store as operation, using store and range.
-        serialized_query.and_then(|q| {
-            IDBRequest::execute_async(
-                cx,
-                self,
-                |callback| {
-                    AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllKeys {
-                        callback,
-                        key_range: q,
-                        count,
-                    })
-                },
-                None,
-                None,
-            )
-        })
+        let (key_range, count, reverse) = Self::bulk_options(cx, &options)?;
+        IDBRequest::execute_async(
+            cx,
+            self,
+            |callback| {
+                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllRecords {
+                    callback,
+                    key_range,
+                    count,
+                    reverse,
+                })
+            },
+            None,
+            None,
+        )
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-count>
@@ -897,8 +964,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-keypath>
     fn KeyPath(&self, cx: &mut JSContext, mut ret_val: MutableHandleValue) {
         match &self.key_path {
-            Some(KeyPath::String(path)) => path.safe_to_jsval(cx, ret_val),
-            Some(KeyPath::StringSequence(paths)) => paths.safe_to_jsval(cx, ret_val),
+            Some(path) => path.reflect(cx, &self.key_path_array, ret_val),
             None => ret_val.set(NullValue()),
         }
     }

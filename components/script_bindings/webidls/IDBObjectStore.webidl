@@ -22,10 +22,11 @@ interface IDBObjectStore {
   [NewObject, Throws] IDBRequest clear();
   [NewObject, Throws] IDBRequest get(any query);
   [NewObject, Throws] IDBRequest getKey(any query);
-  [NewObject, Throws] IDBRequest getAll(optional any query,
+  [NewObject, Throws] IDBRequest getAll(optional any queryOrOptions,
                                 optional [EnforceRange] unsigned long count);
-  [NewObject, Throws] IDBRequest getAllKeys(optional any query,
+  [NewObject, Throws] IDBRequest getAllKeys(optional any queryOrOptions,
                                     optional [EnforceRange] unsigned long count);
+  [NewObject, Throws] IDBRequest getAllRecords(optional IDBGetAllOptions options = {});
   [NewObject, Throws] IDBRequest count(optional any query);
 
   [NewObject, Throws] IDBRequest openCursor(optional any query,
@@ -39,6 +40,13 @@ interface IDBObjectStore {
                                    (DOMString or sequence<DOMString>) keyPath,
                                    optional IDBIndexParameters options = {});
   [Throws] undefined deleteIndex(DOMString name);
+};
+
+// https://w3c.github.io/IndexedDB/#dictdef-idbgetalloptions
+dictionary IDBGetAllOptions {
+  any query = null;
+  [EnforceRange] unsigned long count;
+  IDBCursorDirection direction = "next";
 };
 
 // https://w3c.github.io/IndexedDB/#dictdef-idbindexparameters
