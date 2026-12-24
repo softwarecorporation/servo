@@ -77,7 +77,10 @@ impl ServiceWorker {
             WorkerScriptMsg::DOMMessage(MessageData {
                 origin,
                 pipeline_id,
-                data: Box::new(data),
+                data: Box::new(crate::dom::bindings::structuredclone::WorkerData {
+                    data,
+                    buffers: Vec::new(),
+                }),
             }),
         ));
     }

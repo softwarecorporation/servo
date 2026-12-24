@@ -627,7 +627,7 @@ impl DedicatedWorkerGlobalScope {
     }
 
     pub(crate) fn fire_queued_messages(&self, cx: &mut JSContext) {
-        let queue: Vec<_> = self.queued_worker_tasks.borrow_mut().drain(..).collect();
+        let queue = std::mem::take(&mut *self.queued_worker_tasks.borrow_mut());
         for msg in queue {
             if self.upcast::<WorkerGlobalScope>().is_closing() {
                 return;
@@ -643,7 +643,7 @@ impl DedicatedWorkerGlobalScope {
         let cx = &mut realm;
         rooted!(&in(cx) let mut message = UndefinedValue());
         if let Ok(ports) =
-            structuredclone::read(cx, scope.upcast(), *msg.data, message.handle_mut())
+            structuredclone::read_worker(cx, scope.upcast(), *msg.data, message.handle_mut())
         {
             MessageEvent::dispatch_jsval(
                 cx,
@@ -742,7 +742,7 @@ impl DedicatedWorkerGlobalScope {
         message: HandleValue,
         transfer: CustomAutoRooterGuard<Vec<*mut JSObject>>,
     ) -> ErrorResult {
-        let data = structuredclone::write(cx, message, Some(transfer))?;
+        let data = structuredclone::write_worker(cx, message, transfer)?;
         let worker = self.worker.borrow().as_ref().unwrap().clone();
         let global_scope = self.upcast::<GlobalScope>();
         let pipeline_id = global_scope.pipeline_id();

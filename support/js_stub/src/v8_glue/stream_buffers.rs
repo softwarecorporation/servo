@@ -6,7 +6,7 @@ use super::{object_value, store_object, with_scope};
 use crate::jsapi::JSObject;
 use rusty_v8 as v8;
 
-pub(super) fn owned_buffer<'s>(
+pub(crate) fn owned_buffer<'s>(
     scope: &v8::PinScope<'s, '_>,
     bytes: Vec<u8>,
 ) -> v8::Local<'s, v8::ArrayBuffer> {

@@ -4,10 +4,10 @@
 
 use script_bindings::reflector::DomObject;
 use servo_base::id::PipelineId;
-use servo_constellation_traits::StructuredSerializedData;
 use servo_url::ImmutableOrigin;
 
 use crate::dom::bindings::refcounted::Trusted;
+use crate::dom::bindings::structuredclone::WorkerData;
 use crate::messaging::CommonScriptMsg;
 
 /// Messages used to control the worker event loops
@@ -21,7 +21,7 @@ pub(crate) enum WorkerScriptMsg {
 #[derive(MallocSizeOf)]
 pub(crate) struct MessageData {
     pub origin: ImmutableOrigin,
-    pub data: Box<StructuredSerializedData>,
+    pub data: Box<WorkerData>,
     pub pipeline_id: PipelineId,
 }
 

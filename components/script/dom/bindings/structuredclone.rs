@@ -10,7 +10,7 @@ use js::jsapi::{Heap, JSObject};
 use js::realm::CurrentRealm;
 use js::rust::wrappers2::JS_IsExceptionPending;
 use js::rust::{CustomAutoRooterGuard, HandleValue, MutableHandleValue};
-use js::structured_clone::{self, HostReader, HostWriter};
+use js::structured_clone::{self, Destination, HostReader, HostWriter};
 use rustc_hash::FxHashMap;
 use script_bindings::conversions::IDLInterface;
 use servo_base::id::{
@@ -478,7 +478,41 @@ pub(crate) fn write(
     message: HandleValue,
     transfer: Option<CustomAutoRooterGuard<Vec<*mut JSObject>>>,
 ) -> Fallible<StructuredSerializedData> {
-    write_with_transfers(cx, message, transfer, None)
+    write_with_transfers(cx, message, transfer, &mut Destination::Stored)
+}
+
+#[derive(MallocSizeOf)]
+pub(crate) struct WorkerData {
+    pub(crate) data: StructuredSerializedData,
+    pub(crate) buffers: Vec<Vec<u8>>,
+}
+
+pub(crate) fn write_worker(
+    cx: &mut JSContext,
+    message: HandleValue,
+    transfer: CustomAutoRooterGuard<Vec<*mut JSObject>>,
+) -> Fallible<WorkerData> {
+    let mut destination = Destination::Worker(Vec::new());
+    let data = write_with_transfers(cx, message, Some(transfer), &mut destination)?;
+    let Destination::Worker(buffers) = destination else {
+        unreachable!()
+    };
+    Ok(WorkerData { data, buffers })
+}
+
+pub(crate) fn read_worker(
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    message: WorkerData,
+    rval: MutableHandleValue,
+) -> Fallible<Vec<DomRoot<MessagePort>>> {
+    read_into(
+        cx,
+        global,
+        message.data,
+        rval,
+        Destination::Worker(message.buffers),
+    )
 }
 
 pub(crate) fn clone_into(
@@ -488,15 +522,9 @@ pub(crate) fn clone_into(
     transfer: CustomAutoRooterGuard<Vec<*mut JSObject>>,
     rval: MutableHandleValue,
 ) -> Fallible<()> {
-    let mut local = structured_clone::LocalTransfers::default();
-    let data = write_with_transfers(cx, message, Some(transfer), Some(&mut local))?;
-    read_into(
-        cx,
-        global,
-        data,
-        rval,
-        structured_clone::Destination::NativeReturn(local),
-    )?;
+    let mut destination = Destination::NativeReturn(Vec::new());
+    let data = write_with_transfers(cx, message, Some(transfer), &mut destination)?;
+    read_into(cx, global, data, rval, destination)?;
     Ok(())
 }
 
@@ -504,7 +532,7 @@ fn write_with_transfers(
     cx: &mut JSContext,
     message: HandleValue,
     transfer: Option<CustomAutoRooterGuard<Vec<*mut JSObject>>>,
-    local: Option<&mut structured_clone::LocalTransfers>,
+    destination: &mut Destination,
 ) -> Fallible<StructuredSerializedData> {
     let mut sc_writer = StructuredDataWriter::default();
     let transfers = transfer.as_deref().map(Vec::as_slice).unwrap_or_default();
@@ -512,7 +540,8 @@ fn write_with_transfers(
         cx,
         data: &mut sc_writer,
     };
-    let Some(data) = structured_clone::write(message.get(), transfers, &mut host, local) else {
+    let Some(data) = structured_clone::write(message.get(), transfers, &mut host, destination)
+    else {
         return Err(if unsafe { JS_IsExceptionPending(cx) } {
             Error::JSFailed
         } else {
@@ -550,7 +579,13 @@ pub(crate) fn read(
     data: StructuredSerializedData,
     rval: MutableHandleValue,
 ) -> Fallible<Vec<DomRoot<MessagePort>>> {
-    read_into(cx, global, data, rval, structured_clone::Destination::Stored)
+    read_into(
+        cx,
+        global,
+        data,
+        rval,
+        structured_clone::Destination::Stored,
+    )
 }
 
 fn read_into(
