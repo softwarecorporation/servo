@@ -130,6 +130,10 @@ pub struct TextInput<T: ClipboardProvider> {
     /// Was last change made by set_content?
     was_last_change_by_set_content: bool,
 
+    /// Capture only on the first user edit. Script writes in input listeners
+    /// must not replace the value we compare against when focus leaves.
+    before_user_edit: Option<String>,
+
     /// Whether or not we are currently dragging in this [`TextInput`].
     currently_dragging: bool,
 }
@@ -267,6 +271,7 @@ impl<T: ClipboardProvider> TextInput<T> {
             min_length: Default::default(),
             selection_direction: SelectionDirection::None,
             was_last_change_by_set_content: true,
+            before_user_edit: None,
             currently_dragging: Default::default(),
         }
     }
@@ -302,13 +307,24 @@ impl<T: ClipboardProvider> TextInput<T> {
         self.was_last_change_by_set_content
     }
 
+    pub(crate) fn take_user_change(&mut self) -> bool {
+        self.before_user_edit
+            .take()
+            .is_some_and(|old| !self.rope.contents_equal(old.as_bytes()))
+    }
+
+    fn replace_from_user(&mut self, insert: &DOMString) {
+        self.before_user_edit.get_or_insert_with(|| self.rope.contents());
+        self.replace_selection(insert);
+    }
+
     /// If there is an uncollapsed selection, delete it, otherwise do nothing. Returns
     /// true if any text was deleted.
     fn delete_selection(&mut self) -> bool {
         if self.selection_start() == self.selection_end() {
             return false;
         }
-        self.replace_selection(&DOMString::new());
+        self.replace_from_user(&DOMString::new());
         true
     }
 
@@ -333,7 +349,7 @@ impl<T: ClipboardProvider> TextInput<T> {
         if self.selection_origin.is_none() {
             self.selection_origin = Some(self.edit_point);
         }
-        self.replace_selection(&DOMString::from(string.into()));
+        self.replace_from_user(&DOMString::from(string.into()));
     }
 
     /// The start of the selection (or the edit point, if there is no selection). Always less than

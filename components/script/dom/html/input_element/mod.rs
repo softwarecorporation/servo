@@ -1724,6 +1724,7 @@ impl HTMLInputElement {
     /// > then invoke the value sanitization algorithm, if the type attribute's current
     /// > state defines one.
     pub(crate) fn reset(&self, cx: &mut JSContext) {
+        self.textinput.borrow_mut().take_user_change();
         self.value_dirty.set(false);
 
         // We set the value and sanitize all in one go.
@@ -1945,6 +1946,10 @@ impl HTMLInputElement {
         if let InputType::File(ref file_input_type) = *self.input_type() {
             file_input_type.handle_file_picker_response(cx, self, response)
         }
+    }
+
+    pub(crate) fn take_user_change(&self) -> bool {
+        self.textinput.borrow_mut().take_user_change() && self.is_textual_or_password()
     }
 
     fn handle_focus_event(&self, event: &FocusEvent) {

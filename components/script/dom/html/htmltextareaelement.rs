@@ -169,6 +169,10 @@ impl HTMLTextAreaElement {
         !(self.upcast::<Element>().disabled_state() || self.ReadOnly())
     }
 
+    pub(crate) fn take_user_change(&self) -> bool {
+        self.textinput.borrow_mut().take_user_change()
+    }
+
     fn handle_focus_event(&self, event: &FocusEvent) {
         let event_type = event.upcast::<Event>().type_();
         if *event_type == *"blur" {
@@ -579,6 +583,7 @@ impl HTMLTextAreaElement {
 
     pub(crate) fn reset(&self, cx: &mut JSContext) {
         // https://html.spec.whatwg.org/multipage/#the-textarea-element:concept-form-reset-control
+        self.textinput.borrow_mut().take_user_change();
         self.value_dirty.set(false);
         self.textinput.borrow_mut().set_content(self.DefaultValue());
         self.handle_text_content_changed(cx);

@@ -24,7 +24,8 @@ use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::focusevent::FocusEventType;
 use crate::dom::node::focus::FocusNavigationScopeOwner;
 use crate::dom::types::{
-    Element, EventTarget, FocusEvent, HTMLElement, HTMLIFrameElement, KeyboardEvent, Window,
+    Element, EventTarget, FocusEvent, HTMLElement, HTMLIFrameElement, HTMLInputElement,
+    HTMLTextAreaElement, KeyboardEvent, Window,
 };
 use crate::dom::{Document, Event, EventBubbles, EventCancelable, Node, NodeTraits};
 use crate::realms::enter_auto_realm;
@@ -352,9 +353,19 @@ impl DocumentFocusHandler {
             // changed the element's value or its list of selected files while the control was
             // focused without committing that change (such that it is different to what it was
             // when the control was first focused), then:
-            // Step 2.1.1: Set entry's user validity to true.
+            // TODO: Step 2.1.1: Set entry's user validity to true.
             // Step 2.1.2: Fire an event named change at the element, with the bubbles attribute initialized to true.
-            // TODO: Implement this.
+            if let Some(element) = entry.element() {
+                let changed = if let Some(input) = element.downcast::<HTMLInputElement>() {
+                    input.take_user_change()
+                } else {
+                    element.downcast::<HTMLTextAreaElement>()
+                        .is_some_and(HTMLTextAreaElement::take_user_change)
+                };
+                if changed {
+                    element.upcast::<EventTarget>().fire_bubbling_event(cx, atom!("change"));
+                }
+            }
 
             // Step 2.2:
             // - If entry is an element, let blur event target be entry.
