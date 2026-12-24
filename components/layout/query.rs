@@ -506,14 +506,16 @@ pub(crate) fn computed_style(
 ) -> Option<ServoArc<ComputedValues>> {
     let element = node.as_element()?;
     if element.style_data().is_some() {
-        let target = match pseudo {
-            Some(pseudo) => element.with_pseudo(pseudo)?,
-            None => element,
+        let Some(pseudo) = pseudo else {
+            return Some(element.style(context));
         };
-        return Some(target.style(context));
+        if let Some(target) = element.with_pseudo(pseudo) {
+            return Some(target.style(context));
+        }
     }
-    // In a display: none subtree. No pseudo-element exists.
-    if pseudo.is_some() {
+    // Layout may discard ::before and ::after when they generate no box.
+    // Resolve their declarations only if CSSOM asks for them.
+    if pseudo.is_some_and(|p| !p.is_before_or_after()) {
         return None;
     }
 
@@ -523,14 +525,30 @@ pub(crate) fn computed_style(
         thread_local: &mut tlc,
     };
 
+    let style_element = unsafe { element.dangerous_style_element() };
     let styles = resolve_style(
         &mut context,
-        unsafe { element.dangerous_style_element() },
+        style_element,
         RuleInclusion::All,
         pseudo.as_ref(),
         None,
     );
-    Some(styles.primary().clone())
+    let Some(pseudo) = pseudo else {
+        return Some(styles.primary().clone());
+    };
+    if let Some(style) = styles.pseudos.get(&pseudo) {
+        return Some(style.clone());
+    }
+    // With no matching rules the pseudo still inherits from its originating
+    // element, with its own initial values for non-inherited properties.
+    let stylist = &context.shared.stylist;
+    Some(stylist.compute_pseudo_element_style_with_inputs(
+        Default::default(),
+        &pseudo,
+        &context.shared.guards,
+        Some(styles.primary()),
+        Some(style_element),
+    ))
 }
 
 fn resolved_style_without_box(style: &ComputedValues, property: &PropertyId) -> String {

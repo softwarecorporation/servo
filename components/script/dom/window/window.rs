@@ -19,7 +19,7 @@ use base64::Engine;
 use content_security_policy::Violation;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::{Sender, unbounded};
-use cssparser::SourceLocation;
+use cssparser::{Parser, ParserInput, SourceLocation, Token};
 use devtools_traits::{ScriptToDevtoolsControlMsg, TimelineMarker, TimelineMarkerType};
 use dom_struct::dom_struct;
 use embedder_traits::user_contents::UserScript;
@@ -88,9 +88,9 @@ use storage_traits::webstorage_thread::WebStorageType;
 use style::error_reporting::{ContextualParseError, ParseErrorReporter};
 use style::properties::{ComputedValues, PropertyId};
 use style::properties::style_structs::Font;
-use style::selector_parser::PseudoElement;
+use style::selector_parser::{PseudoElement, SelectorParser};
 use style::str::HTML_SPACE_CHARACTERS;
-use style::stylesheets::UrlExtraData;
+use style::stylesheets::{Namespaces, Origin, UrlExtraData};
 use style_traits::CSSPixel;
 use stylo_atoms::Atom;
 use time::Duration as TimeDuration;
@@ -1099,6 +1099,34 @@ pub(crate) fn base64_atob(input: DOMString) -> Fallible<DOMString> {
     Ok(data.iter().map(|&b| b as char).collect::<String>().into())
 }
 
+fn computed_style_pseudo(input: &str, url: ServoUrl) -> Option<PseudoElement> {
+    let mut input = ParserInput::new(input);
+    let mut tokens = Parser::new(&mut input);
+    tokens.expect_colon().ok()?;
+    let first = tokens.next_including_whitespace().ok()?.clone();
+    let double = matches!(first, Token::Colon);
+    let location = tokens.current_source_location();
+    let token = if double {
+        tokens.next_including_whitespace().ok()?.clone()
+    } else {
+        first
+    };
+    let Token::Ident(name) = token else {
+        return None;
+    };
+    if tokens.next_including_whitespace().is_ok() {
+        return None;
+    }
+    let parser = SelectorParser {
+        stylesheet_origin: Origin::Author,
+        namespaces: &Namespaces::default(),
+        url_data: &UrlExtraData(url.get_arc()),
+        for_supports_rule: false,
+    };
+    let pseudo = selectors::Parser::parse_pseudo_element(&parser, location, name).ok()?;
+    (double || pseudo.is_before_or_after() || pseudo == PseudoElement::FirstLetter).then_some(pseudo)
+}
+
 impl WindowMethods<crate::DomTypeHolder> for Window {
     /// <https://html.spec.whatwg.org/multipage/#dom-alert>
     fn Alert_(&self) {
@@ -1894,38 +1922,12 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         element: &Element,
         pseudo: Option<DOMString>,
     ) -> DomRoot<CSSStyleDeclaration> {
-        // Step 2: Let obj be elt.
-        // We don't store CSSStyleOwner directly because it stores a `Dom` which must be
-        // rooted. This avoids the rooting the value temporarily.
-        let mut is_null = false;
-
-        // Step 3: If pseudoElt is provided, is not the empty string, and starts with a colon, then:
-        // Step 3.1: Parse pseudoElt as a <pseudo-element-selector>, and let type be the result.
-        // TODO(#43095): This is quite hacky and it would be better to have a parsing function that
-        // is integrated with stylo `PseudoElement` itself. Comparing with stylo, we are now currently
-        // missing `::backdrop`, `::color-swatch`, and `::details-content`.
-        let pseudo = pseudo.map(|mut s| {
-            s.make_ascii_lowercase();
-            s
-        });
-        let pseudo = match pseudo {
-            Some(ref pseudo) if pseudo == ":before" || pseudo == "::before" => {
-                Some(PseudoElement::Before)
-            },
-            Some(ref pseudo) if pseudo == ":after" || pseudo == "::after" => {
-                Some(PseudoElement::After)
-            },
-            Some(ref pseudo) if pseudo == "::selection" => Some(PseudoElement::Selection),
-            Some(ref pseudo) if pseudo == "::marker" => Some(PseudoElement::Marker),
-            Some(ref pseudo) if pseudo == "::placeholder" => Some(PseudoElement::Placeholder),
-            Some(ref pseudo) if pseudo.starts_with(':') => {
-                // Step 3.2: If type is failure, or is a ::slotted() or ::part()
-                // pseudo-element, let obj be null.
-                is_null = true;
-                None
-            },
-            _ => None,
-        };
+        // Steps 2–3: Ignore non-selectors, but return an empty declaration for
+        // an invalid pseudo-element selector starting with a colon.
+        let selector = pseudo.filter(|s| s.starts_with(':'));
+        let pseudo = selector
+            .as_ref()
+            .and_then(|s| computed_style_pseudo(&s.str(), self.get_url()));
 
         // Step 4. Let decls be an empty list of CSS declarations.
         // Step 5: If obj is not null, and elt is connected, part of the flat tree, and
@@ -1945,7 +1947,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         CSSStyleDeclaration::new(
             cx,
             self,
-            if is_null {
+            if selector.is_some() && pseudo.is_none() {
                 CSSStyleOwner::Null
             } else {
                 CSSStyleOwner::Element(Dom::from_ref(element))
