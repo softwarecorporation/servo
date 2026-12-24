@@ -373,6 +373,12 @@ fn text_range_rect(text: &TextFragment, start: usize, end: usize) -> Option<Rect
                     left.min(before).min(advance),
                     right.max(before).max(advance),
                 ));
+                // Stop after the last selected cluster. For RTL we still need
+                // the full advance if the selection continues into another slice.
+                let reached_edge = if text.is_rtl { low <= start } else { high >= end };
+                if reached_edge && end <= next {
+                    break;
+                }
             }
         }
         if end <= next {
