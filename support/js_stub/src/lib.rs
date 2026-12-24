@@ -7071,9 +7071,9 @@ pub mod conversions {
             unsafe fn to_jsval(
                 &self,
                 _cx: *mut jsapi::JSContext,
-                mut rval: jsapi::MutableHandleValue,
+                rval: jsapi::MutableHandleValue,
             ) {
-                rval.set(v8_glue::string_to_jsval(self));
+                v8_glue::set_string(rval, self);
             }
         }
 
@@ -7081,9 +7081,9 @@ pub mod conversions {
             unsafe fn to_jsval(
                 &self,
                 _cx: *mut jsapi::JSContext,
-                mut rval: jsapi::MutableHandleValue,
+                rval: jsapi::MutableHandleValue,
             ) {
-                rval.set(v8_glue::string_to_jsval(self));
+                v8_glue::set_string(rval, self);
             }
         }
 

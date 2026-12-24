@@ -252,12 +252,14 @@ thread_local! {
     // when an argument getter re-enters a different native on this thread.
     static RETURN_SLOT: std::cell::Cell<(*mut jsapi::JSVal, bool)> =
         const { std::cell::Cell::new((ptr::null_mut(), false)) };
+    static RETURN_STRING: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
 }
 
 pub(crate) fn with_return_slot<R>(slot: *mut jsapi::JSVal, f: impl FnOnce() -> R) -> R {
-    struct Restore((*mut jsapi::JSVal, bool));
+    struct Restore((*mut jsapi::JSVal, bool), Option<String>);
     impl Drop for Restore {
         fn drop(&mut self) {
+            RETURN_STRING.set(self.1.take());
             let (slot, used) = RETURN_SLOT.replace(self.0);
             if used {
                 LAST_RECEIVER.set(None);
@@ -265,8 +267,23 @@ pub(crate) fn with_return_slot<R>(slot: *mut jsapi::JSVal, f: impl FnOnce() -> R
             }
         }
     }
-    let _restore = Restore(RETURN_SLOT.replace((slot, false)));
+    let _restore = Restore(RETURN_SLOT.replace((slot, false)), RETURN_STRING.take());
     f()
+}
+
+/// Generated bindings write their final result directly to the callback's slot.
+/// Only that slot can use handle zero: other JSVals may outlive this call.
+pub(crate) fn set_string(mut rval: jsapi::MutableHandleValue, text: &str) {
+    if !rval.ptr.is_null() && rval.ptr == RETURN_SLOT.get().0 {
+        RETURN_STRING.set(Some(text.to_owned()));
+        rval.set(jsapi::JSVal::from_string(ptr::null()));
+    } else {
+        rval.set(string_to_jsval(text));
+    }
+}
+
+pub(crate) fn take_return_string() -> Option<String> {
+    RETURN_STRING.take()
 }
 
 /// An output-only object needs a root until V8 takes the return value, not a

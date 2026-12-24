@@ -193,6 +193,35 @@ mod tests {
     use crate::v8_glue::{create_dom_global, evaluate_script_value, with_scope};
 
     #[test]
+    fn only_callback_results_skip_the_permanent_string_tables() {
+        use crate::jsapi::{JSVal, MutableHandleValue};
+        use crate::v8_glue::{set_string, take_return_string, with_return_slot};
+
+        create_dom_global(ptr::null_mut(), ptr::null(), ptr::null_mut());
+        let mut outer = JSVal::undefined();
+        let mut inner = JSVal::undefined();
+        let mut retained = JSVal::undefined();
+        let sizes = || STRINGS.with_borrow(|s| (s.latin.len(), s.wide.len()));
+        let write = |slot: &mut JSVal, text: &str| {
+            // SAFETY: The handle is only used while the slot is borrowed.
+            set_string(unsafe { MutableHandleValue::from_raw(&raw mut *slot) }, text);
+        };
+        with_return_slot(&mut outer, || {
+            write(&mut retained, "saved");
+            let before = sizes();
+            write(&mut outer, "é\0界");
+            with_return_slot(&mut inner, || {
+                assert!(take_return_string().is_none());
+                write(&mut inner, "abandoned");
+            });
+            assert_eq!(take_return_string().as_deref(), Some("é\0界"));
+            assert_eq!(sizes(), before);
+        });
+        assert_eq!(string_text(retained.to_string()).as_deref(), Some("saved"));
+        assert!(take_return_string().is_none());
+    }
+
+    #[test]
     fn latin1_views_survive_growth_and_use_one_byte_per_character() {
         let handle = from_str("é\0ÿ");
         let mut len = 0;

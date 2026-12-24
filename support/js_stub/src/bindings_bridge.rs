@@ -651,6 +651,12 @@ pub(crate) fn finish_native(
         rv.set_undefined();
     } else if vp[0].is_boolean() {
         rv.set_bool(vp[0].to_boolean());
+    } else if vp[0].is_string() && vp[0].to_string().is_null() {
+        if let Some(text) = v8_glue::take_return_string() &&
+            let Some(value) = v8::String::new(scope, &text)
+        {
+            rv.set(value.into());
+        }
     } else {
         rv.set(jsval_to_v8(scope, vp[0]).unwrap_or_else(|| v8::undefined(scope).into()));
     }
