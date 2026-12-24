@@ -25,7 +25,7 @@ type BindingKey = (String, usize, *const jsapi::JSJitInfo, i32);
 type BindingTemplates = indexmap::IndexMap<BindingKey, (Native, v8::Global<v8::FunctionTemplate>)>;
 struct BindingCallees {
     global: Option<*mut jsapi::JSObject>,
-    handles: RefCell<Vec<Option<(Native, *mut jsapi::JSObject)>>>,
+    handles: RefCell<Vec<Option<(Native, *mut jsapi::JSObject, bool)>>>,
 }
 
 thread_local! {
@@ -360,7 +360,7 @@ fn binding_callback(
         .filter(|&global| global != v8_glue::current_global_object())
         .map(|global| crate::realm::AutoRealm::new((), global));
     let cached = callees.handles.borrow().get(index).copied().flatten();
-    let (op, callee) = if let Some(call) = cached {
+    let (op, callee, string_setter) = if let Some(call) = cached {
         call
     } else {
         let Some(call) = BINDINGS.with_borrow(|templates| {
@@ -368,7 +368,10 @@ fn binding_callback(
             let function = v8::Local::new(scope, template).get_function(scope)?;
             let handle = handle_for_object(scope, function.into())?;
             FUNCTIONS.with_borrow_mut(|f| f.insert(handle as usize, *info));
-            Some((*op, handle))
+            // SAFETY: generated binding metadata is static, or null for plain callbacks.
+            let string_setter = unsafe { (*info).as_ref() }
+                .is_some_and(|info| info.__bindgen_anon_1.dom_string_setter);
+            Some((*op, handle, string_setter))
         }) else {
             return;
         };
@@ -379,7 +382,7 @@ fn binding_callback(
         handles[index] = Some(call);
         call
     };
-    invoke_native(scope, args, rv, op, callee, None);
+    invoke_native(scope, args, rv, op, callee, None, string_setter);
 }
 
 struct HolderProperty {
@@ -576,7 +579,7 @@ fn native_callback(
         return;
     };
     let _realm = v8_glue::enter_binding_realm(scope);
-    invoke_native(scope, args, rv, op, callee, construct);
+    invoke_native(scope, args, rv, op, callee, construct, false);
 }
 
 fn invoke_native(
@@ -586,6 +589,7 @@ fn invoke_native(
     op: Native,
     callee: *mut jsapi::JSObject,
     construct: Option<Native>,
+    string_setter: bool,
 ) {
     let constructing = args.is_construct_call();
     let receiver = if constructing {
@@ -611,7 +615,24 @@ fn invoke_native(
     };
     vp[0] = jsapi::JSVal::from_object(callee);
     vp[1] = receiver;
-    for i in 0..argc {
+    // Only a generated DOMString setter consumes this argument as an owned
+    // string. Other callbacks can retain a copy of their JSVal after returning.
+    let setter_value = if string_setter && argc > 0 {
+        v8::Local::<v8::String>::try_from(args.get(0))
+            .ok()
+            .map(|s| {
+                if s.contains_only_onebyte() {
+                    v8_glue::CallbackString::Utf8(s.to_rust_string_lossy(scope))
+                } else {
+                    let mut units = vec![0; s.length()];
+                    s.write_v2(scope, 0, &mut units, v8::WriteFlags::empty());
+                    v8_glue::CallbackString::Utf16(units)
+                }
+            })
+    } else {
+        None
+    };
+    for i in usize::from(setter_value.is_some())..argc {
         vp[2 + i] = v8_to_jsval(scope, args.get(i as i32));
     }
     let op = if constructing {
@@ -628,6 +649,9 @@ fn invoke_native(
         })
     });
     v8_glue::with_return_slot(vp.as_mut_ptr(), || {
+        if let Some(value) = setter_value {
+            v8_glue::set_setter_string(value);
+        }
         let ok = v8_glue::in_caller_scope(scope, || {
             // SAFETY: `vp` follows the native call layout and stays live for the call.
             unsafe { op(dummy_cx(), argc as u32, vp.as_mut_ptr()) }
@@ -653,8 +677,8 @@ pub(crate) fn finish_native(
         rv.set_bool(vp[0].to_boolean());
     } else if vp[0].is_string() && vp[0].to_string().is_null() {
         if let Some(value) = v8_glue::take_return_string().and_then(|text| match text {
-            v8_glue::ReturnString::Utf8(text) => v8::String::new(scope, &text),
-            v8_glue::ReturnString::Utf16(units) => {
+            v8_glue::CallbackString::Utf8(text) => v8::String::new(scope, &text),
+            v8_glue::CallbackString::Utf16(units) => {
                 v8::String::new_from_two_byte(scope, &units, v8::NewStringType::Normal)
             },
         }) {

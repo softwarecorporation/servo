@@ -4921,11 +4921,16 @@ class CGMemberJITInfo(CGThing):
         assert not alwaysInSlot or movable  # Things always in slots had better be movable
 
         def jitInfoInitializer(isTypedMethod: bool) -> str:
+            stringSetter = (opType == "Setter" and self.member.type.isDOMString()
+                            and not self.member.type.nullable()
+                            and not any(self.member.getExtendedAttribute(key) for key in
+                                        ("PutForwards", "Replaceable", "LegacyLenientSetter")))
             initializer = fill(
                 """
                 JSJitInfo {
                     __bindgen_anon_1: JSJitInfo__bindgen_ty_1 {
                         ${opKind}: ${opValue},
+                        dom_string_setter: ${stringSetter},
                         ..Default::default()
                     },
                     __bindgen_anon_2: JSJitInfo__bindgen_ty_2 {
@@ -4950,6 +4955,7 @@ class CGMemberJITInfo(CGThing):
                 }
                 """,
                 opValue=f"Some({CGDictionary.makeMemberName(opName)}::<D>)",
+                stringSetter=toStringBool(stringSetter),
                 name=self.descriptor.name,
                 depth=str(self.descriptor.interface.inheritanceDepth()),
                 opType=opType,

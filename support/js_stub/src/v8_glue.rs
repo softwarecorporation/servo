@@ -242,7 +242,7 @@ fn register_identity(scope: &v8::PinScope, obj: v8::Local<v8::Object>, handle: *
     map.set(scope, obj.into(), address.into()).expect("register object handle");
 }
 
-pub(crate) enum ReturnString {
+pub enum CallbackString {
     Utf8(String),
     Utf16(Vec<u16>),
 }
@@ -257,13 +257,19 @@ thread_local! {
     // when an argument getter re-enters a different native on this thread.
     static RETURN_SLOT: std::cell::Cell<(*mut jsapi::JSVal, bool)> =
         const { std::cell::Cell::new((ptr::null_mut(), false)) };
-    static RETURN_STRING: std::cell::Cell<Option<ReturnString>> = const { std::cell::Cell::new(None) };
+    static RETURN_STRING: std::cell::Cell<Option<CallbackString>> = const { std::cell::Cell::new(None) };
+    static SETTER_STRING: std::cell::Cell<Option<CallbackString>> = const { std::cell::Cell::new(None) };
 }
 
 pub(crate) fn with_return_slot<R>(slot: *mut jsapi::JSVal, f: impl FnOnce() -> R) -> R {
-    struct Restore((*mut jsapi::JSVal, bool), Option<ReturnString>);
+    struct Restore(
+        (*mut jsapi::JSVal, bool),
+        Option<CallbackString>,
+        Option<CallbackString>,
+    );
     impl Drop for Restore {
         fn drop(&mut self) {
+            SETTER_STRING.set(self.2.take());
             RETURN_STRING.set(self.1.take());
             let (slot, used) = RETURN_SLOT.replace(self.0);
             if used {
@@ -272,15 +278,31 @@ pub(crate) fn with_return_slot<R>(slot: *mut jsapi::JSVal, f: impl FnOnce() -> R
             }
         }
     }
-    let _restore = Restore(RETURN_SLOT.replace((slot, false)), RETURN_STRING.take());
+    let _restore = Restore(
+        RETURN_SLOT.replace((slot, false)),
+        RETURN_STRING.take(),
+        SETTER_STRING.take(),
+    );
     f()
+}
+
+pub(crate) fn set_setter_string(value: CallbackString) {
+    SETTER_STRING.set(Some(value));
+}
+
+pub fn take_setter_string(value: jsapi::HandleValue) -> Option<CallbackString> {
+    let slot = RETURN_SLOT.get().0;
+    if !slot.is_null() && slot.wrapping_add(2).cast_const() == value.ptr {
+        return SETTER_STRING.take();
+    }
+    None
 }
 
 /// Generated bindings write their final result directly to the callback's slot.
 /// Only that slot can use handle zero: other JSVals may outlive this call.
 pub(crate) fn set_string(mut rval: jsapi::MutableHandleValue, text: &str) {
     if !rval.ptr.is_null() && rval.ptr == RETURN_SLOT.get().0 {
-        RETURN_STRING.set(Some(ReturnString::Utf8(text.to_owned())));
+        RETURN_STRING.set(Some(CallbackString::Utf8(text.to_owned())));
         rval.set(jsapi::JSVal::from_string(ptr::null()));
     } else {
         rval.set(string_to_jsval(text));
@@ -289,14 +311,14 @@ pub(crate) fn set_string(mut rval: jsapi::MutableHandleValue, text: &str) {
 
 pub fn set_utf16_string(mut rval: jsapi::MutableHandleValue, units: &[u16]) {
     if !rval.ptr.is_null() && rval.ptr == RETURN_SLOT.get().0 {
-        RETURN_STRING.set(Some(ReturnString::Utf16(units.to_vec())));
+        RETURN_STRING.set(Some(CallbackString::Utf16(units.to_vec())));
         rval.set(jsapi::JSVal::from_string(ptr::null()));
     } else {
         rval.set(jsapi::JSVal::from_string(intern_utf16(units).as_ptr()));
     }
 }
 
-pub(crate) fn take_return_string() -> Option<ReturnString> {
+pub(crate) fn take_return_string() -> Option<CallbackString> {
     RETURN_STRING.take()
 }
 

@@ -193,10 +193,37 @@ mod tests {
     use crate::v8_glue::{create_dom_global, evaluate_script_value, with_scope};
 
     #[test]
+    fn setter_strings_belong_to_one_argument_in_one_callback() {
+        use crate::jsapi::{HandleValue, JSVal};
+        use crate::v8_glue::{
+            CallbackString, set_setter_string, take_setter_string, with_return_slot,
+        };
+
+        let mut outer = [JSVal::undefined(); 4];
+        let mut inner = [JSVal::undefined(); 3];
+        let take = |value: &JSVal| {
+            // SAFETY: The argument remains live until the lookup returns.
+            take_setter_string(unsafe { HandleValue::from_raw(&raw const *value) })
+        };
+        with_return_slot(outer.as_mut_ptr(), || {
+            set_setter_string(CallbackString::Utf8("é\0".into()));
+            assert!(take(&outer[3]).is_none());
+            with_return_slot(inner.as_mut_ptr(), || {
+                assert!(take(&inner[2]).is_none());
+                set_setter_string(CallbackString::Utf16(vec![0xd800]));
+                assert!(take(&outer[2]).is_none());
+                assert!(matches!(take(&inner[2]), Some(CallbackString::Utf16(s)) if s == [0xd800]));
+            });
+            assert!(matches!(take(&outer[2]), Some(CallbackString::Utf8(s)) if s == "é\0"));
+            assert!(take(&outer[2]).is_none());
+        });
+    }
+
+    #[test]
     fn only_callback_results_skip_the_permanent_string_tables() {
         use crate::jsapi::{JSVal, MutableHandleValue};
         use crate::v8_glue::{
-            ReturnString, set_string, set_utf16_string, take_return_string, with_return_slot,
+            CallbackString, set_string, set_utf16_string, take_return_string, with_return_slot,
         };
 
         create_dom_global(ptr::null_mut(), ptr::null(), ptr::null_mut());
@@ -218,11 +245,11 @@ mod tests {
                 let slot = unsafe { MutableHandleValue::from_raw(&raw mut inner) };
                 set_utf16_string(slot, &[0xd800]);
                 assert!(
-                    matches!(take_return_string(), Some(ReturnString::Utf16(s)) if s == [0xd800])
+                    matches!(take_return_string(), Some(CallbackString::Utf16(s)) if s == [0xd800])
                 );
                 write(&mut inner, "abandoned");
             });
-            assert!(matches!(take_return_string(), Some(ReturnString::Utf8(s)) if s == "é\0界"));
+            assert!(matches!(take_return_string(), Some(CallbackString::Utf8(s)) if s == "é\0界"));
             assert_eq!(sizes(), before);
         });
         assert_eq!(string_text(retained.to_string()).as_deref(), Some("saved"));

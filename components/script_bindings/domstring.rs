@@ -289,6 +289,12 @@ impl DOMString {
         cx: &mut JSContext,
         value: HandleValue,
     ) -> Result<DOMString, DOMStringErrorType> {
+        if let Some(string) = v8_glue::take_setter_string(value) {
+            return Ok(match string {
+                v8_glue::CallbackString::Utf8(text) => text.into(),
+                v8_glue::CallbackString::Utf16(units) => Self::from_owned_units(units),
+            });
+        }
         let handle = NonNull::new(unsafe { js::rust::ToString(cx, value) })
             .ok_or(DOMStringErrorType::JSConversionError)?;
         Ok(Self(RefCell::new(DOMStringType::Interned(handle))))
