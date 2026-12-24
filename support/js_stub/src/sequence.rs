@@ -53,12 +53,14 @@ impl IteratorRecord {
         let next = v8::Local::new(scope, &self.next);
         let result = next.call_as_function(scope, iterator.into(), &[])?;
         let result = v8::Local::<v8::Object>::try_from(result).ok()?;
-        let done = result.get(scope, v8::String::new(scope, "done")?.into())?;
-        if done.boolean_value(scope) {
+        let get = |name: &[u8]| {
+            let key = v8::String::new_from_one_byte(scope, name, v8::NewStringType::Internalized)?;
+            result.get(scope, key.into())
+        };
+        if get(b"done")?.boolean_value(scope) {
             return Some(None);
         }
-        let value = result.get(scope, v8::String::new(scope, "value")?.into())?;
-        Some(Some(v8_to_jsval(scope, value)))
+        Some(Some(v8_to_jsval(scope, get(b"value")?)))
     }
 }
 
@@ -158,6 +160,20 @@ mod tests {
     }
 
     #[test]
+    fn reads_proxy_results_in_order_and_propagates_traps() {
+        v8_glue::create_dom_global(null_mut(), null_mut(), null_mut());
+        let input = r#"({ [Symbol.iterator]() {
+            const expected = ['done', 'value', 'done'];
+            return { next() { return new Proxy({}, {get(target, key) {
+                if (key !== expected.shift()) throw 99;
+                return key === 'value' ? 17 : !expected.length;
+            }}); }};
+        }})"#;
+        let result = convert::<i32>(input, ConversionBehavior::Default).unwrap();
+        assert_eq!(result.get_success_value().unwrap(), [17]);
+    }
+
+    #[test]
     fn rejects_invalid_sequences_and_stops_on_element_failure() {
         v8_glue::create_dom_global(null_mut(), null_mut(), null_mut());
         for input in [
@@ -193,6 +209,7 @@ mod tests {
             "({get [Symbol.iterator]() {throw 42}})",
             "({[Symbol.iterator]() {throw 42}})",
             "(function*(){ yield 1; throw 42 })()",
+            "({[Symbol.iterator]() {return {next: () => new Proxy({}, {get(){throw 42}})}}})",
             "({[Symbol.iterator]() {return {next: () => ({get done(){throw 42}})}}})",
             "({[Symbol.iterator]() {return {next: () => ({get value(){throw 42}})}}})",
         ] {
