@@ -271,31 +271,18 @@ impl SqliteEngine {
         should_overwrite: bool,
         key_generator_current_number: Option<i64>,
     ) -> Result<PutItemResult, Error> {
-        let no_overwrite = !should_overwrite;
-        let serialized_key: Vec<u8> = encoding::serialize(&key);
-        let existing_item = connection
-            .prepare("SELECT * FROM object_data WHERE key = ? AND object_store_id = ?")
-            .and_then(|mut stmt| {
-                stmt.query_row(params![serialized_key, store.id], |row| {
-                    object_data_model::Model::try_from(row)
-                })
-                .optional()
-            })?;
-        if existing_item.is_some() {
-            if no_overwrite {
-                return Ok(PutItemResult::CannotOverwrite);
-            }
-            // Preserve `put()` semantics by replacing the stored value when the primary
-            // key already exists.
-            connection.execute(
-                "UPDATE object_data SET data = ? WHERE object_store_id = ? AND key = ?",
-                params![value, store.id, serialized_key],
-            )?;
+        let sql = if should_overwrite {
+            "INSERT INTO object_data (object_store_id, key, data) VALUES (?, ?, ?)
+             ON CONFLICT(object_store_id, key) DO UPDATE SET data = excluded.data"
         } else {
-            connection.execute(
-                "INSERT INTO object_data (object_store_id, key, data) VALUES (?, ?, ?)",
-                params![store.id, serialized_key, value],
-            )?;
+            "INSERT INTO object_data (object_store_id, key, data) VALUES (?, ?, ?)
+             ON CONFLICT(object_store_id, key) DO NOTHING"
+        };
+        let changed = connection
+            .prepare_cached(sql)?
+            .execute(params![store.id, encoding::serialize(&key), value])?;
+        if changed == 0 {
+            return Ok(PutItemResult::CannotOverwrite);
         }
         if let Some(next_key_generator_current_number) = key_generator_current_number {
             connection.execute(

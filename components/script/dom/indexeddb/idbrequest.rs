@@ -11,6 +11,7 @@ use js::jsapi::Heap;
 use js::jsval::{DoubleValue, JSVal, NullValue, ObjectValue, UndefinedValue};
 use js::rust::HandleValue;
 use profile_traits::generic_callback::GenericCallback;
+use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{DomObject, reflect_dom_object_with_cx};
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::GenericSend;
@@ -24,11 +25,12 @@ use crate::dom::bindings::codegen::Bindings::IDBRequestBinding::{
     IDBRequestMethods, IDBRequestReadyState,
 };
 use crate::dom::bindings::codegen::Bindings::IDBTransactionBinding::IDBTransactionMode;
+use crate::dom::bindings::codegen::UnionTypes::IDBObjectStoreOrIDBIndexOrIDBCursor;
 use crate::dom::bindings::error::{Error, Fallible, create_dom_exception};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::structuredclone;
 use crate::dom::domexception::DOMException;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
@@ -394,13 +396,19 @@ impl RequestListener {
     }
 }
 
+#[derive(JSTraceable, MallocSizeOf)]
+enum RequestSource {
+    Store(Dom<IDBObjectStore>),
+    Cursor(Dom<IDBCursor>),
+}
+
 #[dom_struct]
 pub struct IDBRequest {
     eventtarget: EventTarget,
     #[ignore_malloc_size_of = "mozjs"]
     result: Heap<JSVal>,
     error: MutNullableDom<DOMException>,
-    source: MutNullableDom<IDBObjectStore>,
+    source: DomRefCell<Option<RequestSource>>,
     transaction: MutNullableDom<IDBTransaction>,
     ready_state: Cell<IDBRequestReadyState>,
 }
@@ -422,8 +430,8 @@ impl IDBRequest {
         reflect_dom_object_with_cx(Box::new(IDBRequest::new_inherited()), global, cx)
     }
 
-    pub fn set_source(&self, source: Option<&IDBObjectStore>) {
-        self.source.set(source);
+    pub(super) fn set_cursor_source(&self, cursor: &IDBCursor) {
+        *self.source.borrow_mut() = Some(RequestSource::Cursor(Dom::from_ref(cursor)));
     }
 
     pub fn set_ready_state_done(&self) {
@@ -485,7 +493,7 @@ impl IDBRequest {
         // Step 3: If request was not given, let request be a new request with source as source.
         let request = request.unwrap_or_else(|| {
             let new_request = IDBRequest::new(cx, &global);
-            new_request.set_source(Some(source));
+            *new_request.source.borrow_mut() = Some(RequestSource::Store(Dom::from_ref(source)));
             new_request.set_transaction(&transaction);
             new_request
         });
@@ -601,8 +609,12 @@ impl IDBRequestMethods<crate::DomTypeHolder> for IDBRequest {
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbrequest-source>
-    fn GetSource(&self) -> Option<DomRoot<IDBObjectStore>> {
-        self.source.get()
+    fn GetSource(&self) -> Option<IDBObjectStoreOrIDBIndexOrIDBCursor> {
+        use IDBObjectStoreOrIDBIndexOrIDBCursor as Source;
+        self.source.borrow().as_ref().map(|source| match source {
+            RequestSource::Store(store) => Source::IDBObjectStore(store.as_rooted()),
+            RequestSource::Cursor(cursor) => Source::IDBCursor(cursor.as_rooted()),
+        })
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbrequest-transaction>

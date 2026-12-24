@@ -12,7 +12,8 @@ use js::rust::{HandleValue, MutableHandleValue};
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 use storage_traits::indexeddb::{
-    AsyncOperation, AsyncReadOnlyOperation, IndexedDBKeyRange, IndexedDBKeyType, IndexedDBRecord,
+    AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, IndexedDBKeyRange,
+    IndexedDBKeyType, IndexedDBRecord,
 };
 
 use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::{
@@ -259,9 +260,51 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
             .ok_or_else(|| Error::Type(c"Count must be positive".to_owned()))?;
         self.move_cursor(cx, None, offset)
     }
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbcursor-update>
+    fn Update(&self, cx: &mut JSContext, value: HandleValue) -> Fallible<DomRoot<IDBRequest>> {
+        let (store, key) = self.write_target()?;
+        let request = store.store_value(cx, value, Some(key), false)?;
+        request.set_cursor_source(self);
+        Ok(request)
+    }
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbcursor-delete>
+    fn Delete(&self, cx: &mut JSContext) -> Fallible<DomRoot<IDBRequest>> {
+        let (store, key) = self.write_target()?;
+        let request = IDBRequest::execute_async(
+            cx,
+            store,
+            |callback| {
+                AsyncOperation::ReadWrite(AsyncReadWriteOperation::RemoveItem {
+                    callback,
+                    key_range: IndexedDBKeyRange::only(key),
+                })
+            },
+            None,
+            None,
+        )?;
+        request.set_cursor_source(self);
+        Ok(request)
+    }
 }
 
 impl IDBCursor {
+    fn write_target(&self) -> Fallible<(&IDBObjectStore, IndexedDBKeyType)> {
+        let ObjectStoreOrIndex::ObjectStore(store) = &self.source else {
+            return Err(Error::NotSupported(None));
+        };
+        store.check_readwrite_transaction_active()?;
+        store.verify_not_deleted()?;
+        if !self.got_value.get() || self.key_only {
+            return Err(Error::InvalidState(None));
+        }
+        Ok((
+            store,
+            self.effective_key().ok_or(Error::InvalidState(None))?,
+        ))
+    }
+
     pub(super) fn reverse(&self) -> bool {
         matches!(
             self.direction,

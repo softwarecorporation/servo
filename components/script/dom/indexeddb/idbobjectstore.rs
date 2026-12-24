@@ -233,12 +233,11 @@ impl IDBObjectStore {
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#clone>
-    fn clone_value_in_target_realm(
+    fn serialize_value(
         &self,
         cx: &mut JSContext,
         value: HandleValue,
-        clone: MutableHandleValue<'_>,
-    ) -> Fallible<()> {
+    ) -> Fallible<servo_constellation_traits::StructuredSerializedData> {
         // Step 1. Assert: transaction's state is active.
         debug_assert!(self.transaction.is_active());
 
@@ -249,19 +248,8 @@ impl IDBObjectStore {
         // additional requests against the transaction.
         self.transaction.set_active_flag(false);
 
-        let result = (|| {
-            // Step 3. Let serialized be ? StructuredSerializeForStorage(value).
-            let serialized = structuredclone::write(cx, value, None)?;
-
-            // Step 4. Let clone be ? StructuredDeserialize(serialized, targetRealm).
-            let _ = structuredclone::read(cx, &self.global(), serialized, clone)?;
-            Ok(())
-        })();
-
-        // Step 5. Set transaction's state to active.
+        let result = structuredclone::write(cx, value, None);
         self.transaction.set_active_flag(true);
-
-        // Step 6. Return clone.
         result
     }
 
@@ -324,7 +312,7 @@ impl IDBObjectStore {
 
     /// Checks if the transaction is active, throwing a "TransactionInactiveError" DOMException if not.
     /// it then checks if the transaction is a read-only transaction, throwing a "ReadOnlyError" DOMException if so.
-    fn check_readwrite_transaction_active(&self) -> Fallible<()> {
+    pub(super) fn check_readwrite_transaction_active(&self) -> Fallible<()> {
         // Let transaction be this object store handle's transaction.
         let transaction = &self.transaction;
 
@@ -367,30 +355,39 @@ impl IDBObjectStore {
         }
 
         // Step 8. If key was given, then:
-        let mut serialized_key = None;
-        let mut key_generator_current_number_for_put = None;
+        let key = if key.is_undefined() {
+            None
+        } else {
+            Some(convert_value_to_key(cx, key, None)?.into_result()?)
+        };
+        self.store_value(cx, value, key, no_overwrite)
+    }
 
-        if !key.is_undefined() {
-            // Step 8.1. Let r be the result of converting a value to a key with key.
-            // Rethrow any exceptions.
-            let key = convert_value_to_key(cx, key, None)?.into_result()?;
-            // Step 8.2. If r is "invalid value" or "invalid type", throw a
-            // "DataError" DOMException.
-            // Handled by `into_result()` above.
-            // Step 8.3. Let key be r.
-            key_generator_current_number_for_put = self.possibly_update_the_key_generator(&key);
-            serialized_key = Some(key);
-        }
-
-        // Step 9. Let targetRealm be a user-agent defined Realm.
-        // Step 10. Let clone be a clone of value in targetRealm during transaction.
-        // Rethrow any exceptions.
-        rooted!(&in(cx) let mut cloned_js_value = NullValue());
-        self.clone_value_in_target_realm(cx, value, cloned_js_value.handle_mut())?;
+    pub(super) fn store_value(
+        &self,
+        cx: &mut JSContext,
+        value: HandleValue,
+        mut serialized_key: Option<IndexedDBKeyType>,
+        no_overwrite: bool,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        let mut key_generator_current_number_for_put = serialized_key
+            .as_ref()
+            .and_then(|key| self.possibly_update_the_key_generator(key));
+        let serialized = self.serialize_value(cx, value)?;
 
         // Step 11. If store uses in-line keys, then:
         let cloned_value = match self.key_path.as_ref() {
             Some(key_path) => {
+                rooted!(&in(cx) let mut cloned_js_value = NullValue());
+                self.transaction.set_active_flag(false);
+                let result = structuredclone::read(
+                    cx,
+                    &self.global(),
+                    serialized,
+                    cloned_js_value.handle_mut(),
+                );
+                self.transaction.set_active_flag(true);
+                result?;
                 // Step 11.1. Let kpk be the result of extracting a key from a value using a key
                 // path with clone and store’s key path. Rethrow any exceptions.
                 match extract_key(cx, cloned_js_value.handle(), key_path, None)? {
@@ -398,6 +395,10 @@ impl IDBObjectStore {
                     ExtractionResult::Invalid => return Err(Error::Data(None)),
                     // Step 11.3. If kpk is not failure, let key be kpk.
                     ExtractionResult::Key(kpk) => {
+                        // Only cursor.update supplies a key to an inline store.
+                        if serialized_key.as_ref().is_some_and(|key| key != &kpk) {
+                            return Err(Error::Data(None));
+                        }
                         key_generator_current_number_for_put =
                             self.possibly_update_the_key_generator(&kpk);
                         serialized_key = Some(kpk);
@@ -406,7 +407,7 @@ impl IDBObjectStore {
                     ExtractionResult::Failure => {
                         // Step 11.4.1. If store does not have a key generator, throw a
                         // "DataError" DOMException.
-                        if !self.has_key_generator() {
+                        if serialized_key.is_some() || !self.has_key_generator() {
                             return Err(Error::Data(None));
                         }
                         let KeyPath::String(key_path) = key_path else {
@@ -440,7 +441,8 @@ impl IDBObjectStore {
 
                 structuredclone::write(cx, cloned_js_value.handle(), None)?
             },
-            None => structuredclone::write(cx, cloned_js_value.handle(), None)?,
+            // Out-of-line keys never inspect or modify the cloned value.
+            None => serialized,
         };
         let Ok(serialized_value) = postcard::to_stdvec(&cloned_value) else {
             return Err(Error::InvalidState(None));
