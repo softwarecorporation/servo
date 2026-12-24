@@ -11,9 +11,12 @@ indexmap = { workspace = true }
 rustc-hash = { workspace = true }
 rusty_v8 = { workspace = true, optional = true }
 
+[build-dependencies]
+cc = { workspace = true, optional = true }
+
 [features]
 default = []
-v8 = ["dep:rusty_v8"]
+v8 = ["dep:rusty_v8", "dep:cc"]
 crown = []
 debugmozjs = []
 jitspew = []

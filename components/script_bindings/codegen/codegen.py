@@ -4111,7 +4111,7 @@ let traps = ProxyTraps {{
     has: None,
     get: Some(get::<D>),
     set: {customSet},
-    call: None,
+    call: {"Some(item::<D>)" if self.descriptor.name == "HTMLAllCollection" else "None"},
     construct: None,
     hasOwn: Some(hasOwn::<D>),
     getOwnEnumerablePropertyKeys: Some({getOwnEnumerablePropertyKeys}),

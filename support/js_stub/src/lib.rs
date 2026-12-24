@@ -173,9 +173,9 @@ pub mod glue {
         pub call: Option<
             unsafe extern "C" fn(
                 *mut jsapi::JSContext,
-                *mut jsapi::JSObject,
-                *const jsapi::JSVal,
-                *mut jsapi::JSVal,
+                jsapi::HandleObject<'_>,
+                *mut std::ffi::c_void,
+                *const jsapi::JSJitMethodCallArgs,
             ) -> bool,
         >,
         pub construct: Option<
@@ -7104,6 +7104,9 @@ pub mod conversions {
             }
             if value.is_string() {
                 return v8_glue::string_len(value.to_string()) != 0;
+            }
+            if value.is_object() && let Some(object) = v8_glue::lookup_object(value.to_object()) {
+                return v8_glue::with_scope(|scope| rusty_v8::Local::new(scope, object).boolean_value(scope));
             }
             true
         }

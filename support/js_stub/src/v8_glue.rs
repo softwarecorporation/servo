@@ -1441,13 +1441,14 @@ pub fn new_proxy_object(
                     template: v8::Global::new(scope, template),
                     traps: RefCell::new(HashMap::new()),
                     indexed: Default::default(),
+                    all: Default::default(),
                 });
                 context.set_slot(proxies.clone());
                 proxies
             });
             // SAFETY: registered handlers are allocated by create_proxy_handler and never freed.
             let handler = unsafe { &*handler.cast::<DomProxyHandler>() };
-            if handler.traps.indexed == Some(false) && handler.traps.named.is_none() {
+            if handler.traps.indexed == Some(false) && (handler.traps.named.is_none() || handler.traps.call.is_some()) {
                 return indexed::create(scope, &proxies, handler);
             }
             let template = v8::Local::new(scope, &proxies.template);
@@ -1485,6 +1486,7 @@ struct DomProxies {
     template: v8::Global<v8::ObjectTemplate>,
     traps: RefCell<HashMap<usize, v8::Global<v8::Object>>>,
     indexed: std::cell::OnceCell<v8::Global<v8::ObjectTemplate>>,
+    all: std::cell::OnceCell<v8::Global<v8::ObjectTemplate>>,
 }
 
 fn dom_proxy_traps<'s>(
