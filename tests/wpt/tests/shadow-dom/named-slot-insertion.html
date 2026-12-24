@@ -1,0 +1,38 @@
+<!doctype html>
+<title>Named slot assignment during internal shadow tree insertions</title>
+<link rel="help" href="https://dom.spec.whatwg.org/#concept-node-insert">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+promise_test(async t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  const root = host.attachShadow({mode: 'open'});
+  root.innerHTML = '<div></div><slot></slot><slot name="empty"></slot>';
+  const [container, original, empty] = root.children;
+  const light = host.appendChild(document.createTextNode('light'));
+  await Promise.resolve();
+  const events = [];
+  root.addEventListener('slotchange', event => events.push(event.target));
+  const nested = container.attachShadow({mode: 'open'});
+  const nestedSlot = nested.appendChild(document.createElement('slot'));
+  const nestedLight = container.appendChild(document.createElement('span'));
+  empty.appendChild(document.createTextNode('fallback'));
+  assert_equals(nestedLight.assignedSlot, nestedSlot);
+  assert_equals(light.assignedSlot, original);
+  await Promise.resolve();
+  assert_array_equals(events, [empty]);
+
+  const fragment = document.createDocumentFragment();
+  fragment.appendChild(document.createElement('b'));
+  const wrapper = fragment.appendChild(document.createElement('div'));
+  const earlier = wrapper.appendChild(document.createElement('slot'));
+  root.insertBefore(fragment, original);
+  assert_equals(light.assignedSlot, earlier);
+  assert_array_equals(earlier.assignedNodes(), [light]);
+  assert_array_equals(original.assignedNodes(), []);
+  await Promise.resolve();
+  assert_array_equals(events, [empty, earlier, original]);
+}, 'Internal inserts preserve nested and fallback signals, and a nested earlier slot takes over immediately');
+</script>

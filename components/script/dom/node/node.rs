@@ -65,7 +65,7 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::{
 };
 use crate::dom::bindings::codegen::Bindings::NodeListBinding::NodeListMethods;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
-use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRootMode;
+use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{ShadowRootMode, SlotAssignmentMode};
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::NodeOrString;
 use crate::dom::bindings::conversions::{self, DerivedFrom};
@@ -286,10 +286,10 @@ impl Node {
         &self.layout_data
     }
 
-    /// Adds a new child to the end of this node's list of children.
+    /// Link the subtree and report whether it introduced a slot in this shadow tree.
     ///
     /// Fails unless `new_child` is disconnected from the tree.
-    fn add_child(&self, cx: &mut JSContext, new_child: &Node, before: Option<&Node>) {
+    fn add_child(&self, cx: &mut JSContext, new_child: &Node, before: Option<&Node>) -> bool {
         assert!(new_child.parent_node.get().is_none());
         assert!(new_child.prev_sibling.get().is_none());
         assert!(new_child.next_sibling.get().is_none());
@@ -335,8 +335,10 @@ impl Node {
 
         let context = BindContext::new(self, IsShadowTree::No);
 
+        let mut inserted_slot = false;
         for node in new_child.traverse_preorder(ShadowIncluding::No) {
             if parent_in_shadow_tree {
+                inserted_slot |= node.is::<HTMLSlotElement>();
                 if let Some(shadow_root) = self.containing_shadow_root() {
                     node.set_containing_shadow_root(Some(&*shadow_root));
                 }
@@ -354,6 +356,7 @@ impl Node {
             debug_assert!(!node.get_flag(NodeFlags::HAS_DIRTY_DESCENDANTS));
             vtable_for(&node).bind_to_tree(cx, &context);
         }
+        inserted_slot
     }
 
     /// Clear style and layout data on this [`Node`] and all descendants. This is used to clean
@@ -2650,7 +2653,7 @@ impl Node {
 
             // Step 7.2. If child is null, then append node to parent’s children.
             // Step 7.3. Otherwise, insert node into parent’s children before child’s index.
-            parent.add_child(cx, kid, child);
+            let inserted_slot = parent.add_child(cx, kid, child);
 
             // Step 7.4 If parent is a shadow host and node is a slottable, then assign a slot for node.
             if parent_shadow_root.is_some() && (kid.is::<Element>() || kid.is::<Text>()) {
@@ -2667,9 +2670,15 @@ impl Node {
                 slot_element.signal_a_slot_change();
             }
 
-            // Step 7.6 Run assign slottables for a tree with node’s root.
-            kid.GetRootNode(&GetRootNodeOptions::empty())
-                .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+            // Step 7.6. Named assignment can only change here if the inserted
+            // subtree introduced a slot. Step 7.4 already handled host children.
+            if parent_in_shadow_tree &&
+                let Some(root) = kid.containing_shadow_root() &&
+                (inserted_slot || root.SlotAssignment() == SlotAssignmentMode::Manual)
+            {
+                root.upcast::<Node>()
+                    .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+            }
 
             // Step 7.7. For each shadow-including inclusive descendant inclusiveDescendant of node,
             // in shadow-including tree order:
