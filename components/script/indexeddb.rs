@@ -547,16 +547,31 @@ pub(crate) fn extract_key(
     // Step 3. Let key be the result of running the steps to convert a value to a key with r if the
     // multiEntry flag is unset, and the result of running the steps to convert a value to a
     // multiEntry key with r otherwise. Rethrow any exceptions.
-    let key = match multi_entry {
-        Some(true) => {
-            // TODO: implement convert_value_to_multientry_key
-            unimplemented!("multiEntry keys are not yet supported");
-        },
-        _ => match convert_value_to_key(cx, r.handle(), None)? {
-            ConversionResult::Valid(key) => key,
-            // Step 4. If key is invalid, return invalid.
-            ConversionResult::Invalid => return Ok(ExtractionResult::Invalid),
-        },
+    if multi_entry == Some(true)
+        && r.is_object()
+        && let Some(len) = js::v8_glue::native_array_length(r.to_object())
+    {
+        // Only the outer array expands. A hole or invalid entry does not invalidate its siblings.
+        let mut keys = Vec::new();
+        for index in 0..len {
+            let Some(entry) = js::v8_glue::own_array_element(r.to_object(), index)
+                .map_err(|()| Error::JSFailed)?
+            else {
+                continue;
+            };
+            rooted!(&in(cx) let item = entry);
+            if let ConversionResult::Valid(key) = convert_value_to_key(cx, item.handle(), None)? {
+                keys.push(key);
+            }
+        }
+        // Valid keys exclude NaN, so their comparison is total.
+        keys.sort_unstable_by(|a, b| a.partial_cmp(b).expect("valid IndexedDB keys"));
+        keys.dedup();
+        return Ok(ExtractionResult::Key(IndexedDBKeyType::Array(keys)));
+    }
+    let ConversionResult::Valid(key) = convert_value_to_key(cx, r.handle(), None)? else {
+        // Step 4. If key is invalid, return invalid.
+        return Ok(ExtractionResult::Invalid);
     };
 
     // Step 5. Return key.

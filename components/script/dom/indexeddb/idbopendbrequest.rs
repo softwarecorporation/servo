@@ -222,11 +222,10 @@ impl IDBOpenDBRequest {
             if did_throw {
                 transaction.initiate_abort(cx, Error::Abort(None));
                 transaction.request_backend_abort();
-            } else {
-                // The upgrade transaction auto-commits once inactive and quiescent.
-                transaction.maybe_commit(cx);
             }
         }
+        // An explicit commit during upgradeneeded cannot override a failed index build.
+        transaction.maybe_commit(cx);
     }
 
     pub(crate) fn delete_database(

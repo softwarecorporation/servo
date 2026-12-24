@@ -2158,10 +2158,14 @@ impl IndexedDBManager {
                 self.start_delete_database(idb_description, id, proxy_map, callback);
             },
             SyncOperation::GetObjectStore(sender, origin, db_name, store_name) => {
-                let result = self.get_database(origin, db_name)
+                let result = self
+                    .get_database(origin, db_name)
                     .ok_or(BackendError::DbNotFound)
-                    .and_then(|db| db.engine.store_definition(&store_name)
-                        .map_err(|err| BackendError::DbErr(err.to_string())));
+                    .and_then(|db| {
+                        db.engine
+                            .store_definition(&store_name)
+                            .map_err(|err| BackendError::DbErr(err.to_string()))
+                    });
                 let _ = sender.send(result);
             },
             SyncOperation::CreateIndex(
@@ -2179,6 +2183,27 @@ impl IndexedDBManager {
                         db.create_index(&store_name, index_name, key_path, unique, multi_entry)
                     });
                 }
+            },
+            SyncOperation::PopulateIndex {
+                sender,
+                origin,
+                db_name,
+                txn,
+                store_name,
+                index_name,
+                entries,
+            } => {
+                let result = self
+                    .get_database_mut(origin, db_name)
+                    .ok_or(BackendError::DbNotFound)
+                    .and_then(|db| {
+                        db.change_schema(txn, |db| {
+                            db.engine
+                                .populate_index(&store_name, &index_name, entries)
+                                .map_err(|err| err.to_string())
+                        })
+                    });
+                let _ = sender.send(result);
             },
             SyncOperation::DeleteIndex(origin, db_name, txn, store_name, index_name) => {
                 if let Some(db) = self.get_database_mut(origin, db_name) {
@@ -2507,6 +2532,7 @@ mod tests {
                     callback,
                     key: None,
                     value: vec![value],
+                    indexes: vec![],
                     should_overwrite: false,
                 }),
             );
@@ -2664,6 +2690,7 @@ mod tests {
                             callback,
                             key: None,
                             value: vec![7],
+                            indexes: vec![],
                             should_overwrite: false,
                         }),
                     }]

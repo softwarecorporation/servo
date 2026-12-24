@@ -366,14 +366,19 @@ impl IDBObjectStore {
         let serialized_value =
             postcard::to_stdvec(&serialized).map_err(|_| Error::InvalidState(None))?;
 
-        // Step 11. If store uses in-line keys, then:
-        if let Some(key_path) = self.key_path.as_ref() {
-            rooted!(&in(cx) let mut cloned_js_value = NullValue());
+        // Read the clone once for all key paths, never invoking the original getters again.
+        rooted!(&in(cx) let mut cloned_js_value = NullValue());
+        if self.key_path.is_some() || !self.index_set.borrow().is_empty() {
             self.transaction.set_active_flag(false);
             let result =
                 structuredclone::read(cx, &self.global(), serialized, cloned_js_value.handle_mut());
             self.transaction.set_active_flag(true);
             result?;
+        }
+
+        // Step 11. If store uses in-line keys, then:
+        let mut generated_path = None;
+        if let Some(key_path) = self.key_path.as_ref() {
             // Step 11.1. Let kpk be the result of extracting a key from a value using a key
             // path with clone and store’s key path. Rethrow any exceptions.
             match extract_key(cx, cloned_js_value.handle(), key_path, None)? {
@@ -405,8 +410,17 @@ impl IDBObjectStore {
                     }
 
                     // Only the scheduled writer sees the preceding transaction's final counter.
+                    generated_path = Some(key_path);
                 },
             }
+        }
+        let mut indexes = Vec::with_capacity(self.index_set.borrow().len());
+        for (name, index) in self.index_set.borrow().iter() {
+            // Empty updates remove stale entries when a replacement no longer has a valid key.
+            indexes.push(indexeddb::IndexUpdate {
+                name: name.to_string(),
+                keys: index.index_keys(cx, cloned_js_value.handle(), generated_path)?,
+            });
         }
         // Step 12. Let operation be an algorithm to run store a record into an object store with
         // store, clone, key, and no-overwrite flag.
@@ -418,6 +432,7 @@ impl IDBObjectStore {
                     callback,
                     key: serialized_key,
                     value: serialized_value,
+                    indexes,
                     should_overwrite: !no_overwrite,
                 })
             },
@@ -546,6 +561,19 @@ impl IDBObjectStore {
         Ok((range, options.count, reverse))
     }
 
+    pub(super) fn verify_index(&self, index: &IDBIndex, name: &DOMString) -> ErrorResult {
+        self.verify_not_deleted()?;
+        if !self
+            .index_set
+            .borrow()
+            .get(name)
+            .is_some_and(|current| std::ptr::eq(&**current, index))
+        {
+            return Err(Error::InvalidState(None));
+        }
+        self.check_transaction_active()
+    }
+
     /// <https://w3c.github.io/IndexedDB/#dom-idbindex-name>
     pub(super) fn rename_index(
         &self,
@@ -553,17 +581,10 @@ impl IDBObjectStore {
         old_name: DOMString,
         new_name: DOMString,
     ) -> ErrorResult {
-        self.verify_not_deleted()?;
-        if self.transaction.Mode() != IDBTransactionMode::Versionchange ||
-            !self
-                .index_set
-                .borrow()
-                .get(&old_name)
-                .is_some_and(|current| std::ptr::eq(&**current, index))
-        {
+        if self.transaction.Mode() != IDBTransactionMode::Versionchange {
             return Err(Error::InvalidState(None));
         }
-        self.check_transaction_active()?;
+        self.verify_index(index, &old_name)?;
         if old_name == new_name {
             return Ok(());
         }
@@ -596,6 +617,52 @@ impl IDBObjectStore {
         indexes.insert(new_name.clone(), Dom::from_ref(index));
         index.set_handle_name(new_name);
         Ok(())
+    }
+
+    fn populate_index(
+        &self,
+        cx: &mut JSContext,
+        index: &IDBIndex,
+        name: &DOMString,
+    ) -> ErrorResult {
+        use js::structured_clone::{Destination, ReadTarget};
+        let global = self.global();
+        let mut entries = Vec::new();
+        loop {
+            let (sender, receiver) =
+                channel(global.time_profiler_chan().clone()).ok_or(Error::Operation(None))?;
+            let operation = SyncOperation::PopulateIndex {
+                sender,
+                origin: global.origin().immutable().clone(),
+                db_name: self.db_name.to_string(),
+                txn: self.transaction.get_serial_number(),
+                store_name: self.name.borrow().to_string(),
+                index_name: name.to_string(),
+                entries,
+            };
+            self.get_idb_thread()
+                .send(IndexedDBThreadMsg::Sync(operation))
+                .map_err(|_| Error::Operation(None))?;
+            let batch = receiver
+                .recv()
+                .map_err(|_| Error::Operation(None))?
+                .map_err(crate::indexeddb::map_backend_error_to_dom_error)?
+                .ok_or(Error::Constraint(None))?;
+            if batch.is_empty() {
+                return Ok(());
+            }
+            entries = Vec::with_capacity(batch.len());
+            for (key, bytes) in batch {
+                rooted!(&in(cx) let mut value = NullValue());
+                super::idbrequest::read_record(
+                    cx,
+                    &global,
+                    &bytes,
+                    ReadTarget::Value(value.handle_mut(), Destination::Stored),
+                )?;
+                entries.push((key, index.index_keys(cx, value.handle(), None)?));
+            }
+        }
     }
 
     pub(crate) fn add_index(
@@ -1025,7 +1092,15 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
 
         // Step 12. Add index to this object store handle's index set.
         self.snapshot_indexes_before_change();
-        let index = self.add_index(cx, name, options, key_path);
+        let index = self.add_index(cx, name.clone(), options, key_path);
+        match self.populate_index(cx, &index, &name) {
+            Ok(()) => {},
+            Err(Error::Constraint(_)) => self.transaction.defer_index_conflict(),
+            Err(error) => {
+                self.transaction.initiate_abort(cx, error);
+                self.transaction.request_backend_abort();
+            },
+        }
 
         // Step 13. Return a new index handle associated with index and this object store handle.
         Ok(index)

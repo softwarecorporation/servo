@@ -60,6 +60,7 @@ pub struct IDBTransaction {
     finished: Cell<bool>,
     abort_initiated: Cell<bool>,
     abort_requested: Cell<bool>,
+    index_conflict_at: Cell<Option<u64>>,
     committing: Cell<bool>,
     commit_started: Cell<bool>,
     version_change_old_version: Cell<Option<u64>>,
@@ -106,6 +107,7 @@ impl IDBTransaction {
             finished: Cell::new(false),
             abort_initiated: Cell::new(false),
             abort_requested: Cell::new(false),
+            index_conflict_at: Cell::new(None),
             committing: Cell::new(false),
             commit_started: Cell::new(false),
             version_change_old_version: Cell::new(None),
@@ -363,6 +365,13 @@ impl IDBTransaction {
         if finished || abort_initiated || commit_started {
             return;
         }
+        if let Some(boundary) = self.index_conflict_at.get() {
+            if !active && next_unhandled_request_id >= boundary {
+                self.initiate_abort(cx, Error::Constraint(None));
+                self.request_backend_abort();
+            }
+            return;
+        }
         if active || pending_request_count != 0 {
             return;
         }
@@ -390,7 +399,7 @@ impl IDBTransaction {
         if self.finished.get() || self.abort_initiated.get() || self.commit_started.get() {
             return;
         }
-        if self.active.get() || self.pending_request_count.get() != 0 {
+        if self.active.get() || self.pending_request_count.get() != 0 || self.index_conflict_at.get().is_some() {
             return;
         }
         self.attempt_commit();
@@ -458,6 +467,14 @@ impl IDBTransaction {
         }
         let remaining = self.pending_request_count.get() - 1;
         self.pending_request_count.set(remaining);
+    }
+
+    // Index population runs in request order. Earlier writes still receive their
+    // success events before the conflict aborts any later requests.
+    pub(super) fn defer_index_conflict(&self) {
+        if self.index_conflict_at.get().is_none() {
+            self.index_conflict_at.set(Some(self.issued_count()));
+        }
     }
 
     pub(crate) fn initiate_abort(&self, cx: &mut JSContext, error: Error) {
@@ -560,7 +577,7 @@ impl IDBTransaction {
                     cx,
                     &global,
                     Atom::from("abort"),
-                    EventBubbles::DoesNotBubble,
+                    EventBubbles::Bubbles,
                     EventCancelable::NotCancelable,
                 );
                 event.fire(cx, this.upcast());

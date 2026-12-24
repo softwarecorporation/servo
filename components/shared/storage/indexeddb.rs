@@ -287,6 +287,21 @@ pub enum PutItemResult {
 
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
 pub enum AsyncReadOnlyOperation {
+    IndexCount {
+        callback: GenericCallback<BackendResult<u64>>,
+        name: String,
+        range: IndexedDBKeyRange,
+    },
+    IndexGet {
+        callback: GenericCallback<BackendResult<Option<Vec<u8>>>>,
+        name: String,
+        range: IndexedDBKeyRange,
+    },
+    IndexGetKey {
+        callback: GenericCallback<BackendResult<Option<IndexedDBKeyType>>>,
+        name: String,
+        range: IndexedDBKeyRange,
+    },
     /// Gets the value associated with the given key in the associated idb data
     GetKey {
         callback: GenericCallback<BackendResult<Option<IndexedDBKeyType>>>,
@@ -332,15 +347,36 @@ pub enum AsyncReadOnlyOperation {
 impl AsyncReadOnlyOperation {
     fn notify_error(&self, error: BackendError) {
         let _ = match self {
-            Self::GetKey { callback, .. } => callback.send(Err(error)),
-            Self::GetItem { callback, .. } => callback.send(Err(error)),
+            Self::IndexGetKey { callback, .. } | Self::GetKey { callback, .. } => {
+                callback.send(Err(error))
+            },
+            Self::IndexGet { callback, .. } | Self::GetItem { callback, .. } => {
+                callback.send(Err(error))
+            },
             Self::GetAllKeys { callback, .. } => callback.send(Err(error)),
             Self::GetAllItems { callback, .. } => callback.send(Err(error)),
             Self::GetAllRecords { callback, .. } => callback.send(Err(error)),
-            Self::Count { callback, .. } => callback.send(Err(error)),
+            Self::IndexCount { callback, .. } | Self::Count { callback, .. } => {
+                callback.send(Err(error))
+            },
             Self::Iterate { callback, .. } => callback.send(Err(error)),
         };
     }
+}
+
+#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct IndexUpdate {
+    pub name: String,
+    pub keys: Vec<IndexKey>,
+}
+
+/// The scheduled writer fills in the primary key after earlier writers finish.
+#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
+pub enum IndexKey {
+    Key(IndexedDBKeyType),
+    Generated,
+    /// Missing parts refer to the generated inline primary key.
+    Compound(Vec<Option<IndexedDBKeyType>>),
 }
 
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -350,6 +386,7 @@ pub enum AsyncReadWriteOperation {
         callback: GenericCallback<BackendResult<PutItemResult>>,
         key: Option<IndexedDBKeyType>,
         value: Vec<u8>,
+        indexes: Vec<IndexUpdate>,
         should_overwrite: bool,
     },
 
@@ -564,6 +601,15 @@ pub enum SyncOperation {
         bool,    // unique flag
         bool,    // multientry flag
     ),
+    PopulateIndex {
+        sender: GenericSender<BackendResult<Option<Vec<(IndexedDBKeyType, Vec<u8>)>>>>,
+        origin: ImmutableOrigin,
+        db_name: String,
+        txn: u64,
+        store_name: String,
+        index_name: String,
+        entries: Vec<(IndexedDBKeyType, Vec<IndexKey>)>,
+    },
     /// Delete an index
     DeleteIndex(
         ImmutableOrigin,

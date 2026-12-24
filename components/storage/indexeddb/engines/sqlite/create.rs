@@ -78,5 +78,26 @@ CREATE TABLE unique_index_data (
     REFERENCES object_data(object_store_id, key)
 ) WITHOUT ROWID;"#;
     conn.execute(UNIQUE_INDEX_DATA, [])?;
-    Ok(())
+    install_index_cleanup(conn)
+}
+
+// Also install on existing databases. Cleanup must work on transaction connections
+// regardless of their foreign_keys and recursive_triggers settings.
+pub(super) fn install_index_cleanup(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS index_data_by_record
+             ON index_data (object_store_id, object_data_key);
+         CREATE INDEX IF NOT EXISTS unique_index_data_by_record
+             ON unique_index_data (object_store_id, object_data_key);
+         CREATE TRIGGER IF NOT EXISTS remove_record_indexes AFTER DELETE ON object_data BEGIN
+             DELETE FROM index_data
+                 WHERE object_store_id = OLD.object_store_id AND object_data_key = OLD.key;
+             DELETE FROM unique_index_data
+                 WHERE object_store_id = OLD.object_store_id AND object_data_key = OLD.key;
+         END;
+         CREATE TRIGGER IF NOT EXISTS remove_index_entries AFTER DELETE ON object_store_index BEGIN
+             DELETE FROM index_data WHERE index_id = OLD.id;
+             DELETE FROM unique_index_data WHERE index_id = OLD.id;
+         END;",
+    )
 }

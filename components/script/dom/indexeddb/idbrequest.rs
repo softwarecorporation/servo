@@ -38,6 +38,7 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::indexeddb::idbcursor::{IDBCursor, iterate_cursor};
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
+use crate::dom::indexeddb::idbindex::IDBIndex;
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
 use crate::dom::indexeddb::idbrecord::IDBRecord;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
@@ -477,6 +478,7 @@ impl RequestListener {
 #[derive(JSTraceable, MallocSizeOf)]
 enum RequestSource {
     Store(Dom<IDBObjectStore>),
+    Index(Dom<IDBIndex>),
     Cursor(Dom<IDBCursor>),
 }
 
@@ -510,6 +512,10 @@ impl IDBRequest {
 
     pub(super) fn set_cursor_source(&self, cursor: &IDBCursor) {
         *self.source.borrow_mut() = Some(RequestSource::Cursor(Dom::from_ref(cursor)));
+    }
+
+    pub(super) fn set_index_source(&self, index: &IDBIndex) {
+        *self.source.borrow_mut() = Some(RequestSource::Index(Dom::from_ref(index)));
     }
 
     pub fn set_ready_state_done(&self) {
@@ -691,6 +697,7 @@ impl IDBRequestMethods<crate::DomTypeHolder> for IDBRequest {
         use IDBObjectStoreOrIDBIndexOrIDBCursor as Source;
         self.source.borrow().as_ref().map(|source| match source {
             RequestSource::Store(store) => Source::IDBObjectStore(store.as_rooted()),
+            RequestSource::Index(index) => Source::IDBIndex(index.as_rooted()),
             RequestSource::Cursor(cursor) => Source::IDBCursor(cursor.as_rooted()),
         })
     }
