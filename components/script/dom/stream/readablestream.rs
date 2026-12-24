@@ -34,7 +34,6 @@ use crate::dom::domexception::{DOMErrorName, DOMException};
 use crate::dom::encoding::textdecoderstream::TextDecoderStream;
 use script_bindings::codegen::GenericBindings::TextDecoderStreamBinding::TextDecoderStreamMethods;
 use script_bindings::conversions::{is_array_like, StringificationBehavior};
-use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategySize;
 use crate::dom::abortsignal::{AbortAlgorithm, AbortSignal};
 use crate::dom::bindings::codegen::Bindings::ReadableStreamDefaultReaderBinding::ReadableStreamDefaultReaderMethods;
 use crate::dom::bindings::codegen::Bindings::ReadableStreamDefaultControllerBinding::ReadableStreamDefaultController_Binding::ReadableStreamDefaultControllerMethods;
@@ -49,7 +48,9 @@ use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx
 use crate::dom::bindings::root::{DomRoot, MutNullableDom, Dom};
 use crate::dom::bindings::trace::RootedTraceableBox;
 use crate::dom::stream::byteteeunderlyingsource::{ByteTeeCancelAlgorithm, ByteTeePullAlgorithm, ByteTeeUnderlyingSource};
-use crate::dom::stream::countqueuingstrategy::{extract_high_water_mark, extract_size_algorithm};
+use crate::dom::stream::countqueuingstrategy::{
+    SizeAlgorithm, extract_high_water_mark, extract_size_algorithm,
+};
 use crate::dom::stream::readablestreamgenericreader::ReadableStreamGenericReader;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::{wait_for_all_promise, Promise};
@@ -826,15 +827,11 @@ pub(crate) fn create_readable_stream(
     cx: &mut JSContext,
     global: &GlobalScope,
     underlying_source_type: UnderlyingSourceType,
-    queuing_strategy: Option<Rc<QueuingStrategySize>>,
+    size_algorithm: SizeAlgorithm,
     high_water_mark: Option<f64>,
 ) -> DomRoot<ReadableStream> {
     // If highWaterMark was not passed, set it to 1.
     let high_water_mark = high_water_mark.unwrap_or(1.0);
-
-    // If sizeAlgorithm was not passed, set it to an algorithm that returns 1.
-    let size_algorithm =
-        queuing_strategy.unwrap_or(extract_size_algorithm(cx, &QueuingStrategy::empty()));
 
     // Assert: ! IsNonNegativeNumber(highWaterMark) is true.
     assert!(high_water_mark >= 0.0);
@@ -1016,9 +1013,8 @@ impl ReadableStream {
     ) -> Fallible<DomRoot<ReadableStream>> {
         assert!(source.is_native());
         let stream = ReadableStream::new_with_proto(cx, global, None);
-        let strategy_size = extract_size_algorithm(cx, &QueuingStrategy::empty());
         let controller =
-            ReadableStreamDefaultController::new(cx, global, source, 1.0, strategy_size);
+            ReadableStreamDefaultController::new(cx, global, source, 1.0, SizeAlgorithm::Count);
         controller.setup(cx, stream.clone())?;
         Ok(stream)
     }
@@ -1855,7 +1851,7 @@ impl ReadableStream {
             cx,
             &self.global(),
             underlying_source_type_branch_1,
-            None,
+            SizeAlgorithm::Count,
             None,
         );
         tee_source_1.set_branch_1(&branch_1);
@@ -1866,7 +1862,7 @@ impl ReadableStream {
             cx,
             &self.global(),
             underlying_source_type_branch_2,
-            None,
+            SizeAlgorithm::Count,
             None,
         );
         tee_source_1.set_branch_2(&branch_2);
@@ -2070,7 +2066,7 @@ impl ReadableStream {
         // Done in `new_inherited`.
 
         // Let sizeAlgorithm be an algorithm that returns 1.
-        let size_algorithm = extract_size_algorithm(cx, &QueuingStrategy::default());
+        let size_algorithm = SizeAlgorithm::Count;
 
         // Note: other algorithms defined in the underlying source container.
 
@@ -2157,7 +2153,7 @@ impl ReadableStreamMethods<crate::DomTypeHolder> for ReadableStream {
             let high_water_mark = extract_high_water_mark(strategy, 1.0)?;
 
             // Let sizeAlgorithm be ! ExtractSizeAlgorithm(strategy).
-            let size_algorithm = extract_size_algorithm(cx, strategy);
+            let size_algorithm = extract_size_algorithm(strategy);
 
             let controller = ReadableStreamDefaultController::new(
                 cx,

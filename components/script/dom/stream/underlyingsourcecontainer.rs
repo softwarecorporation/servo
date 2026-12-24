@@ -315,8 +315,8 @@ impl UnderlyingSourceContainer {
                 None
             },
             UnderlyingSource::Transform(_, start_promise) => {
-                // Let startAlgorithm be an algorithm that returns startPromise.
-                Some(Ok(start_promise.clone()))
+                // Controller setup adopts the transform's start result in a new promise.
+                Some(Ok(Promise::new_resolved(cx, &self.global(), start_promise)))
             },
             _ => None,
         }

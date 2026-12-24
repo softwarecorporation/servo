@@ -25,9 +25,7 @@ use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx
 use servo_base::id::{MessagePortId, MessagePortIndex};
 use servo_constellation_traits::MessagePortImpl;
 
-use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::{
-    QueuingStrategy, QueuingStrategySize,
-};
+use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategy;
 use crate::dom::bindings::codegen::Bindings::UnderlyingSinkBinding::UnderlyingSink;
 use crate::dom::bindings::codegen::Bindings::WritableStreamBinding::WritableStreamMethods;
 use crate::dom::bindings::conversions::ConversionResult;
@@ -42,7 +40,9 @@ use crate::dom::messageport::MessagePort;
 use crate::dom::promise::Promise;
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::readablestream::{ReadableStream, get_type_and_value_from_message};
-use crate::dom::stream::countqueuingstrategy::{extract_high_water_mark, extract_size_algorithm};
+use crate::dom::stream::countqueuingstrategy::{
+    SizeAlgorithm, extract_high_water_mark, extract_size_algorithm,
+};
 use crate::dom::stream::writablestreamdefaultcontroller::{
     UnderlyingSinkType, WritableStreamDefaultController,
 };
@@ -870,7 +870,7 @@ impl WritableStream {
 
         // Let sizeAlgorithm be an algorithm that returns 1.
         // Re-ordered because of the need to pass it to `new`.
-        let size_algorithm = extract_size_algorithm(cx, &QueuingStrategy::default());
+        let size_algorithm = SizeAlgorithm::Count;
 
         // Note: other algorithms defined in the controller at call site.
 
@@ -915,7 +915,7 @@ impl WritableStream {
         underlying_sink_obj: SafeHandleObject,
         underlying_sink: &UnderlyingSink,
         strategy_hwm: f64,
-        strategy_size: Rc<QueuingStrategySize>,
+        strategy_size: SizeAlgorithm,
     ) -> Result<(), Error> {
         // Let controller be a new WritableStreamDefaultController.
 
@@ -970,7 +970,7 @@ pub(crate) fn create_writable_stream(
     cx: &mut JSContext,
     global: &GlobalScope,
     writable_high_water_mark: f64,
-    writable_size_algorithm: Rc<QueuingStrategySize>,
+    writable_size_algorithm: SizeAlgorithm,
     underlying_sink_type: UnderlyingSinkType,
 ) -> Fallible<DomRoot<WritableStream>> {
     // Assert: ! IsNonNegativeNumber(highWaterMark) is true.
@@ -1035,7 +1035,7 @@ impl WritableStreamMethods<crate::DomTypeHolder> for WritableStream {
         let stream = WritableStream::new_with_proto(cx, global, proto);
 
         // Let sizeAlgorithm be ! ExtractSizeAlgorithm(strategy).
-        let size_algorithm = extract_size_algorithm(cx, strategy);
+        let size_algorithm = extract_size_algorithm(strategy);
 
         // Let highWaterMark be ? ExtractHighWaterMark(strategy, 1).
         let high_water_mark = extract_high_water_mark(strategy, 1.0)?;

@@ -15,7 +15,6 @@ use js::rust::{HandleObject as SafeHandleObject, HandleValue as SafeHandleValue,
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 
 use crate::dom::bindings::callback::ExceptionHandling;
-use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategySize;
 use crate::dom::bindings::codegen::Bindings::UnderlyingSinkBinding::{
     UnderlyingSinkAbortCallback, UnderlyingSinkCloseCallback, UnderlyingSinkStartCallback,
     UnderlyingSinkWriteCallback,
@@ -29,6 +28,7 @@ use crate::dom::messageport::MessagePort;
 use crate::dom::promise::Promise;
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::readablestreamdefaultcontroller::{EnqueuedValue, QueueWithSizes, ValueWithSize};
+use crate::dom::stream::countqueuingstrategy::SizeAlgorithm;
 use crate::dom::stream::writablestream::WritableStream;
 use crate::dom::types::{AbortController, AbortSignal, TransformStream};
 use crate::realms::enter_auto_realm;
@@ -335,7 +335,7 @@ pub struct WritableStreamDefaultController {
 
     /// <https://streams.spec.whatwg.org/#writablestreamdefaultcontroller-strategysizealgorithm>
     #[ignore_malloc_size_of = "QueuingStrategySize"]
-    strategy_size: RefCell<Option<Rc<QueuingStrategySize>>>,
+    strategy_size: RefCell<Option<SizeAlgorithm>>,
 
     /// <https://streams.spec.whatwg.org/#writablestreamdefaultcontroller-stream>
     stream: MutNullableDom<WritableStream>,
@@ -352,7 +352,7 @@ impl WritableStreamDefaultController {
         global: &GlobalScope,
         underlying_sink_type: UnderlyingSinkType,
         strategy_hwm: f64,
-        strategy_size: Rc<QueuingStrategySize>,
+        strategy_size: SizeAlgorithm,
     ) -> WritableStreamDefaultController {
         WritableStreamDefaultController {
             reflector_: Reflector::new(),
@@ -373,7 +373,7 @@ impl WritableStreamDefaultController {
         global: &GlobalScope,
         underlying_sink_type: UnderlyingSinkType,
         strategy_hwm: f64,
-        strategy_size: Rc<QueuingStrategySize>,
+        strategy_size: SizeAlgorithm,
     ) -> DomRoot<WritableStreamDefaultController> {
         reflect_dom_object_with_cx(
             Box::new(WritableStreamDefaultController::new_inherited(
@@ -563,8 +563,8 @@ impl WritableStreamDefaultController {
                 Ok(Promise::new_resolved(cx, global, ()))
             },
             UnderlyingSinkType::Transform(_, start_promise) => {
-                // Let startAlgorithm be an algorithm that returns startPromise.
-                Ok(start_promise.clone())
+                // Controller setup adopts the transform's start result in a new promise.
+                Ok(Promise::new_resolved(cx, global, start_promise))
             },
         }
     }
@@ -935,7 +935,7 @@ impl WritableStreamDefaultController {
 
         // Let returnValue be the result of performing controller.[[strategySizeAlgorithm]],
         // passing in chunk, and interpreting the result as a completion record.
-        let result = strategy_size.Call__(cx, chunk, ExceptionHandling::Rethrow);
+        let result = strategy_size.run(cx, chunk);
 
         match result {
             // Let chunkSize be result.[[Value]].

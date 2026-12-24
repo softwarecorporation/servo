@@ -98,6 +98,16 @@ impl js::v8_glue::promises::HostMicrotask for Microtask {
                 let mut realm = task.enter_realm(cx);
                 task.handler(&mut realm);
             },
+            Some(Microtask::ReadableStreamTeeReadRequest(task)) => {
+                let mut realm = task.enter_realm(cx);
+                task.handler(&mut realm);
+            },
+            Some(Microtask::ReadableStreamByteTeeReadRequest(task)) => {
+                task.microtask_chunk_steps(cx);
+            },
+            Some(Microtask::ReadableStreamByteTeeReadIntoRequest(task)) => {
+                task.microtask_chunk_steps(cx);
+            },
             Some(Microtask::User(task)) => {
                 if let Some(document) = ScriptThread::find_document(task.pipeline) {
                     task.run(cx, document.window().as_global_scope());
@@ -117,7 +127,12 @@ impl MicrotaskQueue {
     pub(crate) fn enqueue_script(&self, job: Microtask) {
         if matches!(
             job,
-            Microtask::ImageElement(_) | Microtask::NotifyMutationObservers | Microtask::User(_)
+            Microtask::ImageElement(_) |
+                Microtask::NotifyMutationObservers |
+                Microtask::User(_) |
+                Microtask::ReadableStreamTeeReadRequest(_) |
+                Microtask::ReadableStreamByteTeeReadRequest(_) |
+                Microtask::ReadableStreamByteTeeReadIntoRequest(_)
         ) {
             let id = self.next_script_job.get();
             if !self.script_jobs.borrow().contains_key(&id) &&

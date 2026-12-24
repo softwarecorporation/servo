@@ -8,9 +8,10 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::jsapi::CallArgs;
 use js::jsval::{Int32Value, JSVal};
-use js::rust::HandleObject;
+use js::rust::{HandleObject, HandleValue};
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx};
 
+use crate::dom::bindings::callback::ExceptionHandling;
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
 use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::{
     CountQueuingStrategyMethods, QueuingStrategy, QueuingStrategyInit, QueuingStrategySize,
@@ -19,7 +20,7 @@ use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::types::GlobalScope;
-use crate::{native_fn, native_raw_obj_fn};
+use crate::native_fn;
 
 #[dom_struct]
 pub(crate) struct CountQueuingStrategy {
@@ -113,20 +114,26 @@ pub(crate) fn extract_high_water_mark(
     Ok(high_water_mark)
 }
 
-/// Extract the size algorithm from a QueuingStrategy.
-/// If the size algorithm is not set, return a fallback function which always returns 1.
-///
-/// <https://streams.spec.whatwg.org/#make-size-algorithm-from-size-function>
-pub(crate) fn extract_size_algorithm(
-    cx: &mut JSContext,
-    strategy: &QueuingStrategy,
-) -> Rc<QueuingStrategySize> {
-    if strategy.size.is_none() {
-        let fun_obj = native_raw_obj_fn!(cx, count_queuing_strategy_size, c"size", 0, 0);
-        #[expect(unsafe_code)]
-        unsafe {
-            return QueuingStrategySize::new(cx, fun_obj);
-        };
+/// Controllers use `None` for a cleared algorithm, distinct from the default count.
+#[derive(Clone, JSTraceable)]
+pub(crate) enum SizeAlgorithm {
+    Count,
+    Callback(Rc<QueuingStrategySize>),
+}
+
+impl SizeAlgorithm {
+    pub(crate) fn run(&self, cx: &mut JSContext, chunk: HandleValue) -> Fallible<f64> {
+        match self {
+            Self::Count => Ok(1.0),
+            Self::Callback(callback) => callback.Call__(cx, chunk, ExceptionHandling::Rethrow),
+        }
     }
-    strategy.size.as_ref().unwrap().clone()
+}
+
+/// <https://streams.spec.whatwg.org/#make-size-algorithm-from-size-function>
+pub(crate) fn extract_size_algorithm(strategy: &QueuingStrategy) -> SizeAlgorithm {
+    strategy
+        .size
+        .clone()
+        .map_or(SizeAlgorithm::Count, SizeAlgorithm::Callback)
 }
