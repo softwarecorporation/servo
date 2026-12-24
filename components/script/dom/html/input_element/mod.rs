@@ -11,12 +11,7 @@ use encoding_rs::Encoding;
 use fonts::{ByteIndex, TextByteRange};
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::JSContext;
-use js::jsapi::{JSObject, RegExpFlag_UnicodeSets, RegExpFlags};
-use js::jsval::UndefinedValue;
-use js::rust::wrappers2::{
-    CheckRegExpSyntax, ExecuteRegExpNoStatics, JS_ClearPendingException, NewUCRegExpObject,
-    ObjectIsRegExp,
-};
+use js::jsapi::JSObject;
 use js::rust::{HandleObject, MutableHandleObject};
 use layout_api::{ScriptSelection, SharedSelection};
 use num_traits::ToPrimitive;
@@ -76,7 +71,6 @@ use crate::dom::textcontrol::{TextControlElement, TextControlSelection};
 use crate::dom::types::{FocusEvent, MouseEvent};
 use crate::dom::validation::{Validatable, is_barred_by_datalist_ancestor};
 use crate::dom::validitystate::{ValidationFlags, ValidityState};
-use crate::realms::enter_auto_realm;
 use crate::script_runtime::CanGc;
 use crate::textinput::{ClipboardEventFlags, IsComposing, KeyReaction, Lines, TextInput};
 
@@ -732,29 +726,21 @@ impl HTMLInputElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#suffering-from-a-pattern-mismatch>
-    fn suffers_from_pattern_mismatch(&self, cx: &mut JSContext, value: &DOMString) -> bool {
-        // https://html.spec.whatwg.org/multipage/#the-pattern-attribute%3Asuffering-from-a-pattern-mismatch
-        // https://html.spec.whatwg.org/multipage/#the-pattern-attribute%3Asuffering-from-a-pattern-mismatch-2
-        let pattern_str = self.Pattern();
-        if value.is_empty() || pattern_str.is_empty() || !self.does_pattern_apply() {
+    fn suffers_from_pattern_mismatch(&self, value: &DOMString) -> bool {
+        if value.is_empty() || !self.does_pattern_apply() {
             return false;
         }
-
-        let mut realm = enter_auto_realm(cx, self);
-        let cx = &mut realm;
-
-        // Rust's regex is not compatible, we need to use mozjs RegExp.
-        rooted!(&in(cx) let mut pattern = ptr::null_mut::<JSObject>());
-        if compile_pattern(cx, &pattern_str.str(), pattern.handle_mut()) {
-            if self.Multiple() && self.does_multiple_apply() {
-                !split_commas(&value.str())
-                    .all(|s| matches_js_regex(cx, pattern.handle(), s).unwrap_or(true))
-            } else {
-                !matches_js_regex(cx, pattern.handle(), &value.str()).unwrap_or(true)
-            }
+        let Some(pattern) = self
+            .upcast::<Element>()
+            .get_attribute_string_value(&local_name!("pattern"))
+        else {
+            return false;
+        };
+        let value = value.str();
+        if self.does_multiple_apply() && self.Multiple() {
+            js::v8_glue::pattern_mismatch(&pattern, split_commas(&value))
         } else {
-            // Element doesn't suffer from pattern mismatch if pattern is invalid.
-            false
+            js::v8_glue::pattern_mismatch(&pattern, std::iter::once(&*value))
         }
     }
 
@@ -997,7 +983,7 @@ impl TextControlElement for HTMLInputElement {
     // Types omitted which could theoretically be included if they were
     // rendered as a text control: file
     fn has_selectable_text(&self) -> bool {
-        self.is_textual_or_password() && !self.textinput.borrow().get_content().is_empty()
+        self.is_textual_or_password() && !self.textinput.borrow().is_empty()
     }
 
     fn has_uncollapsed_selection(&self) -> bool {
@@ -1208,10 +1194,7 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
                     // is different from oldValue, and the element has a text entry cursor position,
                     // move the text entry cursor position to the end of the text control,
                     // unselecting any selected text and resetting the selection direction to "none".
-                    if textinput.get_content() != value {
-                        // Step 2. Set the element's value to the new value.
-                        textinput.set_content(value);
-
+                    if textinput.set_content(value) {
                         textinput.clear_selection_to_end();
                     } else if matches!(*self.input_type(), InputType::Text(_) | InputType::Password(_)) {
                         // The dirty flag can affect validity, but the displayed text and
@@ -2470,7 +2453,7 @@ impl Validatable for HTMLInputElement {
 
     fn perform_validation(
         &self,
-        cx: &mut JSContext,
+        _cx: &mut JSContext,
         validate_flags: ValidationFlags,
     ) -> ValidationFlags {
         let mut failed_flags = ValidationFlags::empty();
@@ -2489,7 +2472,7 @@ impl Validatable for HTMLInputElement {
         }
 
         if validate_flags.contains(ValidationFlags::PATTERN_MISMATCH) &&
-            self.suffers_from_pattern_mismatch(cx, &value)
+            self.suffers_from_pattern_mismatch(&value)
         {
             failed_flags.insert(ValidationFlags::PATTERN_MISMATCH);
         }
@@ -2599,102 +2582,6 @@ impl Activatable for HTMLInputElement {
                 .as_specific()
                 .activation_behavior(cx, self, event, target);
         }
-    }
-}
-
-/// This is used to compile JS-compatible regex provided in pattern attribute
-/// that matches only the entirety of string.
-/// <https://html.spec.whatwg.org/multipage/#compiled-pattern-regular-expression>
-fn compile_pattern(cx: &mut JSContext, pattern_str: &str, out_regex: MutableHandleObject) -> bool {
-    // First check if pattern compiles...
-    if check_js_regex_syntax(cx, pattern_str) {
-        // ...and if it does make pattern that matches only the entirety of string
-        let pattern_str = format!("^(?:{})$", pattern_str);
-        let flags = RegExpFlags {
-            flags_: RegExpFlag_UnicodeSets,
-        };
-        new_js_regex(cx, &pattern_str, flags, out_regex)
-    } else {
-        false
-    }
-}
-
-#[expect(unsafe_code)]
-/// Check if the pattern by itself is valid first, and not that it only becomes
-/// valid once we add ^(?: and )$.
-fn check_js_regex_syntax(cx: &mut JSContext, pattern: &str) -> bool {
-    let pattern: Vec<u16> = pattern.encode_utf16().collect();
-    rooted!(&in(cx) let mut exception = UndefinedValue());
-
-    let valid = unsafe {
-        CheckRegExpSyntax(
-            cx,
-            pattern.as_ptr(),
-            pattern.len(),
-            RegExpFlags {
-                flags_: RegExpFlag_UnicodeSets,
-            },
-            exception.handle_mut(),
-        )
-    };
-
-    if !valid {
-        unsafe { JS_ClearPendingException(cx) };
-        return false;
-    }
-
-    // TODO(cybai): report `exception` to devtools
-    // exception will be `undefined` if the regex is valid
-    exception.is_undefined()
-}
-
-#[expect(unsafe_code)]
-fn new_js_regex(
-    cx: &mut JSContext,
-    pattern: &str,
-    flags: RegExpFlags,
-    mut out_regex: MutableHandleObject,
-) -> bool {
-    let pattern: Vec<u16> = pattern.encode_utf16().collect();
-    out_regex.set(unsafe {
-        NewUCRegExpObject(&mut *cx, pattern.as_ptr(), pattern.len(), flags)
-    });
-
-    if out_regex.is_null() {
-        unsafe { JS_ClearPendingException(cx) };
-        return false;
-    }
-    true
-}
-
-#[expect(unsafe_code)]
-fn matches_js_regex(cx: &mut JSContext, regex_obj: HandleObject, value: &str) -> Result<bool, ()> {
-    let mut value: Vec<u16> = value.encode_utf16().collect();
-
-    let mut is_regex = false;
-    assert!(unsafe { ObjectIsRegExp(cx, regex_obj, &mut is_regex) });
-    assert!(is_regex);
-
-    rooted!(&in(cx) let mut rval = UndefinedValue());
-    let mut index = 0;
-
-    let ok = unsafe {
-        ExecuteRegExpNoStatics(
-            cx,
-            regex_obj,
-            value.as_mut_ptr(),
-            value.len(),
-            &mut index,
-            true,
-            rval.handle_mut(),
-        )
-    };
-
-    if ok {
-        Ok(!rval.is_null())
-    } else {
-        unsafe { JS_ClearPendingException(cx) };
-        Err(())
     }
 }
 

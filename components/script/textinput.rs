@@ -961,26 +961,24 @@ impl<T: ClipboardProvider> TextInput<T> {
         self.rope.contents().into()
     }
 
-    /// Set the current contents of the text input. If this is control supports multiple lines,
-    /// any \n encountered will be stripped and force a new logical line.
+    /// Set the contents and report whether the normalized text changed.
     ///
     /// Note that when the [`Rope`] is in single line mode, this will **not** strip newlines.
     /// Newline stripping only happens for incremental updates to the [`Rope`] as `<input>`
     /// elements currently need to store unsanitized values while being created.
-    pub fn set_content(&mut self, content: DOMString) {
-        let content = String::from(content);
-        let content = if content.contains('\r') {
-            content.replace("\r\n", "\n").replace("\r", "\n")
-        } else {
-            content
-        };
-        self.rope = Rope::new(content);
+    pub fn set_content(&mut self, mut content: DOMString) -> bool {
+        content.normalize_newlines();
         self.was_last_change_by_set_content = true;
+        if self.rope.contents_equal(&content.as_bytes()) {
+            return false;
+        }
+        self.rope = Rope::new(String::from(content));
 
         self.edit_point = self.rope.normalize_index(self.edit_point());
         self.selection_origin = self
             .selection_origin
             .map(|selection_origin| self.rope.normalize_index(selection_origin));
+        true
     }
 
     pub fn set_selection_range_utf16(

@@ -59,6 +59,17 @@ impl Rope {
         self.lines.join("")
     }
 
+    /// Compare the logical text without joining the lines into a temporary string.
+    pub fn contents_equal(&self, mut text: &[u8]) -> bool {
+        for line in &self.lines {
+            let Some(rest) = text.strip_prefix(line.as_bytes()) else {
+                return false;
+            };
+            text = rest;
+        }
+        text.is_empty()
+    }
+
     pub fn last_index(&self) -> RopeIndex {
         let line_index = self.lines.len() - 1;
         RopeIndex::new(line_index, self.line(line_index).len())
@@ -647,6 +658,9 @@ fn test_rope_line_splitting() {
         let rope = Rope::new(contents.to_owned());
         assert_eq!(rope.lines, expected);
         assert_eq!(rope.contents(), contents);
+        assert!(rope.contents_equal(contents.as_bytes()));
+        assert!(!rope.contents_equal(format!("{contents}x").as_bytes()));
+        assert!(!rope.contents_equal(format!("x{contents}").as_bytes()));
         assert_eq!(rope.last_index().line, expected.len() - 1);
     }
 }

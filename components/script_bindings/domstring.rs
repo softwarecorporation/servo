@@ -462,9 +462,11 @@ impl DOMString {
         // > To normalize newlines in a string, replace every U+000D CR U+000A LF code point
         // > pair with a single U+000A LF code point, and then replace every remaining
         // > U+000D CR code point with a U+000A LF code point.
-        let mut inner = self.0.borrow_mut();
-        let string = inner.ensure_rust_string();
-        *string = string.replace("\r\n", "\n").replace("\r", "\n")
+        let inner = self.0.get_mut();
+        if inner.as_raw_bytes().contains(&ASCII_CR) {
+            let string = inner.ensure_rust_string();
+            *string = string.replace("\r\n", "\n").replace('\r', "\n");
+        }
     }
 
     pub fn replace(self, needle: &str, replace_char: &str) -> DOMString {

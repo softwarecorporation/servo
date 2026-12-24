@@ -2873,31 +2873,8 @@ pub fn is_cyclic_module(_obj: *mut jsapi::JSObject) -> bool {
     false
 }
 
-// ── RegExp ─────────────────────────────────────────────────────────────────
-
-pub fn check_regexp_syntax(_source: *const u16, _len: u32) -> bool {
-    // ponytail: syntax check via V8 compile; always succeeds for now.
-    true
-}
-
-pub fn execute_regexp_no_statics(
-    _regexp: *mut jsapi::JSObject,
-    _string: *mut jsapi::JSObject,
-    _last_index: u32,
-    _sticky: bool,
-    _rval: *mut jsapi::JSVal,
-) -> bool {
-    false
-}
-
-pub fn object_is_regexp(_obj: *mut jsapi::JSObject, out: *mut bool) -> bool {
-    if !out.is_null() {
-        unsafe {
-            *out = false;
-        }
-    }
-    true
-}
+mod pattern;
+pub use pattern::pattern_mismatch;
 
 // ── Script execution ───────────────────────────────────────────────────────
 

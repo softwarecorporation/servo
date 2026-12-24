@@ -2468,10 +2468,6 @@ pub mod jsapi {
         DidntHaveUserInteractionAtCreation = 2,
     }
     #[derive(Copy, Clone)]
-    pub struct RegExpFlags {
-        pub flags_: u32,
-    }
-    #[derive(Copy, Clone)]
     #[repr(u32)]
     pub enum RuntimeCode {
         JS = 0,
@@ -2541,7 +2537,6 @@ pub mod jsapi {
     pub type MutableHandleString<'a> = MutableHandle<'a, *mut JSString>;
     pub const JSCLASS_DELAY_METADATA_BUILDER: u32 = 0;
     pub const JSClass_NON_NATIVE: u32 = 0;
-    pub const RegExpFlag_UnicodeSets: u32 = 0;
     pub fn ArrayBufferCopyData<C>(
         _cx: C,
         _to: HandleObject<'_>,
@@ -3268,9 +3263,6 @@ pub mod jsapi {
         A: ToArrayObjectInit,
     {
         NewArrayObject(_cx, args)
-    }
-    pub fn NewUCRegExpObject<C, S, F>(_cx: C, _source: S, _len: usize, _flags: F) -> *mut JSObject {
-        ptr::null_mut()
     }
     #[cfg(not(feature = "v8"))]
     pub fn SetFunctionNativeReserved<F, V>(_fun: F, _which: usize, _val: V) {}
@@ -4773,20 +4765,6 @@ pub mod rust {
         ) -> bool {
             false
         }
-        #[cfg(feature = "v8")]
-        pub unsafe fn CheckRegExpSyntax<C: ?Sized, S, L, R>(
-            _cx: &C,
-            _source: S,
-            _len: L,
-            _flags: crate::jsapi::RegExpFlags,
-            _result: R,
-        ) -> bool {
-            let _ = (_flags, _result, _len);
-            crate::v8_glue::check_regexp_syntax(
-                std::ptr::null(),
-                0,
-            )
-        }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn Construct1<C, F, A, R>(_cx: &C, _fun: F, _args: A, _rval: R) -> bool {
             false
@@ -4813,17 +4791,6 @@ pub mod rust {
             O: Into<*mut jsapi::JSObject>,
         {
             crate::v8_glue::detach_array_buffer(obj.into())
-        }
-        pub unsafe fn ExecuteRegExpNoStatics<C: ?Sized, R, S, I, B, V>(
-            _cx: &C,
-            _regexp: R,
-            _input: S,
-            _len: usize,
-            _index: I,
-            _sticky: B,
-            _rval: V,
-        ) -> bool {
-            false
         }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn GetArrayLength<C, O>(_cx: &C, _obj: O, _len: *mut u32) -> bool {
@@ -4996,13 +4963,6 @@ pub mod rust {
             // The window is the proxy's private value, which its traps read.
             crate::v8_glue::set_proxy_private(proxy, crate::jsval::ObjectValue(window));
             proxy
-        }
-        #[cfg(feature = "v8")]
-        pub unsafe fn ObjectIsRegExp<C, O>(_cx: &C, _obj: O, out: *mut bool) -> bool
-        where
-            O: Into<*mut jsapi::JSObject>,
-        {
-            crate::v8_glue::object_is_regexp(_obj.into(), out)
         }
         pub unsafe fn SameValue<C, A, B>(_cx: &C, _a: A, _b: B, _same: *mut bool) -> bool {
             false
@@ -5561,7 +5521,7 @@ pub mod rust {
         };
         pub use super::wrappers::{
             AppendToIdVector, CallOriginalPromiseReject,
-            CheckRegExpSyntax, DetachArrayBuffer, ExecuteRegExpNoStatics,
+            DetachArrayBuffer,
             GetBuiltinClass, GetPropertyKeys, IsPromiseObject,
             JS_AlreadyHasOwnPropertyById, JS_CallFunctionName, JS_CopyOwnPropertiesAndPrivateFields,
             JS_DefineProperty, JS_DefineProperty3, JS_DefineProperty4, JS_DefineProperty5,
@@ -5573,7 +5533,7 @@ pub mod rust {
             JS_NewFunction,
             JS_NewObjectWithoutMetadata, JS_SetImmutablePrototype,
             JS_SetProperty, JS_Stringify, JS_TransplantObject, JS_TypeOfValue, JS_ValueToSource,
-            NewProxyObject, NewWindowProxy, ObjectIsRegExp,
+            NewProxyObject, NewWindowProxy,
             RUST_SYMBOL_TO_JSID,
             SetDataPropertyDescriptor, SetWindowProxy, ToJSON,
             int_to_jsid,
@@ -5588,7 +5548,7 @@ pub mod rust {
             JS_NewInt16ArrayWithBuffer, JS_NewInt32ArrayWithBuffer, JS_NewUint8ArrayWithBuffer,
             JS_NewUint8ClampedArrayWithBuffer, JS_NewUint16ArrayWithBuffer,
             JS_NewUint32ArrayWithBuffer, JS_ValueToFunction, NewArrayBuffer,
-            NewFunctionWithReserved, NewUCRegExpObject,
+            NewFunctionWithReserved,
             ToPrimitive,
         };
         pub use crate::glue::{CollectServoSizes, DispatchableRun};

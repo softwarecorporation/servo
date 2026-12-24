@@ -274,7 +274,7 @@ impl TextControlElement for HTMLTextAreaElement {
     }
 
     fn has_selectable_text(&self) -> bool {
-        !self.textinput.borrow().get_content().is_empty()
+        !self.textinput.borrow().is_empty()
     }
 
     fn has_uncollapsed_selection(&self) -> bool {
@@ -433,11 +433,7 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea-value>
     fn SetValue(&self, cx: &mut JSContext, value: DOMString) {
-        // Step 1: Let oldAPIValue be this element's API value.
-        let old_api_value = self.Value();
-
-        // Step 2:  Set this element's raw value to the new value.
-        self.textinput.borrow_mut().set_content(value);
+        let changed = self.textinput.borrow_mut().set_content(value);
 
         // Step 3: Set this element's dirty value flag to true.
         self.value_dirty.set(true);
@@ -446,7 +442,7 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
         // the text entry cursor position to the end of the text control,
         // unselecting any selected text and resetting the selection direction to
         // "none".
-        if old_api_value != self.Value() {
+        if changed {
             self.textinput.borrow_mut().clear_selection_to_end();
             self.handle_text_content_changed(cx);
         }
