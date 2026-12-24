@@ -15,6 +15,7 @@ use script_bindings::inheritance::Castable;
 use script_bindings::reflector::{reflect_dom_object, reflect_dom_object_with_proto_and_cx};
 use script_bindings::root::Dom;
 use servo_arc::Arc;
+use servo_url::ServoUrl;
 use style::media_queries::MediaList as StyleMediaList;
 use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::stylesheets::{
@@ -150,26 +151,48 @@ impl CSSStyleSheet {
         reflect_dom_object(Box::new(sheet), window, can_gc)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn new_with_proto(
+    pub(crate) fn from_module(
+        cx: &mut JSContext,
+        window: &Window,
+        url: &ServoUrl,
+        source: &str,
+    ) -> DomRoot<Self> {
+        Self::new_constructed(cx, window, None, url, source, StyleMediaList::empty(), false)
+    }
+
+    fn new_constructed(
         cx: &mut JSContext,
         window: &Window,
         proto: Option<HandleObject>,
-        owner: Option<&Element>,
-        type_: DOMString,
-        href: Option<DOMString>,
-        title: Option<DOMString>,
-        stylesheet: Arc<StyleStyleSheet>,
-        constructor_document: Option<&Document>,
+        base_url: &ServoUrl,
+        source: &str,
+        media: StyleMediaList,
+        disabled: bool,
     ) -> DomRoot<CSSStyleSheet> {
+        let doc = window.Document();
+        let shared_lock = doc.style_shared_author_lock().clone();
+        let stylesheet = Arc::new(StyleStyleSheet::from_str(
+            source,
+            UrlExtraData(base_url.get_arc()),
+            Origin::Author,
+            Arc::new(shared_lock.wrap(media)),
+            shared_lock,
+            None,
+            Some(window.css_error_reporter()),
+            doc.quirks_mode(),
+            AllowImportRules::No,
+        ));
+        if disabled {
+            stylesheet.set_disabled(true);
+        }
         reflect_dom_object_with_proto_and_cx(
             Box::new(CSSStyleSheet::new_inherited(
-                owner,
-                type_,
-                href,
-                title,
+                None,
+                "text/css".into(),
+                None,
+                None,
                 stylesheet,
-                constructor_document,
+                Some(&doc),
             )),
             window,
             proto,
@@ -398,38 +421,15 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
             })?,
             None => base_url,
         };
-        let shared_lock = doc.style_shared_author_lock().clone();
-        let media = Arc::new(shared_lock.wrap(match &options.media {
+        let media = match &options.media {
             Some(media) => match media {
                 MediaListOrString::MediaList(media_list) => media_list.clone_media_list(),
                 MediaListOrString::String(str) => MediaList::parse_media_list(&str.str(), window),
             },
             None => StyleMediaList::empty(),
-        }));
-        let stylesheet = Arc::new(StyleStyleSheet::from_str(
-            "",
-            UrlExtraData(base_url.get_arc()),
-            Origin::Author,
-            media,
-            shared_lock,
-            None,
-            Some(window.css_error_reporter()),
-            doc.quirks_mode(),
-            AllowImportRules::No,
-        ));
-        if options.disabled {
-            stylesheet.set_disabled(true);
-        }
-        Ok(Self::new_with_proto(
-            cx,
-            window,
-            proto,
-            None, // owner
-            "text/css".into(),
-            None, // href
-            None, // title
-            stylesheet,
-            Some(&doc), // constructor_document
+        };
+        Ok(Self::new_constructed(
+            cx, window, proto, &base_url, "", media, options.disabled,
         ))
     }
 

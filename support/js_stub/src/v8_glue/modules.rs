@@ -148,10 +148,11 @@ fn import_type(
     {
         return Err(AttributeError::UnsupportedKey);
     }
-    if string_field(scope, &attributes, 1).as_deref() != Some("json") {
-        return Err(AttributeError::UnsupportedType);
+    match string_field(scope, &attributes, 1).as_deref() {
+        Some("json") => Ok(ModuleType::JSON),
+        Some("css") => Ok(ModuleType::CSS),
+        _ => Err(AttributeError::UnsupportedType),
     }
-    Ok(ModuleType::JSON)
 }
 
 pub(super) fn dynamic_import<'s>(
@@ -251,7 +252,12 @@ fn resolve<'s>(
     None
 }
 
-fn evaluate_json<'s>(
+pub enum SyntheticModule<'a> {
+    Json(&'a str),
+    StyleSheet(*mut crate::jsapi::JSObject),
+}
+
+fn evaluate_synthetic<'s>(
     context: v8::Local<'s, v8::Context>,
     _: v8::Local<'s, v8::Module>,
 ) -> Option<v8::Local<'s, v8::Value>> {
@@ -263,12 +269,20 @@ fn evaluate_json<'s>(
 }
 
 impl BoundModule {
-    pub fn compile_json(source: &str, filename: &str) -> Option<Rc<Self>> {
+    pub fn compile_synthetic(source: SyntheticModule<'_>, filename: &str) -> Option<Rc<Self>> {
         let realm = CURRENT_REALM.with(|current| *current.borrow())?;
         with_scope(|hs| {
             v8::tc_scope!(scope, hs);
-            let text = v8::String::new(scope, source)?;
-            let Some(value) = v8::json::parse(scope, text) else {
+            let value = match source {
+                SyntheticModule::Json(text) => {
+                    let text = v8::String::new(scope, text)?;
+                    v8::json::parse(scope, text)
+                }
+                SyntheticModule::StyleSheet(sheet) => {
+                    super::object_local(scope, sheet).map(Into::into)
+                }
+            };
+            let Some(value) = value else {
                 if let Some(error) = scope.exception() {
                     set_pending_exception(v8_to_jsval(scope, error));
                 }
@@ -277,8 +291,8 @@ impl BoundModule {
             let name = v8::String::new(scope, filename)?;
             let default = v8::String::new(scope, "default")?;
             let module =
-                v8::Module::create_synthetic_module(scope, name, &[default], evaluate_json);
-            // JSON has no dependencies. Instantiate now so the export cell owns the parsed value.
+                v8::Module::create_synthetic_module(scope, name, &[default], evaluate_synthetic);
+            // These modules have no dependencies. The export cell owns the value.
             if module.instantiate_module(scope, resolve) != Some(true)
                 || module.set_synthetic_module_export(scope, default, value) != Some(true)
             {

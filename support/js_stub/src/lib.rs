@@ -2393,6 +2393,7 @@ pub mod jsapi {
         Unknown = 0,
         JavaScript = 1,
         JSON = 2,
+        CSS = 3,
     }
     #[derive(Copy, Clone)]
     #[repr(u32)]

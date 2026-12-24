@@ -24,7 +24,7 @@ use js::rust::wrappers2::{
     JS_ClearPendingException, JS_GetPendingException, JS_SetPendingException,
 };
 use js::rust::Handle;
-use js::v8_glue::BoundModule;
+use js::v8_glue::{BoundModule, SyntheticModule};
 use mime::Mime;
 use net_traits::http_status::HttpStatus;
 use net_traits::mime_classifier::MimeClassifier;
@@ -54,6 +54,7 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::RootedTraceableBox;
 use crate::dom::csp::{GlobalCspReporting, Violation};
+use crate::dom::css::cssstylesheet::CSSStyleSheet;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlscriptelement::{SCRIPT_JS_MIMES, substitute_with_local_script};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
@@ -314,11 +315,13 @@ impl ModuleTree {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#creating-a-json-module-script>
-    fn create_a_json_module_script(
+    /// <https://html.spec.whatwg.org/multipage/#creating-a-css-module-script>
+    fn create_synthetic_module_script(
         cx: &mut JSContext,
         source: &str,
         global: &GlobalScope,
         url: &ServoUrl,
+        module_type: ModuleType,
     ) -> Self {
         let mut realm = AutoRealm::new(
             cx,
@@ -326,7 +329,16 @@ impl ModuleTree {
         );
         let cx = &mut *realm;
 
-        let record = BoundModule::compile_json(source, url.as_str());
+        let sheet;
+        let export = match module_type {
+            ModuleType::CSS => {
+                sheet = CSSStyleSheet::from_module(cx, global.as_window(), url, source);
+                SyntheticModule::StyleSheet(sheet.reflector().get_jsobject().get())
+            },
+            ModuleType::JSON => SyntheticModule::Json(source),
+            _ => unreachable!(),
+        };
+        let record = BoundModule::compile_synthetic(export, url.as_str());
         let parse_error = OnceCell::new();
         if record.is_none() {
             let _ = parse_error.set(RethrowError::from_pending_exception(cx));
@@ -650,8 +662,6 @@ impl FetchResponseListener for ModuleContext {
         // TODO Step 6. If mimeType's essence is "application/wasm" and moduleType is "javascript-or-wasm", then set
         // moduleScript to the result of creating a WebAssembly module script given bodyBytes, settingsObject, response's URL, and options.
 
-        // TODO handle CSS module scripts on the next mozjs ESR bump.
-
         if let Some(mime) = mime_type {
             // Step 7.1 Let sourceText be the result of UTF-8 decoding bodyBytes.
             let (mut source_text, _) = UTF_8.decode_with_bom_removal(&self.data);
@@ -679,14 +689,16 @@ impl FetchResponseListener for ModuleContext {
                 module_script = Some(module_tree);
             }
 
-            // Step 7.4 If mimeType is a JSON MIME type and moduleType is "json",
-            // then set moduleScript to the result of creating a JSON module script given sourceText and settingsObject.
-            if MimeClassifier::is_json(&mime) && matches!(module_type, ModuleType::JSON) {
-                let module_tree = Rc::new(ModuleTree::create_a_json_module_script(
+            // Steps 7.3–7.4. Only a matching response type can supply a synthetic export.
+            if (matches!(module_type, ModuleType::JSON) && MimeClassifier::is_json(&mime)) ||
+                (matches!(module_type, ModuleType::CSS) && mime.essence_str() == "text/css")
+            {
+                let module_tree = Rc::new(ModuleTree::create_synthetic_module_script(
                     cx,
                     &source_text,
                     &global,
                     &final_url,
+                    *module_type,
                 ));
                 module_script = Some(module_tree);
             }
@@ -936,10 +948,10 @@ pub(crate) fn fetch_a_modulepreload_module(
 
     // Note: There is a specification inconsistency, `fetch_a_single_module_script` doesn't allow
     // fetching top level JSON/CSS module scripts, but should be possible when preloading.
-    let module_type = if let Destination::Json = destination {
-        Some(ModuleType::JSON)
-    } else {
-        None
+    let module_type = match destination {
+        Destination::Json => Some(ModuleType::JSON),
+        Destination::Style => Some(ModuleType::CSS),
+        _ => None,
     };
 
     // Step 1. Fetch a single module script given url, settingsObject, destination, options, settingsObject,
@@ -1162,6 +1174,7 @@ pub(crate) fn fetch_a_single_module_script(
         // fetch destination from module type steps given destination and moduleType.
         let destination = match module_type {
             ModuleType::JSON => Destination::Json,
+            ModuleType::CSS => Destination::Style,
             ModuleType::JavaScript | ModuleType::Unknown => destination,
         };
 

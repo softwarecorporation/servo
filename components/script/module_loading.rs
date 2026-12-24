@@ -22,7 +22,9 @@ use servo_url::ServoUrl;
 
 use crate::DomTypeHolder;
 use crate::dom::bindings::error::Error;
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::window::Window;
 use crate::realms::enter_auto_realm;
 use crate::script_module::{
     ModuleFetchClient, ModuleHandler, ModuleScript, ModuleStatus, ModuleTree, RethrowError, ScriptFetchOptions,
@@ -411,7 +413,8 @@ fn fetch_a_single_imported_module_script(
     // then run onComplete given null, and return.
     match module_type {
         ModuleType::Unknown => return on_complete(cx, None),
-        ModuleType::JavaScript | ModuleType::JSON => (),
+        ModuleType::CSS if !global.is::<Window>() => return on_complete(cx, None),
+        ModuleType::JavaScript | ModuleType::JSON | ModuleType::CSS => (),
     }
 
     // Step 4. Fetch a single module script given url, fetchClient, destination, options, settingsObject, referrer,
