@@ -1233,6 +1233,23 @@ pub(crate) fn resolve_window_proxy(obj: *mut jsapi::JSObject) -> *mut jsapi::JSO
         .unwrap_or(obj)
 }
 
+/// V8 uses direct references across contexts. Check the destination window's
+/// current origin before exposing it and never peel a script-created Proxy.
+pub(crate) fn accessible_object(obj: *mut jsapi::JSObject, stop_at_window_proxy: bool) -> *mut jsapi::JSObject {
+    if obj.is_null() || !isolate_ready() {
+        return ptr::null_mut();
+    }
+    let target = resolve_window_proxy(obj);
+    with_scope(|scope| {
+        let caller = scope.get_current_context();
+        let owner = object_local(scope, target)?.get_creation_context(scope)?;
+        if owner != caller && owner.get_security_token(scope) != caller.get_security_token(scope) {
+            return None;
+        }
+        Some(if stop_at_window_proxy { obj } else { target })
+    }).unwrap_or(ptr::null_mut())
+}
+
 /// A value returned to script, not the target for defining native properties.
 /// Use V8's global proxy for same-origin windows so writes reach the page.
 /// Leave other origins behind Servo's separate WindowProxy.
@@ -2140,6 +2157,31 @@ pub fn set_prototype(
     if obj.is_null() {
         return ptr::null_mut();
     }
+    // An upgrade can target a non-extensible element. Do not publish its new
+    // prototype or inferred realm until V8 has accepted the transition.
+    if isolate_ready() && !proto.is_null() {
+        let changed = with_scope(|hs| {
+            let object = object_local(hs, obj)?;
+            // V8 creates the immutable global chain before WebIDL populates it.
+            if object == hs.get_current_context().global(hs) {
+                return Some(true);
+            }
+            let parent = object_local(hs, proto)?;
+            v8::tc_scope!(scope, hs);
+            let result = object.set_prototype(scope, parent.into());
+            if let Some(exception) = scope.exception() {
+                set_pending_exception(crate::bindings_bridge::v8_to_jsval(scope, exception));
+                return None;
+            }
+            result
+        });
+        if changed != Some(true) {
+            if changed == Some(false) {
+                throw_error(false, "Cannot set the object's prototype");
+            }
+            return ptr::null_mut();
+        }
+    }
     OBJECT_MAP.with_borrow_mut(|map| {
         if let Some(record) = map.get_mut(&(obj as usize)) {
             record.prototype = proto;
@@ -2149,18 +2191,6 @@ pub fn set_prototype(
             }
         }
     });
-    // V8 creates the immutable global chain before WebIDL populates it.
-    if isolate_ready() {
-        with_scope(|hs| {
-            if let (Some(o), Some(p)) = (lookup_object(obj), lookup_object(proto)) {
-                let o = v8::Local::new(hs, o);
-                let p = v8::Local::new(hs, p);
-                if o != hs.get_current_context().global(hs) {
-                    let _ = o.set_prototype(hs, p.into());
-                }
-            }
-        });
-    }
     obj
 }
 
@@ -2199,6 +2229,49 @@ pub fn is_callable_object(obj: *mut jsapi::JSObject) -> bool {
     }
     with_scope(|hs| {
         object_local(hs, obj).is_some_and(|object| object.is_function())
+    })
+}
+
+pub(crate) fn is_constructor(obj: *mut jsapi::JSObject) -> bool {
+    isolate_ready() && with_scope(|scope| {
+        object_local(scope, obj).is_some_and(|object| object.is_constructor())
+    })
+}
+
+pub(crate) fn same_value(a: jsapi::JSVal, b: jsapi::JSVal) -> Option<bool> {
+    use crate::bindings_bridge::jsval_to_v8;
+
+    with_scope(|scope| {
+        Some(jsval_to_v8(scope, a)?.same_value(jsval_to_v8(scope, b)?))
+    })
+}
+
+pub(crate) unsafe fn construct(
+    constructor: *mut jsapi::JSObject,
+    args: jsapi::HandleValueArray,
+) -> Option<*mut jsapi::JSObject> {
+    use crate::bindings_bridge::{handle_for_object, jsval_to_v8, v8_to_jsval};
+
+    if constructor.is_null() {
+        throw_error(false, "Value is not a constructor");
+        return None;
+    }
+    with_scope(|hs| {
+        let target = object_local(hs, constructor)?;
+        let mut argv = Vec::with_capacity(args.length_);
+        for i in 0..args.length_ {
+            // SAFETY: Construct1's caller keeps the argument array live for this call.
+            let value = unsafe { *args.elements_.add(i) };
+            argv.push(jsval_to_v8(hs, value)?);
+        }
+        v8::tc_scope!(scope, hs);
+        let Some(result) = target.call_as_constructor(scope, &argv) else {
+            if !scope.has_terminated() && let Some(exception) = scope.exception() {
+                set_pending_exception(v8_to_jsval(scope, exception));
+            }
+            return None;
+        };
+        handle_for_object(scope, v8::Local::<v8::Object>::try_from(result).ok()?)
     })
 }
 
@@ -3765,6 +3838,67 @@ mod tests {
     }
 
     #[test]
+    fn construct_runs_the_class_and_preserves_its_returned_object() {
+        use crate::rust::wrappers2::Construct1;
+
+        create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let class = evaluate_script_value(
+            "(class C { constructor(obj, n) { obj.n = new.target === C ? n : -1; return obj } })",
+        ).unwrap();
+        assert!(jsapi::IsConstructor(class.to_object()));
+        assert!(!jsapi::IsConstructor(evaluate_script_value("() => {}").unwrap().to_object()));
+        let object = js_new_object();
+        let values = vec![jsapi::JSVal::from_object(object), jsapi::JSVal::from_int32(42)];
+        let args = jsapi::HandleValueArray::from(&values);
+        let mut result = ptr::null_mut();
+        // SAFETY: the class, arguments and result storage outlive Construct1.
+        assert!(unsafe {
+            Construct1(&(), jsapi::HandleValue::from_raw(&raw const class), &args,
+                jsapi::MutableHandleObject::from_raw(&raw mut result))
+        });
+        assert_eq!(result, object);
+        assert_eq!(own_property_value(result, "n").unwrap().unwrap().to_number(), 42.0);
+    }
+
+    #[test]
+    fn construct_preserves_a_proxy_traps_exception_and_leaves_output_untouched() {
+        create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let marker = evaluate_script_value("globalThis.marker = {}").unwrap();
+        let proxy = evaluate_script_value(
+            "new Proxy(class {}, { construct() { throw marker } })",
+        ).unwrap();
+        assert!(jsapi::IsConstructor(proxy.to_object()));
+        let mut result = marker.to_object();
+        // SAFETY: result is writable and there are no arguments.
+        assert!(!unsafe {
+            crate::rust::wrappers::Construct1(&(), proxy, jsapi::HandleValueArray::empty(), &raw mut result)
+        });
+        assert_eq!(result, marker.to_object());
+        assert!(same_object(take_pending_exception().unwrap().to_object(), marker.to_object()));
+    }
+
+    #[test]
+    fn same_value_compares_identity_nan_and_signed_zero() {
+        create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        for (left, right, expected) in [
+            ("globalThis.obj = {}", "obj", true),
+            ("({})", "({})", false),
+            ("NaN", "NaN", true),
+            ("0", "-0", false),
+        ] {
+            let a = evaluate_script_value(left).unwrap();
+            let b = evaluate_script_value(right).unwrap();
+            let mut same = !expected;
+            // SAFETY: both values and the out-parameter live through SameValue.
+            assert!(unsafe {
+                crate::rust::wrappers2::SameValue(&(), jsapi::HandleValue::from_raw(&raw const a),
+                    jsapi::HandleValue::from_raw(&raw const b), &mut same)
+            });
+            assert_eq!(same, expected, "{left} vs {right}");
+        }
+    }
+
+    #[test]
     fn own_property_reads_distinguish_absence_undefined_and_exceptions() {
         create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
         let obj = evaluate_script_value(
@@ -4108,6 +4242,24 @@ mod tests {
             evaluate_to_string("foreign !== globalThis && typeof pageFn").as_deref(),
             Some("undefined")
         );
+    }
+
+    #[test]
+    fn unwrapping_checks_the_current_origin_and_preserves_identity() {
+        let page = create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let object = js_new_object();
+        let proxy = new_proxy_object(ptr::null_mut(), ptr::null(), page, false);
+        assert_eq!(accessible_object(object, true), object);
+        let caller = create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        assert!(accessible_object(object, true).is_null());
+        assert!(accessible_object(proxy, false).is_null());
+        set_window_origin(page, Some("https://example.test"));
+        set_window_origin(caller, Some("https://example.test"));
+        assert_eq!(accessible_object(object, true), object);
+        assert_eq!(accessible_object(proxy, true), proxy);
+        assert_eq!(accessible_object(proxy, false), page);
+        set_window_origin(page, None);
+        assert!(accessible_object(object, true).is_null());
     }
 
     #[test]

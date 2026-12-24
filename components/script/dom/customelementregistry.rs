@@ -953,6 +953,7 @@ pub(crate) fn upgrade_element(
 
     // Step 8 exception handling
     if let Err(error) = result {
+        element.set_custom_element_state(CustomElementState::Failed);
         // Step 8.exception.1
         element.clear_custom_element_definition();
 

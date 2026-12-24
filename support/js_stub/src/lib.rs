@@ -298,8 +298,13 @@ pub mod glue {
     // active the real V8-backed implementations in `v8_glue` replace them.
 
     glue_stub!(pub fn IsWrapper(_obj: *mut jsapi::JSObject) -> bool);
+    #[cfg(not(feature = "v8"))]
     pub fn UnwrapObjectDynamic<O, C>(_obj: O, _cx: C, _stop: bool) -> *mut jsapi::JSObject {
         ::std::ptr::null_mut()
+    }
+    #[cfg(feature = "v8")]
+    pub fn UnwrapObjectDynamic(obj: *mut jsapi::JSObject, _cx: *mut jsapi::JSContext, stop_at_window_proxy: bool) -> *mut jsapi::JSObject {
+        crate::v8_glue::accessible_object(obj, stop_at_window_proxy)
     }
     #[cfg(not(feature = "v8"))]
     glue_stub!(pub fn RUST_JSID_TO_STRING(_cx: *mut jsapi::JSContext, _id: *const jsapi::jsid) -> *mut jsapi::JSString);
@@ -591,8 +596,15 @@ pub mod glue {
             drop(Box::from_raw(p as *mut u8));
         }
     }
+    #[cfg(not(feature = "v8"))]
     pub fn UnwrapObjectStatic<O>(_obj: O) -> *mut jsapi::JSObject {
         ::std::ptr::null_mut()
+    }
+    #[cfg(feature = "v8")]
+    pub fn UnwrapObjectStatic<O: jsapi::CallableArg>(obj: O) -> *mut jsapi::JSObject {
+        obj.callable_object().map_or(std::ptr::null_mut(), |obj| {
+            crate::v8_glue::accessible_object(obj, true)
+        })
     }
     glue_stub!(pub fn CallScriptTracer(_trc: *mut jsapi::JSTracer, _script: *mut std::ffi::c_void, _name: *const u8));
     glue_stub!(pub fn CallStringTracer(_trc: *mut jsapi::JSTracer, _string: *mut jsapi::JSString, _name: *const u8));
@@ -2541,8 +2553,13 @@ pub mod jsapi {
     {
         crate::v8_glue::is_detached_array_buffer(obj.into())
     }
+    #[cfg(not(feature = "v8"))]
     pub fn IsConstructor<O>(_obj: O) -> bool {
         false
+    }
+    #[cfg(feature = "v8")]
+    pub fn IsConstructor(obj: *mut JSObject) -> bool {
+        crate::v8_glue::is_constructor(obj)
     }
     #[cfg(not(feature = "v8"))]
     pub fn IsPromiseObject<O>(_obj: O) -> bool {
@@ -4641,15 +4658,18 @@ pub mod rust {
             false
         }
         #[cfg(feature = "v8")]
-        pub unsafe fn Construct1<C, F, A, R>(_cx: &C, fun: F, _args: A, rval: R) -> bool
+        pub unsafe fn Construct1<C, F, A, R>(_cx: &C, fun: F, args: A, rval: R) -> bool
         where
             F: jsapi::ToFunctionObjectPtr,
+            A: jsapi::ToCallArgs,
+            R: jsapi::SetJsapiObjectOut,
         {
-            let obj = fun.to_function_object_ptr();
-            let out: *mut *mut jsapi::JSObject = unsafe { std::mem::transmute_copy(&rval) };
-            if !out.is_null() {
-                unsafe { *out = obj; }
-            }
+            let constructor = fun.to_function_object_ptr();
+            // SAFETY: the caller keeps all argument values alive until construction returns.
+            let Some(obj) = (unsafe { crate::v8_glue::construct(constructor, args.to_call_args()) }) else {
+                return false;
+            };
+            rval.set_jsapi_object_out(obj);
             true
         }
         #[cfg(not(feature = "v8"))]
@@ -4835,8 +4855,21 @@ pub mod rust {
             crate::v8_glue::set_proxy_private(proxy, crate::jsval::ObjectValue(window));
             proxy
         }
+        #[cfg(not(feature = "v8"))]
         pub unsafe fn SameValue<C, A, B>(_cx: &C, _a: A, _b: B, _same: *mut bool) -> bool {
             false
+        }
+        #[cfg(feature = "v8")]
+        pub unsafe fn SameValue<C, A, B>(_cx: &C, a: A, b: B, same: *mut bool) -> bool
+        where
+            A: Into<jsapi::JSVal>,
+            B: Into<jsapi::JSVal>,
+        {
+            let Some(result) = crate::v8_glue::same_value(a.into(), b.into()) else {
+                return false;
+            };
+            jsapi::SetJsapiBoolOut::set_jsapi_bool_out(same, result);
+            true
         }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn SetWindowProxy<C, O, W>(_cx: &C, _obj: O, _window_proxy: W) -> bool {
@@ -5412,6 +5445,7 @@ pub mod rust {
         };
         pub use super::wrappers::{
             AppendToIdVector,
+            Construct1, SameValue,
             DetachArrayBuffer,
             GetBuiltinClass, GetPropertyKeys, IsPromiseObject,
             JS_AlreadyHasOwnPropertyById, JS_CallFunctionName, JS_CopyOwnPropertiesAndPrivateFields,
@@ -5627,9 +5661,6 @@ pub mod rust {
             P: Into<*mut jsapi::JSObject>,
         {
             !crate::v8_glue::set_prototype(obj.into(), proto.into()).is_null()
-        }
-        pub unsafe fn SameValue<C, A, B>(_cx: &C, _a: A, _b: B, _same: *mut bool) -> bool {
-            false
         }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn NewArrayObject<C, A>(_cx: &C, _args: A) -> *mut jsapi::JSObject {
@@ -5898,22 +5929,6 @@ pub mod rust {
             _source: S,
         ) -> *mut jsapi::JSObject {
             crate::v8_glue::js_new_object()
-        }
-        #[cfg(not(feature = "v8"))]
-        pub unsafe fn Construct1<C, F, A, R>(_cx: &C, _fun: F, _args: A, _rval: R) -> bool {
-            false
-        }
-        #[cfg(feature = "v8")]
-        pub unsafe fn Construct1<C, F, A, R>(_cx: &C, fun: F, _args: A, rval: R) -> bool
-        where
-            F: jsapi::ToFunctionObjectPtr,
-        {
-            let obj = fun.to_function_object_ptr();
-            let out: *mut *mut jsapi::JSObject = unsafe { std::mem::transmute_copy(&rval) };
-            if !out.is_null() {
-                unsafe { *out = obj; }
-            }
-            true
         }
         pub unsafe fn ContextOptionsRef<C: ?Sized>(_cx: &C) -> *mut jsapi::ContextOptions {
             jsapi::context_options_ref()
@@ -6676,8 +6691,12 @@ pub mod realms {
         }
         pub fn global_and_reborrow(
             &mut self,
-        ) -> (jsapi::HandleObject<'static>, &mut crate::context::JSContext) {
-            (jsapi::HandleObject::null(), &mut self.cx)
+        ) -> (jsapi::HandleObject<'_>, &mut crate::context::JSContext) {
+            #[cfg(feature = "v8")]
+            let global = crate::v8_glue::current_global_handle();
+            #[cfg(not(feature = "v8"))]
+            let global = jsapi::HandleObject::null();
+            (global, &mut self.cx)
         }
     }
     impl<'a> std::ops::Deref for AutoRealm<'a> {
