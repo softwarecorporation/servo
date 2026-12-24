@@ -6,16 +6,13 @@ use html5ever::{LocalName, Prefix, QualName, local_name, ns};
 use js::context::JSContext;
 use js::rust::HandleObject;
 
-use crate::dom::bindings::error::{report_pending_exception, throw_dom_exception};
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::customelementregistry::{
     CustomElementRegistry, CustomElementState, is_valid_custom_element_name, upgrade_element,
 };
 use crate::dom::document::Document;
 use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
-use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlareaelement::HTMLAreaElement;
 use crate::dom::html::htmlaudioelement::HTMLAudioElement;
@@ -90,7 +87,6 @@ use crate::dom::mathmlelement::MathMLElement;
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::svg::svgimageelement::SVGImageElement;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
-use crate::realms::enter_auto_realm;
 use crate::script_thread::ScriptThread;
 
 fn create_svg_element(
@@ -185,17 +181,7 @@ fn create_html_element(
                             element
                         },
                         Err(error) => {
-                            // If any of these steps threw an exception exception:
-                            let global =
-                                GlobalScope::current().unwrap_or_else(|| document.global());
-
-                            let mut realm = enter_auto_realm(cx, &*global);
-                            let cx = &mut realm.current_realm();
-
-                            // Substep 1. Report exception for definition’s constructor’s corresponding
-                            // JavaScript object’s associated realm’s global object.
-                            throw_dom_exception(cx, &global, error);
-                            report_pending_exception(cx);
+                            definition.report_constructor_error(cx, error);
 
                             // Substep 2. Set result to the result of creating an element internal given document,
                             // HTMLUnknownElement, localName, the HTML namespace, prefix, "failed", null, and registry.

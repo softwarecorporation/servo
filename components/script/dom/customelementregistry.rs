@@ -811,6 +811,15 @@ impl CustomElementDefinition {
         self.name == self.local_name
     }
 
+    pub(crate) fn report_constructor_error(&self, cx: &mut JSContext, error: Error) {
+        // The registry, constructor and thrown value can all belong to different windows.
+        let mut realm = AutoRealm::new(cx, NonNull::new(self.constructor.callback()).unwrap());
+        let cx = &mut realm.current_realm();
+        let global = GlobalScope::from_current_realm(cx);
+        throw_dom_exception(cx, &global, error);
+        report_pending_exception(cx);
+    }
+
     /// <https://dom.spec.whatwg.org/#concept-create-element> Step 5.1
     #[expect(unsafe_code)]
     pub(crate) fn create_element(
@@ -846,23 +855,18 @@ impl CustomElementDefinition {
         }
 
         rooted!(&in(cx) let element_val = ObjectValue(element.get()));
-        let element: DomRoot<Element> =
+        let element: DomRoot<HTMLElement> =
             match FromJSValConvertible::safe_from_jsval(cx, element_val.handle(), ()) {
                 Ok(ConversionResult::Success(element)) => element,
                 Ok(ConversionResult::Failure(..)) => {
                     return Err(Error::Type(
-                        c"Constructor did not return a DOM node".to_owned(),
+                        c"Constructor did not return an HTMLElement".to_owned(),
                     ));
                 },
                 _ => return Err(Error::JSFailed),
             };
 
-        // Step 5.1.3.2 Assert: result’s custom element state and custom element definition are initialized.
-        // Step 5.1.3.3 Assert: result’s namespace is the HTML namespace.
-        // Note: IDL enforces that result is an HTMLElement object, which all use the HTML namespace.
-        // Note: the custom element definition is initialized by the caller if
-        // this method returns a success value.
-        assert!(element.is::<HTMLElement>());
+        let element = DomRoot::upcast::<Element>(element);
 
         // Step 5.1.3.4. If result’s attribute list is not empty, then throw a "NotSupportedError" DOMException.
         // Step 5.1.3.5. If result has children, then throw a "NotSupportedError" DOMException.
@@ -962,14 +966,7 @@ pub(crate) fn upgrade_element(
         element.clear_reaction_queue();
 
         // Step 8.exception.3
-        let global = GlobalScope::current().expect("No current global");
-
-        let mut realm = enter_auto_realm(cx, &*global);
-        let cx = &mut realm.current_realm();
-
-        throw_dom_exception(cx, &global, error);
-        report_pending_exception(cx);
-
+        definition.report_constructor_error(cx, error);
         return;
     }
 
