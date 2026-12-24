@@ -7,6 +7,8 @@ use std::cell::Cell;
 use dom_struct::dom_struct;
 use html5ever::{LocalName, QualName, local_name, namespace_url, ns};
 use js::context::{JSContext, NoGC};
+use rustc_hash::FxBuildHasher;
+use script_bindings::cell::DomRefCell;
 use script_bindings::dom::UnrootedDom;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 use style::str::split_html_space_chars;
@@ -17,7 +19,7 @@ use crate::dom::bindings::domname::namespace_from_domstring;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
-use crate::dom::bindings::trace::JSTraceable;
+use crate::dom::bindings::trace::{HashMapTracedValues, JSTraceable};
 use crate::dom::element::Element;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
@@ -75,6 +77,13 @@ impl OptionU32 {
     }
 }
 
+#[derive(JSTraceable, MallocSizeOf)]
+struct NamedPrefix {
+    first: HashMapTracedValues<Atom, Dom<Element>, FxBuildHasher>,
+    // None means the scan reached the end, including for a missing name.
+    after: Option<Dom<Node>>,
+}
+
 #[dom_struct]
 pub(crate) struct HTMLCollection {
     reflector_: Reflector,
@@ -88,6 +97,8 @@ pub(crate) struct HTMLCollection {
     cached_cursor_element: MutNullableDom<Element>,
     cached_cursor_index: Cell<OptionU32>,
     cached_length: Cell<OptionU32>,
+    searched_names: Cell<bool>,
+    names: DomRefCell<Option<Box<NamedPrefix>>>,
 }
 
 impl HTMLCollection {
@@ -101,6 +112,8 @@ impl HTMLCollection {
             cached_cursor_element: MutNullableDom::new(None),
             cached_cursor_index: Cell::new(OptionU32::none()),
             cached_length: Cell::new(OptionU32::none()),
+            searched_names: Cell::new(false),
+            names: Default::default(),
         }
     }
 
@@ -205,6 +218,8 @@ impl HTMLCollection {
             self.cached_cursor_element.set(None);
             self.cached_length.set(OptionU32::none());
             self.cached_cursor_index.set(OptionU32::none());
+            self.searched_names.set(false);
+            self.names.borrow_mut().take();
         }
     }
 
@@ -491,7 +506,43 @@ impl HTMLCollectionMethods<crate::DomTypeHolder> for HTMLCollection {
 
         let key = Atom::from(key);
 
-        // Step 2.
+        // A single lookup between mutations should not allocate an index.
+        // Custom sources can change independently of tree membership.
+        self.validate_cache();
+        if let CollectionKind::Filter(filter) = &self.kind &&
+            self.searched_names.replace(true)
+        {
+            let mut names = self.names.borrow_mut();
+            let index = names.get_or_insert_with(|| {
+                Box::new(NamedPrefix {
+                    first: HashMapTracedValues::new_fx(),
+                    after: Some(Dom::from_ref(&*self.root)),
+                })
+            });
+            if let Some(element) = index.first.get(&key) {
+                return Some(DomRoot::from_ref(&**element));
+            }
+            let start = index.after.take()?;
+            for element in self.filter_iter_after(cx.no_gc(), &start, filter.as_ref()) {
+                let name = if element.namespace() == &ns!(html) {
+                    element.get_name()
+                } else {
+                    None
+                };
+                let mut matched = false;
+                for atom in [element.get_id(), name].into_iter().flatten() {
+                    if !atom.is_empty() {
+                        matched |= atom == key;
+                        index.first.entry(atom).or_insert_with(|| Dom::from_ref(&**element));
+                    }
+                }
+                if matched {
+                    index.after = Some(Dom::from_ref(element.upcast::<Node>()));
+                    return Some(element.as_rooted());
+                }
+            }
+            return None;
+        }
         self.elements_iter(cx.no_gc())
             .find(|elem| {
                 elem.get_id().is_some_and(|id| id == key) ||
