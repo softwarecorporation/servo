@@ -5,13 +5,13 @@
 use std::sync::Arc;
 
 use content_security_policy::{self as csp};
+use data_url::mime::Mime;
 use http::header::{AUTHORIZATION, HeaderName};
 use http::{HeaderMap, Method};
 use ipc_channel::ipc::{self, IpcReceiver, IpcSender};
 use ipc_channel::router::ROUTER;
 use log::error;
 use malloc_size_of_derive::MallocSizeOf;
-use mime::Mime;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -1171,16 +1171,14 @@ pub fn is_cors_safelisted_request_content_type(value: &[u8]) -> bool {
     } else {
         return false;
     };
-    let value_mime_result: Result<Mime, _> = value_string.parse();
-    match value_mime_result {
-        Err(_) => false, // step 3
-        Ok(value_mime) => match (value_mime.type_(), value_mime.subtype()) {
-            (mime::APPLICATION, mime::WWW_FORM_URLENCODED) |
-            (mime::MULTIPART, mime::FORM_DATA) |
-            (mime::TEXT, mime::PLAIN) => true,
-            _ => false, // step 4
-        },
-    }
+    // Fetch uses the MIME Sniffing parser, which ignores malformed parameters
+    // without discarding an otherwise valid type and subtype.
+    let Ok(mime) = value_string.parse::<Mime>() else {
+        return false;
+    };
+    mime.matches("application", "x-www-form-urlencoded") ||
+        mime.matches("multipart", "form-data") ||
+        mime.matches("text", "plain")
 }
 
 // TODO: "DPR", "Downlink", "Save-Data", "Viewport-Width", "Width":

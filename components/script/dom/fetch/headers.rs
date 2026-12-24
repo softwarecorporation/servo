@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::Cell;
+use std::cell::{Cell, Ref, RefMut};
 use std::str::{self, FromStr};
 
 use dom_struct::dom_struct;
@@ -33,6 +33,7 @@ pub(crate) struct Headers {
     guard: Cell<Guard>,
     #[no_trace]
     header_list: DomRefCell<HyperHeaders>,
+    iteration: DomRefCell<Vec<(String, Vec<u8>)>>,
 }
 
 /// <https://fetch.spec.whatwg.org/#concept-headers-guard>
@@ -51,6 +52,7 @@ impl Headers {
             reflector_: Reflector::new(),
             guard: Cell::new(Guard::None),
             header_list: DomRefCell::new(HyperHeaders::new()),
+            iteration: Default::default(),
         }
     }
 
@@ -117,8 +119,7 @@ impl HeadersMethods<crate::DomTypeHolder> for Headers {
         // 4. Append (name, value) to headers’s header list.
         match HeaderValue::from_bytes(&valid_value) {
             Ok(value) => {
-                self.header_list
-                    .borrow_mut()
+                self.headers_mut()
                     .append(HeaderName::from_str(&valid_name).unwrap(), value);
             },
             Err(_) => {
@@ -151,14 +152,17 @@ impl HeadersMethods<crate::DomTypeHolder> for Headers {
         // Step 2 If this’s guard is "request-no-cors", name is not a no-CORS-safelisted request-header name,
         // and name is not a privileged no-CORS request-header name, then return.
         if self.guard.get() == Guard::RequestNoCors &&
-            !is_cors_safelisted_request_header(&valid_name, &b"invalid".to_vec())
+            !matches!(
+                valid_name.as_str(),
+                "accept" | "accept-language" | "content-language" | "content-type" | "range"
+            )
         {
             return Ok(());
         }
 
         // 3. If this’s header list does not contain name, then return.
         // 4. Delete name from this’s header list.
-        self.header_list.borrow_mut().remove(valid_name);
+        self.headers_mut().remove(valid_name);
 
         // 5. If this’s guard is "request-no-cors", then remove privileged no-CORS request-headers from this.
         if self.guard.get() == Guard::RequestNoCors {
@@ -198,7 +202,7 @@ impl HeadersMethods<crate::DomTypeHolder> for Headers {
         // 1. If name is not a header name, then throw a TypeError.
         let valid_name = validate_name(name)?;
         // 2. Return true if this’s header list contains name; otherwise false.
-        Ok(self.header_list.borrow_mut().get(&valid_name).is_some())
+        Ok(self.header_list.borrow().contains_key(&valid_name))
     }
 
     /// <https://fetch.spec.whatwg.org/#dom-headers-set>
@@ -226,8 +230,7 @@ impl HeadersMethods<crate::DomTypeHolder> for Headers {
         // https://fetch.spec.whatwg.org/#concept-header-list-set
         match HeaderValue::from_bytes(&valid_value) {
             Ok(value) => {
-                self.header_list
-                    .borrow_mut()
+                self.headers_mut()
                     .insert(HeaderName::from_str(&valid_name).unwrap(), value);
             },
             Err(_) => {
@@ -307,12 +310,17 @@ impl Headers {
         self.guard.get()
     }
 
+    fn headers_mut(&self) -> RefMut<'_, HyperHeaders> {
+        self.iteration.borrow_mut().clear();
+        self.header_list.borrow_mut()
+    }
+
     pub(crate) fn set_headers(&self, hyper_headers: HyperHeaders) {
-        *self.header_list.borrow_mut() = hyper_headers;
+        *self.headers_mut() = hyper_headers;
     }
 
     pub(crate) fn get_headers_list(&self) -> HyperHeaders {
-        self.header_list.borrow_mut().clone()
+        self.header_list.borrow().clone()
     }
 
     /// <https://fetch.spec.whatwg.org/#concept-header-extract-mime-type>
@@ -321,9 +329,12 @@ impl Headers {
     }
 
     /// <https://fetch.spec.whatwg.org/#concept-header-list-sort-and-combine>
-    pub(crate) fn sort_and_combine(&self) -> Vec<(String, Vec<u8>)> {
+    fn iteration_entries(&self) -> Ref<'_, Vec<(String, Vec<u8>)>> {
+        if !self.iteration.borrow().is_empty() {
+            return self.iteration.borrow();
+        }
         let borrowed_header_list = self.header_list.borrow();
-        let mut header_vec = vec![];
+        let mut header_vec = self.iteration.borrow_mut();
 
         for name in borrowed_header_list.keys() {
             let name = name.as_str();
@@ -337,13 +348,14 @@ impl Headers {
         }
 
         header_vec.sort_by(|a, b| a.0.cmp(&b.0));
-        header_vec
+        drop(header_vec);
+        self.iteration.borrow()
     }
 
     /// <https://fetch.spec.whatwg.org/#ref-for-privileged-no-cors-request-header-name>
     pub(crate) fn remove_privileged_no_cors_request_headers(&self) {
         // <https://fetch.spec.whatwg.org/#privileged-no-cors-request-header-name>
-        self.header_list.borrow_mut().remove("range");
+        self.headers_mut().remove("range");
     }
 
     /// <https://fetch.spec.whatwg.org/#headers-validate>
@@ -379,20 +391,15 @@ impl Iterable for Headers {
     type Value = ByteString;
 
     fn get_iterable_length(&self) -> u32 {
-        let sorted_header_vec = self.sort_and_combine();
-        sorted_header_vec.len() as u32
+        self.iteration_entries().len() as u32
     }
 
     fn get_value_at_index(&self, n: u32) -> ByteString {
-        let sorted_header_vec = self.sort_and_combine();
-        let value = sorted_header_vec[n as usize].1.clone();
-        ByteString::new(value)
+        ByteString::new(self.iteration_entries()[n as usize].1.clone())
     }
 
     fn get_key_at_index(&self, n: u32) -> ByteString {
-        let sorted_header_vec = self.sort_and_combine();
-        let key = sorted_header_vec[n as usize].0.clone();
-        ByteString::new(key.into_bytes().to_vec())
+        ByteString::new(self.iteration_entries()[n as usize].0.as_bytes().to_vec())
     }
 }
 
