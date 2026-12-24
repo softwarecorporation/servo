@@ -12,7 +12,7 @@ use js::context::JSContext;
 use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject as SafeHandleObject, HandleValue as SafeHandleValue};
-use js::v8_glue::promises::ReadResolver;
+use js::v8_glue::promises::StreamResolver;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{
     Reflector, reflect_dom_object_with_cx, reflect_dom_object_with_proto_and_cx,
@@ -80,7 +80,7 @@ fn read_loop(
 #[derive(Clone, JSTraceable, MallocSizeOf)]
 pub(crate) enum ReadRequest {
     /// <https://streams.spec.whatwg.org/#default-reader-read>
-    Read(#[no_trace] #[ignore_malloc_size_of = "V8 persistent handle"] Rc<ReadResolver>),
+    Read(#[no_trace] #[ignore_malloc_size_of = "V8 persistent handle"] Rc<StreamResolver>),
     Native(#[conditional_malloc_size_of] Rc<Promise>),
     PipeTo(#[conditional_malloc_size_of] Rc<PipeTo>),
     Iterator {
@@ -127,7 +127,7 @@ impl ReadRequest {
             },
             ReadRequest::Read(resolver) => {
                 let _realm = enter_auto_realm(cx, global);
-                assert!(resolver.settle(Ok(Some(chunk.get()))));
+                assert!(resolver.settle_read(Ok(Some(chunk.get()))));
             },
             ReadRequest::DefaultTee { tee_read_request } => {
                 tee_read_request.enqueue_chunk_steps(cx, chunk);
@@ -176,7 +176,7 @@ impl ReadRequest {
             },
             ReadRequest::Read(resolver) => {
                 // The closing operation creates the result in its current realm.
-                assert!(resolver.settle(Ok(None)));
+                assert!(resolver.settle_read(Ok(None)));
             },
             ReadRequest::DefaultTee { tee_read_request } => {
                 tee_read_request.close_steps(cx);
@@ -213,7 +213,7 @@ impl ReadRequest {
                 promise.reject_native(cx, &e);
             },
             ReadRequest::Read(resolver) => {
-                assert!(resolver.settle(Err(e.get())));
+                assert!(resolver.settle_read(Err(e.get())));
             },
             // The pipe observes the reader's closed promise for errors.
             ReadRequest::PipeTo(_) => {},
@@ -639,7 +639,7 @@ impl ReadableStreamDefaultReaderMethods<crate::DomTypeHolder> for ReadableStream
         }
         let resolver = {
             let _realm = enter_auto_realm(cx, self);
-            Rc::new(ReadResolver::pending())
+            Rc::new(StreamResolver::pending())
         };
         self.read(cx, &ReadRequest::Read(resolver.clone()));
         rooted!(&in(cx) let promise = resolver.return_promise());

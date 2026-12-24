@@ -116,14 +116,13 @@ pub fn resolve_bytes(object: *mut JSObject, bytes: Vec<u8>, kind: BinaryResult) 
     })
 }
 
-/// The read request owns the resolver. Only the page needs the returned promise
-/// after settlement, so neither belongs in the permanent object identity map.
-pub struct ReadResolver(v8::Global<v8::PromiseResolver>);
+/// Stream requests own their resolvers until the controller settles them.
+pub struct StreamResolver(v8::Global<v8::PromiseResolver>);
 
-impl ReadResolver {
+impl StreamResolver {
     pub fn pending() -> Self {
         with_scope(|scope| {
-            let resolver = v8::PromiseResolver::new(scope).expect("create read resolver");
+            let resolver = v8::PromiseResolver::new(scope).expect("create stream resolver");
             Self(v8::Global::new(scope, resolver))
         })
     }
@@ -135,7 +134,25 @@ impl ReadResolver {
         })
     }
 
-    pub fn settle(&self, result: Result<Option<JSVal>, JSVal>) -> bool {
+    /// A pipe may inspect a settled write after the binding has returned.
+    pub fn retained_promise(&self) -> *mut JSObject {
+        with_scope(|scope| {
+            let resolver = v8::Local::new(scope, &self.0);
+            store_object(scope, resolver.get_promise(scope).into())
+        })
+    }
+
+    pub fn settle_write(&self, result: Result<(), JSVal>) -> bool {
+        enqueue(|scope| {
+            let resolver = v8::Local::new(scope, &self.0);
+            match result {
+                Ok(()) => resolver.resolve(scope, v8::undefined(scope).into()),
+                Err(reason) => resolver.reject(scope, jsval_to_v8(scope, reason)?),
+            }
+        }) == Some(true)
+    }
+
+    pub fn settle_read(&self, result: Result<Option<JSVal>, JSVal>) -> bool {
         enqueue(|scope| {
             let resolver = v8::Local::new(scope, &self.0);
             let chunk = match result {

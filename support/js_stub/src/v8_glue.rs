@@ -3577,7 +3577,7 @@ mod tests {
     #[test]
     fn read_promise_survives_pending_request_but_not_discarded_result() {
         create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
-        let resolver = promises::ReadResolver::pending();
+        let resolver = promises::StreamResolver::pending();
         let mut slot = jsapi::JSVal::undefined();
         let (weak, retained) = with_return_slot(&mut slot, || {
             let handle = resolver.return_promise();
@@ -3587,7 +3587,7 @@ mod tests {
             })
         });
         collect_garbage();
-        assert!(resolver.settle(Ok(Some(jsapi::JSVal::from_uint32(42)))));
+        assert!(resolver.settle_read(Ok(Some(jsapi::JSVal::from_uint32(42)))));
         drop(resolver);
         promises::checkpoint();
         collect_garbage();
@@ -3598,6 +3598,27 @@ mod tests {
             assert_eq!(record.get(scope, key.into()).unwrap().uint32_value(scope), Some(42));
         });
         drop(retained);
+        collect_garbage();
+        assert!(weak.is_empty());
+    }
+
+    #[test]
+    fn only_pending_writes_keep_discarded_promises_alive() {
+        create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let resolver = promises::StreamResolver::pending();
+        let mut slot = jsapi::JSVal::undefined();
+        let weak = with_return_slot(&mut slot, || {
+            let handle = resolver.return_promise();
+            with_scope(|scope| {
+                let promise = object_local(scope, handle).unwrap();
+                v8::Weak::new(scope, promise)
+            })
+        });
+        collect_garbage();
+        assert!(!weak.is_empty());
+        assert!(resolver.settle_write(Ok(())));
+        drop(resolver);
+        promises::checkpoint();
         collect_garbage();
         assert!(weak.is_empty());
     }

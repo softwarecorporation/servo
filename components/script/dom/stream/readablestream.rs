@@ -62,7 +62,7 @@ use crate::dom::stream::readablestreamdefaultreader::{ReadRequest, ReadableStrea
 use crate::dom::stream::defaultteeunderlyingsource::DefaultTeeCancelAlgorithm;
 use crate::dom::types::DefaultTeeUnderlyingSource;
 use crate::dom::stream::underlyingsourcecontainer::UnderlyingSourceType;
-use crate::dom::stream::writablestreamdefaultwriter::WritableStreamDefaultWriter;
+use crate::dom::stream::writablestreamdefaultwriter::{WritableStreamDefaultWriter, WriteOrigin};
 use script_bindings::codegen::GenericBindings::MessagePortBinding::MessagePortMethods;
 use crate::dom::messageport::MessagePort;
 use crate::realms::{enter_auto_realm};
@@ -434,7 +434,7 @@ impl PipeTo {
         global: &GlobalScope,
         chunk: SafeHandleValue,
     ) {
-        let write_promise = self.writer.write(cx, global, chunk);
+        let write_promise = self.writer.write(cx, global, chunk, WriteOrigin::Pipe);
         self.pending_writes.borrow_mut().push_back(write_promise);
     }
 

@@ -20,6 +20,11 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
 use crate::dom::stream::writablestream::WritableStream;
 
+pub(crate) enum WriteOrigin {
+    Script,
+    Pipe,
+}
+
 /// <https://streams.spec.whatwg.org/#writablestreamdefaultwriter>
 #[dom_struct]
 pub struct WritableStreamDefaultWriter {
@@ -260,6 +265,7 @@ impl WritableStreamDefaultWriter {
         cx: &mut JSContext,
         global: &GlobalScope,
         chunk: SafeHandleValue,
+        origin: WriteOrigin,
     ) -> Rc<Promise> {
         // Let stream be writer.[[stream]].
         let Some(stream) = self.stream.get() else {
@@ -329,13 +335,17 @@ impl WritableStreamDefaultWriter {
         assert!(stream.is_writable());
 
         // Let promise be ! WritableStreamAddWriteRequest(stream).
-        let promise = stream.add_write_request(cx, global);
+        let resolver = stream.add_write_request(cx, global);
 
         // Perform ! WritableStreamDefaultControllerWrite(controller, chunk, chunkSize).
         controller.write(cx, global, chunk, chunk_size);
 
-        // Return promise.
-        promise
+        // The sink may synchronously reenter script. Claim the return slot only afterwards.
+        rooted!(&in(cx) let promise = match origin {
+            WriteOrigin::Script => resolver.return_promise(),
+            WriteOrigin::Pipe => resolver.retained_promise(),
+        });
+        Promise::new_with_js_promise(cx, promise.handle())
     }
 
     /// <https://streams.spec.whatwg.org/#writable-stream-default-writer-release>
@@ -511,7 +521,7 @@ impl WritableStreamDefaultWriterMethods<crate::DomTypeHolder> for WritableStream
         }
 
         // Return ! WritableStreamDefaultWriterWrite(this, chunk).
-        self.write(cx, &global, chunk)
+        self.write(cx, &global, chunk, WriteOrigin::Script)
     }
 
     /// <https://streams.spec.whatwg.org/#default-writer-constructor>

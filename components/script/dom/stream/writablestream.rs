@@ -17,6 +17,7 @@ use js::rust::{
     HandleObject as SafeHandleObject, HandleValue as SafeHandleValue,
     MutableHandleValue as SafeMutableHandleValue,
 };
+use js::v8_glue::promises::StreamResolver;
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::MessagePortBinding::MessagePortMethods;
@@ -144,8 +145,9 @@ pub struct WritableStream {
     detached: Cell<bool>,
 
     /// <https://streams.spec.whatwg.org/#writablestream-inflightwriterequest>
-    #[conditional_malloc_size_of]
-    in_flight_write_request: DomRefCell<Option<Rc<Promise>>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "V8 persistent handle"]
+    in_flight_write_request: DomRefCell<Option<Rc<StreamResolver>>>,
 
     /// <https://streams.spec.whatwg.org/#writablestream-inflightcloserequest>
     #[conditional_malloc_size_of]
@@ -165,8 +167,9 @@ pub struct WritableStream {
     writer: MutNullableDom<WritableStreamDefaultWriter>,
 
     /// <https://streams.spec.whatwg.org/#writablestream-writerequests>
-    #[conditional_malloc_size_of]
-    write_requests: DomRefCell<VecDeque<Rc<Promise>>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "V8 persistent handles"]
+    write_requests: DomRefCell<VecDeque<Rc<StreamResolver>>>,
 }
 
 impl WritableStream {
@@ -275,7 +278,7 @@ impl WritableStream {
         let write_requests = mem::take(&mut *self.write_requests.borrow_mut());
         for request in write_requests {
             // Reject writeRequest with storedError.
-            request.reject(cx, stored_error.handle());
+            assert!(request.settle_write(Err(stored_error.get())));
         }
 
         // Set stream.[[writeRequests]] to an empty list.
@@ -379,14 +382,14 @@ impl WritableStream {
     }
 
     /// <https://streams.spec.whatwg.org/#writable-stream-finish-in-flight-write>
-    pub(crate) fn finish_in_flight_write(&self, cx: &mut JSContext) {
+    pub(crate) fn finish_in_flight_write(&self) {
         let Some(in_flight_write_request) = self.in_flight_write_request.borrow_mut().take() else {
             // Assert: stream.[[inFlightWriteRequest]] is not undefined.
             unreachable!("Stream should have a write request");
         };
 
         // Resolve stream.[[inFlightWriteRequest]] with undefined.
-        in_flight_write_request.resolve_native(cx, &());
+        assert!(in_flight_write_request.settle_write(Ok(())));
 
         // Set stream.[[inFlightWriteRequest]] to undefined.
         // Done above with `take`.
@@ -590,7 +593,7 @@ impl WritableStream {
         };
 
         // Reject stream.[[inFlightWriteRequest]] with error.
-        in_flight_write_request.reject_native(cx, &error);
+        assert!(in_flight_write_request.settle_write(Err(error.get())));
 
         // Set stream.[[inFlightWriteRequest]] to undefined.
         // Done above with `take`.
@@ -630,21 +633,17 @@ impl WritableStream {
         &self,
         cx: &mut JSContext,
         global: &GlobalScope,
-    ) -> Rc<Promise> {
+    ) -> Rc<StreamResolver> {
         // Assert: ! IsWritableStreamLocked(stream) is true.
         assert!(self.is_locked());
 
         // Assert: stream.[[state]] is "writable".
         assert!(self.is_writable());
 
-        // Let promise be a new promise.
-        let promise = Promise::new(cx, global);
-
-        // Append promise to stream.[[writeRequests]].
-        self.write_requests.borrow_mut().push_back(promise.clone());
-
-        // Return promise.
-        promise
+        let _realm = enter_auto_realm(cx, global);
+        let resolver = Rc::new(StreamResolver::pending());
+        self.write_requests.borrow_mut().push_back(resolver.clone());
+        resolver
     }
 
     // Returns the rooted controller of the stream, if any.
