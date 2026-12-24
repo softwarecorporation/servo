@@ -64,6 +64,7 @@ pub fn enqueue_from_script<H: HostMicrotask>(id: u32) -> bool {
     with_scope(|scope| {
         let data = v8::Integer::new_from_unsigned(scope, id);
         let Some(task) = v8::Function::builder(run_host_task::<H>)
+            .constructor_behavior(v8::ConstructorBehavior::Throw)
             .data(data.into())
             .build(scope)
         else {
@@ -290,9 +291,11 @@ pub fn observe<H: Reaction>(source: PromiseSource, holder: *mut JSObject) -> boo
         };
         let data = object_value(scope, holder)?;
         let resolve = v8::Function::builder(react::<H, false>)
+            .constructor_behavior(v8::ConstructorBehavior::Throw)
             .data(data)
             .build(scope)?;
         let reject = v8::Function::builder(react::<H, true>)
+            .constructor_behavior(v8::ConstructorBehavior::Throw)
             .data(data)
             .build(scope)?;
         promise.then2(scope, resolve, reject)?;

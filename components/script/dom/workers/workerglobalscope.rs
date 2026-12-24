@@ -347,6 +347,15 @@ pub(crate) struct WorkerGlobalScope {
     origin: MutableOrigin,
 }
 
+impl js::v8_glue::promises::HostMicrotask for WorkerGlobalScope {
+    fn run(cx: &mut JSContext, id: u32) {
+        let global = GlobalScope::from_current_realm(&CurrentRealm::assert(&mut *cx));
+        if let Some(worker) = global.downcast::<WorkerGlobalScope>() {
+            worker.microtask_queue.run_worker_callback(cx, id, &global);
+        }
+    }
+}
+
 impl WorkerGlobalScope {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_inherited(
@@ -952,7 +961,7 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-queuemicrotask>
     fn QueueMicrotask(&self, _cx: &mut JSContext, callback: Rc<VoidFunction>) {
-        self.enqueue_microtask(Microtask::User(UserMicrotask {
+        self.microtask_queue.enqueue_v8::<Self>(Microtask::User(UserMicrotask {
             callback,
             pipeline: self.pipeline_id(),
         }));

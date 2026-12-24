@@ -136,16 +136,28 @@ impl MicrotaskQueue {
                 Microtask::ReadableStreamByteTeeReadRequest(_) |
                 Microtask::ReadableStreamByteTeeReadIntoRequest(_)
         ) {
-            let id = self.next_script_job.get();
-            if !self.script_jobs.borrow().contains_key(&id) &&
-                js::v8_glue::promises::enqueue_from_script::<Microtask>(id)
-            {
-                self.next_script_job.set(id.wrapping_add(1));
-                self.script_jobs.borrow_mut().insert(id, job);
-                return;
-            }
+            return self.enqueue_v8::<Microtask>(job);
         }
         self.enqueue(job);
+    }
+
+    pub(crate) fn enqueue_v8<H: js::v8_glue::promises::HostMicrotask>(&self, job: Microtask) {
+        let id = self.next_script_job.get();
+        if !self.script_jobs.borrow().contains_key(&id) &&
+            js::v8_glue::promises::enqueue_from_script::<H>(id)
+        {
+            self.next_script_job.set(id.wrapping_add(1));
+            self.script_jobs.borrow_mut().insert(id, job);
+            return;
+        }
+        self.enqueue(job);
+    }
+
+    pub(crate) fn run_worker_callback(&self, cx: &mut js::context::JSContext, id: u32, global: &GlobalScope) {
+        let job = self.script_jobs.borrow_mut().remove(&id);
+        if let Some(Microtask::User(callback)) = job {
+            callback.run(cx, global);
+        }
     }
 
     pub(crate) fn enqueue(&self, job: Microtask) {
@@ -235,8 +247,8 @@ impl MicrotaskQueue {
         // Step 4. For each environment settings object settingsObject whose responsible
         // event loop is this event loop, notify about rejected promises given
         // settingsObject's global object.
-        for global in globalscopes.clone().into_iter() {
-            notify_about_rejected_promises(cx, &global);
+        for global in &globalscopes {
+            notify_about_rejected_promises(cx, global);
         }
 
         // https://html.spec.whatwg.org/multipage/#perform-a-microtask-checkpoint
@@ -245,7 +257,9 @@ impl MicrotaskQueue {
         // “These steps are invoked by [HTML]. They ensure that transactions created by a script call
         // to transaction() are deactivated once the task that invoked the script has completed.”
         for global in globalscopes.iter() {
-            let _ = global.get_indexeddb(cx).cleanup_indexeddb_transactions(cx);
+            if let Some(factory) = global.get_existing_indexeddb() {
+                factory.cleanup_indexeddb_transactions(cx);
+            }
         }
 
         // TODO: Step 6. Perform ClearKeptObjects().
