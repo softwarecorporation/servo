@@ -17,45 +17,41 @@ pub(super) fn create(
     proxies: &DomProxies,
     handler: &'static DomProxyHandler,
 ) -> *mut jsapi::JSObject {
-    let key = std::ptr::from_ref(handler);
-    let template = {
-        let mut templates = proxies.indexed.borrow_mut();
-        let template = templates.entry(key as usize).or_insert_with(|| {
-            let template = v8::ObjectTemplate::new(scope);
-            assert!(template.set_internal_field_count(1));
-            template.set_indexed_property_handler(
-                v8::IndexedPropertyHandlerConfiguration::new()
-                    .data(v8::External::new(scope, key.cast_mut().cast()).into())
-                    .getter(get)
-                    .setter(set)
-                    .query(query)
-                    .deleter(delete)
-                    .definer(define)
-                    .enumerator(enumerate),
-            );
-            v8::Global::new(scope, template)
-        });
-        v8::Local::new(scope, &*template)
-    };
-    let object = template
+    let template = proxies.indexed.get_or_init(|| {
+        let template = v8::ObjectTemplate::new(scope);
+        assert!(template.set_internal_field_count(2));
+        template.set_indexed_property_handler(
+            v8::IndexedPropertyHandlerConfiguration::new()
+                .getter(get)
+                .setter(set)
+                .query(query)
+                .deleter(delete)
+                .definer(define)
+                .enumerator(enumerate),
+        );
+        v8::Global::new(scope, template)
+    });
+    let object = v8::Local::new(scope, template)
         .new_instance(scope)
         .expect("create indexed DOM object");
     let handle = store_object(scope, object);
-    assert!(object.set_internal_field(0, v8::External::new(scope, handle.cast()).into()));
+    object.set_aligned_pointer_in_internal_field(0, handle.cast(), 0);
+    object.set_aligned_pointer_in_internal_field(1, std::ptr::from_ref(handler).cast(), 0);
     handle
 }
 
-fn binding(
-    scope: &v8::PinScope,
-    args: &v8::PropertyCallbackArguments,
-) -> (*mut jsapi::JSObject, &'static ProxyTraps) {
-    let data = v8::Local::<v8::External>::try_from(args.data()).unwrap();
-    let field = args.holder().get_internal_field(scope, 0).unwrap();
-    let handle = v8::Local::<v8::External>::try_from(field).unwrap();
-    // SAFETY: create installs a static handler on the template and the DOM
-    // handle on its instance. Inherited reads use that holder, not the receiver.
-    let handler = unsafe { &*data.value().cast::<DomProxyHandler>() };
-    (handle.value().cast(), &handler.traps)
+fn binding(args: &v8::PropertyCallbackArguments) -> (*mut jsapi::JSObject, &'static ProxyTraps) {
+    let holder = args.holder();
+    // SAFETY: Only create installs these interceptors. It initializes both
+    // aligned fields before exposing the holder, even for inherited reads.
+    unsafe {
+        let handle = holder.get_aligned_pointer_from_internal_field(0, 0);
+        let handler = holder.get_aligned_pointer_from_internal_field(1, 0);
+        (
+            handle.cast_mut().cast(),
+            &(*handler.cast::<DomProxyHandler>()).traps,
+        )
+    }
 }
 
 fn get(
@@ -64,7 +60,7 @@ fn get(
     args: v8::PropertyCallbackArguments,
     mut rv: v8::ReturnValue,
 ) -> v8::Intercepted {
-    let (handle, traps) = binding(scope, &args);
+    let (handle, traps) = binding(&args);
     let id = jsapi::jsid::from_int(index as i32);
     let desc = in_caller_scope(scope, || binding_descriptor(scope, handle, traps, id));
     let Some(desc) = desc else {
@@ -77,7 +73,7 @@ fn get(
 }
 
 fn supported(scope: &mut v8::PinScope, index: u32, args: &v8::PropertyCallbackArguments) -> bool {
-    let (handle, traps) = binding(scope, args);
+    let (handle, traps) = binding(args);
     in_caller_scope(scope, || {
         binding_has(scope, traps, handle, jsapi::jsid::from_int(index as i32))
     }) == Some(true)
@@ -135,7 +131,7 @@ fn enumerate(
     args: v8::PropertyCallbackArguments,
     mut rv: v8::ReturnValue<v8::Array>,
 ) {
-    let (handle, traps) = binding(scope, &args);
+    let (handle, traps) = binding(&args);
     let Some(ids) = in_caller_scope(scope, || binding_keys(scope, handle, traps)) else {
         return;
     };

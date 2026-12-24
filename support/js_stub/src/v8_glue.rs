@@ -170,7 +170,8 @@ fn next_handle() -> usize {
 }
 
 fn allocate_object_handle() -> *mut jsapi::JSObject {
-    Box::into_raw(Box::new(0_u8)).cast()
+    // V8's aligned internal fields require at least two-byte alignment.
+    Box::into_raw(Box::new(0_u16)).cast()
 }
 
 fn allocate_function_handle() -> *mut jsapi::JSFunction {
@@ -1439,7 +1440,7 @@ pub fn new_proxy_object(
                 let proxies = std::rc::Rc::new(DomProxies {
                     template: v8::Global::new(scope, template),
                     traps: RefCell::new(HashMap::new()),
-                    indexed: RefCell::new(HashMap::new()),
+                    indexed: Default::default(),
                 });
                 context.set_slot(proxies.clone());
                 proxies
@@ -1483,7 +1484,7 @@ pub fn new_proxy_object(
 struct DomProxies {
     template: v8::Global<v8::ObjectTemplate>,
     traps: RefCell<HashMap<usize, v8::Global<v8::Object>>>,
-    indexed: RefCell<HashMap<usize, v8::Global<v8::ObjectTemplate>>>,
+    indexed: std::cell::OnceCell<v8::Global<v8::ObjectTemplate>>,
 }
 
 fn dom_proxy_traps<'s>(
