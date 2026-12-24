@@ -70,24 +70,9 @@ impl URL {
         self.url.borrow().origin()
     }
 
-    pub(crate) fn append_query_pair(&self, name: &str, value: &str) {
-        self.url
-            .borrow_mut()
-            .as_mut_url()
-            .query_pairs_mut()
-            .append_pair(name, value);
-    }
-
-    pub(crate) fn set_query_pairs(&self, pairs: &[(String, String)]) {
-        let mut url = self.url.borrow_mut();
-
-        if pairs.is_empty() {
-            url.as_mut_url().set_query(None);
-        } else {
-            url.as_mut_url()
-                .query_pairs_mut()
-                .clear()
-                .extend_pairs(pairs);
+    fn sync_query(&self) {
+        if let Some(params) = self.search_params.get() && params.query_dirty() {
+            params.write_query(self.url.borrow_mut().as_mut_url());
         }
     }
 
@@ -208,6 +193,8 @@ impl URLMethods<crate::DomTypeHolder> for URL {
 
     /// <https://url.spec.whatwg.org/#dom-url-hash>
     fn SetHash(&self, value: USVString) {
+        // Removing a fragment can strip trailing spaces from a queryless opaque path.
+        self.sync_query();
         UrlHelper::SetHash(&mut self.url.borrow_mut(), value);
     }
 
@@ -233,6 +220,7 @@ impl URLMethods<crate::DomTypeHolder> for URL {
 
     /// <https://url.spec.whatwg.org/#dom-url-href>
     fn Href(&self) -> USVString {
+        self.sync_query();
         UrlHelper::Href(&self.url.borrow())
     }
 
@@ -241,7 +229,7 @@ impl URLMethods<crate::DomTypeHolder> for URL {
         match run_api_url_parser(value, None) {
             Ok(url) => {
                 if let Some(params) = self.search_params.get() &&
-                    self.url.borrow().query() != url.query()
+                    (params.query_dirty() || self.url.borrow().query() != url.query())
                 {
                     params.set_list(url.query_pairs().into_owned().collect());
                 }
@@ -264,6 +252,7 @@ impl URLMethods<crate::DomTypeHolder> for URL {
 
     /// <https://url.spec.whatwg.org/#dom-url-pathname>
     fn Pathname(&self) -> USVString {
+        self.sync_query();
         UrlHelper::Pathname(&self.url.borrow())
     }
 
@@ -299,6 +288,7 @@ impl URLMethods<crate::DomTypeHolder> for URL {
 
     /// <https://url.spec.whatwg.org/#dom-url-search>
     fn Search(&self) -> USVString {
+        self.sync_query();
         UrlHelper::Search(&self.url.borrow())
     }
 
