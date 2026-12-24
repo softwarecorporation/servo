@@ -355,6 +355,12 @@ impl TreeIterator {
     }
 
     fn next_skipping_children_impl(&mut self, current: DomRoot<Node>) -> Option<DomRoot<Node>> {
+        // The ancestor iterator roots the parent before yielding the current node.
+        // Stay within the traversal root and avoid that work for adjacent siblings.
+        if self.depth != 0 && let Some(sibling) = current.GetNextSibling() {
+            self.current = Some(sibling);
+            return Some(current);
+        }
         let iter = current.inclusive_ancestors(self.shadow_including);
 
         for ancestor in iter {
