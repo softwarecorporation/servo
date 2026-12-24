@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
@@ -125,6 +126,8 @@ pub struct IDBObjectStore {
     #[ignore_malloc_size_of = "V8"]
     key_path_array: Heap<JSVal>,
     index_set: DomRefCell<HashMap<DOMString, Dom<IDBIndex>>>,
+    #[conditional_malloc_size_of]
+    index_names: DomRefCell<Option<Rc<Vec<DOMString>>>>,
     deleted: Cell<bool>,
     abort_state_on_abort: DomRefCell<Option<IDBObjectStoreRollbackState>>,
     transaction: Dom<IDBTransaction>,
@@ -164,6 +167,7 @@ impl IDBObjectStore {
             key_path,
             key_path_array: Heap::default(),
             index_set: DomRefCell::new(HashMap::with_capacity(index_count)),
+            index_names: DomRefCell::new(None),
             deleted: Cell::new(false),
             abort_state_on_abort: DomRefCell::new(Some(IDBObjectStoreRollbackState {
                 newly_created_during_transaction,
@@ -224,11 +228,13 @@ impl IDBObjectStore {
                 index.set_handle_name(name.clone());
             }
             *self.index_set.borrow_mut() = indexes;
+            self.index_names.borrow_mut().take();
         }
     }
 
     // Keep the original handles, even if an index is deleted and its name reused.
     fn snapshot_indexes_before_change(&self) {
+        self.index_names.borrow_mut().take();
         if let Some(state) = self.abort_state_on_abort.borrow_mut().as_mut() {
             state
                 .rollback_indexes
@@ -1032,7 +1038,13 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-indexnames>
     fn IndexNames(&self, cx: &mut JSContext) -> DomRoot<DOMStringList> {
-        DOMStringList::new_sorted(cx, &self.global(), self.index_set.borrow().keys())
+        let global = self.global();
+        if let Some(names) = self.index_names.borrow().clone() {
+            return DOMStringList::new(cx, &global, names);
+        }
+        let list = DOMStringList::new_sorted(cx, &global, self.index_set.borrow().keys());
+        *self.index_names.borrow_mut() = Some(list.snapshot());
+        list
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-transaction>

@@ -389,19 +389,24 @@ impl SqliteEngine {
         data_projection: Option<&str>,
         read: impl FnMut(&rusqlite::Row<'_>) -> Result<T, Error>,
     ) -> Result<Vec<T>, Error> {
-        let (mut entries, mut args) = Self::index_entries(db, store_id, name, range, unique)?;
-        if unique {
-            entries.push_str(" GROUP BY value");
-        }
-        let mut sql = if let Some(projection) = data_projection {
-            args.push(i64::from(store_id).into());
-            format!(
-                "SELECT {projection} FROM ({entries}) i
-                 JOIN object_data d ON d.object_store_id = ? AND d.key = i.object_data_key"
-            )
+        // Order and limit key-only reads in the grouping query so SQLite can
+        // stop after the requested groups instead of sorting every group.
+        let (mut sql, mut args) = if data_projection.is_some() {
+            Self::index_entries(db, store_id, name, range, unique)?
         } else {
-            format!("SELECT object_data_key FROM ({entries}) i")
+            let key = if unique { "MIN(object_data_key)" } else { "object_data_key" };
+            Self::index_query(db, store_id, name, range, key)?
         };
+        if unique {
+            sql.push_str(" GROUP BY value");
+        }
+        if let Some(projection) = data_projection {
+            args.push(i64::from(store_id).into());
+            sql = format!(
+                "SELECT {projection} FROM ({sql}) i
+                 JOIN object_data d ON d.object_store_id = ? AND d.key = i.object_data_key"
+            );
+        }
         sql.push_str(Self::index_order(reverse, unique));
         if let Some(limit) = count.filter(|n| *n != 0) {
             sql.push_str(" LIMIT ?");
