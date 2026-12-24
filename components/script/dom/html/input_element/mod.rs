@@ -11,11 +11,11 @@ use encoding_rs::Encoding;
 use fonts::{ByteIndex, TextByteRange};
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::JSContext;
-use js::jsapi::{ClippedTime, JSObject, RegExpFlag_UnicodeSets, RegExpFlags};
+use js::jsapi::{JSObject, RegExpFlag_UnicodeSets, RegExpFlags};
 use js::jsval::UndefinedValue;
 use js::rust::wrappers2::{
-    CheckRegExpSyntax, DateGetMsecSinceEpoch, ExecuteRegExpNoStatics, JS_ClearPendingException,
-    NewDateObject, NewUCRegExpObject, ObjectIsDate, ObjectIsRegExp,
+    CheckRegExpSyntax, ExecuteRegExpNoStatics, JS_ClearPendingException, NewUCRegExpObject,
+    ObjectIsRegExp,
 };
 use js::rust::{HandleObject, MutableHandleObject};
 use layout_api::{ScriptSelection, SharedSelection};
@@ -1265,51 +1265,35 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
     }
 
     // https://html.spec.whatwg.org/multipage/#dom-input-valueasdate
-    #[expect(unsafe_code)]
-    fn GetValueAsDate(&self, cx: &mut JSContext, mut return_value: MutableHandleObject) {
-        if let Some(date_time) = self
+    fn GetValueAsDate(&self, _cx: &mut JSContext, mut return_value: MutableHandleObject) {
+        let date = self
             .input_type()
             .as_specific()
             .convert_string_to_naive_datetime(self.Value())
-        {
-            let time = ClippedTime {
-                t: (date_time - OffsetDateTime::UNIX_EPOCH).whole_milliseconds() as f64,
-            };
-            return_value.set(unsafe { NewDateObject(cx, time) });
-        }
+            .map(|date_time| {
+                let ms = (date_time - OffsetDateTime::UNIX_EPOCH).whole_milliseconds();
+                js::v8_glue::new_date_object(ms as f64)
+            });
+        return_value.set(date.unwrap_or(ptr::null_mut()));
     }
 
     // https://html.spec.whatwg.org/multipage/#dom-input-valueasdate
-    #[expect(unsafe_code)]
     fn SetValueAsDate(&self, cx: &mut JSContext, value: *mut JSObject) -> ErrorResult {
-        rooted!(&in(cx) let value = value);
         if !self.does_value_as_date_apply() {
             return Err(Error::InvalidState(None));
         }
         if value.is_null() {
             return self.SetValue(cx, DOMString::from(""));
         }
-        let mut msecs: f64 = 0.0;
-        // We need to go through unsafe code to interrogate jsapi about a Date.
-        // To minimize the amount of unsafe code to maintain, this just gets the milliseconds,
-        // which we then reinflate into a NaiveDate for use in safe code.
-        unsafe {
-            let mut is_date = false;
-            if !ObjectIsDate(cx, value.handle(), &mut is_date) {
-                return Err(Error::JSFailed);
-            }
-            if !is_date {
-                return Err(Error::Type(c"Value was not a date".to_owned()));
-            }
-            if !DateGetMsecSinceEpoch(cx, value.handle(), &mut msecs) {
-                return Err(Error::JSFailed);
-            }
-            if !msecs.is_finite() {
-                return self.SetValue(cx, DOMString::from(""));
-            }
+        let msecs = js::v8_glue::date_value(value)
+            .ok_or_else(|| Error::Type(c"Value was not a date".to_owned()))?;
+        if !msecs.is_finite() {
+            return self.SetValue(cx, DOMString::from(""));
         }
 
-        let Ok(date_time) = OffsetDateTime::from_unix_timestamp_nanos((msecs * 1e6) as i128) else {
+        // Date stores whole milliseconds. Scaling in floating point can lose a millisecond.
+        let nanos = msecs as i128 * 1_000_000;
+        let Ok(date_time) = OffsetDateTime::from_unix_timestamp_nanos(nanos) else {
             return self.SetValue(cx, DOMString::from(""));
         };
         self.SetValue(

@@ -21,7 +21,6 @@ use crate::clipboard_provider::EmbedderClipboardProvider;
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLFormElementBinding::SelectionMode;
 use crate::dom::bindings::codegen::Bindings::HTMLTextAreaElementBinding::HTMLTextAreaElementMethods;
-use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::error::ErrorResult;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
@@ -413,7 +412,7 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea-defaultvalue>
     fn DefaultValue(&self) -> DOMString {
-        self.upcast::<Node>().GetTextContent().unwrap()
+        self.upcast::<Node>().child_text_content()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea-defaultvalue>
@@ -421,8 +420,7 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
         self.upcast::<Node>()
             .set_text_content_for_element(cx, Some(value));
 
-        // if the element's dirty value flag is false, then the element's
-        // raw value must be set to the value of the element's textContent IDL attribute
+        // Keep the raw value in sync with child text content until it is dirty.
         if !self.value_dirty.get() {
             self.reset(cx);
         }

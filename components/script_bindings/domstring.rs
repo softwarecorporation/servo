@@ -449,10 +449,12 @@ impl DOMString {
     pub fn strip_newlines(&mut self) {
         // > To strip newlines from a string, remove any U+000A LF and U+000D CR code
         // > points from the string.
-        self.0
-            .borrow_mut()
-            .ensure_rust_string()
-            .retain(|character| character != '\r' && character != '\n');
+        // CR and LF have the same bytes in both encodings. Keep an unchanged
+        // V8 string in its original representation until a caller needs UTF-8.
+        let inner = self.0.get_mut();
+        if inner.as_raw_bytes().iter().any(|&b| matches!(b, ASCII_CR | ASCII_NEWLINE)) {
+            inner.ensure_rust_string().retain(|c| c != '\r' && c != '\n');
+        }
     }
 
     /// Normalize newlines according to <https://infra.spec.whatwg.org/#normalize-newlines>.

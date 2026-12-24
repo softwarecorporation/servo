@@ -12,7 +12,6 @@ use keyboard_types::{Key, KeyState, Modifiers, NamedKey, ShortcutMatcher};
 use script_bindings::codegen::GenericBindings::MouseEventBinding::MouseEventMethods;
 use script_bindings::codegen::GenericBindings::UIEventBinding::UIEventMethods;
 use script_bindings::match_domstring_ascii;
-use script_bindings::trace::CustomTraceable;
 use servo_base::text::{Utf8CodeUnitLength, Utf16CodeUnitLength};
 use servo_base::{Rope, RopeIndex, RopeMovement, RopeSlice};
 
@@ -969,13 +968,13 @@ impl<T: ClipboardProvider> TextInput<T> {
     /// Newline stripping only happens for incremental updates to the [`Rope`] as `<input>`
     /// elements currently need to store unsanitized values while being created.
     pub fn set_content(&mut self, content: DOMString) {
-        self.rope = Rope::new(
+        let content = String::from(content);
+        let content = if content.contains('\r') {
+            content.replace("\r\n", "\n").replace("\r", "\n")
+        } else {
             content
-                .str()
-                .to_string()
-                .replace("\r\n", "\n")
-                .replace("\r", "\n"),
-        );
+        };
+        self.rope = Rope::new(content);
         self.was_last_change_by_set_content = true;
 
         self.edit_point = self.rope.normalize_index(self.edit_point());

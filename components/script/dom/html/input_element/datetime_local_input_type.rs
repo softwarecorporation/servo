@@ -48,20 +48,6 @@ impl SpecificInputType for DatetimeLocalInputType {
             .map(|value| value.to_local_date_time_string().into())
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#local-date-and-time-state-(type=datetime-local):concept-input-value-string-date>
-    /// This does the safe Rust part of conversion; the unsafe JS Date part
-    /// is in GetValueAsDate
-    fn convert_string_to_naive_datetime(&self, value: DOMString) -> Option<OffsetDateTime> {
-        value.str().parse_local_date_time_string()
-    }
-
-    /// <https://html.spec.whatwg.org/multipage/#local-date-and-time-state-(type=datetime-local):concept-input-value-date-string>
-    /// This does the safe Rust part of conversion; the unsafe JS Date part
-    /// is in SetValueAsDate
-    fn convert_datetime_to_dom_string(&self, value: OffsetDateTime) -> DOMString {
-        value.to_local_date_time_string().into()
-    }
-
     /// <https://html.spec.whatwg.org/multipage/#local-date-and-time-state-(type=datetime-local):suffering-from-bad-input>
     fn suffers_from_bad_input(&self, value: &DOMString) -> bool {
         !value.str().is_valid_local_date_time_string()

@@ -10,7 +10,7 @@
 use core::ffi::c_char;
 use std::cell::Cell;
 use std::ffi::{CStr, CString};
-use std::io::{Write, stdout};
+use std::io::{Write, stderr};
 use std::ops::{Deref, DerefMut};
 use std::os::raw::c_void;
 use std::ptr::NonNull;
@@ -29,11 +29,11 @@ use js::glue::{
     StreamConsumerNoteResponseURLs, StreamConsumerStreamEnd, StreamConsumerStreamError,
 };
 use js::jsapi::{
-    AsmJSOption, BuildIdCharVector, CompilationType, Dispatchable_MaybeShuttingDown, GCDescription,
-    GCOptions, GCProgress, GCReason, GetPromiseUserInputEventHandlingState, Handle as RawHandle,
+    AsmJSOption, BuildIdCharVector, CompilationType, Dispatchable_MaybeShuttingDown,
+    GetPromiseUserInputEventHandlingState, Handle as RawHandle,
     HandleObject, HandleString, HandleValue as RawHandleValue, Heap, JS_NewStringCopyUTF8N,
     JS_SetReservedSlot, JSCLASS_RESERVED_SLOTS_MASK, JSCLASS_RESERVED_SLOTS_SHIFT, JSClass,
-    JSClassOps, JSContext as RawJSContext, JSGCParamKey, JSGCStatus, JSJitCompilerOption, JSObject,
+    JSClassOps, JSContext as RawJSContext, JSGCParamKey, JSJitCompilerOption, JSObject,
     JSSecurityCallbacks, JSString, JSTracer, JobQueue, MimeType, MutableHandleObject,
     MutableHandleString, PromiseRejectionHandlingState, PromiseUserInputEventHandlingState,
     RuntimeCode, ScriptEnvironmentPreparer_Closure, SetProcessBuildIdOp,
@@ -46,13 +46,13 @@ pub(crate) use js::rust::ThreadSafeJSContext;
 use js::rust::wrappers2::{
     CollectServoSizes, ContextOptionsRef, DispatchableRun, InitConsumeStreamCallback,
     JS_AddExtraGCRootsTracer, JS_GetPromiseResult, JS_InitDestroyPrincipalsCallback,
-    JS_InitReadPrincipalsCallback, JS_NewObject, JS_SetGCCallback, JS_SetGCParameter,
+    JS_InitReadPrincipalsCallback, JS_NewObject, JS_SetGCParameter,
     JS_SetGlobalJitCompilerOption, JS_SetOffthreadIonCompilationEnabled, JS_SetSecurityCallbacks,
-    SetDOMCallbacks, SetGCSliceCallback, SetJobQueue, SetPreserveWrapperCallbacks,
+    SetDOMCallbacks, SetJobQueue, SetPreserveWrapperCallbacks,
     SetPromiseRejectionTrackerCallback, SetUpEventLoopDispatch,
 };
 use js::rust::{
-    Handle, HandleObject as RustHandleObject, HandleValue, IntoHandle, JSEngine, JSEngineHandle,
+    Handle, HandleObject as RustHandleObject, HandleValue, JSEngine, JSEngineHandle,
     ParentRuntime, Runtime as RustRuntime, Trace,
 };
 use malloc_size_of::MallocSizeOfOps;
@@ -800,18 +800,10 @@ impl Runtime {
 
             JS_InitDestroyPrincipalsCallback(&cx, Some(principals::destroy_servo_jsprincipal));
             JS_InitReadPrincipalsCallback(&cx, Some(principals::read_jsprincipal));
+        }
 
-            // Needed for debug assertions about whether GC is running.
-            if cfg!(debug_assertions) {
-                JS_SetGCCallback(&cx, Some(debug_gc_callback), ptr::null_mut::<c_void>());
-            }
-
-            if opts::get()
-                .debug
-                .is_enabled(DiagnosticsLoggingOption::GcProfile)
-            {
-                SetGCSliceCallback(&cx, Some(gc_slice_callback));
-            }
+        if cfg!(debug_assertions) || opts::get().debug.is_enabled(DiagnosticsLoggingOption::GcProfile) {
+            js::v8_glue::set_gc_observer(observe_gc);
         }
 
         unsafe extern "C" fn empty_wrapper_callback(_: *mut RawJSContext, _: HandleObject) -> bool {
@@ -1159,57 +1151,22 @@ unsafe extern "C" fn get_size(obj: *mut JSObject) -> usize {
     }
 }
 
-thread_local!(static GC_CYCLE_START: Cell<Option<Instant>> = const { Cell::new(None) });
-thread_local!(static GC_SLICE_START: Cell<Option<Instant>> = const { Cell::new(None) });
-
-#[expect(unsafe_code)]
-unsafe extern "C" fn gc_slice_callback(
-    _cx: *mut RawJSContext,
-    progress: GCProgress,
-    desc: *const GCDescription,
-) {
-    match progress {
-        GCProgress::GC_CYCLE_BEGIN => GC_CYCLE_START.with(|start| {
-            start.set(Some(Instant::now()));
-            println!("GC cycle began");
-        }),
-        GCProgress::GC_SLICE_BEGIN => GC_SLICE_START.with(|start| {
-            start.set(Some(Instant::now()));
-            println!("GC slice began");
-        }),
-        GCProgress::GC_SLICE_END => GC_SLICE_START.with(|start| {
-            let duration = start.get().unwrap().elapsed();
-            start.set(None);
-            println!("GC slice ended: duration={:?}", duration);
-        }),
-        GCProgress::GC_CYCLE_END => GC_CYCLE_START.with(|start| {
-            let duration = start.get().unwrap().elapsed();
-            start.set(None);
-            println!("GC cycle ended: duration={:?}", duration);
-        }),
-    };
-    if !desc.is_null() {
-        let desc: &GCDescription = unsafe { &*desc };
-        let options = match desc.options_ {
-            GCOptions::Normal => "Normal",
-            GCOptions::Shrink => "Shrink",
-            GCOptions::Shutdown => "Shutdown",
-        };
-        println!("  isZone={}, options={}", desc.isZone_, options);
-    }
-    let _ = stdout().flush();
-}
-
-#[expect(unsafe_code)]
-unsafe extern "C" fn debug_gc_callback(
-    _cx: *mut RawJSContext,
-    status: JSGCStatus,
-    _reason: GCReason,
-    _data: *mut os::raw::c_void,
-) {
-    match status {
-        JSGCStatus::JSGC_BEGIN => thread_state::enter(ThreadState::IN_GC),
-        JSGCStatus::JSGC_END => thread_state::exit(ThreadState::IN_GC),
+fn observe_gc(begin: bool) {
+    thread_local!(static START: Cell<Option<Instant>> = const { Cell::new(None) });
+    if begin {
+        if cfg!(debug_assertions) {
+            thread_state::enter(ThreadState::IN_GC);
+        }
+        if opts::get().debug.is_enabled(DiagnosticsLoggingOption::GcProfile) {
+            START.set(Some(Instant::now()));
+        }
+    } else {
+        if cfg!(debug_assertions) {
+            thread_state::exit(ThreadState::IN_GC);
+        }
+        if let Some(start) = START.take() {
+            let _ = writeln!(stderr(), "V8 GC duration={:?}", start.elapsed());
+        }
     }
 }
 

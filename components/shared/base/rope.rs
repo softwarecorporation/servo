@@ -12,8 +12,11 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::text::{Utf8CodeUnitLength, Utf16CodeUnitLength};
 
 fn contents_vec(contents: impl Into<String>) -> Vec<String> {
+    let contents = contents.into();
+    if !contents.contains('\n') {
+        return vec![contents];
+    }
     let mut contents: Vec<_> = contents
-        .into()
         .split('\n')
         .map(|line| format!("{line}\n"))
         .collect();
@@ -627,6 +630,24 @@ impl DoubleEndedIterator for RopeChars<'_> {
         self.movement_iterator
             .next_back()
             .and_then(|index| self.movement_iterator.slice.rope.character_at(index))
+    }
+}
+
+#[test]
+fn test_rope_line_splitting() {
+    for (contents, expected) in [
+        ("", vec![""]),
+        ("é🦀", vec!["é🦀"]),
+        ("a\rb", vec!["a\rb"]),
+        ("\n", vec!["\n", ""]),
+        ("a\n", vec!["a\n", ""]),
+        ("a\n\n", vec!["a\n", "\n", ""]),
+        ("\na\nb", vec!["\n", "a\n", "b"]),
+    ] {
+        let rope = Rope::new(contents.to_owned());
+        assert_eq!(rope.lines, expected);
+        assert_eq!(rope.contents(), contents);
+        assert_eq!(rope.last_index().line, expected.len() - 1);
     }
 }
 

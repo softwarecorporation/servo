@@ -2375,10 +2375,6 @@ pub mod jsapi {
     }
     pub type BuildIdCharVector = std::ffi::c_void;
     #[derive(Copy, Clone)]
-    pub struct ClippedTime {
-        pub t: f64,
-    }
-    #[derive(Copy, Clone)]
     pub struct DOMCallbacks {
         pub instanceClassMatchesProto:
             Option<unsafe extern "C" fn(*const JSClass, u32, u32) -> bool>,
@@ -2390,31 +2386,6 @@ pub mod jsapi {
         pub const NotShuttingDown: Self = Self;
     }
     pub type DispatchablePointer = std::ffi::c_void;
-    pub struct GCDescription {
-        pub isZone_: bool,
-        pub options_: GCOptions,
-    }
-    #[derive(Copy, Clone)]
-    #[repr(u32)]
-    pub enum GCOptions {
-        Normal = 0,
-        Shrink = 1,
-        Shutdown = 2,
-    }
-    #[derive(Copy, Clone)]
-    #[repr(u32)]
-    pub enum GCProgress {
-        GC_CYCLE_BEGIN = 0,
-        GC_SLICE_BEGIN = 1,
-        GC_SLICE_END = 2,
-        GC_CYCLE_END = 3,
-    }
-    #[derive(Clone, Copy)]
-    pub struct GCReason;
-    impl GCReason {
-        pub const API: Self = Self;
-        pub const DOM_TESTUTILS: Self = Self;
-    }
     pub struct JSGCParamKey;
     impl JSGCParamKey {
         pub const JSGC_MAX_BYTES: u32 = 0;
@@ -2429,13 +2400,6 @@ pub mod jsapi {
         pub const JSGC_SMALL_HEAP_SIZE_MAX: u32 = 9;
         pub const JSGC_LARGE_HEAP_SIZE_MIN: u32 = 10;
         pub const JSGC_MIN_EMPTY_CHUNK_COUNT: u32 = 11;
-        pub const JSGC_BYTES: u32 = 12;
-    }
-    #[derive(Copy, Clone)]
-    #[repr(u32)]
-    pub enum JSGCStatus {
-        JSGC_BEGIN = 0,
-        JSGC_END = 1,
     }
     pub struct JSJitCompilerOption;
     impl JSJitCompilerOption {
@@ -2691,7 +2655,6 @@ pub mod jsapi {
     {
         crate::v8_glue::set_property_by_jsid(obj.into(), id.into(), v.to_jsapi_property_value())
     }
-    pub fn JS_GC<C, R>(_cx: C, _reason: R) {}
     #[cfg(not(feature = "v8"))]
     pub fn JS_GetArrayBufferViewBuffer<C>(
         _cx: C,
@@ -3305,9 +3268,6 @@ pub mod jsapi {
         A: ToArrayObjectInit,
     {
         NewArrayObject(_cx, args)
-    }
-    pub fn NewDateObject<C, T>(_cx: C, _time: T) -> *mut JSObject {
-        ptr::null_mut()
     }
     pub fn NewUCRegExpObject<C, S, F>(_cx: C, _source: S, _len: usize, _flags: F) -> *mut JSObject {
         ptr::null_mut()
@@ -6127,9 +6087,6 @@ pub mod rust {
         pub unsafe fn ContextOptionsRef<C: ?Sized>(_cx: &C) -> *mut jsapi::ContextOptions {
             jsapi::context_options_ref()
         }
-        pub unsafe fn DateGetMsecSinceEpoch<C, O>(_cx: &C, _obj: O, _ms: *mut f64) -> bool {
-            false
-        }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn DefineFunctionWithReserved<C: ?Sized, O, N>(
             _cx: &C,
@@ -6241,10 +6198,6 @@ pub mod rust {
                 }
             }
         }
-        pub unsafe fn JS_GC<C, R>(_cx: &C, _reason: R) {}
-        pub unsafe fn JS_GetGCParameter<C, K>(_cx: &C, _key: K) -> u32 {
-            0
-        }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn JS_GetModulePrivate<M>(_module: M) -> jsapi::JSVal {
             jsapi::JSVal::default()
@@ -6306,7 +6259,6 @@ pub mod rust {
         ) -> *mut jsapi::JSString {
             crate::v8_glue::atomize_string_n(ptr::null_mut(), s.to_byte_ptr(), len)
         }
-        pub unsafe fn JS_SetGCCallback<C, F, D>(_cx: &C, _callback: F, _data: D) {}
         pub unsafe fn JS_SetGCParameter<C, K, V>(_cx: &C, _key: K, _value: V) {}
         pub unsafe fn JS_SetGlobalJitCompilerOption<C, O, V>(_cx: &C, _option: O, _value: V) {}
         pub unsafe fn JS_SetOffthreadIonCompilationEnabled<C>(_cx: &C, _enabled: bool) {}
@@ -6332,47 +6284,7 @@ pub mod rust {
         pub unsafe fn ModuleLink<C, M>(_cx: &C, _module: M) -> bool {
             true
         }
-        #[cfg(not(feature = "v8"))]
-        pub unsafe fn NewDateObject<C, T>(_cx: &C, _time: T) -> *mut jsapi::JSObject {
-            ptr::null_mut()
-        }
-        #[cfg(feature = "v8")]
-        pub unsafe fn NewDateObject<C, T>(_cx: &C, time: T) -> *mut jsapi::JSObject
-        where
-            T: IntoDateMs,
-        {
-            crate::v8_glue::new_date_object(time.into_date_ms())
-        }
-
-        pub trait IntoDateMs {
-            fn into_date_ms(self) -> f64;
-        }
-
-        impl IntoDateMs for f64 {
-            fn into_date_ms(self) -> f64 {
-                self
-            }
-        }
-
-        impl IntoDateMs for jsapi::ClippedTime {
-            fn into_date_ms(self) -> f64 {
-                self.t
-            }
-        }
-
-        impl IntoDateMs for &jsapi::ClippedTime {
-            fn into_date_ms(self) -> f64 {
-                self.t
-            }
-        }
-        pub unsafe fn ObjectIsDate<C, O>(_cx: &C, _obj: O, out: *mut bool) -> bool {
-            if !out.is_null() {
-                unsafe { *out = false; }
-            }
-            true
-        }
         pub unsafe fn SetDOMCallbacks<C, D>(_cx: &C, _callbacks: D) {}
-        pub unsafe fn SetGCSliceCallback<C, F>(_cx: &C, _callback: F) {}
         pub unsafe fn SetJobQueue<C, Q>(_cx: &C, _queue: Q) {}
         pub unsafe fn SetPreserveWrapperCallbacks<C, A, B>(_cx: &C, _preserve: A, _has_released: B) {
         }
@@ -7584,7 +7496,7 @@ pub mod conversions {
 
     impl ToJSValConvertible for *mut jsapi::JSObject {
         unsafe fn to_jsval(&self, _cx: *mut jsapi::JSContext, mut rval: jsapi::MutableHandleValue) {
-            rval.set(jsapi::JSVal::from_object(*self));
+            rval.set(crate::jsval::ObjectOrNullValue(*self));
         }
     }
 

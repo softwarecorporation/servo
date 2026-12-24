@@ -9,13 +9,13 @@ use itertools::Itertools;
 use js::context::JSContext;
 use js::conversions::{ToJSValConvertible, jsstr_to_string};
 use js::jsapi::{
-    ClippedTime, IsArrayBufferObject, IsDetachedArrayBufferObject, JS_GetArrayBufferViewBuffer,
+    IsArrayBufferObject, IsDetachedArrayBufferObject, JS_GetArrayBufferViewBuffer,
     JS_GetStringLength, JS_IsArrayBufferViewObject, NewArrayObject1, PropertyKey,
 };
 use js::jsval::{DoubleValue, ObjectValue, UndefinedValue};
 use js::rust::wrappers2::{
     GetArrayLength, IsArrayObject, JS_HasOwnPropertyById, JS_IndexToId, JS_IsIdentifier,
-    JS_NewObject, NewDateObject, ObjectIsDate, SameValue,
+    JS_NewObject, SameValue,
 };
 use js::rust::{HandleValue, MutableHandleValue};
 use js::typedarray::{ArrayBuffer, ArrayBufferView, CreateWith};
@@ -52,10 +52,10 @@ pub fn key_type_to_jsval(
         // Step 3. If type is string, return an ECMAScript String value equal to value.
         IndexedDBKeyType::String(s) => s.safe_to_jsval(cx, result),
 
-        IndexedDBKeyType::Date(d) => unsafe {
+        IndexedDBKeyType::Date(d) => {
             // Step 3.1. Let date be the result of executing the ECMAScript Date
             // constructor with the single argument value.
-            let date = NewDateObject(cx, ClippedTime { t: *d });
+            let date = js::v8_glue::new_date_object(*d);
 
             // Step 3.2. Assert: date is not an abrupt completion.
             assert!(
@@ -265,27 +265,14 @@ pub fn convert_value_to_key(
 
     if input.is_object() {
         rooted!(&in(cx) let object = input.to_object());
+        // If input has a [[DateValue]] internal slot, reject invalid dates.
+        if let Some(ms) = js::v8_glue::date_value(*object) {
+            if ms.is_nan() {
+                return Ok(ConversionResult::Invalid);
+            }
+            return Ok(ConversionResult::Valid(IndexedDBKeyType::Date(ms)));
+        }
         unsafe {
-            let mut is_date = false;
-            if !ObjectIsDate(cx, object.handle(), &mut is_date) {
-                return Err(Error::JSFailed);
-            }
-
-            // If input is a Date (has a [[DateValue]] internal slot):
-            if is_date {
-                // 3.1. Let ms be the value of input's [[DateValue]] internal slot.
-                let mut ms = f64::NAN;
-                if !js::rust::wrappers2::DateGetMsecSinceEpoch(cx, object.handle(), &mut ms) {
-                    return Err(Error::JSFailed);
-                }
-                // 3.2. If ms is NaN then return "invalid value".
-                if ms.is_nan() {
-                    return Ok(ConversionResult::Invalid);
-                }
-                // 3.3. Otherwise, return a new key with type date and value ms.
-                return Ok(ConversionResult::Valid(IndexedDBKeyType::Date(ms)));
-            }
-
             // If input is a buffer source type:
             if IsArrayBufferObject(*object) || JS_IsArrayBufferViewObject(*object) {
                 let is_detached = if IsArrayBufferObject(*object) {
@@ -593,12 +580,8 @@ pub(crate) fn evaluate_key_path_on_value(
                         root_from_handlevalue::<File>(current_value.handle(), cx.into())
                 {
                     // Let value be a new Date object with [[DateValue]] internal slot equal to value’s lastModified.
-                    let time = ClippedTime {
-                        t: file.LastModified() as f64,
-                    };
-                    unsafe {
-                        NewDateObject(cx, time).safe_to_jsval(cx, current_value.handle_mut());
-                    }
+                    js::v8_glue::new_date_object(file.LastModified() as f64)
+                        .safe_to_jsval(cx, current_value.handle_mut());
 
                     continue;
                 }

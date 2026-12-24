@@ -368,6 +368,40 @@ pub(crate) fn isolate_ready() -> bool {
     V8_READY.with(|ready| ready.get())
 }
 
+thread_local! {
+    static GC_OBSERVER: std::cell::Cell<Option<fn(bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Register the script thread's begin/end observer before creating its first realm.
+pub fn set_gc_observer(observer: fn(bool)) {
+    GC_OBSERVER.set(Some(observer));
+}
+
+extern "C" fn notify_gc<const BEGIN: bool>(
+    _: v8::UnsafeRawIsolatePtr,
+    _: v8::GCType,
+    _: v8::GCCallbackFlags,
+    _: *mut std::ffi::c_void,
+) {
+    if let Some(observer) = GC_OBSERVER.get() {
+        observer(BEGIN);
+    }
+}
+
+/// An agent has no heap to collect until its first global is created.
+pub fn collect_garbage() {
+    if isolate_ready() {
+        with_scope(|scope| scope.low_memory_notification());
+    }
+}
+
+pub fn used_heap_size() -> usize {
+    if !isolate_ready() {
+        return 0;
+    }
+    with_scope(|scope| scope.get_heap_statistics().used_heap_size())
+}
+
 /// Store a value in the shim's property table only.
 pub(crate) fn set_property_side_table(
     obj: *mut jsapi::JSObject,
@@ -547,7 +581,15 @@ pub fn create_agent_global(
     } else {
         crate::V8_ISOLATE.with(|cell| {
             let mut borrow = cell.borrow_mut();
-            let isolate = borrow.get_or_insert_with(|| v8::Isolate::new(Default::default()));
+            let isolate = borrow.get_or_insert_with(|| {
+                let mut isolate = v8::Isolate::new(Default::default());
+                if GC_OBSERVER.get().is_some() {
+                    let all = v8::GCType::kGCTypeAll;
+                    isolate.add_gc_prologue_callback(notify_gc::<true>, ptr::null_mut(), all);
+                    isolate.add_gc_epilogue_callback(notify_gc::<false>, ptr::null_mut(), all);
+                }
+                isolate
+            });
             // All realms on this script thread share the same agent.
             isolate.set_allow_atomics_wait(can_block);
             v8::scope!(hs, isolate);
@@ -3190,22 +3232,18 @@ pub fn define_debugger_object(_obj: *mut jsapi::JSObject) -> bool {
 }
 
 pub fn new_date_object(ms: f64) -> *mut jsapi::JSObject {
-    with_scope(|hs| {
-        let date_ctor = {
-            let key = v8::String::new(hs, "Date").unwrap_or_else(|| v8::String::empty(hs));
-            hs.get_current_context()
-                .global(hs)
-                .get(hs, key.into())
-                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
-        };
-        let Some(date_ctor) = date_ctor else {
-            return ptr::null_mut();
-        };
-        let arg = v8::Number::new(hs, ms);
-        match date_ctor.new_instance(hs, &[arg.into()]) {
-            Some(obj) => store_object(hs, obj),
-            None => ptr::null_mut(),
-        }
+    with_scope(|scope| {
+        v8::Date::new(scope, ms)
+            .map(|date| store_object(scope, date.into()))
+            .unwrap_or(ptr::null_mut())
+    })
+}
+
+/// A genuine invalid Date has a NaN time value; other objects have no date slot.
+pub fn date_value(object: *mut jsapi::JSObject) -> Option<f64> {
+    with_scope(|scope| {
+        let object = object_local(scope, object)?;
+        Some(v8::Local::<v8::Date>::try_from(object).ok()?.value_of())
     })
 }
 
@@ -3424,6 +3462,50 @@ mod tests {
         ext: std::ptr::null(),
         oOps: std::ptr::null(),
     };
+
+    #[test]
+    fn explicit_gc_runs_v8_callbacks_and_preserves_rooted_objects() {
+        thread_local! {
+            static PHASES: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, true)) };
+        }
+        fn collect_from_callback(
+            scope: &mut v8::PinScope,
+            _: v8::FunctionCallbackArguments,
+            _: v8::ReturnValue,
+        ) {
+            in_caller_scope(scope, collect_garbage);
+        }
+
+        set_gc_observer(|begin| {
+            let (count, ordered) = PHASES.get();
+            PHASES.set((count + 1, ordered && begin == (count % 2 == 0)));
+        });
+        collect_garbage();
+        assert_eq!(used_heap_size(), 0);
+        crate::V8_ISOLATE.with_borrow(|isolate| assert!(isolate.is_none()));
+        create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        assert!(used_heap_size() > 0);
+        let root = js_new_object();
+        with_scope(|scope| {
+            let obj = object_local(scope, root).unwrap();
+            let value = v8::Integer::new(scope, 42);
+            assert_eq!(obj.set_index(scope, 0, value.into()), Some(true));
+        });
+        PHASES.set((0, true));
+        collect_garbage();
+        let (count, ordered) = PHASES.get();
+        assert!(ordered && count >= 2 && count % 2 == 0);
+        with_scope(|scope| {
+            let callback = v8::Function::new(scope, collect_from_callback).unwrap();
+            let receiver = v8::undefined(scope);
+            callback.call(scope, receiver.into(), &[]).unwrap();
+            let (total, ordered) = PHASES.get();
+            assert!(ordered && total > count && total % 2 == 0);
+            let obj = object_local(scope, root).unwrap();
+            let value = obj.get_index(scope, 0).unwrap();
+            assert_eq!(value.int32_value(scope), Some(42));
+        });
+    }
 
     #[test]
     fn atomics_wait_follows_the_agent_across_realms() {
