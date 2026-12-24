@@ -207,6 +207,12 @@ impl SpecificInputType for FileInputType {
     }
 
     fn update_shadow_tree(&self, cx: &mut JSContext, input: &HTMLInputElement) {
+        // bind_to_tree calls value_changed with the current files and multiple flag.
+        // Keep updating existing widgets, but defer the first build until connected.
+        if !input.upcast::<Node>().is_connected() && !input.upcast::<Element>().is_shadow_host() {
+            return;
+        }
+
         self.get_or_create_shadow_tree(cx, input).update(
             cx,
             self.value_for_shadow_dom(input),
