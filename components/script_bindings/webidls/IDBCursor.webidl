@@ -18,7 +18,7 @@ interface IDBCursor {
 
   [Throws] undefined advance([EnforceRange] unsigned long count);
   [Throws] undefined continue(optional any key);
-  // undefined continuePrimaryKey(any key, any primaryKey);
+  [Throws] undefined continuePrimaryKey(any key, any primaryKey);
 
   [NewObject, Throws] IDBRequest update(any value);
   [NewObject, Throws] IDBRequest delete();

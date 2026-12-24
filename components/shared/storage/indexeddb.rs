@@ -335,6 +335,17 @@ pub enum AsyncReadOnlyOperation {
         callback: GenericCallback<BackendResult<u64>>,
         key_range: IndexedDBKeyRange,
     },
+    IndexIterate {
+        callback: GenericCallback<BackendResult<Option<IndexedDBRecord>>>,
+        name: String,
+        range: IndexedDBKeyRange,
+        reverse: bool,
+        unique: bool,
+        key_only: bool,
+        offset: u32,
+        // When present, the starting bound applies to the full (index, primary) key.
+        primary_bound: Option<IndexedDBKeyType>,
+    },
     Iterate {
         callback: GenericCallback<BackendResult<Option<IndexedDBRecord>>>,
         key_range: IndexedDBKeyRange,
@@ -359,7 +370,9 @@ impl AsyncReadOnlyOperation {
             Self::IndexCount { callback, .. } | Self::Count { callback, .. } => {
                 callback.send(Err(error))
             },
-            Self::Iterate { callback, .. } => callback.send(Err(error)),
+            Self::IndexIterate { callback, .. } | Self::Iterate { callback, .. } => {
+                callback.send(Err(error))
+            },
         };
     }
 }

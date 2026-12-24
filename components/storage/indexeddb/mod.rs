@@ -94,6 +94,9 @@ struct IndexedDBEnvironment<E: KvsEngine> {
     transactions: FxHashMap<u64, KvsTransaction>,
     next_created_seq: u64,
     txn_info: FxHashMap<u64, TxnInfo>,
+    // When nonempty, lists every live transaction in creation order. All are
+    // writers on one store, so only the head can start or commit.
+    same_store_writers: VecDeque<u64>,
     queued_readwrite: VecDeque<u64>,
     queued_readonly: VecDeque<u64>,
     // Fast membership checks + de-dup for queued_*.
@@ -119,6 +122,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
             transactions: FxHashMap::default(),
             next_created_seq: 0,
             txn_info: FxHashMap::default(),
+            same_store_writers: VecDeque::new(),
             queued_readwrite: VecDeque::new(),
             queued_readonly: VecDeque::new(),
             queued_readwrite_set: FxHashSet::default(),
@@ -135,6 +139,17 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
     fn register_transaction(&mut self, txn: u64, mode: IndexedDBTxnMode, scope: Vec<String>) {
         if self.txn_info.contains_key(&txn) {
             return;
+        }
+        if mode == IndexedDBTxnMode::Readwrite &&
+            scope.len() == 1 &&
+            (self.txn_info.is_empty() ||
+                self.same_store_writers
+                    .front()
+                    .is_some_and(|head| self.txn_info[head].scope.contains(&scope[0])))
+        {
+            self.same_store_writers.push_back(txn);
+        } else {
+            self.same_store_writers.clear();
         }
         let created_seq = self.next_created_seq;
         self.next_created_seq += 1;
@@ -191,6 +206,9 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
     }
 
     fn can_start_by_spec(&self, txn: u64) -> bool {
+        if let Some(&head) = self.same_store_writers.front() {
+            return txn == head;
+        }
         let Some(info) = self.txn_info.get(&txn) else {
             return false;
         };
@@ -465,6 +483,13 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
     }
 
     fn maybe_commit_candidates(&self) -> Vec<u64> {
+        if let Some(&head) = self.same_store_writers.front() {
+            return if self.can_commit_now(head) {
+                vec![head]
+            } else {
+                Vec::new()
+            };
+        }
         let mut candidates: Vec<(u64, u64)> = self
             .txn_info
             .iter()
@@ -486,7 +511,14 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
             self.pending_aborts.insert(txn, PendingAbort::Abandoned);
             return;
         }
-        self.txn_info.remove(&txn);
+        if self.txn_info.remove(&txn).is_some() {
+            if self.same_store_writers.front() == Some(&txn) {
+                self.same_store_writers.pop_front();
+            } else {
+                // Out-of-order abandonment: use the general scheduler until idle.
+                self.same_store_writers.clear();
+            }
+        }
         if self.transactions.contains_key(&txn) {
             self.abort_transaction(txn);
         }
@@ -2486,6 +2518,70 @@ mod tests {
             Host::Domain("localhost".to_string()),
             80,
         )
+    }
+
+    fn scheduling_environment() -> (tempfile::TempDir, IndexedDBEnvironment<SqliteEngine>) {
+        let dir = tempfile::tempdir().unwrap();
+        let description = IndexedDBDescription {
+            name: "scheduling".into(),
+            origin: test_origin(),
+        };
+        let engine = SqliteEngine::new(
+            dir.path().to_path_buf(),
+            true,
+            &description,
+            ThreadPool::global(),
+        )
+        .unwrap();
+        let (sender, _receiver) = generic_channel::channel().unwrap();
+        (dir, IndexedDBEnvironment::new(engine, sender))
+    }
+
+    #[test]
+    fn empty_writers_wait_for_script_finish_in_creation_order() {
+        let (_dir, mut env) = scheduling_environment();
+        for txn in [90, 4, 71, 4] {
+            env.register_transaction(txn, IndexedDBTxnMode::Readwrite, vec!["s".into()]);
+        }
+        assert_eq!(env.maybe_commit_candidates(), [90]);
+        assert!(!env.can_start_by_spec(4));
+        // Backend commit removes the transaction before script reports completion.
+        env.transactions.remove(&90);
+        assert!(env.maybe_commit_candidates().is_empty());
+        env.finish_transaction(90);
+        assert_eq!(env.maybe_commit_candidates(), [4]);
+        env.abort_transaction(4);
+        assert!(env.maybe_commit_candidates().is_empty());
+        env.finish_transaction(4);
+        assert_eq!(env.maybe_commit_candidates(), [71]);
+        env.finish_transaction(71);
+        assert!(env.maybe_commit_candidates().is_empty());
+    }
+
+    #[test]
+    fn mixed_scopes_and_abandoned_writers_preserve_eligible_transactions() {
+        use IndexedDBTxnMode::{Readonly, Readwrite};
+
+        let (_dir, mut env) = scheduling_environment();
+        for txn in [9, 2, 7] {
+            env.register_transaction(txn, Readwrite, vec!["s".into()]);
+        }
+        env.finish_transaction(2);
+        assert_eq!(env.maybe_commit_candidates(), [9]);
+        env.finish_transaction(9);
+        assert_eq!(env.maybe_commit_candidates(), [7]);
+        env.finish_transaction(7);
+
+        env.register_transaction(6, Readwrite, vec!["s".into()]);
+        env.register_transaction(5, Readwrite, vec!["s".into()]);
+        env.register_transaction(3, Readwrite, vec!["t".into()]);
+        assert_eq!(env.maybe_commit_candidates(), [6, 3]);
+        env.register_transaction(8, Readonly, vec!["s".into()]);
+        env.register_transaction(1, Readonly, vec!["s".into()]);
+        env.register_transaction(10, Readwrite, vec!["s".into()]);
+        env.finish_transaction(6);
+        env.finish_transaction(5);
+        assert_eq!(env.maybe_commit_candidates(), [3, 8, 1]);
     }
 
     #[test]

@@ -19,6 +19,7 @@ use storage_traits::indexeddb::{
 use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::{
     IDBCursorDirection, IDBCursorMethods,
 };
+use crate::dom::bindings::codegen::Bindings::IDBIndexBinding::IDBIndexMethods;
 use crate::dom::bindings::codegen::UnionTypes::IDBObjectStoreOrIDBIndex;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::refcounted::Trusted;
@@ -32,7 +33,6 @@ use crate::indexeddb::{convert_value_to_key, key_type_to_jsval};
 use js::structured_clone::{Destination, ReadTarget};
 
 #[derive(JSTraceable, MallocSizeOf)]
-#[expect(unused)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) enum ObjectStoreOrIndex {
     ObjectStore(Dom<IDBObjectStore>),
@@ -181,10 +181,10 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
         match &self.source {
             ObjectStoreOrIndex::ObjectStore(source) => {
                 IDBObjectStoreOrIDBIndex::IDBObjectStore(source.as_rooted())
-            },
+            }
             ObjectStoreOrIndex::Index(source) => {
                 IDBObjectStoreOrIDBIndex::IDBIndex(source.as_rooted())
-            },
+            }
         }
     }
 
@@ -250,7 +250,17 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbcursor-continue>
     fn Continue(&self, cx: &mut JSContext, key: HandleValue) -> Fallible<()> {
-        self.move_cursor(cx, Some(key), 0)
+        self.move_cursor(cx, Some(key), None, 0)
+    }
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbcursor-continueprimarykey>
+    fn ContinuePrimaryKey(
+        &self,
+        cx: &mut JSContext,
+        key: HandleValue,
+        primary_key: HandleValue,
+    ) -> Fallible<()> {
+        self.move_cursor(cx, Some(key), Some(primary_key), 0)
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbcursor-advance>
@@ -258,7 +268,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
         let offset = count
             .checked_sub(1)
             .ok_or_else(|| Error::Type(c"Count must be positive".to_owned()))?;
-        self.move_cursor(cx, None, offset)
+        self.move_cursor(cx, None, None, offset)
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbcursor-update>
@@ -290,12 +300,24 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
 }
 
 impl IDBCursor {
+    fn store(&self) -> &IDBObjectStore {
+        match &self.source {
+            ObjectStoreOrIndex::ObjectStore(store) => store,
+            ObjectStoreOrIndex::Index(index) => index.store(),
+        }
+    }
+
+    fn verify_source(&self) -> Fallible<()> {
+        match &self.source {
+            ObjectStoreOrIndex::ObjectStore(store) => store.verify_not_deleted(),
+            ObjectStoreOrIndex::Index(index) => index.store().verify_index(index, &index.Name()),
+        }
+    }
+
     fn write_target(&self) -> Fallible<(&IDBObjectStore, IndexedDBKeyType)> {
-        let ObjectStoreOrIndex::ObjectStore(store) = &self.source else {
-            return Err(Error::NotSupported(None));
-        };
+        let store = self.store();
         store.check_readwrite_transaction_active()?;
-        store.verify_not_deleted()?;
+        self.verify_source()?;
         if !self.got_value.get() || self.key_only {
             return Err(Error::InvalidState(None));
         }
@@ -305,10 +327,17 @@ impl IDBCursor {
         ))
     }
 
-    pub(super) fn reverse(&self) -> bool {
+    fn reverse(&self) -> bool {
         matches!(
             self.direction,
             IDBCursorDirection::Prev | IDBCursorDirection::Prevunique
+        )
+    }
+
+    fn unique(&self) -> bool {
+        matches!(
+            self.direction,
+            IDBCursorDirection::Nextunique | IDBCursorDirection::Prevunique
         )
     }
 
@@ -316,19 +345,22 @@ impl IDBCursor {
         &self,
         cx: &mut JSContext,
         key: Option<HandleValue>,
+        primary: Option<HandleValue>,
         offset: u32,
     ) -> Fallible<()> {
-        let ObjectStoreOrIndex::ObjectStore(store) = &self.source else {
-            return Err(Error::NotSupported(None));
-        };
-        store.check_transaction_active()?;
-        store.verify_not_deleted()?;
+        self.store().check_transaction_active()?;
+        self.verify_source()?;
+        if primary.is_some()
+            && (self.unique() || matches!(self.source, ObjectStoreOrIndex::ObjectStore(_)))
+        {
+            return Err(Error::InvalidAccess(None));
+        }
         if !self.got_value.get() {
             return Err(Error::InvalidState(None));
         }
 
-        // An explicit target includes that key. Otherwise exclude the current
-        // position, even if its record was deleted since the last step.
+        // Implicit continuation excludes the current pair, even after deletion.
+        let mut primary_bound = None;
         let reverse = self.reverse();
         let mut key_range = self.range.clone();
         let (bound, open) = if reverse {
@@ -336,36 +368,69 @@ impl IDBCursor {
         } else {
             (&mut key_range.lower, &mut key_range.lower_open)
         };
-        if let Some(key) = key.filter(|key| !key.is_undefined()) {
+        if let Some(key) = key.filter(|key| primary.is_some() || !key.is_undefined()) {
             let key = convert_value_to_key(cx, key, None)?.into_result()?;
+            if let Some(primary) = primary {
+                primary_bound = Some(convert_value_to_key(cx, primary, None)?.into_result()?);
+            }
             let position = self.position.borrow();
             let position = position.as_ref().ok_or(Error::InvalidState(None))?;
-            if (reverse && &key >= position) || (!reverse && &key <= position) {
+            let current = self.object_store_position.borrow();
+            let target = (&key, primary_bound.as_ref());
+            let previous = (position, primary_bound.as_ref().and(current.as_ref()));
+            if (reverse && target >= previous) || (!reverse && target <= previous) {
                 return Err(Error::Data(None));
             }
             *bound = Some(key);
             *open = false;
         } else {
             *bound = self.position.borrow().clone();
+            if !self.unique() {
+                primary_bound = self.object_store_position.borrow().clone();
+            }
             *open = true;
         }
-        IDBRequest::execute_async(
-            cx,
-            store,
-            |callback| {
-                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
-                    callback,
-                    key_range,
-                    reverse,
-                    key_only: self.key_only,
-                    offset,
-                })
-            },
-            Some(self.Request()),
-            Some(Trusted::new(self)),
-        )?;
+        self.iterate(cx, key_range, offset, primary_bound)?;
         self.got_value.set(false);
         Ok(())
+    }
+
+    pub(super) fn iterate(
+        &self,
+        cx: &mut JSContext,
+        range: IndexedDBKeyRange,
+        offset: u32,
+        primary_bound: Option<IndexedDBKeyType>,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        // Key conversion can run script that deletes or renames the index.
+        self.verify_source()?;
+        IDBRequest::execute_async(
+            cx,
+            self.store(),
+            |callback| {
+                AsyncOperation::ReadOnly(match &self.source {
+                    ObjectStoreOrIndex::ObjectStore(_) => AsyncReadOnlyOperation::Iterate {
+                        callback,
+                        key_range: range,
+                        reverse: self.reverse(),
+                        key_only: self.key_only,
+                        offset,
+                    },
+                    ObjectStoreOrIndex::Index(index) => AsyncReadOnlyOperation::IndexIterate {
+                        callback,
+                        name: index.Name().into(),
+                        range,
+                        reverse: self.reverse(),
+                        unique: self.unique(),
+                        key_only: self.key_only,
+                        offset,
+                        primary_bound,
+                    },
+                })
+            },
+            self.request.get(),
+            Some(Trusted::new(self)),
+        )
     }
 }
 

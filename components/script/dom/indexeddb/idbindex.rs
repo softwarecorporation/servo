@@ -16,6 +16,7 @@ use storage_traits::indexeddb::{
     AsyncOperation, AsyncReadOnlyOperation, IndexKey, IndexedDBKeyType,
 };
 
+use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::IDBCursorDirection;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::idbobjectstore::KeyPath;
@@ -80,6 +81,10 @@ impl IDBIndex {
         *self.name.borrow_mut() = name;
     }
 
+    pub(super) fn store(&self) -> &IDBObjectStore {
+        &self.object_store
+    }
+
     /// Extract from a decoded record. Only pending writes can have a generated inline path.
     pub(crate) fn index_keys(
         &self,
@@ -120,6 +125,26 @@ impl IDBIndex {
 }
 
 impl IDBIndexMethods<crate::DomTypeHolder> for IDBIndex {
+    fn OpenCursor(
+        &self,
+        cx: &mut JSContext,
+        query: HandleValue,
+        direction: IDBCursorDirection,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        self.object_store
+            .open_cursor(cx, query, direction, false, Some(self))
+    }
+
+    fn OpenKeyCursor(
+        &self,
+        cx: &mut JSContext,
+        query: HandleValue,
+        direction: IDBCursorDirection,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        self.object_store
+            .open_cursor(cx, query, direction, true, Some(self))
+    }
+
     fn Count(&self, cx: &mut JSContext, query: HandleValue) -> Fallible<DomRoot<IDBRequest>> {
         let name = self.Name();
         self.object_store.verify_index(self, &name)?;

@@ -27,6 +27,7 @@ use storage_traits::indexeddb::{
 
 use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::IDBCursorDirection;
 use crate::dom::bindings::codegen::Bindings::IDBDatabaseBinding::IDBObjectStoreParameters;
+use crate::dom::bindings::codegen::Bindings::IDBIndexBinding::IDBIndexMethods;
 use crate::dom::bindings::codegen::Bindings::IDBObjectStoreBinding::IDBObjectStoreMethods;
 use crate::dom::bindings::codegen::Bindings::IDBTransactionBinding::{
     IDBTransactionMethods, IDBTransactionMode,
@@ -35,7 +36,6 @@ use crate::dom::bindings::codegen::Bindings::IDBTransactionBinding::{
 use crate::dom::bindings::codegen::UnionTypes::StringOrStringSequence as StrOrStringSequence;
 use crate::dom::bindings::conversions::{ConversionResult, root_from_handlevalue};
 use crate::dom::bindings::error::{Error, Fallible};
-use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
@@ -443,21 +443,20 @@ impl IDBObjectStore {
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-opencursor>
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-openkeycursor>
-    fn open_cursor(
+    pub(super) fn open_cursor(
         &self,
         cx: &mut JSContext,
         query: HandleValue,
         direction: IDBCursorDirection,
         key_only: bool,
+        index: Option<&IDBIndex>,
     ) -> Fallible<DomRoot<IDBRequest>> {
-        // Step 1. Let transaction be this object store handle's transaction.
-        // Step 2. Let store be this object store handle's object store.
-
-        // Step 3. If store has been deleted, throw an "InvalidStateError" DOMException.
-        self.verify_not_deleted()?;
-
-        // Step 4. If transaction is not active, throw a "TransactionInactiveError" DOMException.
-        self.check_transaction_active()?;
+        if let Some(index) = index {
+            self.verify_index(index, &index.Name())?;
+        } else {
+            self.verify_not_deleted()?;
+            self.check_transaction_active()?;
+        }
 
         // Step 5. Let range be the result of running the steps to convert a value to a key range
         // with query. Rethrow any exceptions.
@@ -468,7 +467,10 @@ impl IDBObjectStore {
 
         // Step 6. Let cursor be a new cursor with transaction set to transaction, an undefined
         // position, direction set to direction, got value flag unset, and undefined key and value.
-        // The source of cursor is store. The range of cursor is range.
+        let source = || match index {
+            Some(index) => ObjectStoreOrIndex::Index(Dom::from_ref(index)),
+            None => ObjectStoreOrIndex::ObjectStore(Dom::from_ref(self)),
+        };
         //
         // NOTE: A cursor that has the key only flag unset implements the IDBCursorWithValue
         // interface as well.
@@ -479,7 +481,7 @@ impl IDBObjectStore {
                 &self.transaction,
                 direction,
                 false,
-                ObjectStoreOrIndex::ObjectStore(Dom::from_ref(self)),
+                source(),
                 range.clone(),
                 key_only,
             )
@@ -490,32 +492,18 @@ impl IDBObjectStore {
                 &self.transaction,
                 direction,
                 false,
-                ObjectStoreOrIndex::ObjectStore(Dom::from_ref(self)),
+                source(),
                 range.clone(),
                 key_only,
             ))
         };
 
-        // Step 7. Run the steps to asynchronously execute a request and return the IDBRequest
-        // created by these steps. The steps are run with this object store handle as source and
-        // the steps to iterate a cursor as operation, using the current Realm as targetRealm, and
-        // cursor.
-        IDBRequest::execute_async(
-            cx,
-            self,
-            |callback| {
-                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
-                    callback,
-                    key_range: range,
-                    reverse: cursor.reverse(),
-                    key_only,
-                    offset: 0,
-                })
-            },
-            None,
-            Some(Trusted::new(&cursor)),
-        )
-        .inspect(|request| cursor.set_request(request))
+        let request = cursor.iterate(cx, range, 0, None)?;
+        if let Some(index) = index {
+            request.set_index_source(index);
+        }
+        cursor.set_request(&request);
+        Ok(request)
     }
 
     fn bulk_query(
@@ -940,7 +928,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         query: HandleValue,
         direction: IDBCursorDirection,
     ) -> Fallible<DomRoot<IDBRequest>> {
-        self.open_cursor(cx, query, direction, false)
+        self.open_cursor(cx, query, direction, false, None)
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-openkeycursor>
@@ -950,7 +938,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         query: HandleValue,
         direction: IDBCursorDirection,
     ) -> Fallible<DomRoot<IDBRequest>> {
-        self.open_cursor(cx, query, direction, true)
+        self.open_cursor(cx, query, direction, true, None)
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-name>

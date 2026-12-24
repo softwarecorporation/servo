@@ -624,7 +624,9 @@ impl IDBRequest {
 
         if matches!(
             operation,
-            AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate { .. })
+            AsyncOperation::ReadOnly(
+                AsyncReadOnlyOperation::Iterate { .. } | AsyncReadOnlyOperation::IndexIterate { .. }
+            )
         ) {
             assert!(
                 iteration_param.is_some(),

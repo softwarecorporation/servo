@@ -352,6 +352,72 @@ impl SqliteEngine {
             .optional()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn index_cursor_record(
+        db: &Connection,
+        store_id: i32,
+        name: &str,
+        mut range: IndexedDBKeyRange,
+        reverse: bool,
+        unique: bool,
+        key_only: bool,
+        offset: u32,
+        primary_bound: Option<IndexedDBKeyType>,
+    ) -> Result<Option<IndexedDBRecord>, Error> {
+        // Lift the starting bound to a pair without changing the opposite bound.
+        let seek = primary_bound.and_then(|primary| {
+            let (start, open) = if reverse {
+                (&mut range.upper, &mut range.upper_open)
+            } else {
+                (&mut range.lower, &mut range.lower_open)
+            };
+            start.take().map(|key| (key, primary, *open))
+        });
+        // Both unique directions return the lowest primary key for each value.
+        let projection = if unique {
+            "value, MIN(object_data_key) AS object_data_key"
+        } else {
+            "value, object_data_key"
+        };
+        let (mut sql, mut args) = Self::index_query(db, store_id, name, range, projection)?;
+        if let Some((start, primary, open)) = seek {
+            sql.push_str(match (reverse, open) {
+                (true, true) => " AND (value, object_data_key) < (?, ?)",
+                (true, false) => " AND (value, object_data_key) <= (?, ?)",
+                (false, true) => " AND (value, object_data_key) > (?, ?)",
+                (false, false) => " AND (value, object_data_key) >= (?, ?)",
+            });
+            args.push(encoding::serialize(&start).into());
+            args.push(encoding::serialize(&primary).into());
+        }
+        sql.push_str(match (unique, reverse) {
+            (true, true) => " GROUP BY value ORDER BY value DESC",
+            (true, false) => " GROUP BY value ORDER BY value",
+            (false, true) => " ORDER BY value DESC, object_data_key DESC",
+            (false, false) => " ORDER BY value, object_data_key",
+        });
+        sql.push_str(" LIMIT 1 OFFSET ?");
+        args.push(i64::from(offset).into());
+        if !key_only {
+            sql = format!(
+                "SELECT i.value, i.object_data_key, d.data FROM ({sql}) i
+                 JOIN object_data d ON d.object_store_id = ? AND d.key = i.object_data_key"
+            );
+            args.push(i64::from(store_id).into());
+        }
+        db.prepare_cached(&sql)?
+            .query_row(rusqlite::params_from_iter(args), |row| {
+                Ok(IndexedDBRecord {
+                    key: encoding::deserialize(row.get_ref(0)?.as_blob()?)
+                        .ok_or(Error::InvalidQuery)?,
+                    primary_key: encoding::deserialize(row.get_ref(1)?.as_blob()?)
+                        .ok_or(Error::InvalidQuery)?,
+                    value: if key_only { Vec::new() } else { row.get(2)? },
+                })
+            })
+            .optional()
+    }
+
     // Apply the last batch and seek past it. Never wait for V8 on the manager thread.
     pub(crate) fn populate_index(
         &self,
@@ -769,6 +835,30 @@ impl KvsEngine for SqliteEngine {
                                 .prepare_cached(&sql)?
                                 .query_row(rusqlite::params_from_iter(args), |row| row.get(0))
                         })
+                        .map_err(|err| BackendError::DbErr(err.to_string()));
+                        let _ = callback.send(result);
+                    },
+                    AsyncOperation::ReadOnly(AsyncReadOnlyOperation::IndexIterate {
+                        callback,
+                        name,
+                        range,
+                        reverse,
+                        unique,
+                        key_only,
+                        offset,
+                        primary_bound,
+                    }) => {
+                        let result = Self::index_cursor_record(
+                            connection,
+                            object_store.id,
+                            &name,
+                            range,
+                            reverse,
+                            unique,
+                            key_only,
+                            offset,
+                            primary_bound,
+                        )
                         .map_err(|err| BackendError::DbErr(err.to_string()));
                         let _ = callback.send(result);
                     },
@@ -1670,6 +1760,77 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn index_cursor_seeks_duplicates_and_advances_in_direction_order() {
+        use storage_traits::indexeddb::{IndexKey, IndexUpdate, IndexedDBKeyType::Number};
+
+        let mut db = indexed_db();
+        let store = SqliteEngine::object_store_by_name(&db, "a").unwrap();
+        for (id, tag) in [(4u8, 10.), (2, 10.), (3, 20.), (1, 20.)] {
+            SqliteEngine::put_item(
+                &mut db,
+                store.clone(),
+                Number(id.into()),
+                vec![id],
+                false,
+                None,
+                vec![IndexUpdate {
+                    name: "tags".into(),
+                    keys: vec![IndexKey::Key(Number(tag))],
+                }],
+            )
+            .unwrap();
+        }
+        let read = |range, reverse, unique, key_only, offset, after: Option<f64>| {
+            SqliteEngine::index_cursor_record(
+                &db,
+                store.id,
+                "tags",
+                range,
+                reverse,
+                unique,
+                key_only,
+                offset,
+                after.map(Number),
+            )
+            .unwrap()
+            .map(|record| (record.key, record.primary_key, record.value))
+        };
+        let forward = IndexedDBKeyRange::lower_bound(Number(10.), true);
+        let backward = IndexedDBKeyRange::upper_bound(Number(20.), true);
+        assert_eq!(
+            read(forward.clone(), false, false, false, 0, Some(2.)),
+            Some((Number(10.), Number(4.), vec![4]))
+        );
+        assert_eq!(
+            read(forward, false, false, true, 1, Some(2.)),
+            Some((Number(20.), Number(1.), vec![]))
+        );
+        assert_eq!(
+            read(backward.clone(), true, false, false, 0, Some(3.)),
+            Some((Number(20.), Number(1.), vec![1]))
+        );
+        assert_eq!(
+            read(backward, true, false, false, 0, Some(1.)),
+            Some((Number(10.), Number(4.), vec![4]))
+        );
+        assert_eq!(
+            read(Default::default(), true, true, false, 0, None),
+            Some((Number(20.), Number(1.), vec![1]))
+        );
+        assert_eq!(
+            read(Default::default(), false, true, false, 1, None),
+            Some((Number(20.), Number(1.), vec![1]))
+        );
+        let mut only = IndexedDBKeyRange::only(Number(10.));
+        assert_eq!(
+            read(only.clone(), true, false, true, 0, Some(4.)),
+            Some((Number(10.), Number(4.), vec![]))
+        );
+        only.lower_open = true;
+        assert_eq!(read(only, false, false, false, 0, Some(4.)), None);
     }
 
     #[test]
