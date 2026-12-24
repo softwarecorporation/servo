@@ -865,6 +865,7 @@ impl HTMLInputElement {
                 }
                 self.value_dirty.set(true);
                 self.update_placeholder_shown_state();
+                self.value_changed(cx);
                 self.upcast::<Node>().dirty(NodeDamage::Other);
                 event.mark_as_handled();
             },
@@ -1501,14 +1502,17 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea/input-setrangetext>
-    fn SetRangeText(&self, replacement: DOMString) -> ErrorResult {
+    fn SetRangeText(&self, cx: &mut JSContext, replacement: DOMString) -> ErrorResult {
         self.selection()
-            .set_dom_range_text(replacement, None, None, Default::default())
+            .set_dom_range_text(replacement, None, None, Default::default())?;
+        self.value_changed(cx);
+        Ok(())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea/input-setrangetext>
     fn SetRangeText_(
         &self,
+        cx: &mut JSContext,
         replacement: DOMString,
         start: u32,
         end: u32,
@@ -1519,7 +1523,9 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
             Some(Utf16CodeUnitLength::from(start)),
             Some(Utf16CodeUnitLength::from(end)),
             selection_mode,
-        )
+        )?;
+        self.value_changed(cx);
+        Ok(())
     }
 
     /// Select the files based on filepaths passed in, enabled by
@@ -2377,16 +2383,16 @@ impl VirtualMethods for HTMLInputElement {
                     IsComposing::NotComposing,
                     reaction.input_type,
                 );
+                self.value_changed(cx);
             }
             if !flags.is_empty() {
                 event.mark_as_handled();
                 self.upcast::<Node>().dirty(NodeDamage::ContentOrHeritage);
             }
         } else if let Some(event) = event.downcast::<FocusEvent>() {
-            self.handle_focus_event(event)
+            self.handle_focus_event(event);
+            self.maybe_update_shared_selection();
         }
-
-        self.value_changed(cx);
 
         if let Some(super_type) = self.super_type() {
             super_type.handle_event(cx, event);

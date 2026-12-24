@@ -5,6 +5,7 @@
 #![cfg(feature = "v8")]
 
 use crate::jsapi;
+use rustc_hash::FxHashMap;
 use rusty_v8 as v8;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -40,9 +41,11 @@ fn last_proxy_handler_extra() -> &'static Mutex<Option<usize>> {
     EXTRA.get_or_init(|| Mutex::new(None))
 }
 
-fn object_classes() -> &'static Mutex<HashMap<usize, usize>> {
-    static CLASSES: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
-    CLASSES.get_or_init(|| Mutex::new(HashMap::new()))
+// Only engine-allocated handle addresses use Fx hashing. Page strings still
+// use randomized hashing.
+fn object_classes() -> &'static Mutex<FxHashMap<usize, usize>> {
+    static CLASSES: OnceLock<Mutex<FxHashMap<usize, usize>>> = OnceLock::new();
+    CLASSES.get_or_init(Default::default)
 }
 
 mod buffers;
@@ -74,8 +77,7 @@ thread_local! {
         const { RefCell::new(ptr::null_mut()) };
 
     /// Keep realm and prototype metadata alive exactly as long as the V8 root.
-    static OBJECT_MAP: RefCell<HashMap<usize, ObjectRecord>> =
-        RefCell::new(HashMap::new());
+    static OBJECT_MAP: RefCell<FxHashMap<usize, ObjectRecord>> = RefCell::default();
 
     /// Keys are rooted by OBJECT_MAP, either directly or as a DOM proxy's target.
     /// Keep the same lifetime as the forward table, including at isolate teardown.
@@ -130,7 +132,7 @@ thread_local! {
     pub(crate) static WINDOW_TO_PROXY: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
 
     /// WindowProxy handle → Window global handle.
-    pub(crate) static PROXY_TO_WINDOW: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
+    pub(crate) static PROXY_TO_WINDOW: RefCell<FxHashMap<usize, usize>> = RefCell::default();
 
     /// (object handle pointer, property name) → JS value.
     pub(crate) static PROPERTIES: RefCell<HashMap<(usize, String), jsapi::JSVal>> =

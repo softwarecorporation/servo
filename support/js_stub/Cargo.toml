@@ -8,6 +8,7 @@ description = "V8-backed JS stub replacing mozjs SpiderMonkey FFI"
 [dependencies]
 crossbeam-channel = { workspace = true }
 indexmap = { workspace = true }
+rustc-hash = { workspace = true }
 rusty_v8 = { workspace = true, optional = true }
 
 [features]
