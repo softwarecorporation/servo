@@ -2,65 +2,110 @@ use std::cell::{OnceCell, RefCell};
 use std::ptr;
 
 use crate::jsapi::JSString;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use rusty_v8 as v8;
 
-// JSString is opaque. One-based indices survive table growth, and boxed slices
-// keep addresses handed to Servo stable. Never remove or reorder entries.
-type Strings = IndexMap<Box<[u16]>, OnceCell<Box<[u8]>>>;
-thread_local! {
-    static STRINGS: RefCell<Strings> = RefCell::new(IndexMap::new());
+// Opaque handles alternate Latin-1 (odd) and UTF-16 (even), starting at 1.
+// Never reorder either table. Both character views must survive table growth.
+#[derive(Default)]
+struct Strings {
+    latin: IndexMap<Box<[u8]>, OnceCell<Box<[u16]>>>,
+    wide: IndexSet<Box<[u16]>>,
 }
 
-fn intern(units: &[u16]) -> *mut JSString {
+enum View<'a> {
+    Latin(&'a [u8], &'a OnceCell<Box<[u16]>>),
+    Wide(&'a [u16]),
+}
+
+thread_local! {
+    static STRINGS: RefCell<Strings> = RefCell::new(Strings::default());
+}
+
+fn latin(bytes: &[u8]) -> *mut JSString {
     STRINGS.with_borrow_mut(|strings| {
-        let index = strings
-            .get_index_of(units)
-            .unwrap_or_else(|| strings.insert_full(units.into(), OnceCell::new()).0);
-        ptr::without_provenance_mut(index + 1)
+        let table = &mut strings.latin;
+        let index = table
+            .get_index_of(bytes)
+            .unwrap_or_else(|| table.insert_full(bytes.into(), OnceCell::new()).0);
+        ptr::without_provenance_mut(index * 2 + 1)
     })
 }
 
+fn wide(units: &[u16]) -> *mut JSString {
+    STRINGS.with_borrow_mut(|strings| {
+        let table = &mut strings.wide;
+        let index = table
+            .get_index_of(units)
+            .unwrap_or_else(|| table.insert_full(units.into()).0);
+        ptr::without_provenance_mut(index * 2 + 2)
+    })
+}
+
+fn with_buffer<T: Default + Copy>(
+    len: usize,
+    fill: impl FnOnce(&mut [T]) -> *mut JSString,
+) -> *mut JSString {
+    if len <= 64 {
+        fill(&mut [T::default(); 64][..len])
+    } else {
+        fill(&mut vec![T::default(); len])
+    }
+}
+
 pub(super) fn from_str(text: &str) -> *mut JSString {
-    // UTF-8 byte length bounds the number of UTF-16 units. Short getter
-    // results need no temporary allocation, even on an interner hit.
-    if text.len() <= 64 {
-        let mut units = [0; 64];
+    if text.is_ascii() {
+        return latin(text.as_bytes());
+    }
+    // UTF-8 byte length bounds both encoded lengths. Short getters need no heap scratch.
+    if text.chars().all(|c| c <= '\u{ff}') {
+        return with_buffer(text.len(), |bytes| {
+            let mut len = 0;
+            for c in text.chars() {
+                bytes[len] = c as u8;
+                len += 1;
+            }
+            latin(&bytes[..len])
+        });
+    }
+    with_buffer(text.len(), |units| {
         let mut len = 0;
         for unit in text.encode_utf16() {
             units[len] = unit;
             len += 1;
         }
-        return intern(&units[..len]);
-    }
-    let mut units = Vec::with_capacity(text.len());
-    units.extend(text.encode_utf16());
-    intern(&units)
+        wide(&units[..len])
+    })
 }
 
 pub fn byte_string(bytes: &[u8]) -> crate::jsapi::JSVal {
-    let units: Vec<_> = bytes.iter().copied().map(u16::from).collect();
-    crate::jsapi::JSVal::from_string(intern(&units))
+    crate::jsapi::JSVal::from_string(latin(bytes))
 }
 
 pub(crate) fn store_string(scope: &v8::PinScope, value: v8::Local<v8::String>) -> *mut JSString {
-    let mut stack = [0; 32];
-    let mut heap;
-    let units = match stack.get_mut(..value.length()) {
-        Some(short) => short,
-        None => {
-            heap = vec![0; value.length()];
-            &mut heap[..]
-        },
-    };
-    value.write_v2(scope, 0, units, v8::WriteFlags::empty());
-    intern(units)
+    let len = value.length();
+    if value.contains_only_onebyte() {
+        with_buffer(len, |bytes| {
+            value.write_one_byte_v2(scope, 0, bytes, v8::WriteFlags::empty());
+            latin(bytes)
+        })
+    } else {
+        with_buffer(len, |units| {
+            value.write_v2(scope, 0, units, v8::WriteFlags::empty());
+            wide(units)
+        })
+    }
 }
 
-fn read<T>(handle: *mut JSString, f: impl FnOnce(&[u16]) -> T) -> Option<T> {
+fn read<T>(handle: *mut JSString, f: impl FnOnce(View) -> T) -> Option<T> {
     STRINGS.with_borrow(|strings| {
-        let (units, _) = strings.get_index(handle.addr().checked_sub(1)?)?;
-        Some(f(units))
+        let key = handle.addr().checked_sub(1)?;
+        Some(f(if key & 1 == 0 {
+            let (bytes, units) = strings.latin.get_index(key / 2)?;
+            View::Latin(bytes, units)
+        } else {
+            View::Wide(strings.wide.get_index(key / 2)?)
+        }))
     })
 }
 
@@ -68,28 +113,41 @@ pub(crate) fn string_value<'s>(
     scope: &v8::PinScope<'s, '_>,
     handle: *mut JSString,
 ) -> Option<v8::Local<'s, v8::Value>> {
-    read(handle, |units| {
-        v8::String::new_from_two_byte(scope, units, v8::NewStringType::Normal)
+    read(handle, |view| match view {
+        View::Latin(bytes, _) => {
+            v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Normal)
+        }
+        View::Wide(units) => v8::String::new_from_two_byte(scope, units, v8::NewStringType::Normal),
     })?
     .map(Into::into)
 }
 
 pub fn string_text(handle: *mut JSString) -> Option<String> {
-    read(handle, String::from_utf16_lossy)
+    read(handle, |view| match view {
+        View::Latin(bytes, _) => bytes.iter().copied().map(char::from).collect(),
+        View::Wide(units) => String::from_utf16_lossy(units),
+    })
 }
 
 pub fn string_len(handle: *mut JSString) -> usize {
-    read(handle, <[u16]>::len).unwrap_or(0)
+    read(handle, |view| match view {
+        View::Latin(bytes, _) => bytes.len(),
+        View::Wide(units) => units.len(),
+    })
+    .unwrap_or(0)
 }
 
 pub fn linear_string_char_at(handle: *mut JSString, index: usize) -> u16 {
-    read(handle, |units| units.get(index).copied())
-        .flatten()
-        .unwrap_or(0)
+    read(handle, |view| match view {
+        View::Latin(bytes, _) => bytes.get(index).copied().map(u16::from),
+        View::Wide(units) => units.get(index).copied(),
+    })
+    .flatten()
+    .unwrap_or(0)
 }
 
 pub fn has_latin1_chars(handle: *mut JSString) -> bool {
-    read(handle, |units| units.iter().all(|&unit| unit <= 255)).unwrap_or(false)
+    read(handle, |view| matches!(view, View::Latin(..))).unwrap_or(false)
 }
 
 fn chars<T>(data: Option<(*const T, usize)>, len: *mut usize) -> *const T {
@@ -102,18 +160,26 @@ fn chars<T>(data: Option<(*const T, usize)>, len: *mut usize) -> *const T {
 }
 
 pub fn two_byte_chars_and_len(handle: *mut JSString, len: *mut usize) -> *const u16 {
-    chars(read(handle, |units| (units.as_ptr(), units.len())), len)
+    chars(
+        read(handle, |view| {
+            let units = match view {
+                View::Latin(bytes, wide) => wide
+                    .get_or_init(|| bytes.iter().copied().map(u16::from).collect())
+                    .as_ref(),
+                View::Wide(units) => units,
+            };
+            (units.as_ptr(), units.len())
+        }),
+        len,
+    )
 }
 
 pub fn latin1_chars_and_len(handle: *mut JSString, len: *mut usize) -> *const u8 {
-    let data = STRINGS.with_borrow(|strings| {
-        let (units, bytes) = strings.get_index(handle.addr().checked_sub(1)?)?;
-        if bytes.get().is_none() && units.iter().any(|&unit| unit > 255) {
-            return None;
-        }
-        let bytes = bytes.get_or_init(|| units.iter().map(|&unit| unit as u8).collect());
-        Some((bytes.as_ptr(), bytes.len()))
-    });
+    let data = read(handle, |view| match view {
+        View::Latin(bytes, _) => Some((bytes.as_ptr(), bytes.len())),
+        View::Wide(_) => None,
+    })
+    .flatten();
     chars(data, len)
 }
 
@@ -127,9 +193,39 @@ mod tests {
         let handle = from_str("é\0ÿ");
         let mut len = 0;
         let bytes = latin1_chars_and_len(handle, &mut len);
+        assert_eq!(byte_string(&[233, 0, 255]).to_string(), handle);
+        create_dom_global(ptr::null_mut(), ptr::null(), ptr::null_mut());
+        assert_eq!(
+            evaluate_script_value(r"'é\0ÿ'").unwrap().to_string(),
+            handle
+        );
+        assert_eq!(string_text(handle).as_deref(), Some("é\0ÿ"));
+        with_scope(|scope| {
+            let value = string_value(scope, handle)
+                .unwrap()
+                .to_string(scope)
+                .unwrap();
+            assert_eq!(value.to_rust_string_lossy(scope), "é\0ÿ");
+        });
+        assert_eq!(linear_string_char_at(handle, 2), 255);
+        assert_eq!(
+            read(
+                handle,
+                |v| matches!(v, View::Latin(_, cell) if cell.get().is_none())
+            ),
+            Some(true)
+        );
+        let units = two_byte_chars_and_len(handle, &mut len);
         for i in 0..1024 {
             from_str(&i.to_string());
+            from_str(&format!("雪{i}"));
         }
+        assert_eq!(units, two_byte_chars_and_len(handle, ptr::null_mut()));
+        // SAFETY: the interned buffer remains live across table growth.
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(units, len) },
+            &[233, 0, 255]
+        );
         assert_eq!(len, 3);
         assert_eq!(
             bytes,
