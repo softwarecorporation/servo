@@ -396,6 +396,12 @@ pub enum CreateObjectResult {
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub enum DeleteDatabaseMsg {
+    Blocked { old_version: u64 },
+    Finished(BackendResult<u64>),
+}
+
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 /// Messaging used in the context of connection lifecycle management.
 pub enum ConnectionMsg {
     /// Error if a DB is opened for a version lower than the current db version.
@@ -430,7 +436,7 @@ pub enum ConnectionMsg {
         id: Uuid,
         /// The name of the connection.
         name: String,
-        version: u64,
+        version: Option<u64>,
         old_version: u64,
     },
     /// A `blocked` event should be fired for a connection.
@@ -627,7 +633,7 @@ pub enum SyncOperation {
 
     /// Deletes the database
     DeleteDatabase(
-        GenericCallback<BackendResult<u64>>,
+        GenericCallback<DeleteDatabaseMsg>,
         ImmutableOrigin,
         // Database name.
         String,
@@ -677,6 +683,12 @@ pub enum IndexedDBThreadMsg {
         origin: ImmutableOrigin,
         db_name: String,
         txn: u64,
+    },
+    DeleteDatabaseComplete {
+        origin: ImmutableOrigin,
+        db_name: String,
+        id: Uuid,
+        result: BackendResult<u64>,
     },
 
     /// Measure memory used by this thread and send the report over the provided channel.
