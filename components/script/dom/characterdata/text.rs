@@ -15,7 +15,7 @@ use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
-use crate::dom::characterdata::CharacterData;
+use crate::dom::characterdata::{CharacterData, TextData};
 use crate::dom::document::Document;
 use crate::dom::html::htmlslotelement::{HTMLSlotElement, Slottable};
 use crate::dom::node::Node;
@@ -117,12 +117,12 @@ impl TextMethods<crate::DomTypeHolder> for Text {
         let nodes = first
             .inclusively_following_siblings_unrooted(cx.no_gc())
             .take_while(|node| node.is::<Text>());
-        let mut text = String::new();
+        let mut text = TextData::default();
         for ref node in nodes {
             let cdata = node.downcast::<CharacterData>().unwrap();
-            text.push_str(&cdata.data());
+            cdata.append_to(&mut text);
         }
-        DOMString::from(text)
+        text.into_dom_string()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-slotable-assignedslot>

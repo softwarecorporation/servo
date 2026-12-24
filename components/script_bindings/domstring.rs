@@ -77,6 +77,8 @@ impl EncodedBytes<'_> {
 enum DOMStringType {
     /// A simple rust string
     Rust(String),
+    /// Owned results of code-unit operations, not permanent interner entries.
+    Wide(Vec<u16>),
     /// Thread-local interner index, never a pointer into the V8 heap.
     #[zeroize(skip)]
     Interned(NonNull<JSString>),
@@ -100,6 +102,7 @@ impl DOMStringType {
     fn as_raw_bytes(&self) -> &[u8] {
         match self {
             DOMStringType::Rust(s) => s.as_bytes(),
+            DOMStringType::Wide(_) => unreachable!("encoded_bytes converts wide strings first"),
             DOMStringType::Interned(handle) => {
                 let mut length = 0;
                 let chars = v8_glue::latin1_chars_and_len(handle.as_ptr(), &mut length);
@@ -115,6 +118,7 @@ impl DOMStringType {
     fn ensure_rust_string(&mut self) -> &mut String {
         let new_string = match self {
             DOMStringType::Rust(string) => return string,
+            DOMStringType::Wide(units) => String::from_utf16_lossy(units),
             DOMStringType::Interned(handle) => {
                 v8_glue::string_text(handle.as_ptr()).expect("interned JS string")
             },
@@ -207,6 +211,7 @@ impl malloc_size_of::MallocSizeOf for DOMStringType {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         match self {
             DOMStringType::Rust(s) => s.size_of(ops),
+            DOMStringType::Wide(units) => units.size_of(ops),
             DOMStringType::Interned(_) => 0,
             #[cfg(test)]
             DOMStringType::Latin1Vec(s) => s.size_of(ops),
@@ -218,6 +223,7 @@ impl std::fmt::Debug for DOMStringType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DOMStringType::Rust(s) => f.debug_struct("DOMString").field("rust_string", s).finish(),
+            DOMStringType::Wide(units) => f.debug_tuple("Wide").field(units).finish(),
             DOMStringType::Interned(_) => f.debug_struct("DOMString").finish(),
             #[cfg(test)]
             DOMStringType::Latin1Vec(s) => f
@@ -258,6 +264,9 @@ pub struct DOMString(RefCell<DOMStringType>);
 
 impl Clone for DOMString {
     fn clone(&self) -> Self {
+        if let DOMStringType::Wide(units) = &*self.0.borrow() {
+            return Self::from_code_units(units);
+        }
         if let DOMStringType::Interned(handle) = *self.0.borrow() {
             return Self(RefCell::new(DOMStringType::Interned(handle)));
         }
@@ -286,12 +295,18 @@ impl DOMString {
     }
 
     pub fn from_code_units(units: &[u16]) -> Self {
-        let handle = v8_glue::intern_utf16(units);
-        Self(RefCell::new(DOMStringType::Interned(handle)))
+        Self::from_owned_units(units.to_vec())
+    }
+
+    pub fn from_owned_units(units: Vec<u16>) -> Self {
+        Self(RefCell::new(DOMStringType::Wide(units)))
     }
 
     pub fn wide_units(&self) -> Option<Ref<'_, [u16]>> {
         Ref::filter_map(self.0.borrow(), |inner| {
+            if let DOMStringType::Wide(units) = inner {
+                return Some(units.as_slice());
+            }
             let DOMStringType::Interned(handle) = inner else {
                 return None;
             };
@@ -332,8 +347,7 @@ impl DOMString {
 
     /// Return Latin-1 bytes directly, converting wide strings to UTF-8 on demand.
     pub fn encoded_bytes(&self) -> EncodedBytes<'_> {
-        if matches!(*self.0.borrow(), DOMStringType::Interned(h) if !v8_glue::has_latin1_chars(h.as_ptr()))
-        {
+        if self.wide_units().is_some() {
             self.ensure_rust_string();
         }
         let inner = self.0.borrow();
@@ -355,6 +369,9 @@ impl DOMString {
     }
 
     pub fn is_empty(&self) -> bool {
+        if let DOMStringType::Wide(units) = &*self.0.borrow() {
+            return units.is_empty();
+        }
         if let DOMStringType::Interned(handle) = *self.0.borrow() {
             return v8_glue::string_len(handle.as_ptr()) == 0;
         }
@@ -384,6 +401,9 @@ impl DOMString {
     /// Note: This is different than the number of Unicode characters (or code points). A
     /// character may require multiple UTF-16 code units.
     pub fn len_utf16(&self) -> Utf16CodeUnitLength {
+        if let DOMStringType::Wide(units) = &*self.0.borrow() {
+            return Utf16CodeUnitLength(units.len());
+        }
         if let DOMStringType::Interned(handle) = *self.0.borrow() {
             return Utf16CodeUnitLength(v8_glue::string_len(handle.as_ptr()));
         }
@@ -746,6 +766,7 @@ impl ToJSValConvertible for DOMString {
             DOMStringType::Rust(ref s) => unsafe {
                 s.to_jsval(cx, rval);
             },
+            DOMStringType::Wide(ref units) => v8_glue::set_utf16_string(rval, units),
             DOMStringType::Interned(handle) => {
                 rval.set(JSVal::from_string(handle.as_ptr()));
             },
@@ -882,7 +903,7 @@ impl From<DOMString> for String {
         let inner = val.0.take();
         match inner {
             DOMStringType::Rust(s) => s,
-            DOMStringType::Interned(_) => unreachable!(),
+            DOMStringType::Wide(_) | DOMStringType::Interned(_) => unreachable!(),
             #[cfg(test)]
             DOMStringType::Latin1Vec(items) => String::from_utf8(items).expect("Not valid latin1"),
         }
@@ -895,7 +916,7 @@ impl From<DOMString> for Vec<u8> {
         let inner = value.0.take();
         match inner {
             DOMStringType::Rust(s) => s.into_bytes(),
-            DOMStringType::Interned(_) => unreachable!(),
+            DOMStringType::Wide(_) | DOMStringType::Interned(_) => unreachable!(),
             #[cfg(test)]
             DOMStringType::Latin1Vec(items) => items,
         }

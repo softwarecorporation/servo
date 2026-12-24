@@ -652,9 +652,12 @@ pub(crate) fn finish_native(
     } else if vp[0].is_boolean() {
         rv.set_bool(vp[0].to_boolean());
     } else if vp[0].is_string() && vp[0].to_string().is_null() {
-        if let Some(text) = v8_glue::take_return_string() &&
-            let Some(value) = v8::String::new(scope, &text)
-        {
+        if let Some(value) = v8_glue::take_return_string().and_then(|text| match text {
+            v8_glue::ReturnString::Utf8(text) => v8::String::new(scope, &text),
+            v8_glue::ReturnString::Utf16(units) => {
+                v8::String::new_from_two_byte(scope, &units, v8::NewStringType::Normal)
+            },
+        }) {
             rv.set(value.into());
         }
     } else {

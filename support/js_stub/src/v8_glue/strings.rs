@@ -195,7 +195,9 @@ mod tests {
     #[test]
     fn only_callback_results_skip_the_permanent_string_tables() {
         use crate::jsapi::{JSVal, MutableHandleValue};
-        use crate::v8_glue::{set_string, take_return_string, with_return_slot};
+        use crate::v8_glue::{
+            ReturnString, set_string, set_utf16_string, take_return_string, with_return_slot,
+        };
 
         create_dom_global(ptr::null_mut(), ptr::null(), ptr::null_mut());
         let mut outer = JSVal::undefined();
@@ -212,9 +214,15 @@ mod tests {
             write(&mut outer, "é\0界");
             with_return_slot(&mut inner, || {
                 assert!(take_return_string().is_none());
+                // SAFETY: The slot lives through this call.
+                let slot = unsafe { MutableHandleValue::from_raw(&raw mut inner) };
+                set_utf16_string(slot, &[0xd800]);
+                assert!(
+                    matches!(take_return_string(), Some(ReturnString::Utf16(s)) if s == [0xd800])
+                );
                 write(&mut inner, "abandoned");
             });
-            assert_eq!(take_return_string().as_deref(), Some("é\0界"));
+            assert!(matches!(take_return_string(), Some(ReturnString::Utf8(s)) if s == "é\0界"));
             assert_eq!(sizes(), before);
         });
         assert_eq!(string_text(retained.to_string()).as_deref(), Some("saved"));

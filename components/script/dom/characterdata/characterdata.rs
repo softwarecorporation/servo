@@ -3,7 +3,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 //! DOM bindings for `CharacterData`.
-use std::cell::LazyCell;
+use std::borrow::Cow;
+use std::cell::{Cell, LazyCell};
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
@@ -32,14 +33,98 @@ use crate::dom::text::Text;
 #[dom_struct]
 pub(crate) struct CharacterData {
     node: Node,
-    data: DomRefCell<String>,
+    data: DomRefCell<TextData>,
+    utf16_length: Cell<Option<u32>>,
+}
+
+/// Layout borrows UTF-8. Keep the original units only when that view is lossy.
+#[derive(JSTraceable, MallocSizeOf, PartialEq)]
+pub(crate) enum TextData {
+    Utf8(String),
+    Unpaired(Box<UnpairedText>),
+}
+
+#[derive(JSTraceable, MallocSizeOf, PartialEq)]
+pub(crate) struct UnpairedText {
+    text: String,
+    units: Vec<u16>,
+}
+
+impl Default for TextData {
+    fn default() -> Self {
+        Self::Utf8(String::new())
+    }
+}
+
+impl From<DOMString> for TextData {
+    fn from(value: DOMString) -> Self {
+        if let Some(units) = value.wide_units() {
+            return Self::from_units(Cow::Borrowed(&units));
+        }
+        Self::Utf8(value.into())
+    }
+}
+
+impl TextData {
+    fn from_units(units: Cow<'_, [u16]>) -> Self {
+        match String::from_utf16(&units) {
+            Ok(text) => Self::Utf8(text),
+            Err(_) => Self::Unpaired(Box::new(UnpairedText {
+                text: String::from_utf16_lossy(&units),
+                units: units.into_owned(),
+            })),
+        }
+    }
+
+    fn text(&self) -> &String {
+        match self {
+            Self::Utf8(text) => text,
+            Self::Unpaired(data) => &data.text,
+        }
+    }
+
+    fn units(&self) -> Vec<u16> {
+        match self {
+            Self::Utf8(text) => text.encode_utf16().collect(),
+            Self::Unpaired(data) => data.units.clone(),
+        }
+    }
+
+    fn push_str(&mut self, text: &str) {
+        match self {
+            Self::Utf8(s) => s.push_str(text),
+            Self::Unpaired(data) => {
+                data.units.extend(text.encode_utf16());
+                data.text.push_str(text);
+            }
+        }
+    }
+
+    pub(crate) fn append(&mut self, other: &Self) {
+        if let Self::Unpaired(tail) = other {
+            // A leading low surrogate can complete a pair across the boundary.
+            let mut units = self.units();
+            units.extend_from_slice(&tail.units);
+            *self = Self::from_units(Cow::Owned(units));
+        } else {
+            self.push_str(other.text());
+        }
+    }
+
+    pub(crate) fn into_dom_string(self) -> DOMString {
+        match self {
+            Self::Unpaired(data) => DOMString::from_owned_units(data.units),
+            Self::Utf8(text) => text.into(),
+        }
+    }
 }
 
 impl CharacterData {
     pub(crate) fn new_inherited(data: DOMString, document: &Document) -> CharacterData {
         CharacterData {
             node: Node::new_inherited(document),
-            data: DomRefCell::new(String::from(data)),
+            data: DomRefCell::new(data.into()),
+            utf16_length: Cell::new(None),
         }
     }
 
@@ -52,24 +137,38 @@ impl CharacterData {
         match self.upcast::<Node>().type_id() {
             NodeTypeId::CharacterData(CharacterDataTypeId::Comment) => {
                 DomRoot::upcast(Comment::new(cx, data, document, None))
-            },
+            }
             NodeTypeId::CharacterData(CharacterDataTypeId::ProcessingInstruction) => {
                 let pi = self.downcast::<ProcessingInstruction>().unwrap();
                 DomRoot::upcast(ProcessingInstruction::new(cx, pi.Target(), data, document))
-            },
+            }
             NodeTypeId::CharacterData(CharacterDataTypeId::Text(TextTypeId::CDATASection)) => {
                 DomRoot::upcast(CDATASection::new(cx, data, document))
-            },
+            }
             NodeTypeId::CharacterData(CharacterDataTypeId::Text(TextTypeId::Text)) => {
                 DomRoot::upcast(Text::new(cx, data, document))
-            },
+            }
             _ => unreachable!(),
         }
     }
 
     #[inline]
     pub(crate) fn data(&self) -> Ref<'_, String> {
-        self.data.borrow()
+        Ref::map(self.data.borrow(), TextData::text)
+    }
+
+    pub(crate) fn same_data(&self, other: &Self) -> bool {
+        *self.data.borrow() == *other.data.borrow()
+    }
+
+    pub(crate) fn append_to(&self, content: &mut TextData) {
+        content.append(&self.data.borrow());
+    }
+
+    pub(crate) fn append_sibling(&self, cx: &mut JSContext, sibling: &Self) {
+        self.queue_mutation_record();
+        sibling.append_to(&mut self.data.borrow_mut());
+        self.content_changed(cx);
     }
 
     #[inline]
@@ -80,14 +179,15 @@ impl CharacterData {
     }
 
     fn content_changed(&self, cx: &mut JSContext) {
+        self.utf16_length.set(None);
         let node = self.upcast::<Node>();
         node.dirty(NodeDamage::Other);
 
         // If this is a Text node, we might need to re-parse (say, if our parent
         // is a <style> element.) We don't need to if this is a Comment or
         // ProcessingInstruction.
-        if self.is::<Text>() &&
-            let Some(parent_node) = node.GetParentNode()
+        if self.is::<Text>()
+            && let Some(parent_node) = node.GetParentNode()
         {
             let mutation = ChildrenMutation::ChangeText;
             vtable_for(&parent_node).children_changed(cx, &mutation);
@@ -97,7 +197,7 @@ impl CharacterData {
     // Queue a MutationObserver record before changing the content.
     fn queue_mutation_record(&self) {
         let mutation = LazyCell::new(|| Mutation::CharacterData {
-            old_value: self.data.borrow().clone(),
+            old_value: self.Data(),
         });
         MutationObserver::queue_a_mutation_record(self.upcast::<Node>(), mutation);
     }
@@ -106,7 +206,11 @@ impl CharacterData {
 impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
     /// <https://dom.spec.whatwg.org/#dom-characterdata-data>
     fn Data(&self) -> DOMString {
-        DOMString::from(self.data.borrow().clone())
+        let data = self.data.borrow();
+        match &*data {
+            TextData::Unpaired(data) => DOMString::from_code_units(&data.units),
+            TextData::Utf8(text) => text.clone().into(),
+        }
     }
 
     /// <https://dom.spec.whatwg.org/#dom-characterdata-data>
@@ -122,50 +226,43 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
 
     /// <https://dom.spec.whatwg.org/#dom-characterdata-length>
     fn Length(&self) -> u32 {
-        self.data.borrow().encode_utf16().count() as u32
+        if let Some(length) = self.utf16_length.get() {
+            return length;
+        }
+        let data = self.data.borrow();
+        let length = match &*data {
+            TextData::Utf8(text) => text.encode_utf16().count(),
+            TextData::Unpaired(data) => data.units.len(),
+        } as u32;
+        self.utf16_length.set(Some(length));
+        length
     }
 
     /// <https://dom.spec.whatwg.org/#dom-characterdata-substringdata>
     fn SubstringData(&self, offset: u32, count: u32) -> Fallible<DOMString> {
         let data = self.data.borrow();
-        // Step 1.
-        let mut substring = String::new();
-        let remaining = match split_at_utf16_code_unit_offset(&data, offset) {
-            Ok((_, astral, s)) => {
-                // As if we had split the UTF-16 surrogate pair in half
-                // and then transcoded that to UTF-8 lossily,
-                // since our DOMString is currently strict UTF-8.
-                if astral.is_some() {
-                    substring += "\u{FFFD}";
-                }
-                s
-            },
-            // Step 2.
-            Err(()) => return Err(Error::IndexSize(None)),
-        };
-        match split_at_utf16_code_unit_offset(remaining, count) {
-            // Steps 3.
-            Err(()) => substring += remaining,
-            // Steps 4.
-            Ok((s, astral, _)) => {
-                substring += s;
-                // As if we had split the UTF-16 surrogate pair in half
-                // and then transcoded that to UTF-8 lossily,
-                // since our DOMString is currently strict UTF-8.
-                if astral.is_some() {
-                    substring += "\u{FFFD}";
-                }
-            },
-        };
-        Ok(DOMString::from(substring))
+        let offset = offset as usize;
+        let count = count as usize;
+        if let TextData::Unpaired(data) = &*data {
+            let tail = data.units.get(offset..).ok_or(Error::IndexSize(None))?;
+            return Ok(DOMString::from_code_units(&tail[..count.min(tail.len())]));
+        }
+        if data.text().is_ascii() {
+            let tail = data.text().get(offset..).ok_or(Error::IndexSize(None))?;
+            return Ok(DOMString::from(&tail[..count.min(tail.len())]));
+        }
+        let mut units = data.text().encode_utf16();
+        if offset != 0 && units.nth(offset - 1).is_none() {
+            return Err(Error::IndexSize(None));
+        }
+        Ok(DOMString::from_owned_units(units.take(count).collect()))
     }
 
     /// <https://dom.spec.whatwg.org/#dom-characterdata-appenddata>
     fn AppendData(&self, cx: &mut JSContext, data: DOMString) {
-        // > The appendData(data) method steps are to replace data of this with this’s length, 0, and data.
-        //
-        // FIXME(ajeffrey): Efficient append on DOMStrings?
-        self.append_data(cx, &data.str());
+        self.queue_mutation_record();
+        self.data.borrow_mut().append(&data.into());
+        self.content_changed(cx);
     }
 
     /// <https://dom.spec.whatwg.org/#dom-characterdata-insertdata>
@@ -188,66 +285,40 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
         count: u32,
         arg: DOMString,
     ) -> ErrorResult {
-        let mut new_data;
-        {
-            let data = self.data.borrow();
-            let prefix;
-            let replacement_before;
-            let remaining;
-            match split_at_utf16_code_unit_offset(&data, offset) {
-                Ok((p, astral, r)) => {
-                    prefix = p;
-                    // As if we had split the UTF-16 surrogate pair in half
-                    // and then transcoded that to UTF-8 lossily,
-                    // since our DOMString is currently strict UTF-8.
-                    replacement_before = if astral.is_some() { "\u{FFFD}" } else { "" };
-                    remaining = r;
-                },
-                // Step 2.
-                Err(()) => return Err(Error::IndexSize(None)),
-            };
-            let replacement_after;
-            let suffix;
-            match split_at_utf16_code_unit_offset(remaining, count) {
-                // Steps 3.
-                Err(()) => {
-                    replacement_after = "";
-                    suffix = "";
-                },
-                Ok((_, astral, s)) => {
-                    // As if we had split the UTF-16 surrogate pair in half
-                    // and then transcoded that to UTF-8 lossily,
-                    // since our DOMString is currently strict UTF-8.
-                    replacement_after = if astral.is_some() { "\u{FFFD}" } else { "" };
-                    suffix = s;
-                },
-            };
-            // Step 4: Mutation observers.
-            self.queue_mutation_record();
-
-            // Step 5 to 7.
-            new_data = String::with_capacity(
-                prefix.len() +
-                    replacement_before.len() +
-                    arg.len() +
-                    replacement_after.len() +
-                    suffix.len(),
-            );
-            new_data.push_str(prefix);
-            new_data.push_str(replacement_before);
-            new_data.push_str(&arg.str());
-            new_data.push_str(replacement_after);
-            new_data.push_str(suffix);
+        let start = offset as usize;
+        let length = self.Length() as usize;
+        if start > length {
+            return Err(Error::IndexSize(None));
         }
-        *self.data.borrow_mut() = new_data;
+        let removed = (count as usize).min(length - start);
+        let end = start + removed;
+        self.queue_mutation_record();
+        {
+            let mut data = self.data.borrow_mut();
+            if let TextData::Utf8(text) = &mut *data
+                && text.len() == length
+                && arg.wide_units().is_none()
+            {
+                // Only ASCII has one UTF-8 byte per UTF-16 unit throughout.
+                text.replace_range(start..end, &arg.str());
+            } else {
+                let mut units = data.units();
+                if let Some(replacement) = arg.wide_units() {
+                    units.splice(start..end, replacement.iter().copied());
+                } else {
+                    units.splice(start..end, arg.str().encode_utf16());
+                }
+                *data = TextData::from_units(Cow::Owned(units));
+            }
+        }
         // Steps 8-11.
         let node = self.upcast::<Node>();
         if !node.ranges_is_empty() {
             node.ranges().replace_code_units(
                 node,
                 offset,
-                count,
-                arg.str().encode_utf16().count() as u32,
+                removed as u32,
+                arg.len_utf16().0 as u32,
             );
         }
         self.content_changed(cx);
@@ -293,44 +364,6 @@ impl<'dom> LayoutDom<'dom, CharacterData> {
     #[expect(unsafe_code)]
     #[inline]
     pub(crate) fn data_for_layout(self) -> &'dom str {
-        unsafe { self.unsafe_get().data.borrow_for_layout() }
-    }
-}
-
-/// Split the given string at the given position measured in UTF-16 code units from the start.
-///
-/// * `Err(())` indicates that `offset` if after the end of the string
-/// * `Ok((before, None, after))` indicates that `offset` is between Unicode code points.
-///   The two string slices are such that:
-///   `before == s.to_utf16()[..offset].to_utf8()` and
-///   `after == s.to_utf16()[offset..].to_utf8()`
-/// * `Ok((before, Some(ch), after))` indicates that `offset` is "in the middle"
-///   of a single Unicode code point that would be represented in UTF-16 by a surrogate pair
-///   of two 16-bit code units.
-///   `ch` is that code point.
-///   The two string slices are such that:
-///   `before == s.to_utf16()[..offset - 1].to_utf8()` and
-///   `after == s.to_utf16()[offset + 1..].to_utf8()`
-fn split_at_utf16_code_unit_offset(s: &str, offset: u32) -> Result<(&str, Option<char>, &str), ()> {
-    let mut code_units = 0;
-    for (i, c) in s.char_indices() {
-        if code_units == offset {
-            let (a, b) = s.split_at(i);
-            return Ok((a, None, b));
-        }
-        code_units += 1;
-        if c > '\u{FFFF}' {
-            if code_units == offset {
-                debug_assert_eq!(c.len_utf8(), 4);
-                warn!("Splitting a surrogate pair in CharacterData API.");
-                return Ok((&s[..i], Some(c), &s[i + c.len_utf8()..]));
-            }
-            code_units += 1;
-        }
-    }
-    if code_units == offset {
-        Ok((s, None, ""))
-    } else {
-        Err(())
+        unsafe { self.unsafe_get().data.borrow_for_layout().text() }
     }
 }

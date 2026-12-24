@@ -80,7 +80,7 @@ use crate::dom::bindings::root::{
     Dom, DomRoot, DomSlice, LayoutDom, MutNullableDom, ToLayout, UnrootedDom,
 };
 use crate::dom::bindings::str::{DOMString, USVString};
-use crate::dom::characterdata::CharacterData;
+use crate::dom::characterdata::{CharacterData, TextData};
 use crate::dom::context::{BindContext, IsShadowTree, MoveContext, UnbindContext};
 use crate::dom::css::cssstylesheet::CSSStyleSheet;
 use crate::dom::css::stylesheetlist::StyleSheetListOwner;
@@ -3100,13 +3100,13 @@ impl Node {
     pub(crate) fn collect_text_contents<T: Iterator<Item = DomRoot<Node>>>(
         iterator: T,
     ) -> DOMString {
-        let mut content = String::new();
+        let mut content = TextData::default();
         for node in iterator {
             if let Some(text) = node.downcast::<Text>() {
-                content.push_str(&text.upcast::<CharacterData>().data());
+                text.upcast::<CharacterData>().append_to(&mut content);
             }
         }
-        DOMString::from(content)
+        content.into_dom_string()
     }
 
     /// <https://dom.spec.whatwg.org/#string-replace-all>
@@ -3796,7 +3796,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                         .move_to_text_child_at(self, index as u32, &node, length);
                     let sibling_cdata = sibling.downcast::<CharacterData>().unwrap();
                     length += sibling_cdata.Length();
-                    cdata.append_data(cx, &sibling_cdata.data());
+                    cdata.append_sibling(cx, sibling_cdata);
                     Node::remove(cx, &sibling, self, SuppressObserver::Unsuppressed);
                 }
             } else {
@@ -3848,13 +3848,12 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
             let pi = node.downcast::<ProcessingInstruction>().unwrap();
             let other_pi = other.downcast::<ProcessingInstruction>().unwrap();
             (*pi.target() == *other_pi.target()) &&
-                (*pi.upcast::<CharacterData>().data() ==
-                    *other_pi.upcast::<CharacterData>().data())
+                pi.upcast::<CharacterData>().same_data(other_pi.upcast::<CharacterData>())
         }
         fn is_equal_characterdata(node: &Node, other: &Node) -> bool {
             let characterdata = node.downcast::<CharacterData>().unwrap();
             let other_characterdata = other.downcast::<CharacterData>().unwrap();
-            *characterdata.data() == *other_characterdata.data()
+            characterdata.same_data(other_characterdata)
         }
         fn is_equal_attr(node: &Node, other: &Node) -> bool {
             let attr = node.downcast::<Attr>().unwrap();
