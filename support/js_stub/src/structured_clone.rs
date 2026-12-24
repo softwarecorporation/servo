@@ -256,6 +256,37 @@ impl StoredArray {
 pub enum ReadTarget<'a> {
     Value(crate::rust::MutableHandleValue<'a>, Destination),
     Array(&'a mut StoredArray),
+    Snapshot(&'a mut StoredSnapshot),
+}
+
+/// A private clone for extracting storage keys. Only the extracted keys escape
+/// inspection; the record itself never becomes a script-visible request result.
+#[derive(Default)]
+pub struct StoredSnapshot(Option<v8::Global<v8::Value>>);
+
+fn scoped_value(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> JSVal {
+    if let Ok(object) = v8::Local::<v8::Object>::try_from(value)
+        && object_handle(scope, object).is_none()
+    {
+        return JSVal::from_object(crate::v8_glue::store_return_object(scope, object));
+    }
+    v8_to_jsval(scope, value)
+}
+
+impl StoredSnapshot {
+    pub fn inspect<R>(self, inspect: impl FnOnce(crate::rust::HandleValue<'_>) -> R) -> R {
+        let mut slot = JSVal::undefined();
+        crate::v8_glue::with_return_slot(&mut slot, || {
+            if let Some(value) = self.0 {
+                slot = with_scope(|scope| {
+                    let value = v8::Local::new(scope, value);
+                    scoped_value(scope, value)
+                });
+            }
+            // The slot and its V8 root remain live for the entire callback.
+            inspect(unsafe { crate::rust::HandleValue::from_raw(&slot as *const _) })
+        })
+    }
 }
 
 pub fn read(
@@ -313,9 +344,9 @@ pub fn read(
             ReadTarget::Value(_, Destination::Worker(chunks)) => {
                 (Vec::new(), std::mem::take(chunks))
             },
-            ReadTarget::Value(_, Destination::Stored) | ReadTarget::Array(_) => {
-                (Vec::new(), Vec::new())
-            },
+            ReadTarget::Value(_, Destination::Stored) |
+            ReadTarget::Array(_) |
+            ReadTarget::Snapshot(_) => (Vec::new(), Vec::new()),
         };
         let mut stores = stores.into_iter();
         let mut chunks = chunks.into_iter();
@@ -363,18 +394,17 @@ pub fn read(
         }
         let (mut out, destination) = match target {
             ReadTarget::Value(out, destination) => (out, destination),
+            ReadTarget::Snapshot(snapshot) => {
+                snapshot.0 = Some(v8::Global::new(scope, value));
+                return Some(());
+            },
             ReadTarget::Array(array) => {
                 array.0.push(v8::Global::new(scope, value));
                 return Some(());
             },
         };
-        if matches!(destination, Destination::NativeReturn(_))
-            && let Ok(object) = v8::Local::<v8::Object>::try_from(value)
-            && object_handle(scope, object).is_none()
-        {
-            out.set(JSVal::from_object(crate::v8_glue::store_return_object(
-                scope, object,
-            )));
+        if matches!(destination, Destination::NativeReturn(_)) {
+            out.set(scoped_value(scope, value));
         } else {
             out.set(v8_to_jsval(scope, value));
         }

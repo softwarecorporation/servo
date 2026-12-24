@@ -3676,6 +3676,31 @@ mod tests {
             structured_clone::write(original, &[], &mut Plain, &mut Destination::Stored).unwrap();
         let roots = || OBJECT_MAP.with_borrow(|map| map.len());
         let before = roots();
+        let snapshot = || {
+            let mut value = structured_clone::StoredSnapshot::default();
+            structured_clone::read(&bytes, &mut Plain, ReadTarget::Snapshot(&mut value), None)
+                .unwrap();
+            value
+        };
+        let weak = snapshot().inspect(|outer| {
+            assert_eq!(roots(), before + 1);
+            let result = snapshot().inspect(|inner| {
+                assert_ne!(outer.get().to_object(), inner.get().to_object());
+                assert_eq!(roots(), before + 2);
+                Err::<(), _>("invalid key")
+            });
+            assert_eq!(result, Err("invalid key"));
+            assert_eq!(roots(), before + 1);
+            collect_garbage();
+            with_scope(|scope| {
+                let row = object_local(scope, outer.get().to_object()).unwrap();
+                assert!(object_handle(scope, row).is_none());
+                v8::Weak::new(scope, row)
+            })
+        });
+        assert_eq!(roots(), before);
+        collect_garbage();
+        assert!(weak.is_empty());
         let mut rows = StoredArray::default();
         for _ in 0..128 {
             structured_clone::read(

@@ -11,6 +11,7 @@ use js::gc::MutableHandleValue;
 use js::jsapi::Heap;
 use js::jsval::{JSVal, NullValue};
 use js::rust::HandleValue;
+use js::structured_clone::{ReadTarget, StoredSnapshot};
 use profile_traits::generic_channel::channel;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::IDBObjectStoreBinding::{
@@ -367,63 +368,23 @@ impl IDBObjectStore {
             postcard::to_stdvec(&serialized).map_err(|_| Error::InvalidState(None))?;
 
         // Read the clone once for all key paths, never invoking the original getters again.
-        rooted!(&in(cx) let mut cloned_js_value = NullValue());
-        if self.key_path.is_some() || !self.index_set.borrow().is_empty() {
+        let indexes = if self.key_path.is_some() || !self.index_set.borrow().is_empty() {
+            let mut snapshot = StoredSnapshot::default();
             self.transaction.set_active_flag(false);
-            let result =
-                structuredclone::read(cx, &self.global(), serialized, cloned_js_value.handle_mut());
+            let result = structuredclone::read_into(
+                cx,
+                &self.global(),
+                serialized,
+                ReadTarget::Snapshot(&mut snapshot),
+                None,
+            );
             self.transaction.set_active_flag(true);
             result?;
-        }
+            snapshot.inspect(|value| self.extract_keys(cx, value, &mut serialized_key))?
+        } else {
+            Vec::new()
+        };
 
-        // Step 11. If store uses in-line keys, then:
-        let mut generated_path = None;
-        if let Some(key_path) = self.key_path.as_ref() {
-            // Step 11.1. Let kpk be the result of extracting a key from a value using a key
-            // path with clone and store’s key path. Rethrow any exceptions.
-            match extract_key(cx, cloned_js_value.handle(), key_path, None)? {
-                // Step 11.2. If kpk is invalid, throw a "DataError" DOMException.
-                ExtractionResult::Invalid => return Err(Error::Data(None)),
-                // Step 11.3. If kpk is not failure, let key be kpk.
-                ExtractionResult::Key(kpk) => {
-                    // Only cursor.update supplies a key to an inline store.
-                    if serialized_key.as_ref().is_some_and(|key| key != &kpk) {
-                        return Err(Error::Data(None));
-                    }
-                    serialized_key = Some(kpk);
-                },
-                // Step 11.4. Otherwise (kpk is failure):
-                ExtractionResult::Failure => {
-                    // Step 11.4.1. If store does not have a key generator, throw a
-                    // "DataError" DOMException.
-                    if serialized_key.is_some() || !self.has_key_generator() {
-                        return Err(Error::Data(None));
-                    }
-                    let KeyPath::String(key_path) = key_path else {
-                        return Err(Error::Data(None));
-                    };
-                    // Step 11.4.2. If check that a key could be injected into a value with
-                    // clone and store’s key path return false, throw a "DataError"
-                    // DOMException.
-                    if !can_inject_key_into_value(cx, cloned_js_value.handle(), key_path)? {
-                        return Err(Error::Data(None));
-                    }
-
-                    // Only the scheduled writer sees the preceding transaction's final counter.
-                    generated_path = Some(key_path);
-                },
-            }
-        }
-        let mut indexes = Vec::with_capacity(self.index_set.borrow().len());
-        for (name, index) in self.index_set.borrow().iter() {
-            // Empty updates remove stale entries when a replacement no longer has a valid key.
-            indexes.push(indexeddb::IndexUpdate {
-                name: name.to_string(),
-                keys: index.index_keys(cx, cloned_js_value.handle(), generated_path)?,
-            });
-        }
-        // Step 12. Let operation be an algorithm to run store a record into an object store with
-        // store, clone, key, and no-overwrite flag.
         IDBRequest::execute_async(
             cx,
             self,
@@ -439,6 +400,61 @@ impl IDBObjectStore {
             None,
             None,
         )
+    }
+
+    fn extract_keys(
+        &self,
+        cx: &mut JSContext,
+        value: HandleValue,
+        serialized_key: &mut Option<IndexedDBKeyType>,
+    ) -> Fallible<Vec<indexeddb::IndexUpdate>> {
+        // Step 11. If store uses in-line keys, then:
+        let mut generated_path = None;
+        if let Some(key_path) = self.key_path.as_ref() {
+            // Step 11.1. Let kpk be the result of extracting a key from a value using a key
+            // path with clone and store’s key path. Rethrow any exceptions.
+            match extract_key(cx, value, key_path, None)? {
+                // Step 11.2. If kpk is invalid, throw a "DataError" DOMException.
+                ExtractionResult::Invalid => return Err(Error::Data(None)),
+                // Step 11.3. If kpk is not failure, let key be kpk.
+                ExtractionResult::Key(kpk) => {
+                    // Only cursor.update supplies a key to an inline store.
+                    if serialized_key.as_ref().is_some_and(|key| key != &kpk) {
+                        return Err(Error::Data(None));
+                    }
+                    *serialized_key = Some(kpk);
+                },
+                // Step 11.4. Otherwise (kpk is failure):
+                ExtractionResult::Failure => {
+                    // Step 11.4.1. If store does not have a key generator, throw a
+                    // "DataError" DOMException.
+                    if serialized_key.is_some() || !self.has_key_generator() {
+                        return Err(Error::Data(None));
+                    }
+                    let KeyPath::String(key_path) = key_path else {
+                        return Err(Error::Data(None));
+                    };
+                    // Step 11.4.2. If check that a key could be injected into a value with
+                    // clone and store’s key path return false, throw a "DataError"
+                    // DOMException.
+                    if !can_inject_key_into_value(cx, value, key_path)? {
+                        return Err(Error::Data(None));
+                    }
+
+                    // Only the scheduled writer sees the preceding transaction's final counter.
+                    generated_path = Some(key_path);
+                },
+            }
+        }
+        let mut indexes = Vec::with_capacity(self.index_set.borrow().len());
+        for (name, index) in self.index_set.borrow().iter() {
+            // Empty updates remove stale entries when a replacement no longer has a valid key.
+            indexes.push(indexeddb::IndexUpdate {
+                name: name.to_string(),
+                keys: index.index_keys(cx, value, generated_path)?,
+            });
+        }
+        Ok(indexes)
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-opencursor>
@@ -615,7 +631,6 @@ impl IDBObjectStore {
         index: &IDBIndex,
         name: &DOMString,
     ) -> ErrorResult {
-        use js::structured_clone::{Destination, ReadTarget};
         let global = self.global();
         let mut entries = Vec::new();
         loop {
@@ -643,14 +658,15 @@ impl IDBObjectStore {
             }
             entries = Vec::with_capacity(batch.len());
             for (key, bytes) in batch {
-                rooted!(&in(cx) let mut value = NullValue());
+                let mut snapshot = StoredSnapshot::default();
                 super::idbrequest::read_record(
                     cx,
                     &global,
                     &bytes,
-                    ReadTarget::Value(value.handle_mut(), Destination::Stored),
+                    ReadTarget::Snapshot(&mut snapshot),
                 )?;
-                entries.push((key, index.index_keys(cx, value.handle(), None)?));
+                let keys = snapshot.inspect(|value| index.index_keys(cx, value, None))?;
+                entries.push((key, keys));
             }
         }
     }
