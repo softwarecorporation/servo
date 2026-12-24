@@ -800,6 +800,9 @@ pub fn current_global_object() -> *mut jsapi::JSObject {
 /// changes when the realm of `obj` is not known, such as on a thread that runs
 /// no script.
 fn switch_realm(obj: usize) -> bool {
+    if CURRENT_REALM.with_borrow(|current| *current == Some(obj)) {
+        return true;
+    }
     let Some(realm) = REALMS.with(|realms| realms.borrow().get(&obj).copied()) else {
         return false;
     };
@@ -3569,6 +3572,34 @@ mod tests {
         assert_eq!(get_reserved_slot(object, 0), jsapi::JSVal::from_uint32(42));
         assert_eq!(get_reserved_slot(page, 0), jsapi::JSVal::default());
         assert_eq!(get_reserved_slot(object, 0), jsapi::JSVal::from_uint32(42));
+    }
+
+    #[test]
+    fn read_promise_survives_pending_request_but_not_discarded_result() {
+        create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let resolver = promises::ReadResolver::pending();
+        let mut slot = jsapi::JSVal::undefined();
+        let (weak, retained) = with_return_slot(&mut slot, || {
+            let handle = resolver.return_promise();
+            with_scope(|scope| {
+                let promise = object_local(scope, handle).unwrap();
+                (v8::Weak::new(scope, promise), v8::Global::new(scope, promise))
+            })
+        });
+        collect_garbage();
+        assert!(resolver.settle(Ok(Some(jsapi::JSVal::from_uint32(42)))));
+        drop(resolver);
+        promises::checkpoint();
+        collect_garbage();
+        with_scope(|scope| {
+            let promise = v8::Local::<v8::Promise>::try_from(v8::Local::new(scope, &retained)).unwrap();
+            let record = promise.result(scope).to_object(scope).unwrap();
+            let key = v8::String::new(scope, "value").unwrap();
+            assert_eq!(record.get(scope, key.into()).unwrap().uint32_value(scope), Some(42));
+        });
+        drop(retained);
+        collect_garbage();
+        assert!(weak.is_empty());
     }
 
     #[test]

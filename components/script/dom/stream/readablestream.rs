@@ -1356,19 +1356,10 @@ impl ReadableStream {
     /// Native call to
     /// <https://streams.spec.whatwg.org/#readable-stream-default-reader-read>
     pub(crate) fn read_a_chunk(&self, cx: &mut JSContext) -> Rc<Promise> {
-        match self.reader.borrow().as_ref() {
-            Some(ReaderType::Default(reader)) => {
-                let Some(reader) = reader.get() else {
-                    unreachable!(
-                        "Attempt to read stream chunk without having first acquired a reader."
-                    );
-                };
-                reader.Read(cx)
-            },
-            _ => {
-                unreachable!("Native reading of a chunk can only be done with a default reader.")
-            },
-        }
+        let reader = self.get_default_reader();
+        let promise = Promise::new(cx, &self.global());
+        reader.read(cx, &ReadRequest::Pipe(promise.clone()));
+        promise
     }
 
     /// Releases the lock on the reader,

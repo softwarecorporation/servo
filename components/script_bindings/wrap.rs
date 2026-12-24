@@ -8,8 +8,9 @@ use js::JSCLASS_IS_GLOBAL;
 use js::context::JSContext;
 use js::gc::{HandleObject, MutableHandleObject};
 use js::glue::SetProxyReservedSlot;
-use js::jsapi::{JS_SetReservedSlot, JSAutoRealm, JSClass, JSObject};
+use js::jsapi::{JS_SetReservedSlot, JSClass, JSObject};
 use js::jsval::{PrivateValue, UndefinedValue};
+use js::realm::AutoRealm;
 use js::rust::wrappers2::{
     JS_CopyOwnPropertiesAndPrivateFields, JS_InitializePropertiesFromCompatibleNativeObject,
     JS_NewObjectWithGivenProto, JS_WrapObject, NewProxyObject,
@@ -55,7 +56,8 @@ pub(crate) unsafe fn wrap<T: MutDomObject, D: DomTypes>(
         let scope = scope.reflector().get_jsobject();
         assert!(!scope.get().is_null());
         assert!(((*get_object_class(scope.get())).flags & JSCLASS_IS_GLOBAL) != 0);
-        let _ac = JSAutoRealm::new(cx.raw_cx(), scope.get());
+        let _realm = (scope.get() != js::v8_glue::current_global_object())
+            .then(|| AutoRealm::new(&mut *cx, scope));
 
         rooted!(&in(cx) let mut canonical_proto = ptr::null_mut::<JSObject>());
         (config.proto_object_fn)(cx, scope, canonical_proto.handle_mut());

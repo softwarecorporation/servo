@@ -1286,12 +1286,6 @@ pub mod jsapi {
         }
     }
 
-    pub struct JSAutoRealm;
-    impl JSAutoRealm {
-        pub fn new<C, O>(_cx: C, _obj: O) -> Self {
-            Self
-        }
-    }
     pub type GCContext = *mut std::ffi::c_void;
 
     #[derive(Debug)]

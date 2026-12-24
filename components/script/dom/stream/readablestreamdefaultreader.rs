@@ -12,6 +12,7 @@ use js::context::JSContext;
 use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject as SafeHandleObject, HandleValue as SafeHandleValue};
+use js::v8_glue::promises::ReadResolver;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{
     Reflector, reflect_dom_object_with_cx, reflect_dom_object_with_proto_and_cx,
@@ -79,7 +80,7 @@ fn read_loop(
 #[derive(Clone, JSTraceable, MallocSizeOf)]
 pub(crate) enum ReadRequest {
     /// <https://streams.spec.whatwg.org/#default-reader-read>
-    Read(#[conditional_malloc_size_of] Rc<Promise>),
+    Read(#[no_trace] #[ignore_malloc_size_of = "V8 persistent handle"] Rc<ReadResolver>),
     Pipe(#[conditional_malloc_size_of] Rc<Promise>),
     Iterator {
         #[conditional_malloc_size_of]
@@ -122,11 +123,9 @@ impl ReadRequest {
                     promise.promise_obj().get(), Some(chunk.get()),
                 ));
             },
-            ReadRequest::Read(promise) => {
-                let _realm = enter_auto_realm(cx, &**promise);
-                assert!(js::v8_glue::promises::resolve_read(
-                    promise.promise_obj().get(), Some(chunk.get()),
-                ));
+            ReadRequest::Read(resolver) => {
+                let _realm = enter_auto_realm(cx, global);
+                assert!(resolver.settle(Ok(Some(chunk.get()))));
             },
             ReadRequest::DefaultTee { tee_read_request } => {
                 tee_read_request.enqueue_chunk_steps(cx, chunk);
@@ -172,9 +171,9 @@ impl ReadRequest {
             ReadRequest::Pipe(promise) => {
                 assert!(js::v8_glue::promises::resolve_pipe_read(promise.promise_obj().get(), None));
             },
-            ReadRequest::Read(promise) => {
-                let _realm = enter_auto_realm(cx, &**promise);
-                assert!(js::v8_glue::promises::resolve_read(promise.promise_obj().get(), None));
+            ReadRequest::Read(resolver) => {
+                // The closing operation creates the result in its current realm.
+                assert!(resolver.settle(Ok(None)));
             },
             ReadRequest::DefaultTee { tee_read_request } => {
                 tee_read_request.close_steps(cx);
@@ -210,7 +209,10 @@ impl ReadRequest {
                 reader.release(cx).expect("Iterator owns the default reader");
                 promise.reject_native(cx, &e);
             },
-            ReadRequest::Read(promise) | ReadRequest::Pipe(promise) => {
+            ReadRequest::Read(resolver) => {
+                assert!(resolver.settle(Err(e.get())));
+            },
+            ReadRequest::Pipe(promise) => {
                 // error steps, given e
                 // Reject promise with e.
                 promise.reject_native(cx, &e)
@@ -630,29 +632,13 @@ impl ReadableStreamDefaultReaderMethods<crate::DomTypeHolder> for ReadableStream
             );
             return Promise::new_rejected(cx, &self.global(), error.handle());
         }
-        // Let promise be a new promise.
-        let promise = Promise::new(cx, &self.global());
-
-        // Let readRequest be a new read request with the following items:
-        // chunk steps, given chunk
-        // Resolve promise with «[ "value" → chunk, "done" → false ]».
-        //
-        // close steps
-        // Resolve promise with «[ "value" → undefined, "done" → true ]».
-        //
-        // error steps, given e
-        // Reject promise with e.
-
-        // Rooting(unrooted_must_root): the read request contains only a promise,
-        // which does not need to be rooted,
-        // as it is safely managed natively via an Rc.
-        let read_request = ReadRequest::Read(promise.clone());
-
-        // Perform ! ReadableStreamDefaultReaderRead(this, readRequest).
-        self.read(cx, &read_request);
-
-        // Return promise.
-        promise
+        let resolver = {
+            let _realm = enter_auto_realm(cx, self);
+            Rc::new(ReadResolver::pending())
+        };
+        self.read(cx, &ReadRequest::Read(resolver.clone()));
+        rooted!(&in(cx) let promise = resolver.return_promise());
+        Promise::new_with_js_promise(cx, promise.handle())
     }
 
     /// <https://streams.spec.whatwg.org/#default-reader-release-lock>

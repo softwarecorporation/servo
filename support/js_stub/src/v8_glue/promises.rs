@@ -116,19 +116,43 @@ pub fn resolve_bytes(object: *mut JSObject, bytes: Vec<u8>, kind: BinaryResult) 
     })
 }
 
-/// Keep public read results local to V8. Unlike private pipe records these
-/// inherit Object.prototype, including any then getter installed by the page.
-pub fn resolve_read(object: *mut JSObject, chunk: Option<JSVal>) -> bool {
-    settle_with(object, |scope, resolver| {
-        let record = v8::Object::new(scope);
-        let done = v8::String::new(scope, "done")?;
-        let value = v8::String::new(scope, "value")?;
-        let closed = v8::Boolean::new(scope, chunk.is_none());
-        let chunk = jsval_to_v8(scope, chunk.unwrap_or_else(JSVal::undefined))?;
-        record.create_data_property(scope, done.into(), closed.into())?;
-        record.create_data_property(scope, value.into(), chunk)?;
-        resolver.resolve(scope, record.into())
-    })
+/// The read request owns the resolver. Only the page needs the returned promise
+/// after settlement, so neither belongs in the permanent object identity map.
+pub struct ReadResolver(v8::Global<v8::PromiseResolver>);
+
+impl ReadResolver {
+    pub fn pending() -> Self {
+        with_scope(|scope| {
+            let resolver = v8::PromiseResolver::new(scope).expect("create read resolver");
+            Self(v8::Global::new(scope, resolver))
+        })
+    }
+
+    pub fn return_promise(&self) -> *mut JSObject {
+        with_scope(|scope| {
+            let resolver = v8::Local::new(scope, &self.0);
+            super::store_return_object(scope, resolver.get_promise(scope).into())
+        })
+    }
+
+    pub fn settle(&self, result: Result<Option<JSVal>, JSVal>) -> bool {
+        enqueue(|scope| {
+            let resolver = v8::Local::new(scope, &self.0);
+            let chunk = match result {
+                Ok(chunk) => chunk,
+                Err(reason) => return resolver.reject(scope, jsval_to_v8(scope, reason)?),
+            };
+            // Public records inherit Object.prototype, including any then getter.
+            let record = v8::Object::new(scope);
+            let done = v8::String::new(scope, "done")?;
+            let value = v8::String::new(scope, "value")?;
+            let closed = v8::Boolean::new(scope, chunk.is_none());
+            let chunk = jsval_to_v8(scope, chunk.unwrap_or_else(JSVal::undefined))?;
+            record.create_data_property(scope, done.into(), closed.into())?;
+            record.create_data_property(scope, value.into(), chunk)?;
+            resolver.resolve(scope, record.into())
+        }) == Some(true)
+    }
 }
 
 /// The pipe's private read record must not inherit a page's `Object.prototype.then`.
