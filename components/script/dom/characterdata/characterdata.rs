@@ -231,7 +231,11 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
         }
         let data = self.data.borrow();
         let length = match &*data {
-            TextData::Utf8(text) => text.encode_utf16().count(),
+            TextData::Utf8(text) if text.is_ascii() => text.len(),
+            // Each scalar takes one unit, plus one for each four-byte UTF-8 sequence.
+            TextData::Utf8(text) => {
+                text.chars().count() + text.bytes().filter(|&byte| byte >= 0xf0).count()
+            },
             TextData::Unpaired(data) => data.units.len(),
         } as u32;
         self.utf16_length.set(Some(length));
