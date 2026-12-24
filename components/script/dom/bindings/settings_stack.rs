@@ -41,7 +41,13 @@ pub(crate) fn entry_global() -> DomRoot<GlobalScope> {
                 .find(|entry| entry.kind == StackEntryKind::Entry)
                 .map(|entry| DomRoot::from_ref(&*entry.global))
         })
-        .unwrap()
+        // A native V8 promise job can enter a binding after Servo has popped
+        // the script entry. Use the job's context, never the receiver's realm.
+        .or_else(|| {
+            js::v8_glue::caller_global(false)
+                .map(|global| unsafe { GlobalScope::from_object(global) })
+        })
+        .expect("entry settings require a running script or V8 job")
 }
 
 /// Returns the ["incumbent"] global object.
