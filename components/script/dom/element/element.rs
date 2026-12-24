@@ -4575,28 +4575,40 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         //
         // If the above procedure causes an exception to be thrown, propagate the exception and
         // abort this procedure.
-        let parent_options = match options {
-            UnrestrictedDoubleOrKeyframeAnimationOptions::UnrestrictedDouble(value) => {
-                UnrestrictedDoubleOrKeyframeEffectOptions::UnrestrictedDouble(value)
-            },
-            UnrestrictedDoubleOrKeyframeAnimationOptions::KeyframeAnimationOptions(options) => {
-                UnrestrictedDoubleOrKeyframeEffectOptions::KeyframeEffectOptions(options.parent)
-            },
+        let (parent_options, id, timeline) = match options {
+            UnrestrictedDoubleOrKeyframeAnimationOptions::UnrestrictedDouble(value) => (
+                UnrestrictedDoubleOrKeyframeEffectOptions::UnrestrictedDouble(value),
+                None,
+                None,
+            ),
+            UnrestrictedDoubleOrKeyframeAnimationOptions::KeyframeAnimationOptions(options) => (
+                UnrestrictedDoubleOrKeyframeEffectOptions::KeyframeEffectOptions(options.parent),
+                Some(options.id),
+                options.timeline,
+            ),
         };
         let effect =
             KeyframeEffect::Constructor(cx, &window, None, Some(target), keyframes, parent_options);
 
-        // TODO: Step 3. If options is a KeyframeAnimationOptions object, let timeline be the timeline member of
-        // options or, if timeline member of options is missing, the default document timeline of the node document
-        // of the element on which this method was called.
+        // Step 3. Only a missing timeline defaults to the target's node document timeline.
+        let timeline =
+            timeline.unwrap_or_else(|| Some(DomRoot::upcast(self.node.owner_doc().Timeline())));
 
         // Step 4. Construct a new Animation object, animation, in the relevant Realm of target by using
         // the same procedure as the Animation() constructor, passing effect and timeline as arguments of
         // the same name.
-        let animation = Animation::Constructor(cx, &window, None, Some(effect.upcast()));
+        let animation = Animation::Constructor(
+            cx,
+            &window,
+            None,
+            Some(effect.upcast()),
+            Some(timeline.as_deref()),
+        );
 
-        // TODO: Step 5. If options is a KeyframeAnimationOptions object, assign the value of the id member of options
-        // to animation’s id attribute.
+        // Step 5. Assign the id from KeyframeAnimationOptions.
+        if let Some(id) = id {
+            animation.SetId(id);
+        }
 
         // TODO: Step 6. Run the procedure to play an animation for animation with the auto-rewind flag set to true.
 

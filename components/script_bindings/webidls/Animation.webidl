@@ -4,13 +4,13 @@
 
 // https://drafts.csswg.org/web-animations-1/#animation
 
-[Exposed=Window, Pref="dom_web_animations_enabled"]
+[Exposed=Window]
 interface Animation : EventTarget {
-  constructor(optional AnimationEffect? effect = null/*,
-              optional AnimationTimeline? timeline */);
-  //          attribute DOMString                id;
+  constructor(optional AnimationEffect? effect = null,
+              optional AnimationTimeline? timeline);
+              attribute DOMString                id;
   //          attribute AnimationEffect?         effect;
-  //          attribute AnimationTimeline?       timeline;
+              attribute AnimationTimeline?       timeline;
   //          attribute double?                  startTime;
   //          attribute double?                  currentTime;
   //          attribute double                   playbackRate;

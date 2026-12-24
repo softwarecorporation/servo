@@ -5,6 +5,7 @@
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::rust::HandleObject;
+use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::inheritance::Castable;
@@ -14,6 +15,7 @@ use script_bindings::root::DomRoot;
 use crate::dom::animationeffect::AnimationEffect;
 use crate::dom::bindings::codegen::Bindings::AnimationBinding::AnimationMethods;
 use crate::dom::bindings::root::MutNullableDom;
+use crate::dom::bindings::str::DOMString;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::types::AnimationTimeline;
@@ -23,6 +25,7 @@ use crate::dom::window::Window;
 #[dom_struct]
 pub(crate) struct Animation {
     event_target: EventTarget,
+    id: DomRefCell<DOMString>,
 
     /// <https://drafts.csswg.org/web-animations-1/#timeline>
     timeline: MutNullableDom<AnimationTimeline>,
@@ -35,6 +38,7 @@ impl Animation {
     pub(crate) fn new_inherited() -> Self {
         Self {
             event_target: EventTarget::new_inherited(),
+            id: Default::default(),
             timeline: Default::default(),
             associated_effect: Default::default(),
         }
@@ -48,14 +52,9 @@ impl Animation {
         reflect_dom_object_with_proto_and_cx(Box::new(Self::new_inherited()), global, proto, cx)
     }
 
-    pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<Self> {
-        Self::new_with_proto_and_cx(cx, global, None)
-    }
-
     /// <https://drafts.csswg.org/web-animations-1/#animation-set-the-timeline-of-an-animation>
-    fn set_the_timeline(&self, timeline: &AnimationTimeline) {
-        // FIXME: Implement this fully
-        self.timeline.set(Some(timeline));
+    fn set_the_timeline(&self, timeline: Option<&AnimationTimeline>) {
+        self.timeline.set(timeline);
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#animation-set-the-associated-effect-of-an-animation>
@@ -70,22 +69,45 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
     fn Constructor(
         cx: &mut JSContext,
         window: &Window,
-        _object: Option<HandleObject>,
+        proto: Option<HandleObject>,
         effect: Option<&AnimationEffect>,
+        timeline: Option<Option<&AnimationTimeline>>,
     ) -> DomRoot<Self> {
         // Step 1. Let animation be a new Animation object.
-        let animation = Animation::new(cx, window.upcast());
+        let animation = Self::new_with_proto_and_cx(cx, window.upcast(), proto);
 
         // Step 2. Run the procedure to set the timeline of an animation on animation passing timeline
         // as the new timeline; or, if the timeline argument is missing, passing the default document
         // timeline of the Document associated with the Window that is the current global object.
-        // TODO: We don't suppor the timeline argument yet.
-        animation.set_the_timeline(window.Document().Timeline().upcast());
+        match timeline {
+            Some(value) => animation.set_the_timeline(value),
+            None => animation.set_the_timeline(Some(window.Document().Timeline().upcast())),
+        }
 
         // Step 3. Run the procedure to set the associated effect of an animation on animation passing
         // source as the new effect.
         animation.set_the_associated_effect(effect);
 
         animation
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-id>
+    fn Id(&self) -> DOMString {
+        self.id.borrow().clone()
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-id>
+    fn SetId(&self, value: DOMString) {
+        *self.id.borrow_mut() = value;
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-timeline>
+    fn GetTimeline(&self) -> Option<DomRoot<AnimationTimeline>> {
+        self.timeline.get()
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-timeline>
+    fn SetTimeline(&self, value: Option<&AnimationTimeline>) {
+        self.set_the_timeline(value);
     }
 }
