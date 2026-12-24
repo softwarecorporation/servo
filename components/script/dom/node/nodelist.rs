@@ -175,14 +175,14 @@ impl NodeList {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct ChildrenList {
     node: Dom<Node>,
-    cached_children: RefCell<Option<Vec<Dom<Node>>>>,
+    cached_prefix: RefCell<Vec<Dom<Node>>>,
 }
 
 impl ChildrenList {
     pub(crate) fn new(node: &Node) -> ChildrenList {
         ChildrenList {
             node: Dom::from_ref(node),
-            cached_children: RefCell::new(None),
+            cached_prefix: RefCell::new(Vec::new()),
         }
     }
 
@@ -191,26 +191,36 @@ impl ChildrenList {
     }
 
     pub(crate) fn item(&self, index: u32) -> Option<DomRoot<Node>> {
-        self.cached_children
-            .borrow_mut()
-            .get_or_insert_with(|| {
-                self.node
-                    .children()
-                    .map(|child| Dom::from_ref(&*child))
-                    .collect()
-            })
-            .get(index as usize)
-            .map(|child| DomRoot::from_ref(&**child))
+        let len = self.len();
+        if index >= len {
+            return None;
+        }
+        if index == 0 {
+            return self.node.first_child().get();
+        }
+        if index == len - 1 {
+            return self.node.last_child().get();
+        }
+
+        let mut prefix = self.cached_prefix.borrow_mut();
+        while prefix.len() <= index as usize {
+            let next = match prefix.last() {
+                Some(child) => child.next_sibling().get(),
+                None => self.node.first_child().get(),
+            }?;
+            prefix.push(Dom::from_ref(&*next));
+        }
+        Some(DomRoot::from_ref(&*prefix[index as usize]))
     }
 
     pub(crate) fn children_changed(&self, mutation: &ChildrenMutation) {
         match mutation {
-            ChildrenMutation::Append { .. } |
+            // Appending preserves every cached index, even for a fragment.
+            ChildrenMutation::Append { .. } | ChildrenMutation::ChangeText => {},
             ChildrenMutation::Insert { .. } |
             ChildrenMutation::Prepend { .. } |
             ChildrenMutation::Replace { .. } |
-            ChildrenMutation::ReplaceAll { .. } => *self.cached_children.borrow_mut() = None,
-            ChildrenMutation::ChangeText => {},
+            ChildrenMutation::ReplaceAll { .. } => *self.cached_prefix.borrow_mut() = Vec::new(),
         }
     }
 }
