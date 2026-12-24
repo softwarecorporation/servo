@@ -8,15 +8,19 @@ use js::context::JSContext;
 use js::rust::HandleObject;
 
 use crate::dom::bindings::codegen::Bindings::MathMLElementBinding::MathMLElementMethods;
-use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+use crate::dom::css::cssstyledeclaration::{
+    CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner,
+};
 use crate::dom::document::Document;
 use crate::dom::domstringmap::DOMStringMap;
 use crate::dom::element::Element;
-use crate::dom::node::Node;
+use crate::dom::node::{Node, NodeTraits};
 
 #[dom_struct]
 pub(crate) struct MathMLElement {
     element: Element,
+    style_decl: MutNullableDom<CSSStyleDeclaration>,
     dataset: MutNullableDom<DOMStringMap>,
 }
 
@@ -30,6 +34,7 @@ impl MathMLElement {
     ) -> DomRoot<Self> {
         let element = Self {
             element: Element::new_inherited(local_name, ns!(mathml), prefix, document),
+            style_decl: Default::default(),
             dataset: Default::default(),
         };
         Node::reflect_node_with_proto(cx, Box::new(element), document, proto)
@@ -41,5 +46,18 @@ impl MathMLElementMethods<crate::DomTypeHolder> for MathMLElement {
     fn Dataset(&self, cx: &mut JSContext) -> DomRoot<DOMStringMap> {
         self.dataset
             .or_init(|| DOMStringMap::new(cx, &self.element))
+    }
+
+    /// <https://drafts.csswg.org/cssom/#dom-elementcssinlinestyle-style>
+    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleDeclaration> {
+        self.style_decl.or_init(|| {
+            CSSStyleDeclaration::new(
+                cx,
+                &self.owner_window(),
+                CSSStyleOwner::Element(Dom::from_ref(&self.element)),
+                None,
+                CSSModificationAccess::ReadWrite,
+            )
+        })
     }
 }

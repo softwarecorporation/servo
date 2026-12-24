@@ -7,3 +7,5 @@
 interface MathMLElement : Element {
   [SameObject] readonly attribute DOMStringMap dataset;
 };
+
+MathMLElement includes ElementCSSInlineStyle;
