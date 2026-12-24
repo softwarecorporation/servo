@@ -6,7 +6,9 @@ use js::context::JSContext;
 use js::gc::MutableHandleValue;
 use js::jsapi::Heap;
 use js::jsval::JSVal;
+use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::IDBIndexBinding::IDBIndexMethods;
+use script_bindings::error::ErrorResult;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 use script_bindings::str::DOMString;
 
@@ -19,7 +21,7 @@ use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
 pub(crate) struct IDBIndex {
     reflector_: Reflector,
     object_store: DomRoot<IDBObjectStore>,
-    name: DOMString,
+    name: DomRefCell<DOMString>,
     multi_entry: bool,
     unique: bool,
     key_path: KeyPath,
@@ -38,7 +40,7 @@ impl IDBIndex {
         IDBIndex {
             reflector_: Reflector::new(),
             object_store,
-            name,
+            name: DomRefCell::new(name),
             multi_entry,
             unique,
             key_path,
@@ -67,9 +69,23 @@ impl IDBIndex {
             cx,
         )
     }
+
+    pub(super) fn set_handle_name(&self, name: DOMString) {
+        *self.name.borrow_mut() = name;
+    }
 }
 
 impl IDBIndexMethods<crate::DomTypeHolder> for IDBIndex {
+    /// <https://w3c.github.io/IndexedDB/#dom-idbindex-name>
+    fn Name(&self) -> DOMString {
+        self.name.borrow().clone()
+    }
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbindex-name>
+    fn SetName(&self, name: DOMString) -> ErrorResult {
+        self.object_store.rename_index(self, self.Name(), name)
+    }
+
     /// <https://www.w3.org/TR/IndexedDB/#dom-idbindex-objectstore>
     fn ObjectStore(&self) -> DomRoot<IDBObjectStore> {
         self.object_store.clone()

@@ -8,12 +8,11 @@ use std::collections::{HashMap, HashSet};
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use profile_traits::generic_callback::GenericCallback;
-use profile_traits::generic_channel::channel;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericUnionTypes::StringOrStringSequence;
 use script_bindings::reflector::reflect_dom_object_with_cx;
 use servo_base::generic_channel::{GenericSend, GenericSender};
-use servo_base::id::ScriptEventLoopId;
+use servo_base::id::{IndexedDBTransactionId, ScriptEventLoopId};
 use storage_traits::indexeddb::{
     IndexedDBThreadMsg, IndexedDBTxnMode, KeyPath, SyncOperation, TxnCompleteMsg,
 };
@@ -120,7 +119,6 @@ impl IDBTransaction {
         }
     }
 
-    /// Does a blocking call to create a backend transaction and get its id.
     pub fn new(
         cx: &mut JSContext,
         global: &GlobalScope,
@@ -128,10 +126,25 @@ impl IDBTransaction {
         mode: IDBTransactionMode,
         durability: IDBTransactionDurability,
         scope: &DOMStringList,
-    ) -> DomRoot<IDBTransaction> {
-        let serial_number =
-            IDBTransaction::create_transaction(global, connection.get_name(), mode, scope);
-        IDBTransaction::new_with_serial(
+    ) -> Fallible<DomRoot<IDBTransaction>> {
+        // Registration must precede even an immediate close or an empty commit.
+        // The manager orders transactions by receipt, not by their identifiers.
+        let serial_number = IndexedDBTransactionId::new().into();
+        global
+            .storage_threads()
+            .send(IndexedDBThreadMsg::Sync(SyncOperation::CreateTransaction {
+                txn: serial_number,
+                origin: global.origin().immutable().clone(),
+                db_name: connection.get_name().into(),
+                mode: match mode {
+                    IDBTransactionMode::Readonly => IndexedDBTxnMode::Readonly,
+                    IDBTransactionMode::Readwrite => IndexedDBTxnMode::Readwrite,
+                    IDBTransactionMode::Versionchange => IndexedDBTxnMode::Versionchange,
+                },
+                scope: scope.snapshot().iter().map(ToString::to_string).collect(),
+            }))
+            .map_err(|_| Error::Operation(None))?;
+        Ok(IDBTransaction::new_with_serial(
             cx,
             global,
             connection,
@@ -139,7 +152,7 @@ impl IDBTransaction {
             durability,
             scope,
             serial_number,
-        )
+        ))
     }
 
     pub(crate) fn new_with_serial(
@@ -162,37 +175,6 @@ impl IDBTransaction {
             global,
             cx,
         )
-    }
-
-    fn create_transaction(
-        global: &GlobalScope,
-        db_name: DOMString,
-        mode: IDBTransactionMode,
-        scope: &DOMStringList,
-    ) -> u64 {
-        let backend_mode = match mode {
-            IDBTransactionMode::Readonly => IndexedDBTxnMode::Readonly,
-            IDBTransactionMode::Readwrite => IndexedDBTxnMode::Readwrite,
-            IDBTransactionMode::Versionchange => IndexedDBTxnMode::Versionchange,
-        };
-        let scope: Vec<String> = (0..scope.Length())
-            .filter_map(|i| scope.Item(i))
-            .map(String::from)
-            .collect();
-        let (sender, receiver) = channel(global.time_profiler_chan().clone()).unwrap();
-
-        global
-            .storage_threads()
-            .send(IndexedDBThreadMsg::Sync(SyncOperation::CreateTransaction {
-                sender,
-                origin: global.origin().immutable().clone(),
-                db_name: String::from(db_name),
-                mode: backend_mode,
-                scope,
-            }))
-            .expect("Failed to send IndexedDBThreadMsg::Sync");
-
-        receiver.recv().unwrap().expect("CreateTransaction failed")
     }
 
     /// <https://w3c.github.io/IndexedDB/#transaction-lifecycle>
@@ -292,19 +274,17 @@ impl IDBTransaction {
     }
 
     /// <https://w3c.github.io/IndexedDB/#abort-an-upgrade-transaction>
-    fn restore_associated_object_store_handles_after_abort(&self, cx: &mut JSContext) {
+    fn restore_associated_object_store_handles_after_abort(&self) {
         // Step 5. For each object store handle handle associated with transaction,
         // including those for object stores that were created or deleted during
         // transaction:
-        let stores = self
+        for store in self
             .store_handles
             .borrow()
             .values()
             .chain(self.deleted_handles.borrow().iter())
-            .map(|store| DomRoot::from_ref(&**store))
-            .collect::<Vec<_>>();
-        for store in stores {
-            store.restore_metadata_after_abort(cx);
+        {
+            store.restore_metadata_after_abort();
         }
     }
 
@@ -493,7 +473,7 @@ impl IDBTransaction {
             // Step 4. Set connection’s object store set to the set of object stores in database if database previously existed,
             // or the empty set if database was newly created.
             self.db.restore_object_store_names(&self.object_store_names);
-            self.restore_associated_object_store_handles_after_abort(cx);
+            self.restore_associated_object_store_handles_after_abort();
         }
         self.abort_initiated.set(true);
         // https://w3c.github.io/IndexedDB/#transaction-concept
@@ -734,11 +714,7 @@ impl IDBTransactionMethods<crate::DomTypeHolder> for IDBTransaction {
             &parameters,
             IDBObjectStoreAbortState {
                 newly_created_during_transaction: false,
-                rollback_indexes_on_abort: if self.mode == IDBTransactionMode::Versionchange {
-                    definition.indexes.clone()
-                } else {
-                    Vec::new()
-                },
+                index_count: definition.indexes.len(),
             },
             self,
         );

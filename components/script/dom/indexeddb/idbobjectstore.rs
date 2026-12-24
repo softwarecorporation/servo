@@ -11,6 +11,7 @@ use js::gc::MutableHandleValue;
 use js::jsapi::Heap;
 use js::jsval::{JSVal, NullValue};
 use js::rust::HandleValue;
+use profile_traits::generic_channel::channel;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::IDBObjectStoreBinding::{
     IDBGetAllOptions, IDBIndexParameters,
@@ -108,12 +109,11 @@ impl From<KeyPath> for indexeddb::KeyPath {
     }
 }
 
-#[derive(Clone, JSTraceable, MallocSizeOf)]
+#[derive(JSTraceable, MallocSizeOf)]
 struct IDBObjectStoreRollbackState {
     newly_created_during_transaction: bool,
     rollback_name: Option<DOMString>,
-    #[no_trace]
-    rollback_indexes: Vec<indexeddb::IndexedDBIndex>,
+    rollback_indexes: Option<HashMap<DOMString, Dom<IDBIndex>>>,
 }
 
 #[dom_struct]
@@ -136,7 +136,7 @@ pub struct IDBObjectStore {
 
 pub(crate) struct IDBObjectStoreAbortState {
     pub(crate) newly_created_during_transaction: bool,
-    pub(crate) rollback_indexes_on_abort: Vec<indexeddb::IndexedDBIndex>,
+    pub(crate) index_count: usize,
 }
 
 impl IDBObjectStore {
@@ -154,7 +154,7 @@ impl IDBObjectStore {
         let has_key_generator = options.autoIncrement;
         let IDBObjectStoreAbortState {
             newly_created_during_transaction,
-            rollback_indexes_on_abort,
+            index_count,
         } = abort_state;
 
         IDBObjectStore {
@@ -162,12 +162,12 @@ impl IDBObjectStore {
             name: DomRefCell::new(name),
             key_path,
             key_path_array: Heap::default(),
-            index_set: DomRefCell::new(HashMap::new()),
+            index_set: DomRefCell::new(HashMap::with_capacity(index_count)),
             deleted: Cell::new(false),
             abort_state_on_abort: DomRefCell::new(Some(IDBObjectStoreRollbackState {
                 newly_created_during_transaction,
                 rollback_name: None,
-                rollback_indexes: rollback_indexes_on_abort,
+                rollback_indexes: None,
             })),
             transaction: Dom::from_ref(transaction),
             has_key_generator,
@@ -202,7 +202,7 @@ impl IDBObjectStore {
     }
 
     /// <https://w3c.github.io/IndexedDB/#abort-an-upgrade-transaction>
-    pub(crate) fn restore_metadata_after_abort(&self, cx: &mut JSContext) {
+    pub(crate) fn restore_metadata_after_abort(&self) {
         let Some(abort_state) = self.abort_state_on_abort.borrow_mut().take() else {
             return;
         };
@@ -218,17 +218,20 @@ impl IDBObjectStore {
 
         // Step 5.2. Set handle’s index set to the set of indexes that reference
         // its object store.
-        self.index_set.borrow_mut().clear();
-        for index in abort_state.rollback_indexes {
-            self.add_index(
-                cx,
-                index.name.clone().into(),
-                &IDBIndexParameters {
-                    multiEntry: index.multi_entry,
-                    unique: index.unique,
-                },
-                index.key_path.clone().into(),
-            );
+        if let Some(indexes) = abort_state.rollback_indexes {
+            for (name, index) in &indexes {
+                index.set_handle_name(name.clone());
+            }
+            *self.index_set.borrow_mut() = indexes;
+        }
+    }
+
+    // Keep the original handles, even if an index is deleted and its name reused.
+    fn snapshot_indexes_before_change(&self) {
+        if let Some(state) = self.abort_state_on_abort.borrow_mut().as_mut() {
+            state
+                .rollback_indexes
+                .get_or_insert_with(|| self.index_set.borrow().clone());
         }
     }
 
@@ -272,6 +275,7 @@ impl IDBObjectStore {
 
     pub(super) fn mark_deleted(&self) {
         self.deleted.set(true);
+        self.snapshot_indexes_before_change();
         self.index_set.borrow_mut().clear();
     }
 
@@ -540,6 +544,58 @@ impl IDBObjectStore {
             IDBCursorDirection::Prev | IDBCursorDirection::Prevunique
         );
         Ok((range, options.count, reverse))
+    }
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbindex-name>
+    pub(super) fn rename_index(
+        &self,
+        index: &IDBIndex,
+        old_name: DOMString,
+        new_name: DOMString,
+    ) -> ErrorResult {
+        self.verify_not_deleted()?;
+        if self.transaction.Mode() != IDBTransactionMode::Versionchange ||
+            !self
+                .index_set
+                .borrow()
+                .get(&old_name)
+                .is_some_and(|current| std::ptr::eq(&**current, index))
+        {
+            return Err(Error::InvalidState(None));
+        }
+        self.check_transaction_active()?;
+        if old_name == new_name {
+            return Ok(());
+        }
+        if self.index_set.borrow().contains_key(&new_name) {
+            return Err(Error::Constraint(None));
+        }
+
+        let (sender, receiver) = channel(self.global().time_profiler_chan().clone())
+            .ok_or(Error::Operation(None))?;
+        let operation = SyncOperation::RenameIndex {
+            sender,
+            origin: self.global().origin().immutable().clone(),
+            db_name: self.db_name.to_string(),
+            txn: self.transaction.get_serial_number(),
+            store_name: self.name.borrow().to_string(),
+            old_name: old_name.to_string(),
+            new_name: new_name.to_string(),
+        };
+        self.get_idb_thread()
+            .send(IndexedDBThreadMsg::Sync(operation))
+            .map_err(|_| Error::Operation(None))?;
+        receiver
+            .recv()
+            .map_err(|_| Error::Operation(None))?
+            .map_err(crate::indexeddb::map_backend_error_to_dom_error)?;
+
+        self.snapshot_indexes_before_change();
+        let mut indexes = self.index_set.borrow_mut();
+        indexes.remove(&old_name);
+        indexes.insert(new_name.clone(), Dom::from_ref(index));
+        index.set_handle_name(new_name);
+        Ok(())
     }
 
     pub(crate) fn add_index(
@@ -968,6 +1024,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         }
 
         // Step 12. Add index to this object store handle's index set.
+        self.snapshot_indexes_before_change();
         let index = self.add_index(cx, name, options, key_path);
 
         // Step 13. Return a new index handle associated with index and this object store handle.
@@ -990,6 +1047,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
             return Err(Error::NotFound(None));
         }
         // Step 7. Remove index from this object store handle's index set.
+        self.snapshot_indexes_before_change();
         self.index_set.borrow_mut().retain(|n, _| n != &name);
         // Step 8. Destroy index.
         let delete_index_operation = SyncOperation::DeleteIndex(

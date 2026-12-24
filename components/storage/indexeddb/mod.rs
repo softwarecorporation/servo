@@ -795,11 +795,8 @@ struct IndexedDBManager {
     databases: HashMap<IndexedDBDescription, IndexedDBEnvironment<SqliteEngine>>,
     thread_pool: Arc<ThreadPool>,
 
-    /// A global counter to produce unique transaction ids.
-    /// TODO: remove once db connections lifecyle is managed.
-    /// A global counter is only necessary because of how deleting a db currently
-    /// does not wait for connection to close and transactions to finish.
-    serial_number_counter: u64,
+    /// Script IDs have a nonzero low word. Reserve zero there for upgrades.
+    next_upgrade: u32,
 
     /// <https://w3c.github.io/IndexedDB/#connection-queue>
     connection_queues: HashMap<IndexedDBDescription, VecDeque<OpenRequest>>,
@@ -820,7 +817,7 @@ impl IndexedDBManager {
             manager_sender,
             databases: HashMap::new(),
             thread_pool: ThreadPool::global(),
-            serial_number_counter: 0,
+            next_upgrade: 0,
             connection_queues: Default::default(),
             connections: Default::default(),
         }
@@ -863,6 +860,8 @@ impl IndexedDBManager {
                         // Queues an operation for a transaction without starting it
                         db.queue_operation(&store_name, txn, request_id, operation);
                         db.schedule_transactions(origin, &db_name);
+                    } else {
+                        operation.notify_error(BackendError::Abort);
                     }
                 },
                 IndexedDBThreadMsg::EngineTxnBatchComplete {
@@ -1436,8 +1435,8 @@ impl IndexedDBManager {
         }
 
         // Step 2: Let transaction be a new upgrade transaction with connection used as connection.
-        let transaction = self.serial_number_counter;
-        self.serial_number_counter += 1;
+        let transaction = u64::from(self.next_upgrade) << 32;
+        self.next_upgrade = self.next_upgrade.checked_add(1).expect("upgrade ID exhausted");
 
         // Steps 3–9: begin before publishing the new version, even when the
         // upgrade never issues a data request.
@@ -2123,6 +2122,27 @@ impl IndexedDBManager {
                     let _ = db.change_schema(txn, |db| db.delete_index(&store_name, index_name));
                 }
             },
+            SyncOperation::RenameIndex {
+                sender,
+                origin,
+                db_name,
+                txn,
+                store_name,
+                old_name,
+                new_name,
+            } => {
+                let result = self
+                    .get_database_mut(origin, db_name)
+                    .ok_or(BackendError::DbNotFound)
+                    .and_then(|db| {
+                        db.change_schema(txn, |db| {
+                            db.engine
+                                .rename_index(&store_name, &old_name, &new_name)
+                                .map_err(|err| format!("{err:?}"))
+                        })
+                    });
+                let _ = sender.send(result);
+            },
             SyncOperation::Commit(callback, origin, db_name, txn) => {
                 // https://w3c.github.io/IndexedDB/#commit-a-transaction
                 if let Some(db) = self.get_database_mut(origin.clone(), db_name.clone())
@@ -2250,7 +2270,7 @@ impl IndexedDBManager {
                 txns,
             } => self.finish_transactions(origin, db_name, txns),
             SyncOperation::CreateTransaction {
-                sender,
+                txn,
                 origin,
                 db_name,
                 mode,
@@ -2261,15 +2281,8 @@ impl IndexedDBManager {
                     name: db_name.clone(),
                 };
                 if let Some(db) = self.databases.get_mut(&key) {
-                    let transaction_id = self.serial_number_counter;
-                    self.serial_number_counter += 1;
-                    db.register_transaction(transaction_id, mode, scope);
-                    if sender.send(Ok(transaction_id)).is_err() {
-                        db.finish_transaction(transaction_id);
-                    }
+                    db.register_transaction(txn, mode, scope);
                     db.schedule_transactions(origin, &db_name);
-                } else {
-                    let _ = sender.send(Err(BackendError::DbNotFound));
                 }
             },
             SyncOperation::UpgradeVersion(sender, origin, db_name, txn, version) => {

@@ -522,7 +522,7 @@ pub enum SyncOperation {
         request_id: u64,
     },
     CreateTransaction {
-        sender: GenericSender<BackendResult<u64>>,
+        txn: u64,
         origin: ImmutableOrigin,
         db_name: String,
         mode: IndexedDBTxnMode,
@@ -566,6 +566,15 @@ pub enum SyncOperation {
         String, // Store
         String, // Index name
     ),
+    RenameIndex {
+        sender: GenericSender<BackendResult<()>>,
+        origin: ImmutableOrigin,
+        db_name: String,
+        txn: u64,
+        store_name: String,
+        old_name: String,
+        new_name: String,
+    },
 
     /// Creates a new store for the database
     CreateObjectStore(

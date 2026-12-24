@@ -71,6 +71,12 @@ pub trait KvsEngine: MallocSizeOf {
         multi_entry: bool,
     ) -> Result<CreateObjectResult, Self::Error>;
     fn delete_index(&self, store_name: &str, index_name: String) -> Result<(), Self::Error>;
+    fn rename_index(
+        &self,
+        store_name: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(), Self::Error>;
 
     fn version(&self) -> Result<u64, Self::Error>;
     fn set_version(&self, version: u64) -> Result<(), Self::Error>;

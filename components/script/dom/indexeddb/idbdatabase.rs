@@ -293,7 +293,7 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
         // stores named in scope.
         let durability = options.durability;
         let scope = DOMStringList::new(cx, &self.global(), Rc::new(scope));
-        let transaction = IDBTransaction::new(cx, &self.global(), self, mode, durability, &scope);
+        let transaction = IDBTransaction::new(cx, &self.global(), self, mode, durability, &scope)?;
 
         // Step 8. Set transaction’s cleanup event loop to the current event loop.
         transaction.set_cleanup_event_loop();
@@ -380,7 +380,7 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
             options,
             IDBObjectStoreAbortState {
                 newly_created_during_transaction: true,
-                rollback_indexes_on_abort: vec![],
+                index_count: 0,
             },
             &transaction,
         );

@@ -849,6 +849,18 @@ impl KvsEngine for SqliteEngine {
         Ok(())
     }
 
+    fn rename_index(&self, store_name: &str, old_name: &str, new_name: &str) -> Result<(), Error> {
+        match self.connection.execute(
+            "UPDATE object_store_index SET name = ? WHERE name = ?
+             AND object_store_id = (SELECT id FROM object_store WHERE name = ?)",
+            params![new_name, old_name, store_name],
+        )? {
+            1 => Ok(()),
+            0 => Err(Error::QueryReturnedNoRows),
+            _ => Err(Error::QueryReturnedMoreThanOneRow),
+        }
+    }
+
     fn version(&self) -> Result<u64, Self::Error> {
         let version: i64 =
             self.connection

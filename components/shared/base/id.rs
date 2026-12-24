@@ -258,6 +258,13 @@ pub const CONSTELLATION_PIPELINE_NAMESPACE_ID: PipelineNamespaceId = PipelineNam
 pub const FIRST_CONTENT_PIPELINE_NAMESPACE_ID: PipelineNamespaceId = PipelineNamespaceId(2);
 
 namespace_id! {PipelineId, PipelineIndex, "Pipeline"}
+namespace_id! {IndexedDBTransactionId, IndexedDBTransactionIndex, "IndexedDBTransaction"}
+
+impl From<IndexedDBTransactionId> for u64 {
+    fn from(id: IndexedDBTransactionId) -> Self {
+        (u64::from(id.namespace_id.0) << 32) | u64::from(id.index.0.get())
+    }
+}
 
 size_of_test!(PipelineId, 8);
 size_of_test!(Option<PipelineId>, 8);
