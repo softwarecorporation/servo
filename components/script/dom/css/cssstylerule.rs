@@ -16,7 +16,7 @@ use style::shared_lock::{Locked, SharedRwLockReadGuard, ToCssWithGuard};
 use style::stylesheets::{CssRuleType, CssRules, Origin, StyleRule, StylesheetInDocument};
 
 use super::cssgroupingrule::CSSGroupingRule;
-use super::cssrule::SpecificCSSRule;
+use super::cssrule::{CSSRule, SpecificCSSRule};
 use super::cssstyledeclaration::{CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner};
 use super::cssstylesheet::CSSStyleSheet;
 use crate::dom::bindings::codegen::Bindings::CSSStyleRuleBinding::CSSStyleRuleMethods;
@@ -162,9 +162,19 @@ impl CSSStyleRuleMethods<crate::DomTypeHolder> for CSSStyleRule {
             };
             let mut css_parser = CssParserInput::new(&value);
             let mut css_parser = CssParser::new(&mut css_parser);
-            // TODO: Maybe allow setting relative selectors from the OM, if we're in a nested style
-            // rule?
-            SelectorList::parse(&parser, &mut css_parser, ParseRelative::No)
+            let relative = self
+                .upcast::<CSSRule>()
+                .ancestor_types()
+                .find_map(|ty| match ty {
+                    CssRuleType::Style => Some(ParseRelative::ForNesting),
+                    CssRuleType::Scope => Some(ParseRelative::ForScope),
+                    _ => None,
+                });
+            SelectorList::parse(
+                &parser,
+                &mut css_parser,
+                relative.unwrap_or(ParseRelative::No),
+            )
         }) else {
             return;
         };

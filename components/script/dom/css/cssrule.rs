@@ -144,6 +144,11 @@ impl CSSRule {
         self.parent_rule.set(parent);
     }
 
+    pub(super) fn ancestor_types(&self) -> impl Iterator<Item = CssRuleType> {
+        std::iter::successors(self.parent_rule.get(), |rule| rule.parent_rule.get())
+            .map(|rule| rule.as_specific().ty())
+    }
+
     pub(super) fn detach(&self) {
         self.parent_rule.set(None);
         self.parent_stylesheet_removed.set(true);

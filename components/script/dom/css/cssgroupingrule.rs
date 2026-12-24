@@ -85,13 +85,15 @@ impl CSSGroupingRuleMethods<crate::DomTypeHolder> for CSSGroupingRule {
 
     /// <https://drafts.csswg.org/cssom/#dom-cssgroupingrule-insertrule>
     fn InsertRule(&self, cx: &mut JSContext, rule: DOMString, index: u32) -> Fallible<u32> {
-        // TODO: this should accumulate the rule types of all ancestors.
-        let rule_type = self.css_rule.as_specific().ty();
-        let containing_rule_types = CssRuleTypes::from(rule_type);
-        let parse_relative_rule_type = match rule_type {
-            CssRuleType::Style | CssRuleType::Scope => Some(rule_type),
-            _ => None,
-        };
+        let mut containing_rule_types = CssRuleTypes::default();
+        let mut parse_relative_rule_type = None;
+        let own_type = self.css_rule.as_specific().ty();
+        for ty in std::iter::once(own_type).chain(self.css_rule.ancestor_types()) {
+            containing_rule_types.insert(ty);
+            if matches!(ty, CssRuleType::Style | CssRuleType::Scope) {
+                parse_relative_rule_type.get_or_insert(ty);
+            }
+        }
         self.rulelist(cx).insert_rule(
             cx,
             &rule,
