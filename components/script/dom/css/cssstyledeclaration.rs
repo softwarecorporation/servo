@@ -293,17 +293,30 @@ impl CSSStyleDeclaration {
         }
     }
 
-    fn with_custom_names<T>(&self, read: impl FnOnce(&[Name]) -> T) -> T {
+    /// Step 5 of <https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle>.
+    fn computed_element(&self) -> Option<&Element> {
         let CSSStyleOwner::Element(element) = &self.owner else {
-            return read(&[]);
+            return None;
         };
         let node = element.upcast::<Node>();
-        let style = if !node.is_connected() {
-            None
-        } else {
-            node.owner_window()
-                .computed_style_query(node.to_trusted_node_address(), self.pseudo)
-        };
+        if !node.is_in_flat_tree() {
+            return None;
+        }
+        let context = node.owner_doc().browsing_context()?;
+        if context
+            .frame_element()
+            .is_some_and(|frame| !frame.has_css_layout_box())
+        {
+            return None;
+        }
+        Some(element)
+    }
+
+    fn with_custom_names<T>(&self, element: &Element, read: impl FnOnce(&[Name]) -> T) -> T {
+        let node = element.upcast::<Node>();
+        let style = node
+            .owner_window()
+            .computed_style_query(node.to_trusted_node_address(), self.pseudo);
         let mut cache = self.custom_names.borrow_mut();
         let Some(properties) = style
             .as_ref()
@@ -334,21 +347,12 @@ impl CSSStyleDeclaration {
     }
 
     fn get_computed_style(&self, property: PropertyId) -> DOMString {
-        match self.owner {
-            CSSStyleOwner::CSSRule(..) => {
-                panic!("get_computed_style called on CSSStyleDeclaration with a CSSRule owner")
-            },
-            CSSStyleOwner::Element(ref el) => {
-                let node = el.upcast::<Node>();
-                if !node.is_connected() {
-                    return DOMString::new();
-                }
-                let addr = node.to_trusted_node_address();
-                node.owner_window()
-                    .resolved_style_query(addr, self.pseudo, property)
-            },
-            CSSStyleOwner::Null => DOMString::new(),
-        }
+        let Some(element) = self.computed_element() else {
+            return DOMString::new();
+        };
+        let node = element.upcast::<Node>();
+        node.owner_window()
+            .resolved_style_query(node.to_trusted_node_address(), self.pseudo, property)
     }
 
     fn get_property_value(&self, id: PropertyId) -> DOMString {
@@ -507,15 +511,21 @@ enum PotentiallyParsedPropertyId {
 }
 
 impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
+    /// <https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-parentrule>
+    fn GetParentRule(&self) -> Option<DomRoot<CSSRule>> {
+        match &self.owner {
+            CSSStyleOwner::CSSRule(rule, _) => Some(DomRoot::from_ref(rule)),
+            CSSStyleOwner::Element(_) | CSSStyleOwner::Null => None,
+        }
+    }
+
     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-length>
     fn Length(&self) -> u32 {
-        if matches!(self.owner, CSSStyleOwner::Null) {
-            return 0;
-        }
-
         if self.readonly {
-            // Readonly style declarations are used for getComputedStyle.
-            let custom = self.with_custom_names(<[Name]>::len);
+            let Some(element) = self.computed_element() else {
+                return 0;
+            };
+            let custom = self.with_custom_names(element, <[Name]>::len);
             return (ENABLED_LONGHAND_PROPERTIES.len() + custom) as u32;
         }
         self.owner.with_block(|pdb| pdb.declarations().len() as u32)
@@ -611,15 +621,12 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
 
     /// <https://dev.w3.org/csswg/cssom/#the-cssstyledeclaration-interface>
     fn IndexedGetter(&self, index: u32) -> Option<DOMString> {
-        if matches!(self.owner, CSSStyleOwner::Null) {
-            return None;
-        }
         if self.readonly {
-            // Readonly style declarations are used for getComputedStyle.
+            let element = self.computed_element()?;
             if let Some(longhand) = ENABLED_LONGHAND_PROPERTIES.get(index as usize) {
                 return Some(DOMString::from(longhand.name()));
             }
-            return self.with_custom_names(|names| {
+            return self.with_custom_names(element, |names| {
                 names.get(index as usize - ENABLED_LONGHAND_PROPERTIES.len())
                     .map(|name| DOMString::from(format!("--{name}")))
             });

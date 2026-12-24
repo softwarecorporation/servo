@@ -4578,6 +4578,10 @@ impl Document {
         }
     }
 
+    pub(crate) fn has_shadow_roots(&self) -> bool {
+        !self.shadow_roots.borrow().is_empty()
+    }
+
     pub(crate) fn register_shadow_root(&self, shadow_root: &ShadowRoot) {
         self.shadow_roots
             .borrow_mut()

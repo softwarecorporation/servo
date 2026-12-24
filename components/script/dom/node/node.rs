@@ -2066,6 +2066,31 @@ impl Node {
             .manual_slot_assignment = manually_assigned_slot.map(Dom::from_ref);
     }
 
+    /// <https://drafts.csswg.org/css-scoping/#flat-tree>
+    pub(crate) fn is_in_flat_tree(&self) -> bool {
+        if !self.is_connected() {
+            return false;
+        }
+        if !self.owner_doc().has_shadow_roots() {
+            return true;
+        }
+        for node in self.inclusive_ancestors_in_flat_tree() {
+            if node.assigned_slot().is_some() {
+                continue;
+            }
+            let Some(parent) = node.GetParentElement() else {
+                continue;
+            };
+            // A host replaces its unassigned children. A populated slot replaces its fallback.
+            if parent.is_shadow_host() ||
+                parent.downcast::<HTMLSlotElement>().is_some_and(|slot| slot.has_assigned_nodes())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Gets the parent of this node from the perspective of layout and style.
     ///
     /// The returned node is the node's assigned slot, if any, or the
