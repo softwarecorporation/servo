@@ -2892,7 +2892,8 @@ pub fn dispatchable_run(_cx: *mut jsapi::JSContext) {
 
 mod modules;
 pub use modules::{
-    BoundModule, current_script_origin, set_dynamic_import_handler, set_import_meta_resolver,
+    BoundModule, ImportResolver, current_script_origin, set_dynamic_import_handler,
+    set_import_meta_resolver,
 };
 
 mod pattern;
@@ -3560,6 +3561,35 @@ mod tests {
         assert_eq!(get_reserved_slot(object, 0), jsapi::JSVal::from_uint32(42));
         assert_eq!(get_reserved_slot(page, 0), jsapi::JSVal::default());
         assert_eq!(get_reserved_slot(object, 0), jsapi::JSVal::from_uint32(42));
+    }
+
+    #[test]
+    fn cached_modules_do_not_retain_finished_imports() {
+        create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        for (source, expected) in [
+            ("export default 42", v8::PromiseState::Fulfilled),
+            ("await Promise.reject(42)", v8::PromiseState::Rejected),
+        ] {
+            let module = BoundModule::compile(source, "https://example.org/m.js", 1, None).unwrap();
+            assert!(module.link());
+            for _ in 0..2 {
+                let (resolver, weak) = with_scope(|scope| {
+                    let resolver = v8::PromiseResolver::new(scope).unwrap();
+                    let promise = resolver.get_promise(scope);
+                    promise.mark_as_handled();
+                    (ImportResolver(v8::Global::new(scope, resolver)), v8::Weak::new(scope, promise))
+                });
+                assert!(module.evaluate_import(&resolver));
+                promises::checkpoint();
+                with_scope(|scope| {
+                    let resolver = v8::Local::new(scope, &resolver.0);
+                    assert_eq!(resolver.get_promise(scope).state(), expected);
+                });
+                drop(resolver);
+                collect_garbage();
+                assert!(weak.is_empty());
+            }
+        }
     }
 
     #[test]

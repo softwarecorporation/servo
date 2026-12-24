@@ -17,13 +17,13 @@ use hyper_serde::Serde;
 use indexmap::IndexMap;
 use indexmap::map::Entry;
 use js::context::JSContext;
-use js::jsapi::{ExceptionStackBehavior, Heap, JSObject, ModuleType};
+use js::jsapi::{ExceptionStackBehavior, Heap, ModuleType};
 use js::jsval::{JSVal, UndefinedValue};
 use js::realm::{AutoRealm, CurrentRealm};
 use js::rust::wrappers2::{
     JS_ClearPendingException, JS_GetPendingException, JS_SetPendingException,
 };
-use js::rust::{Handle, HandleValue};
+use js::rust::Handle;
 use js::v8_glue::BoundModule;
 use mime::Mime;
 use net_traits::http_status::HttpStatus;
@@ -57,8 +57,6 @@ use crate::dom::csp::{GlobalCspReporting, Violation};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlscriptelement::{SCRIPT_JS_MIMES, substitute_with_local_script};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
-use crate::dom::promise::Promise;
-use crate::dom::promisenativehandler::Callback;
 use crate::dom::types::{
     Console, DedicatedWorkerGlobalScope, SharedWorkerGlobalScope, WorkerGlobalScope,
 };
@@ -494,12 +492,6 @@ impl ModuleHandler {
     }
 }
 
-impl Callback for ModuleHandler {
-    fn callback(&self, cx: &mut CurrentRealm, _v: HandleValue) {
-        self.run(cx);
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct ModuleFetchClient {
     pub insecure_requests_policy: InsecureRequestsPolicy,
@@ -752,10 +744,9 @@ fn host_import_module_dynamically(
     origin: Option<(String, Option<String>)>,
     specifier: String,
     module_type: ModuleType,
-) -> *mut JSObject {
+    promise: js::v8_glue::ImportResolver,
+) {
     let mut realm = CurrentRealm::assert(cx);
-    let promise = Promise::new_in_realm(&mut realm);
-    let handle = promise.promise_obj().get();
     let referrer = origin.and_then(ModuleScript::from_origin);
     host_load_imported_module(
         &mut realm,
@@ -765,7 +756,6 @@ fn host_import_module_dynamically(
         None,
         Payload::PromiseRecord(promise),
     );
-    handle
 }
 
 #[derive(Clone, Debug, JSTraceable, MallocSizeOf, PartialEq, serde::Deserialize, serde::Serialize)]

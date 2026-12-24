@@ -17,7 +17,7 @@ thread_local! {
 
 // When Servo enters V8 from a network task, automatic checkpoints can run a
 // reader's release steps while its controller is still closing the stream.
-fn enqueue<R>(operation: impl FnOnce(&mut v8::PinScope) -> R) -> R {
+pub(super) fn enqueue<R>(operation: impl FnOnce(&mut v8::PinScope) -> R) -> R {
     if super::SCOPE_DEPTH.get() != 0 {
         return with_scope(operation);
     }
@@ -29,6 +29,10 @@ fn enqueue<R>(operation: impl FnOnce(&mut v8::PinScope) -> R) -> R {
         NEEDS_CHECKPOINT.set(true);
         result
     })
+}
+
+pub(super) fn request_checkpoint() {
+    NEEDS_CHECKPOINT.set(true);
 }
 
 pub fn checkpoint() {

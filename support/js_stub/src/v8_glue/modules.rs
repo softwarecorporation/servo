@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use super::{CURRENT_REALM, set_pending_exception, with_scope};
-use crate::bindings_bridge::{handle_for_object, v8_to_jsval};
+use crate::bindings_bridge::{jsval_to_v8, v8_to_jsval};
 use crate::jsapi::ModuleType;
 use rusty_v8 as v8;
 use std::cell::RefCell;
@@ -12,12 +12,8 @@ use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 
 type ScriptOrigin = (String, Option<String>);
-type DynamicImport = fn(
-    &mut crate::context::JSContext,
-    Option<ScriptOrigin>,
-    String,
-    ModuleType,
-) -> *mut crate::jsapi::JSObject;
+type DynamicImport =
+    fn(&mut crate::context::JSContext, Option<ScriptOrigin>, String, ModuleType, ImportResolver);
 static DYNAMIC_IMPORT: OnceLock<DynamicImport> = OnceLock::new();
 
 pub fn set_dynamic_import_handler(handler: DynamicImport) {
@@ -166,21 +162,58 @@ pub(super) fn dynamic_import<'s>(
     attributes: v8::Local<'s, v8::FixedArray>,
 ) -> Option<v8::Local<'s, v8::Promise>> {
     let _realm = super::enter_binding_realm(scope);
+    let resolver = v8::PromiseResolver::new(scope)?;
+    let promise = resolver.get_promise(scope);
     if let Some(handler) = DYNAMIC_IMPORT.get()
         && let Ok(module_type) = import_type(scope, attributes, 2)
         && let Some(mut cx) = super::thread_js_context()
     {
         let origin = script_origin(scope, options);
         let specifier = specifier.to_rust_string_lossy(scope);
-        let handle =
-            super::in_caller_scope(scope, || handler(&mut cx, origin, specifier, module_type));
-        return super::object_value(scope, handle)?.try_into().ok();
+        let capability = ImportResolver(v8::Global::new(scope, resolver));
+        super::in_caller_scope(scope, || {
+            handler(&mut cx, origin, specifier, module_type, capability)
+        });
+        return Some(promise);
     }
-    let resolver = v8::PromiseResolver::new(scope)?;
     let message = v8::String::new(scope, "Unsupported module import")?;
     let error = v8::Exception::type_error(scope, message);
     resolver.reject(scope, error)?;
-    Some(resolver.get_promise(scope))
+    Some(promise)
+}
+
+/// The loader owns the capability until evaluation installs V8 reactions.
+#[derive(Clone)]
+pub struct ImportResolver(pub(super) v8::Global<v8::PromiseResolver>);
+
+impl ImportResolver {
+    pub fn reject(self, reason: crate::jsapi::JSVal) {
+        super::promises::enqueue(|scope| {
+            let resolver = v8::Local::new(scope, self.0);
+            resolver.reject(scope, jsval_to_v8(scope, reason)?)
+        });
+    }
+}
+
+fn finish_import<const REJECT: bool>(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _: v8::ReturnValue,
+) {
+    let Ok(data) = v8::Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    let Some(value) = data.get_index(scope, 0) else {
+        return;
+    };
+    // SAFETY: evaluate_import creates this private array with the resolver
+    // in slot zero. Neither the array nor its elements are read from page code.
+    let resolver: v8::Local<v8::PromiseResolver> = unsafe { v8::Local::cast_unchecked(value) };
+    if REJECT {
+        resolver.reject(scope, args.get(0));
+    } else if let Some(namespace) = data.get_index(scope, 1) {
+        resolver.resolve(scope, namespace);
+    }
 }
 
 /// Servo's module map owns the records. Import cycles must not keep them alive.
@@ -430,24 +463,25 @@ impl BoundModule {
         .is_some()
     }
 
-    pub fn evaluate_promise(&self) -> Option<*mut crate::jsapi::JSObject> {
-        self.with_evaluation(|scope, _, result| {
+    pub fn evaluate_import(&self, capability: &ImportResolver) -> bool {
+        self.with_evaluation(|scope, module, result| {
             let promise = v8::Local::<v8::Promise>::try_from(result).ok()?;
-            handle_for_object(scope, promise.into())
+            let resolver = v8::Local::new(scope, &capability.0);
+            let data = v8::Array::new_with_elements(
+                scope,
+                &[resolver.into(), module.get_module_namespace()],
+            );
+            let fulfill = v8::Function::builder(finish_import::<false>)
+                .data(data.into())
+                .build(scope)?;
+            let reject = v8::Function::builder(finish_import::<true>)
+                .data(data.into())
+                .build(scope)?;
+            promise.then2(scope, fulfill, reject)?;
+            // A worker may have no further script entry after its fetch task.
+            super::promises::request_checkpoint();
+            Some(())
         })
-    }
-
-    pub fn namespace(&self) -> *mut crate::jsapi::JSObject {
-        let _realm = crate::realms::AutoRealm::new((), self.realm as *mut crate::jsapi::JSObject);
-        with_scope(|scope| {
-            let module = v8::Local::new(scope, &self.module);
-            if matches!(
-                module.get_status(),
-                v8::ModuleStatus::Uninstantiated | v8::ModuleStatus::Instantiating
-            ) {
-                return std::ptr::null_mut();
-            }
-            v8_to_jsval(scope, module.get_module_namespace()).to_object()
-        })
+        .is_some()
     }
 }

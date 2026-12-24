@@ -13,11 +13,9 @@ use std::rc::Rc;
 
 use js::context::JSContext;
 use js::jsapi::ModuleType;
-use js::jsval::ObjectValue;
 use js::realm::CurrentRealm;
 use js::rust::wrappers2::JS_IsExceptionPending;
-use js::rust::HandleValue;
-use js::v8_glue::BoundModule;
+use js::v8_glue::ImportResolver;
 use net_traits::request::{Destination, Referrer};
 use script_bindings::settings_stack::run_a_script;
 use servo_url::ServoUrl;
@@ -25,42 +23,11 @@ use servo_url::ServoUrl;
 use crate::DomTypeHolder;
 use crate::dom::bindings::error::Error;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::promise::Promise;
-use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::realms::enter_auto_realm;
 use crate::script_module::{
     ModuleFetchClient, ModuleHandler, ModuleScript, ModuleTree, RethrowError, ScriptFetchOptions,
     fetch_a_single_module_script, fetch_the_descendants_and_link_module_script, gen_type_error,
 };
-
-#[derive(JSTraceable, MallocSizeOf)]
-struct OnEvaluatedHandler {
-    #[conditional_malloc_size_of]
-    promise: Rc<Promise>,
-    #[no_trace]
-    #[ignore_malloc_size_of = "V8 module record"]
-    record: Rc<BoundModule>,
-}
-
-impl Callback for OnEvaluatedHandler {
-    fn callback(&self, cx: &mut CurrentRealm, _: HandleValue) {
-        rooted!(&in(cx) let namespace = ObjectValue(self.record.namespace()));
-        self.promise.resolve(cx, namespace.handle());
-    }
-}
-
-#[derive(JSTraceable, MallocSizeOf)]
-struct OnRejectedHandler {
-    #[conditional_malloc_size_of]
-    promise: Rc<Promise>,
-}
-
-impl Callback for OnRejectedHandler {
-    fn callback(&self, cx: &mut CurrentRealm, v: HandleValue) {
-        // a. Perform ! Call(promiseCapability.[[Reject]], undefined, « reason »).
-        self.promise.reject(cx, v);
-    }
-}
 
 pub(crate) enum Payload {
     GraphRecord {
@@ -68,7 +35,7 @@ pub(crate) enum Payload {
         referrer: Rc<ModuleTree>,
         request_index: usize,
     },
-    PromiseRecord(Rc<Promise>),
+    PromiseRecord(ImportResolver),
 }
 
 #[derive(JSTraceable)]
@@ -271,12 +238,12 @@ fn finish_loading_imported_module(
 /// <https://tc39.es/ecma262/#sec-ContinueDynamicImport>
 fn continue_dynamic_import(
     cx: &mut CurrentRealm,
-    promise: Rc<Promise>,
+    promise: ImportResolver,
     module_completion: Result<Rc<ModuleTree>, RethrowError>,
 ) {
     let module = match module_completion {
         Ok(module) => module,
-        Err(exception) => return promise.reject(cx, exception.handle()),
+        Err(exception) => return promise.reject(exception.handle().get()),
     };
     let global = GlobalScope::from_current_realm(cx);
     let global_scope = global.clone();
@@ -290,37 +257,23 @@ fn continue_dynamic_import(
             let mut realm = enter_auto_realm(cx, &*global_scope);
             let cx = &mut realm.current_realm();
             let Some(module) = module else {
-                return promise.reject_error(cx, Error::Type(c"Module fetching failed".to_owned()));
+                let error = gen_type_error(cx, &global_scope, Error::Type(c"Module fetching failed".to_owned()));
+                return promise.reject(error.handle().get());
             };
             if let Some(error) = module.get_rethrow_error().borrow().as_ref() {
-                return promise.reject(cx, error.handle());
+                return promise.reject(error.handle().get());
             }
             let Some(record) = &module.record else {
-                return promise.reject_error(cx, Error::Type(c"Unsupported module type".to_owned()));
+                let error = gen_type_error(cx, &global_scope, Error::Type(c"Unsupported module type".to_owned()));
+                return promise.reject(error.handle().get());
             };
 
             run_a_script::<DomTypeHolder, _, _>(cx, &global_scope, |cx| {
-                let Some(evaluation) = record.evaluate_promise() else {
-                    // V8 can terminate execution without leaving a catchable exception.
-                    if unsafe { JS_IsExceptionPending(cx) } {
-                        let error = RethrowError::from_pending_exception(cx);
-                        promise.reject(cx, error.handle());
-                    }
-                    return;
-                };
-                // Top-level await can keep evaluation pending after Evaluate returns.
-                rooted!(&in(cx) let evaluation = evaluation);
-                let evaluation = Promise::new_with_js_promise(cx, evaluation.handle());
-                let handler = PromiseNativeHandler::new(
-                    cx,
-                    &global_scope,
-                    Some(Box::new(OnEvaluatedHandler {
-                        promise: promise.clone(),
-                        record: record.clone(),
-                    })),
-                    Some(Box::new(OnRejectedHandler { promise })),
-                );
-                evaluation.append_native_handler(cx, &handler);
+                // Termination can interrupt evaluation without a catchable exception.
+                if !record.evaluate_import(&promise) && unsafe { JS_IsExceptionPending(cx) } {
+                    let error = RethrowError::from_pending_exception(cx);
+                    promise.reject(error.handle().get());
+                }
             });
         },
     );
