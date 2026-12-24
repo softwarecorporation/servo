@@ -306,6 +306,9 @@ impl ShadowRoot {
             panic!("slot is not registered");
         };
         entry.get_mut().retain(|s| slot != &**s);
+        if entry.get().is_empty() {
+            entry.remove();
+        }
     }
 
     /// Find the first slot with the given name among this root's descendants in tree order
