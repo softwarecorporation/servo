@@ -10,14 +10,12 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::conversions::latin1_to_string;
 use js::jsapi::{JS_DeprecatedStringHasLatin1Chars, JSObject};
-use js::jsval::UndefinedValue;
+use js::jsval::ObjectValue;
 use js::rust::wrappers2::{JS_GetTwoByteStringCharsAndLength, JS_IsExceptionPending};
 use js::rust::{HandleObject as SafeHandleObject, HandleValue as SafeHandleValue, ToString};
-use js::typedarray::Uint8;
-use script_bindings::conversions::SafeToJSValConvertible;
+use js::typedarray::{CreateWith, Uint8Array};
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx};
 
-use crate::dom::bindings::buffer_source::create_buffer_source;
 use crate::dom::bindings::codegen::Bindings::TextEncoderStreamBinding::TextEncoderStreamMethods;
 use crate::dom::bindings::error::{Error, Fallible, throw_dom_exception};
 use crate::dom::bindings::root::{Dom, DomRoot};
@@ -26,6 +24,7 @@ use crate::dom::stream::readablestream::ReadableStream;
 use crate::dom::stream::transformstreamdefaultcontroller::TransformerType;
 use crate::dom::stream::writablestream::WritableStream;
 use crate::dom::types::{GlobalScope, TransformStream, TransformStreamDefaultController};
+use crate::realms::enter_auto_realm;
 
 /// String converted from an input JS Value
 enum ConvertedInput<'a> {
@@ -157,6 +156,10 @@ pub(crate) fn encode_and_enqueue_a_chunk(
     encoder: &Encoder,
     controller: &TransformStreamDefaultController,
 ) -> Fallible<()> {
+    // The writer and reader may both belong to other realms. Conversion
+    // errors and output views belong to the encoder's realm.
+    let mut realm = enter_auto_realm(cx, controller);
+    let cx = &mut *realm;
     // Step 1. Let input be the result of converting chunk to a DOMString.
     // Step 2. Convert input to an I/O queue of code units.
     rooted!(&in(cx) let jsstr = unsafe { ToString(cx, chunk) });
@@ -205,16 +208,23 @@ pub(crate) fn encode_and_enqueue_a_chunk(
         return Ok(());
     }
 
-    // Step 4.2.2.1 Let chunk be the result of creating a Uint8Array object
-    //      given output and encoder’s relevant realm.
-    rooted!(&in(cx) let mut js_object = ptr::null_mut::<JSObject>());
-    let chunk = create_buffer_source::<Uint8>(cx, output, js_object.handle_mut())
+    enqueue_bytes(cx, global, controller, output)
+}
+
+#[expect(unsafe_code)]
+fn enqueue_bytes(
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    controller: &TransformStreamDefaultController,
+    bytes: &[u8],
+) -> Fallible<()> {
+    // The controller only needs the V8 view. Wrapping it as a Rust TypedArray
+    // would copy its entire contents back into a second, unused byte vector.
+    rooted!(&in(cx) let mut view = ptr::null_mut::<JSObject>());
+    unsafe { Uint8Array::create(cx.raw_cx(), CreateWith::Slice(bytes), view.handle_mut()) }
         .map_err(|_| Error::Type(c"Cannot convert byte sequence to Uint8Array".to_owned()))?;
-    rooted!(&in(cx) let mut rval = UndefinedValue());
-    chunk.safe_to_jsval(cx, rval.handle_mut());
-    // Step 4.2.2.2 Enqueue chunk into encoder’s transform.
-    controller.enqueue(cx, global, rval.handle())?;
-    Ok(())
+    rooted!(&in(cx) let chunk = ObjectValue(view.get()));
+    controller.enqueue(cx, global, chunk.handle())
 }
 
 /// <https://encoding.spec.whatwg.org/#encode-and-flush>
@@ -225,19 +235,9 @@ pub(crate) fn encode_and_flush(
     controller: &TransformStreamDefaultController,
 ) -> Fallible<()> {
     // Step 1. If encoder’s leading surrogate is non-null:
-    if encoder.leading_surrogate.get().is_some() {
-        // Step 1.1 Let chunk be the result of creating a Uint8Array object
-        //      given « 0xEF, 0xBF, 0xBD » and encoder’s relevant realm.
-        rooted!(&in(cx) let mut js_object = ptr::null_mut::<JSObject>());
-        let chunk =
-            create_buffer_source::<Uint8>(cx, &[0xEF_u8, 0xBF, 0xBD], js_object.handle_mut())
-                .map_err(|_| {
-                    Error::Type(c"Cannot convert byte sequence to Uint8Array".to_owned())
-                })?;
-        rooted!(&in(cx) let mut rval = UndefinedValue());
-        chunk.safe_to_jsval(cx, rval.handle_mut());
-        // Step 1.2 Enqueue chunk into encoder’s transform.
-        return controller.enqueue(cx, global, rval.handle());
+    if encoder.leading_surrogate.take().is_some() {
+        let mut realm = enter_auto_realm(cx, controller);
+        return enqueue_bytes(&mut realm, global, controller, "\u{FFFD}".as_bytes());
     }
 
     Ok(())
