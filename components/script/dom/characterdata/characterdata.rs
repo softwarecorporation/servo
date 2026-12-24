@@ -297,15 +297,18 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
         }
         let removed = (count as usize).min(length - start);
         let end = start + removed;
+        let inserted = arg.len_utf16().0;
         self.queue_mutation_record();
         {
             let mut data = self.data.borrow_mut();
+            // An ASCII suffix has the same length in bytes and UTF-16 units,
+            // regardless of the encoding of the untouched prefix.
+            let byte_start = data.text().len() - (length - start);
             if let TextData::Utf8(text) = &mut *data
-                && text.len() == length
                 && arg.wide_units().is_none()
+                && (text.len() == length || text.get(byte_start..).is_some_and(str::is_ascii))
             {
-                // Only ASCII has one UTF-8 byte per UTF-16 unit throughout.
-                text.replace_range(start..end, &arg.str());
+                text.replace_range(byte_start..byte_start + removed, &arg.str());
             } else {
                 let mut units = data.units();
                 if let Some(replacement) = arg.wide_units() {
@@ -319,14 +322,10 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
         // Steps 8-11.
         let node = self.upcast::<Node>();
         if !node.ranges_is_empty() {
-            node.ranges().replace_code_units(
-                node,
-                offset,
-                removed as u32,
-                arg.len_utf16().0 as u32,
-            );
+            node.ranges()
+                .replace_code_units(node, offset, removed as u32, inserted as u32);
         }
-        self.content_changed(cx, None);
+        self.content_changed(cx, Some((length - removed + inserted) as u32));
         Ok(())
     }
 
