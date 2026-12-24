@@ -2708,6 +2708,17 @@ impl Node {
 
     /// <https://dom.spec.whatwg.org/#concept-node-replace-all>
     pub(crate) fn replace_all(cx: &mut JSContext, node: Option<&Node>, parent: &Node) {
+        // Empty replacements must not run children-changed steps: a style
+        // element can have CSSOM rules without a single child node.
+        if parent.children_count() == 0
+            && node.is_none_or(|node| {
+                matches!(node.type_id(), NodeTypeId::DocumentFragment(_))
+                    && node.children_count() == 0
+            })
+        {
+            return;
+        }
+
         parent.owner_doc().add_script_and_layout_blocker();
 
         // Step 1. Let removedNodes be parent’s children.
