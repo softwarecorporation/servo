@@ -183,7 +183,6 @@ pub(super) fn dynamic_import<'s>(
 }
 
 /// The loader owns the capability until evaluation installs V8 reactions.
-#[derive(Clone)]
 pub struct ImportResolver(pub(super) v8::Global<v8::PromiseResolver>);
 
 impl ImportResolver {

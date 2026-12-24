@@ -63,7 +63,7 @@ use crate::dom::types::{
 use crate::dom::window::Window;
 use crate::microtask::Microtask;
 use crate::module_loading::{
-    LoadState, Payload, host_load_imported_module, load_requested_modules,
+    LoadState, ModuleFailure, Payload, host_load_imported_module, load_requested_modules,
 };
 use crate::network_listener::{self, FetchResponseListener, ResourceTimingListener};
 use crate::realms::enter_auto_realm;
@@ -756,7 +756,6 @@ fn host_import_module_dynamically(
         referrer.as_ref(),
         &specifier,
         module_type,
-        None,
         Payload::PromiseRecord(promise),
     );
 }
@@ -830,7 +829,7 @@ pub(crate) fn fetch_a_module_worker_script_graph(
     destination: Destination,
     referrer: Referrer,
     credentials_mode: CredentialsMode,
-    on_complete: impl FnOnce(&mut JSContext, Option<Rc<ModuleTree>>) + Clone + 'static,
+    on_complete: impl FnOnce(&mut JSContext, Option<Rc<ModuleTree>>) + 'static,
 ) {
     let global_scope = DomRoot::from_ref(global);
 
@@ -885,7 +884,7 @@ pub(crate) fn fetch_an_external_module_script(
     url: ServoUrl,
     global: &GlobalScope,
     options: ScriptFetchOptions,
-    on_complete: impl FnOnce(&mut JSContext, Option<Rc<ModuleTree>>) + Clone + 'static,
+    on_complete: impl FnOnce(&mut JSContext, Option<Rc<ModuleTree>>) + 'static,
 ) {
     let referrer = global.get_referrer();
     let fetch_client = ModuleFetchClient::from_global_scope(global);
@@ -990,7 +989,7 @@ pub(crate) fn fetch_inline_module_script(
     options: ScriptFetchOptions,
     line_number: u32,
     _introduction_type: Option<&'static CStr>,
-    on_complete: impl FnOnce(&mut JSContext, Option<Rc<ModuleTree>>) + Clone + 'static,
+    on_complete: impl FnOnce(&mut JSContext, Option<Rc<ModuleTree>>) + 'static,
 ) {
     // Step 1. Let script be the result of creating a JavaScript module script using sourceText, settingsObject, baseURL, and options.
     let module_tree = Rc::new(ModuleTree::create_a_javascript_module_script(
@@ -1022,7 +1021,7 @@ pub(crate) fn fetch_the_descendants_and_link_module_script(
     module_script: Rc<ModuleTree>,
     fetch_client: ModuleFetchClient,
     destination: Destination,
-    on_complete: impl FnOnce(&mut JSContext, Option<Rc<ModuleTree>>) + Clone + 'static,
+    on_complete: impl FnOnce(&mut JSContext, Option<Rc<ModuleTree>>) + 'static,
 ) {
     // Step 1. Let record be moduleScript's record.
     // Step 2. If record is null, then:
@@ -1050,7 +1049,7 @@ pub(crate) fn fetch_the_descendants_and_link_module_script(
     // Step 3. Let state be Record
     // { [[ErrorToRethrow]]: null, [[Destination]]: destination, [[PerformFetch]]: null, [[FetchClient]]: fetchClient }.
     let state = Rc::new(LoadState {
-        error_to_rethrow: RefCell::new(None),
+        failure: RefCell::new(None),
         destination,
         fetch_client,
     });
@@ -1063,49 +1062,25 @@ pub(crate) fn fetch_the_descendants_and_link_module_script(
     let root = module_script.clone();
     let loading_state = state.clone();
     let global_scope = DomRoot::from_ref(global);
-    let fulfilled_module = module_script.clone();
-    let fulfilled_on_complete = on_complete.clone();
 
-    // Step 6. Upon fulfillment of loadingPromise, run the following steps:
-    let loading_promise_fulfillment = ModuleHandler::new(Box::new(
-        task!(fulfilled_steps: |cx, global_scope: DomRoot<GlobalScope>| {
-            let mut realm = AutoRealm::new(
-                cx,
-                NonNull::new(global_scope.reflector().get_jsobject().get()).unwrap(),
-            );
+    // Steps 6–7 share one completion and one V8 resolver, even for concurrent fetches.
+    let completion = ModuleHandler::new(Box::new(
+        task!(graph_complete: |cx, global_scope: DomRoot<GlobalScope>, state: Rc<LoadState>, module_script: Rc<ModuleTree>| {
+            let mut realm = enter_auto_realm(cx, &*global_scope);
             let cx = &mut *realm;
-
-            if let Some(record) = &fulfilled_module.record && !record.link() {
-                let exception = RethrowError::from_pending_exception(cx);
-                fulfilled_module.set_rethrow_error(exception);
+            match state.failure.take() {
+                Some(ModuleFailure::Fetch) => return on_complete(cx, None),
+                Some(ModuleFailure::Rethrow(error)) => module_script.set_rethrow_error(error),
+                None => {
+                    if let Some(record) = &module_script.record && !record.link() {
+                        module_script.set_rethrow_error(RethrowError::from_pending_exception(cx));
+                    }
+                },
             }
-
-            // Step 6.2. Run onComplete given moduleScript.
-            fulfilled_on_complete(cx, Some(fulfilled_module));
+            on_complete(cx, Some(module_script));
         }),
     ));
-
-    // Step 7. Upon rejection of loadingPromise, run the following steps:
-    let loading_promise_rejection =
-        ModuleHandler::new(Box::new(task!(rejected_steps: |cx, state: Rc<LoadState>| {
-            // Step 7.1. If state.[[ErrorToRethrow]] is not null, set moduleScript's error to rethrow to state.[[ErrorToRethrow]]
-            // and run onComplete given moduleScript.
-            if let Some(error) = state.error_to_rethrow.borrow().as_ref() {
-                module_script.set_rethrow_error(error.clone());
-                on_complete(cx, Some(module_script));
-            } else {
-                // Step 7.2. Otherwise, run onComplete given null.
-                on_complete(cx, None);
-            }
-        })));
-
-    load_requested_modules(
-        cx,
-        root,
-        Some(loading_state),
-        loading_promise_fulfillment,
-        loading_promise_rejection,
-    );
+    load_requested_modules(cx, root, loading_state, completion);
 }
 
 /// <https://html.spec.whatwg.org/multipage/#fetch-a-single-module-script>

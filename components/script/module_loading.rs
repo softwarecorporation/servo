@@ -39,8 +39,14 @@ pub(crate) enum Payload {
 }
 
 #[derive(JSTraceable)]
+pub(crate) enum ModuleFailure {
+    Fetch,
+    Rethrow(RethrowError),
+}
+
+#[derive(JSTraceable)]
 pub(crate) struct LoadState {
-    pub(crate) error_to_rethrow: RefCell<Option<RethrowError>>,
+    pub(crate) failure: RefCell<Option<ModuleFailure>>,
     #[no_trace]
     pub(crate) destination: Destination,
     #[no_trace]
@@ -49,30 +55,27 @@ pub(crate) struct LoadState {
 
 /// <https://tc39.es/ecma262/#graphloadingstate-record>
 pub(crate) struct GraphLoadingState {
-    completion: RefCell<Option<(ModuleHandler, ModuleHandler)>>,
-    /// [[IsLoading]]
-    is_loading: Cell<bool>,
+    /// Taking the only completion ends loading, even with outstanding fetches.
+    completion: RefCell<Option<ModuleHandler>>,
     /// [[PendingModulesCount]]
     pending_modules_count: Cell<u32>,
     /// [[Visited]]
     visited: RefCell<HashSet<*const ModuleTree>>,
     /// [[HostDefined]]
-    load_state: Option<Rc<LoadState>>,
+    load_state: Rc<LoadState>,
 }
 
 /// <https://tc39.es/ecma262/#sec-LoadRequestedModules>
 pub(crate) fn load_requested_modules(
     cx: &mut CurrentRealm,
     module: Rc<ModuleTree>,
-    load_state: Option<Rc<LoadState>>,
-    fulfilled: ModuleHandler,
-    rejected: ModuleHandler,
+    load_state: Rc<LoadState>,
+    completion: ModuleHandler,
 ) {
     // Step 3. Let state be the GraphLoadingState Record
     // { [[IsLoading]]: true, [[PendingModulesCount]]: 1, [[Visited]]: « », [[PromiseCapability]]: pc, [[HostDefined]]: hostDefined }.
     let state = GraphLoadingState {
-        completion: RefCell::new(Some((fulfilled, rejected))),
-        is_loading: Cell::new(true),
+        completion: RefCell::new(Some(completion)),
         pending_modules_count: Cell::new(1),
         visited: RefCell::new(HashSet::new()),
         load_state,
@@ -89,7 +92,7 @@ fn inner_module_loading(
     module: Rc<ModuleTree>,
 ) {
     // Step 1. Assert: state.[[IsLoading]] is true.
-    assert!(state.is_loading.get());
+    assert!(state.completion.borrow().is_some());
 
     // Inline modules can share a base URL without sharing a record.
     let first_visit = state.visited.borrow_mut().insert(Rc::as_ptr(&module));
@@ -125,7 +128,6 @@ fn inner_module_loading(
                         module.metadata.as_ref(),
                         specifier,
                         *module_type,
-                        state.load_state.clone(),
                         Payload::GraphRecord {
                             state: state.clone(),
                             referrer: module.clone(),
@@ -135,7 +137,7 @@ fn inner_module_loading(
                 },
             }
             // iv. If state.[[IsLoading]] is false, return unused.
-            if !state.is_loading.get() {
+            if state.completion.borrow().is_none() {
                 return;
             }
         }
@@ -150,17 +152,9 @@ fn inner_module_loading(
 
     // Step 5. If state.[[PendingModulesCount]] = 0, then
     if state.pending_modules_count.get() == 0 {
-        // a. Set state.[[IsLoading]] to false.
-        state.is_loading.set(false);
-
-        // b. For each Cyclic Module Record loaded of state.[[Visited]], do
-        // i. If loaded.[[Status]] is new, set loaded.[[Status]] to unlinked.
-        // Note: mozjs defaults to the unlinked status.
-
-        // c. Perform ! Call(state.[[PromiseCapability]].[[Resolve]], undefined, « undefined »).
-        let (fulfilled, _) = state.completion.take().unwrap();
+        let completion = state.completion.take().unwrap();
         let global = GlobalScope::from_current_realm(cx);
-        fulfilled.enqueue(cx, &global);
+        completion.enqueue(cx, &global);
     }
 
     // Step 6. Return unused.
@@ -170,10 +164,10 @@ fn inner_module_loading(
 fn continue_module_loading(
     cx: &mut CurrentRealm,
     state: &Rc<GraphLoadingState>,
-    module_completion: Result<Rc<ModuleTree>, RethrowError>,
+    module_completion: Result<Rc<ModuleTree>, ModuleFailure>,
 ) {
     // Step 1. If state.[[IsLoading]] is false, return unused.
-    if !state.is_loading.get() {
+    if state.completion.borrow().is_none() {
         return;
     }
 
@@ -183,14 +177,11 @@ fn continue_module_loading(
         Ok(module) => inner_module_loading(cx, state, module),
 
         // Step 3. Else,
-        Err(_exception) => {
-            // a. Set state.[[IsLoading]] to false.
-            state.is_loading.set(false);
-
-            // b. Perform ! Call(state.[[PromiseCapability]].[[Reject]], undefined, « moduleCompletion.[[Value]] »).
-            let (_, rejected) = state.completion.take().unwrap();
+        Err(failure) => {
+            let completion = state.completion.take().unwrap();
+            state.load_state.failure.replace(Some(failure));
             let global = GlobalScope::from_current_realm(cx);
-            rejected.enqueue(cx, &global);
+            completion.enqueue(cx, &global);
         },
     }
 
@@ -201,7 +192,7 @@ fn continue_module_loading(
 fn finish_loading_imported_module(
     cx: &mut CurrentRealm,
     payload: Payload,
-    result: Result<Rc<ModuleTree>, RethrowError>,
+    result: Result<Rc<ModuleTree>, ModuleFailure>,
 ) {
     match payload {
         // Step 2. If payload is a GraphLoadingState Record, then
@@ -231,13 +222,17 @@ fn finish_loading_imported_module(
 fn continue_dynamic_import(
     cx: &mut CurrentRealm,
     promise: ImportResolver,
-    module_completion: Result<Rc<ModuleTree>, RethrowError>,
+    module_completion: Result<Rc<ModuleTree>, ModuleFailure>,
 ) {
+    let global = GlobalScope::from_current_realm(cx);
     let module = match module_completion {
         Ok(module) => module,
-        Err(exception) => return promise.reject(exception.handle().get()),
+        Err(ModuleFailure::Rethrow(exception)) => return promise.reject(exception.handle().get()),
+        Err(ModuleFailure::Fetch) => {
+            let error = gen_type_error(cx, &global, Error::Type(c"Module fetching failed".to_owned()));
+            return promise.reject(error.handle().get());
+        },
     };
-    let global = GlobalScope::from_current_realm(cx);
     let global_scope = global.clone();
     fetch_the_descendants_and_link_module_script(
         cx,
@@ -277,7 +272,6 @@ pub(crate) fn host_load_imported_module(
     referencing_script: Option<&ModuleScript>,
     specifier: &str,
     module_type: ModuleType,
-    load_state: Option<Rc<LoadState>>,
     payload: Payload,
 ) {
     // Step 1. Let settingsObject be the current settings object.
@@ -320,17 +314,7 @@ pub(crate) fn host_load_imported_module(
     if let Err(error) = url {
         let resolution_error = gen_type_error(cx, &global_scope, error);
 
-        // Step 9.1. If loadState is not undefined and loadState.[[ErrorToRethrow]] is null,
-        // set loadState.[[ErrorToRethrow]] to resolutionError.
-        load_state.as_ref().inspect(|load_state| {
-            load_state
-                .error_to_rethrow
-                .borrow_mut()
-                .get_or_insert(resolution_error.clone());
-        });
-
-        // Step 9.2. Perform FinishLoadingImportedModule(referrer, moduleRequest, payload, ThrowCompletion(resolutionError)).
-        finish_loading_imported_module(cx, payload, Err(resolution_error));
+        finish_loading_imported_module(cx, payload, Err(ModuleFailure::Rethrow(resolution_error)));
 
         // Step 9.3. Return.
         return;
@@ -340,7 +324,7 @@ pub(crate) fn host_load_imported_module(
 
     // A successful dynamic import can reuse the typed module map entry before
     // constructing fetch options or snapshotting the client's policy container.
-    if load_state.is_none() &&
+    if matches!(payload, Payload::PromiseRecord(_)) &&
         let Some(ModuleStatus::Loaded(Some(module))) = global.get_module_map_entry(&(url.clone(), module_type)) &&
         module.get_parse_error().is_none()
     {
@@ -353,11 +337,14 @@ pub(crate) fn host_load_imported_module(
 
     // Step 13. If loadState is not undefined, then:
     // Note: loadState is undefined only in dynamic imports
-    let (destination, fetch_client) = match load_state.as_ref() {
+    let (destination, fetch_client) = match &payload {
         // Step 13.1. Set destination to loadState.[[Destination]].
         // Step 13.2. Set fetchClient to loadState.[[FetchClient]].
-        Some(load_state) => (load_state.destination, load_state.fetch_client.clone()),
-        None => (
+        Payload::GraphRecord { state, .. } => (
+            state.load_state.destination,
+            state.load_state.fetch_client.clone(),
+        ),
+        Payload::PromiseRecord(_) => (
             // Step 11. Let destination be "script".
             Destination::Script,
             // Step 12. Let fetchClient be settingsObject.
@@ -373,26 +360,13 @@ pub(crate) fn host_load_imported_module(
             // Step 1. Let completion be null.
             let completion = match module_tree {
                 // Step 2. If moduleScript is null, then set completion to ThrowCompletion(a new TypeError).
-                None => Err(gen_type_error(
-                    cx,
-                    &global_scope,
-                    Error::Type(c"Module fetching failed".to_owned()),
-                )),
+                None => Err(ModuleFailure::Fetch),
                 Some(module_tree) => {
                     // Step 3. Otherwise, if moduleScript's parse error is not null, then:
                     // Step 3.1 Let parseError be moduleScript's parse error.
                     if let Some(parse_error) = module_tree.get_parse_error() {
-                        // Step 3.3 If loadState is not undefined and loadState.[[ErrorToRethrow]] is null,
-                        // set loadState.[[ErrorToRethrow]] to parseError.
-                        load_state.as_ref().inspect(|load_state| {
-                            load_state
-                                .error_to_rethrow
-                                .borrow_mut()
-                                .get_or_insert(parse_error.clone());
-                        });
-
                         // Step 3.2 Set completion to ThrowCompletion(parseError).
-                        Err(parse_error.clone())
+                        Err(ModuleFailure::Rethrow(parse_error.clone()))
                     } else {
                         // Step 4. Otherwise, set completion to NormalCompletion(moduleScript's record).
                         Ok(module_tree)
