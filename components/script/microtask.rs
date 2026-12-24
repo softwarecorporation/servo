@@ -26,6 +26,7 @@ use crate::dom::promise::WaitForAllSuccessStepsMicrotask;
 use crate::dom::stream::byteteereadintorequest::ByteTeeReadIntoRequestMicrotask;
 use crate::dom::stream::byteteereadrequest::ByteTeeReadRequestMicrotask;
 use crate::dom::stream::defaultteereadrequest::DefaultTeeReadRequestMicrotask;
+use crate::dom::stream::readablestreamdefaultreader::ContinueReadMicrotask;
 use crate::realms::enter_auto_realm;
 use crate::script_runtime::notify_about_rejected_promises;
 use crate::script_thread::ScriptThread;
@@ -49,6 +50,7 @@ pub(crate) enum Microtask {
     User(UserMicrotask),
     MediaElement(MediaElementMicrotask),
     ImageElement(ImageElementMicrotask),
+    ContinueRead(ContinueReadMicrotask),
     ReadableStreamTeeReadRequest(DefaultTeeReadRequestMicrotask),
     WaitForAllSuccessSteps(WaitForAllSuccessStepsMicrotask),
     ReadableStreamByteTeeReadRequest(ByteTeeReadRequestMicrotask),
@@ -94,6 +96,7 @@ impl js::v8_glue::promises::HostMicrotask for Microtask {
         let queue = ScriptThread::microtask_queue();
         let job = queue.script_jobs.borrow_mut().remove(&id);
         match job {
+            Some(Microtask::ContinueRead(task)) => task.run(cx),
             Some(Microtask::ImageElement(task)) => {
                 let mut realm = task.enter_realm(cx);
                 task.handler(&mut realm);
@@ -128,6 +131,7 @@ impl MicrotaskQueue {
         if matches!(
             job,
             Microtask::ImageElement(_) |
+                Microtask::ContinueRead(_) |
                 Microtask::NotifyMutationObservers |
                 Microtask::User(_) |
                 Microtask::ReadableStreamTeeReadRequest(_) |
@@ -205,6 +209,7 @@ impl MicrotaskQueue {
                         let cx = &mut realm;
                         task.handler(cx);
                     },
+                    Microtask::ContinueRead(ref task) => task.run(cx),
                     Microtask::ImageElement(ref task) => {
                         let mut realm = task.enter_realm(cx);
                         let cx = &mut realm;

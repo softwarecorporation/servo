@@ -1491,9 +1491,7 @@ impl ReadableStream {
         if done {
             request.close_steps(cx);
         } else {
-            let result = RootedTraceableBox::new(Heap::default());
-            result.set(*chunk);
-            request.chunk_steps(cx, result, &self.global());
+            request.chunk_steps(cx, chunk, &self.global());
         }
     }
 
@@ -2456,15 +2454,6 @@ pub(crate) fn get_read_promise_bytes(
         ConversionBehavior::EnforceRange,
     )?
     .ok_or(Error::Type(c"Promise has no value property.".to_owned()))
-}
-
-/// Read the Uint8Array's visible bytes without calling a page-defined iterator.
-pub(crate) fn bytes_from_chunk_jsval(
-    _cx: &mut JSContext,
-    chunk: &RootedTraceableBox<Heap<JSVal>>,
-) -> Result<Vec<u8>, Error> {
-    js::v8_glue::stream_buffers::chunk_bytes(chunk.get())
-        .ok_or_else(|| Error::Type(c"Expected a Uint8Array stream chunk".to_owned()))
 }
 
 /// <https://streams.spec.whatwg.org/#rs-transfer>

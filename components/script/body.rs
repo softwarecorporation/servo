@@ -4,19 +4,19 @@
 
 use std::io::Cursor;
 use std::rc::Rc;
-use std::{fs, ptr, slice, str};
+use std::{fs, slice, str};
 
 use encoding_rs::{Encoding, UTF_8};
 use http::HeaderMap;
 use http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use ipc_channel::ipc::{self, IpcReceiver, IpcSender};
 use ipc_channel::router::ROUTER;
-use js::jsapi::{Heap, JSObject, Value as JSValue};
+use js::jsapi::{Heap, Value as JSValue};
 use js::jsval::{JSVal, UndefinedValue};
 use js::realm::CurrentRealm;
 use js::rust::HandleValue;
 use js::rust::wrappers2::{JS_ClearPendingException, JS_GetPendingException, JS_ParseJSON};
-use js::typedarray::{ArrayBufferU8, Uint8};
+use js::v8_glue::promises::BinaryResult;
 use mime::{self, Mime};
 use net_traits::request::{
     BodyChunkRequest, BodyChunkResponse, BodySource as NetBodySource, RequestBody,
@@ -26,7 +26,6 @@ use servo_base::generic_channel::GenericSharedMemory;
 use servo_constellation_traits::BlobImpl;
 use url::form_urlencoded;
 
-use crate::dom::bindings::buffer_source::create_buffer_source;
 use crate::dom::bindings::codegen::Bindings::BlobBinding::Blob_Binding::BlobMethods;
 use crate::dom::bindings::codegen::Bindings::FormDataBinding::FormDataMethods;
 use crate::dom::bindings::codegen::Bindings::XMLHttpRequestBinding::BodyInit;
@@ -693,9 +692,8 @@ pub(crate) enum FetchedData {
     Text(String),
     Json(RootedTraceableBox<Heap<JSValue>>),
     BlobData(DomRoot<Blob>),
-    Bytes(RootedTraceableBox<Heap<*mut JSObject>>),
+    Binary(Vec<u8>, BinaryResult),
     FormData(DomRoot<FormData>),
-    ArrayBuffer(RootedTraceableBox<Heap<*mut JSObject>>),
     JSException(RootedTraceableBox<Heap<JSVal>>),
 }
 
@@ -788,13 +786,13 @@ pub(crate) fn consume_body<T: BodyMixin + DomObject>(
     // TODO: #36049
     reader.read_all_bytes(
         cx,
-        Rc::new(move |cx, bytes: &[u8]| {
+        Rc::new(move |cx, bytes| {
             resolve_result_promise(
                 cx,
                 body_type,
                 &success_promise,
                 mime_type.clone(),
-                bytes.to_vec(),
+                bytes,
             );
         }),
         Rc::new(move |cx, v| {
@@ -823,8 +821,7 @@ fn resolve_result_promise(
                 FetchedData::Json(j) => promise.resolve_native(cx, &j),
                 FetchedData::BlobData(b) => promise.resolve_native(cx, &b),
                 FetchedData::FormData(f) => promise.resolve_native(cx, &f),
-                FetchedData::Bytes(b) => promise.resolve_native(cx, &b),
-                FetchedData::ArrayBuffer(a) => promise.resolve_native(cx, &a),
+                FetchedData::Binary(bytes, kind) => promise.resolve_bytes(cx, bytes, kind),
                 FetchedData::JSException(e) => promise.reject_native(cx, &e.handle()),
             };
         },
@@ -849,8 +846,8 @@ fn run_package_data_algorithm(
         BodyType::Json => run_json_data_algorithm(cx, bytes),
         BodyType::Blob => run_blob_data_algorithm(cx, &global, bytes, mime),
         BodyType::FormData => run_form_data_algorithm(cx, &global, bytes, mime),
-        BodyType::ArrayBuffer => run_array_buffer_data_algorithm(cx, bytes),
-        BodyType::Bytes => run_bytes_data_algorithm(cx, bytes),
+        BodyType::ArrayBuffer => Ok(FetchedData::Binary(bytes, BinaryResult::ArrayBuffer)),
+        BodyType::Bytes => Ok(FetchedData::Binary(bytes, BinaryResult::Uint8Array)),
     }
 }
 
@@ -1095,34 +1092,6 @@ fn run_form_data_algorithm(
 
     // Throw a TypeError.
     Err(Error::Type(c"Inappropriate MIME-type for Body".to_owned()))
-}
-
-/// <https://fetch.spec.whatwg.org/#ref-for-concept-body-consume-body%E2%91%A1>
-fn run_bytes_data_algorithm(
-    cx: &mut js::context::JSContext,
-    bytes: Vec<u8>,
-) -> Fallible<FetchedData> {
-    rooted!(&in(cx) let mut array_buffer_ptr = ptr::null_mut::<JSObject>());
-
-    create_buffer_source::<Uint8>(cx, &bytes, array_buffer_ptr.handle_mut())
-        .map_err(|_| Error::JSFailed)?;
-
-    let rooted_heap = RootedTraceableBox::from_box(Heap::boxed(array_buffer_ptr.get()));
-    Ok(FetchedData::Bytes(rooted_heap))
-}
-
-/// <https://fetch.spec.whatwg.org/#ref-for-concept-body-consume-body>
-pub(crate) fn run_array_buffer_data_algorithm(
-    cx: &mut js::context::JSContext,
-    bytes: Vec<u8>,
-) -> Fallible<FetchedData> {
-    rooted!(&in(cx) let mut array_buffer_ptr = ptr::null_mut::<JSObject>());
-
-    create_buffer_source::<ArrayBufferU8>(cx, &bytes, array_buffer_ptr.handle_mut())
-        .map_err(|_| Error::JSFailed)?;
-
-    let rooted_heap = RootedTraceableBox::from_box(Heap::boxed(array_buffer_ptr.get()));
-    Ok(FetchedData::ArrayBuffer(rooted_heap))
 }
 
 #[expect(unsafe_code)]

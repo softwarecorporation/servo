@@ -9,8 +9,7 @@ use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::jsapi::Heap;
-use js::jsval::{JSVal, UndefinedValue};
+use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject as SafeHandleObject, HandleValue as SafeHandleValue};
 use script_bindings::cell::DomRefCell;
@@ -24,38 +23,34 @@ use crate::dom::bindings::codegen::Bindings::ReadableStreamDefaultReaderBinding:
 use crate::dom::bindings::error::{Error, ErrorToJsval, Fallible};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
-use crate::dom::bindings::trace::RootedTraceableBox;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
-use crate::dom::readablestream::{ReadableStream, bytes_from_chunk_jsval};
+use crate::dom::readablestream::ReadableStream;
 use crate::dom::stream::defaultteereadrequest::DefaultTeeReadRequest;
 use crate::dom::stream::readablestreamgenericreader::ReadableStreamGenericReader;
 use crate::dom::types::ReadableStreamDefaultController;
+use crate::microtask::Microtask;
 use crate::realms::enter_auto_realm;
 
-type ReadAllBytesSuccessSteps = dyn Fn(&mut js::context::JSContext, &[u8]);
+type ReadAllBytesSuccessSteps = dyn Fn(&mut js::context::JSContext, Vec<u8>);
 type ReadAllBytesFailureSteps = dyn Fn(&mut js::context::JSContext, SafeHandleValue);
-
-impl js::gc::Rootable for ContinueReadMicrotask {}
 
 /// Microtask handler to continue the read loop without recursion.
 /// Spec note: "This recursion could potentially cause a stack overflow
 /// if implemented directly. Implementations will need to mitigate this,
 /// e.g. by using a non-recursive variant of this algorithm, or queuing
 /// a microtask…"
-#[derive(Clone, JSTraceable, MallocSizeOf)]
-#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
-struct ContinueReadMicrotask {
-    reader: Dom<ReadableStreamDefaultReader>,
-    request: ReadRequest,
-}
+#[derive(JSTraceable, MallocSizeOf)]
+pub(crate) struct ContinueReadMicrotask(ReadRequest);
 
-impl Callback for ContinueReadMicrotask {
-    fn callback(&self, cx: &mut CurrentRealm, _v: SafeHandleValue) {
-        // https://streams.spec.whatwg.org/#ref-for-read-loop%E2%91%A0
-        // Note: continuing the read-loop from inside a micro-task to break recursion.
-        self.reader.read(cx, &self.request);
+impl ContinueReadMicrotask {
+    pub(crate) fn run(&self, cx: &mut JSContext) {
+        let ReadRequest::ReadLoop { reader, .. } = &self.0 else {
+            unreachable!()
+        };
+        let mut realm = enter_auto_realm(cx, &**reader);
+        reader.read(&mut realm, &self.0);
     }
 }
 
@@ -118,7 +113,7 @@ impl ReadRequest {
     pub(crate) fn chunk_steps(
         &self,
         cx: &mut js::context::JSContext,
-        chunk: RootedTraceableBox<Heap<JSVal>>,
+        chunk: SafeHandleValue,
         global: &GlobalScope,
     ) {
         match self {
@@ -150,38 +145,19 @@ impl ReadRequest {
                 // Spec: chunk steps, given chunk
                 let global = reader.global();
 
-                match bytes_from_chunk_jsval(cx, &chunk) {
-                    Ok(vec) => {
-                        // Step 2. Append the bytes represented by chunk to bytes.
-                        bytes.borrow_mut().extend_from_slice(&vec);
-
-                        // Step 3. Read-loop given reader, bytes, successSteps, and failureSteps.
-                        // Spec note: Avoid direct recursion; queue into a microtask.
-                        // Resolving the promise will queue a microtask to call into the native handler.
-                        let tick = Promise::new(cx, &global);
-                        tick.resolve_native(cx, &());
-
-                        let handler = PromiseNativeHandler::new(
-                            cx,
-                            &global,
-                            Some(Box::new(ContinueReadMicrotask {
-                                reader: Dom::from_ref(reader),
-                                request: self.clone(),
-                            })),
-                            None,
-                        );
-
-                        let mut realm = enter_auto_realm(cx, &*global);
-                        let cx = &mut realm.current_realm();
-                        tick.append_native_handler(cx, &handler);
-                    },
-                    Err(err) => {
-                        // Step 1. If chunk is not a Uint8Array object, call failureSteps with a TypeError and abort.
-                        rooted!(&in(cx) let mut v = UndefinedValue());
-                        err.to_jsval(cx, &global, v.handle_mut());
-                        (failure_steps)(cx, v.handle());
-                    },
+                let appended =
+                    js::v8_glue::stream_buffers::append_chunk(chunk.get(), &mut bytes.borrow_mut());
+                if appended.is_none() {
+                    let err = Error::Type(c"Expected a Uint8Array stream chunk".to_owned());
+                    rooted!(&in(cx) let mut v = UndefinedValue());
+                    err.to_jsval(cx, &global, v.handle_mut());
+                    (failure_steps)(cx, v.handle());
+                    return;
                 }
+                global.enqueue_microtask(
+                    cx,
+                    Microtask::ContinueRead(ContinueReadMicrotask(self.clone())),
+                );
             },
         }
     }
@@ -217,7 +193,8 @@ impl ReadRequest {
                 ..
             } => {
                 // Step 1. Call successSteps with bytes.
-                (success_steps)(cx, &bytes.borrow());
+                let contents = mem::take(&mut *bytes.borrow_mut());
+                (success_steps)(cx, contents);
 
                 reader
                     .release(cx)

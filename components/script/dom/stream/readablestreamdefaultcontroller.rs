@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::jsapi::{Heap, JSObject};
+use js::jsapi::JSObject;
 use js::jsval::{JSVal, UndefinedValue};
 use js::realm::CurrentRealm;
 use js::rust::wrappers2::JS_GetPendingException;
@@ -24,7 +24,6 @@ use crate::dom::bindings::codegen::UnionTypes::ReadableStreamDefaultControllerOr
 use crate::dom::bindings::error::{Error, ErrorToJsval, Fallible, throw_dom_exception};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
-use crate::dom::bindings::trace::RootedTraceableBox;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
@@ -586,9 +585,7 @@ impl ReadableStreamDefaultController {
         // if queue contains bytes, perform chunk steps.
         if !self.queue.is_empty() {
             rooted!(&in(cx) let mut rval = UndefinedValue());
-            let result = RootedTraceableBox::new(Heap::default());
             self.dequeue_value(cx, rval.handle_mut());
-            result.set(*rval);
 
             // If this.[[closeRequested]] is true and this.[[queue]] is empty
             if self.close_requested.get() && self.queue.is_empty() {
@@ -602,7 +599,7 @@ impl ReadableStreamDefaultController {
                 self.call_pull_if_needed(cx);
             }
             // Perform readRequest’s chunk steps, given chunk.
-            read_request.chunk_steps(cx, result, &self.global());
+            read_request.chunk_steps(cx, rval.handle(), &self.global());
         } else {
             // Perform ! ReadableStreamAddReadRequest(stream, readRequest).
             stream.add_read_request(read_request);

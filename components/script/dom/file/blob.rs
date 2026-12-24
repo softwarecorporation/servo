@@ -2,16 +2,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::ptr;
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use encoding_rs::UTF_8;
 use js::context::JSContext;
-use js::jsapi::JSObject;
 use js::realm::CurrentRealm;
 use js::rust::HandleObject;
-use js::typedarray::{ArrayBufferU8, Uint8};
+use js::v8_glue::promises::BinaryResult;
 use net_traits::filemanager_thread::RelativePos;
 use rustc_hash::FxHashMap;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx};
@@ -19,7 +17,6 @@ use servo_base::id::{BlobId, BlobIndex};
 use servo_constellation_traits::{BlobData, BlobImpl};
 use uuid::Uuid;
 
-use crate::dom::bindings::buffer_source::create_buffer_source;
 use crate::dom::bindings::codegen::Bindings::BlobBinding;
 use crate::dom::bindings::codegen::Bindings::BlobBinding::BlobMethods;
 use crate::dom::bindings::codegen::UnionTypes::ArrayBufferOrArrayBufferViewOrBlobOrString;
@@ -375,13 +372,7 @@ impl BlobMethods<crate::DomTypeHolder> for Blob {
         reader.read_all_bytes(
             cx,
             Rc::new(move |cx, bytes| {
-                rooted!(&in(cx) let mut js_object = ptr::null_mut::<JSObject>());
-                // 4. Return the result of transforming promise by a fulfillment handler that returns a new
-                //    [ArrayBuffer]
-                let array_buffer =
-                    create_buffer_source::<ArrayBufferU8>(cx, bytes, js_object.handle_mut())
-                        .expect("Converting input to ArrayBufferU8 should never fail");
-                success_promise.resolve_native(cx, &array_buffer);
+                success_promise.resolve_bytes(cx, bytes, BinaryResult::ArrayBuffer);
             }),
             Rc::new(move |cx, value| {
                 failure_promise.reject(cx, value);
@@ -414,10 +405,7 @@ impl BlobMethods<crate::DomTypeHolder> for Blob {
         reader.read_all_bytes(
             cx,
             Rc::new(move |cx, bytes| {
-                rooted!(&in(cx) let mut js_object = ptr::null_mut::<JSObject>());
-                let arr = create_buffer_source::<Uint8>(cx, bytes, js_object.handle_mut())
-                    .expect("Converting input to uint8 array should never fail");
-                p_success.resolve_native(cx, &arr);
+                p_success.resolve_bytes(cx, bytes, BinaryResult::Uint8Array);
             }),
             Rc::new(move |cx, v| {
                 p_failure.reject(cx, v);

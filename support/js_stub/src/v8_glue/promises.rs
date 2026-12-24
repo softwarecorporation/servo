@@ -93,6 +93,29 @@ pub fn settle(object: *mut JSObject, result: Result<JSVal, JSVal>) -> bool {
     })
 }
 
+pub enum BinaryResult {
+    ArrayBuffer,
+    Uint8Array,
+}
+
+/// Move the accumulated stream bytes into the result without rooting a second handle.
+pub fn resolve_bytes(object: *mut JSObject, bytes: Vec<u8>, kind: BinaryResult) -> bool {
+    settle_with(object, |scope, resolver| {
+        let len = bytes.len();
+        let buffer = if len == 0 {
+            v8::ArrayBuffer::new(scope, 0)
+        } else {
+            let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+            v8::ArrayBuffer::with_backing_store(scope, &store)
+        };
+        let result = match kind {
+            BinaryResult::ArrayBuffer => buffer.into(),
+            BinaryResult::Uint8Array => v8::Uint8Array::new(scope, buffer, 0, len)?.into(),
+        };
+        resolver.resolve(scope, result)
+    })
+}
+
 /// Keep public read results local to V8. Unlike private pipe records these
 /// inherit Object.prototype, including any then getter installed by the page.
 pub fn resolve_read(object: *mut JSObject, chunk: Option<JSVal>) -> bool {

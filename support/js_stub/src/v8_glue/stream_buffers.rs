@@ -36,12 +36,18 @@ pub fn size_function(strategy: QueuingStrategy) -> *mut JSObject {
     })
 }
 
-pub fn chunk_bytes(value: crate::jsapi::JSVal) -> Option<Vec<u8>> {
+pub fn append_chunk(value: crate::jsapi::JSVal, bytes: &mut Vec<u8>) -> Option<()> {
     with_scope(|scope| {
         let value = crate::bindings_bridge::jsval_to_v8(scope, value)?;
         let view = v8::Local::<v8::Uint8Array>::try_from(value).ok()?;
-        let mut bytes = vec![0; view.byte_length()];
-        (view.copy_contents(&mut bytes) == bytes.len()).then_some(bytes)
+        let len = view.byte_length();
+        bytes.try_reserve(len).ok()?;
+        if view.copy_contents_uninit(&mut bytes.spare_capacity_mut()[..len]) != len {
+            return None;
+        }
+        // SAFETY: V8 initialized exactly len bytes in the reserved tail.
+        unsafe { bytes.set_len(bytes.len() + len) };
+        Some(())
     })
 }
 

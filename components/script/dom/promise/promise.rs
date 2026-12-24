@@ -101,6 +101,11 @@ impl Promise {
         Promise::new_with_js_promise(cx, p.handle())
     }
 
+    pub(crate) fn resolve_bytes(&self, cx: &mut JSContext, bytes: Vec<u8>, kind: promises::BinaryResult) {
+        let _realm = enter_auto_realm(cx, self);
+        assert!(promises::resolve_bytes(self.promise_obj().get(), bytes, kind));
+    }
+
     pub(crate) fn resolve_native<T>(&self, cx: &mut JSContext, val: &T)
     where
         T: SafeToJSValConvertible,

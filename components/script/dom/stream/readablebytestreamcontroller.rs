@@ -1564,12 +1564,9 @@ impl ReadableByteStreamController {
         .expect("Construct Uint8Array failed");
 
         // Perform readRequest’s chunk steps, given view.
-        let result = RootedTraceableBox::new(Heap::default());
         rooted!(&in(cx) let mut view_value = UndefinedValue());
         view.get_buffer_view_value(cx, view_value.handle_mut());
-        result.set(*view_value);
-
-        read_request.chunk_steps(cx, result, &self.global());
+        read_request.chunk_steps(cx, view_value.handle(), &self.global());
 
         Ok(())
     }
