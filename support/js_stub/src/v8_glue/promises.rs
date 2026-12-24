@@ -102,12 +102,7 @@ pub enum BinaryResult {
 pub fn resolve_bytes(object: *mut JSObject, bytes: Vec<u8>, kind: BinaryResult) -> bool {
     settle_with(object, |scope, resolver| {
         let len = bytes.len();
-        let buffer = if len == 0 {
-            v8::ArrayBuffer::new(scope, 0)
-        } else {
-            let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
-            v8::ArrayBuffer::with_backing_store(scope, &store)
-        };
+        let buffer = super::stream_buffers::owned_buffer(scope, bytes);
         let result = match kind {
             BinaryResult::ArrayBuffer => buffer.into(),
             BinaryResult::Uint8Array => v8::Uint8Array::new(scope, buffer, 0, len)?.into(),

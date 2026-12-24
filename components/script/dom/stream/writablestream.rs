@@ -839,8 +839,7 @@ impl WritableStream {
                 // and backpressure is not stream.[[backpressure]],
                 if backpressure {
                     // If backpressure is true, set writer.[[readyPromise]] to a new promise.
-                    let promise = Promise::new(cx, global);
-                    writer.set_ready_promise(promise);
+                    writer.reset_ready_promise(global);
                 } else {
                     // Otherwise,
                     // Assert: backpressure is false.

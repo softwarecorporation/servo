@@ -21,7 +21,7 @@ use super::readablestreambyobreader::ReadIntoRequest;
 use super::readablestreamdefaultreader::ReadRequest;
 use super::underlyingsourcecontainer::{UnderlyingSourceContainer, UnderlyingSourceType};
 use crate::dom::bindings::buffer_source::{
-    Constructor, HeapBufferSource, byte_size, create_array_buffer_with_size,
+    BufferSource, Constructor, HeapBufferSource, byte_size, create_array_buffer_with_size,
     create_buffer_source_with_constructor,
 };
 use crate::dom::bindings::codegen::Bindings::ReadableByteStreamControllerBinding::ReadableByteStreamControllerMethods;
@@ -991,6 +991,31 @@ impl ReadableByteStreamController {
 
         // Let transferredBuffer be ? TransferArrayBuffer(buffer).
         let transferred_buffer = buffer.transfer_array_buffer(cx)?;
+        self.enqueue_buffer(cx, &stream, transferred_buffer, byte_offset, byte_length)
+    }
+
+    pub(crate) fn enqueue_native(&self, cx: &mut JSContext, bytes: Vec<u8>) -> Fallible<()> {
+        let stream = self.stream.get().unwrap();
+        if self.close_requested.get() || !stream.is_readable() {
+            return Ok(());
+        }
+        // Native bytes have no JS owner to detach. Move them directly into the queue buffer.
+        let len = bytes.len();
+        let buffer = js::v8_glue::stream_buffers::native_chunk(bytes);
+        let chunk = RootedTraceableBox::new(HeapBufferSource::new(
+            BufferSource::ArrayBuffer(Heap::boxed(buffer)),
+        ));
+        self.enqueue_buffer(cx, &stream, chunk, 0, len)
+    }
+
+    fn enqueue_buffer(
+        &self,
+        cx: &mut JSContext,
+        stream: &ReadableStream,
+        transferred_buffer: RootedTraceableBox<HeapBufferSource<ArrayBufferU8>>,
+        byte_offset: usize,
+        byte_length: usize,
+    ) -> Fallible<()> {
 
         // If controller.[[pendingPullIntos]] is not empty,
         {

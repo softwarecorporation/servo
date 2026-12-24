@@ -16,18 +16,24 @@ use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx
 use crate::dom::bindings::codegen::Bindings::WritableStreamDefaultWriterBinding::WritableStreamDefaultWriterMethods;
 use crate::dom::bindings::error::{Error, ErrorToJsval};
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
 use crate::dom::stream::writablestream::WritableStream;
+
+#[derive(JSTraceable, MallocSizeOf)]
+enum Readiness {
+    Pending(Dom<GlobalScope>),
+    Fulfilled(Dom<GlobalScope>),
+    Materialized(#[conditional_malloc_size_of] Rc<Promise>),
+}
 
 /// <https://streams.spec.whatwg.org/#writablestreamdefaultwriter>
 #[dom_struct]
 pub struct WritableStreamDefaultWriter {
     reflector_: Reflector,
 
-    #[conditional_malloc_size_of]
-    ready_promise: RefCell<Rc<Promise>>,
+    ready_promise: RefCell<Readiness>,
 
     /// <https://streams.spec.whatwg.org/#writablestreamdefaultwriter-closedpromise>
     #[conditional_malloc_size_of]
@@ -45,7 +51,7 @@ impl WritableStreamDefaultWriter {
             reflector_: Reflector::new(),
             stream: Default::default(),
             closed_promise: RefCell::new(Promise::new_in_realm(cx)),
-            ready_promise: RefCell::new(Promise::new_in_realm(cx)),
+            ready_promise: RefCell::new(Readiness::Materialized(Promise::new_in_realm(cx))),
         }
     }
 
@@ -88,7 +94,7 @@ impl WritableStreamDefaultWriter {
             } else {
                 // Otherwise, set writer.[[readyPromise]] to a promise resolved with undefined.
                 // Note: new promise created in `new_inherited`.
-                self.ready_promise.borrow().resolve_native(cx, &());
+                self.resolve_ready_promise_with_undefined(cx);
             }
 
             // Set writer.[[closedPromise]] to a new promise.
@@ -104,7 +110,7 @@ impl WritableStreamDefaultWriter {
             // Set writer.[[readyPromise]] to a promise rejected with stream.[[storedError]].
             // Set writer.[[readyPromise]].[[PromiseIsHandled]] to true.
             // Note: new promise created in `new_inherited`.
-            let ready_promise = self.ready_promise.borrow();
+            let ready_promise = self.Ready(cx);
             ready_promise.reject_native(cx, &error.handle());
             ready_promise.set_promise_is_handled(cx);
 
@@ -117,7 +123,7 @@ impl WritableStreamDefaultWriter {
         if stream.is_closed() {
             // Set writer.[[readyPromise]] to a promise resolved with undefined.
             // Note: new promise created in `new_inherited`.
-            self.ready_promise.borrow().resolve_native(cx, &());
+            self.resolve_ready_promise_with_undefined(cx);
 
             // Set writer.[[closedPromise]] to a promise resolved with undefined.
             // Note: new promise created in `new_inherited`.
@@ -136,7 +142,7 @@ impl WritableStreamDefaultWriter {
         // Set writer.[[readyPromise]] to a promise rejected with stream.[[storedError]].
         // Set writer.[[readyPromise]].[[PromiseIsHandled]] to true.
         // Note: new promise created in `new_inherited`.
-        let ready_promise = self.ready_promise.borrow();
+        let ready_promise = self.Ready(cx);
         ready_promise.reject_native(cx, &error.handle());
         ready_promise.set_promise_is_handled(cx);
 
@@ -162,12 +168,25 @@ impl WritableStreamDefaultWriter {
         self.closed_promise.borrow().set_promise_is_handled(cx);
     }
 
-    pub(crate) fn set_ready_promise(&self, promise: Rc<Promise>) {
-        *self.ready_promise.borrow_mut() = promise;
+    pub(crate) fn reset_ready_promise(&self, global: &GlobalScope) {
+        // A new backpressure cycle must have a fresh identity even if nobody
+        // reads ready until after the queue drains.
+        *self.ready_promise.borrow_mut() = Readiness::Pending(Dom::from_ref(global));
     }
 
     pub(crate) fn resolve_ready_promise_with_undefined(&self, cx: &mut JSContext) {
-        self.ready_promise.borrow().resolve_native(cx, &());
+        let promise = {
+            let mut ready = self.ready_promise.borrow_mut();
+            match &*ready {
+                Readiness::Pending(global) => {
+                    *ready = Readiness::Fulfilled(global.clone());
+                    return;
+                },
+                Readiness::Fulfilled(_) => return,
+                Readiness::Materialized(promise) => promise.clone(),
+            }
+        };
+        promise.resolve_native(cx, &());
     }
 
     pub(crate) fn resolve_closed_promise_with_undefined(&self, cx: &mut JSContext) {
@@ -181,7 +200,7 @@ impl WritableStreamDefaultWriter {
         global: &GlobalScope,
         error: SafeHandleValue,
     ) {
-        let ready_promise = self.ready_promise.borrow().clone();
+        let ready_promise = self.Ready(cx);
 
         // If writer.[[readyPromise]].[[PromiseState]] is "pending",
         if ready_promise.is_pending() {
@@ -196,7 +215,7 @@ impl WritableStreamDefaultWriter {
 
             // Set writer.[[readyPromise]].[[PromiseIsHandled]] to true.
             promise.set_promise_is_handled(cx);
-            *self.ready_promise.borrow_mut() = promise;
+            *self.ready_promise.borrow_mut() = Readiness::Materialized(promise);
         }
     }
 
@@ -433,9 +452,14 @@ impl WritableStreamDefaultWriterMethods<crate::DomTypeHolder> for WritableStream
     }
 
     /// <https://streams.spec.whatwg.org/#default-writer-ready>
-    fn Ready(&self) -> Rc<Promise> {
-        // Return this.[[readyPromise]].
-        return self.ready_promise.borrow().clone();
+    fn Ready(&self, cx: &mut JSContext) -> Rc<Promise> {
+        let promise = match &*self.ready_promise.borrow() {
+            Readiness::Materialized(promise) => return promise.clone(),
+            Readiness::Pending(global) => Promise::new(cx, global),
+            Readiness::Fulfilled(global) => Promise::new_resolved(cx, global, ()),
+        };
+        *self.ready_promise.borrow_mut() = Readiness::Materialized(promise.clone());
+        promise
     }
 
     /// <https://streams.spec.whatwg.org/#default-writer-abort>

@@ -20,7 +20,7 @@ use js::rust::{
     HandleObject as SafeHandleObject, HandleValue as SafeHandleValue,
     MutableHandleValue as SafeMutableHandleValue,
 };
-use js::typedarray::{ArrayBufferViewU8, Uint8};
+use js::typedarray::ArrayBufferViewU8;
 use js::v8_glue::promises::{PromiseSource, StreamResolver};
 use rustc_hash::FxHashMap;
 
@@ -71,7 +71,7 @@ use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::bindings::transferable::Transferable;
 use crate::dom::bindings::structuredclone::StructuredData;
 
-use crate::dom::bindings::buffer_source::{BufferSource, HeapBufferSource, create_buffer_source};
+use crate::dom::bindings::buffer_source::HeapBufferSource;
 use super::readablestreambyobreader::ReadIntoRequest;
 
 /// State Machine for `PipeTo`.
@@ -406,7 +406,7 @@ impl PipeTo {
             *state = PipeToState::PendingReady;
         }
 
-        let ready_promise = self.writer.Ready();
+        let ready_promise = self.writer.Ready(cx);
         if ready_promise.is_fulfilled() {
             self.read_chunk(cx);
         } else {
@@ -1161,15 +1161,8 @@ impl ReadableStream {
                 }
 
                 let controller = controller.get().expect("Stream should have controller.");
-                rooted!(&in(cx) let mut chunk_object = ptr::null_mut::<JSObject>());
-                create_buffer_source::<Uint8>(cx, &bytes, chunk_object.handle_mut())
-                    .expect("failed to create buffer source for native byte chunk.");
-
-                let chunk = RootedTraceableBox::new(HeapBufferSource::<ArrayBufferViewU8>::new(
-                    BufferSource::ArrayBufferView(Heap::boxed(*chunk_object.handle())),
-                ));
                 controller
-                    .enqueue(cx, chunk)
+                    .enqueue_native(cx, bytes)
                     .expect("Enqueuing a native byte chunk should not fail.");
             },
             _ => {

@@ -6,6 +6,21 @@ use super::{object_value, store_object, with_scope};
 use crate::jsapi::JSObject;
 use rusty_v8 as v8;
 
+pub(super) fn owned_buffer<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    bytes: Vec<u8>,
+) -> v8::Local<'s, v8::ArrayBuffer> {
+    if bytes.is_empty() {
+        return v8::ArrayBuffer::new(scope, 0);
+    }
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+    v8::ArrayBuffer::with_backing_store(scope, &store)
+}
+
+pub fn native_chunk(bytes: Vec<u8>) -> *mut JSObject {
+    with_scope(|scope| store_object(scope, owned_buffer(scope, bytes).into()))
+}
+
 pub enum QueuingStrategy {
     Count,
     ByteLength,
