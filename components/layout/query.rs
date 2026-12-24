@@ -1084,14 +1084,9 @@ pub(crate) fn process_scroll_container_query(
     let (style, flags) = style_and_flags_for_node(&node)?;
 
     // - The element is the root element.
-    // - The element is the body element.
-    //
-    // Note: We only do this for `scrollParent`, which needs to be null. But `scrollIntoView` on the
-    // `<body>` or root element should still bring it into view by scrolling the viewport.
+    // `scrollIntoView` on the root should still scroll the viewport.
     if query_flags.contains(ScrollContainerQueryFlags::ForScrollParent) &&
-        flags.intersects(
-            FragmentFlags::IS_ROOT_ELEMENT | FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT,
-        )
+        flags.contains(FragmentFlags::IS_ROOT_ELEMENT)
     {
         return None;
     }

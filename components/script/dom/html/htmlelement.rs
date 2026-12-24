@@ -564,6 +564,8 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
                     DomRoot::downcast(node)
                 },
             })
+            // In quirks mode the body can itself be the document's scrolling element.
+            .filter(|parent| &**parent != self.upcast::<Element>())
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetparent>
