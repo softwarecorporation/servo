@@ -425,7 +425,7 @@ impl BoundModule {
 
     fn with_evaluation<T>(
         &self,
-        finish: impl FnOnce(&v8::PinScope, v8::Local<v8::Module>, v8::Local<v8::Value>) -> Option<T>,
+        finish: impl FnOnce(&mut v8::PinScope, v8::Local<v8::Module>, v8::Local<v8::Value>) -> Option<T>,
     ) -> Option<T> {
         let _realm = crate::realms::AutoRealm::new((), self.realm as *mut crate::jsapi::JSObject);
         with_scope(|hs| {
@@ -472,12 +472,19 @@ impl BoundModule {
                 &[resolver.into(), module.get_module_namespace()],
             );
             let fulfill = v8::Function::builder(finish_import::<false>)
+                .constructor_behavior(v8::ConstructorBehavior::Throw)
                 .data(data.into())
                 .build(scope)?;
-            let reject = v8::Function::builder(finish_import::<true>)
-                .data(data.into())
-                .build(scope)?;
-            promise.then2(scope, fulfill, reject)?;
+            if promise.state() == v8::PromiseState::Fulfilled {
+                // Preserve the reaction's FIFO position without a throwaway chained promise.
+                scope.enqueue_microtask(fulfill);
+            } else {
+                let reject = v8::Function::builder(finish_import::<true>)
+                    .constructor_behavior(v8::ConstructorBehavior::Throw)
+                    .data(data.into())
+                    .build(scope)?;
+                promise.then2(scope, fulfill, reject)?;
+            }
             // A worker may have no further script entry after its fetch task.
             super::promises::request_checkpoint();
             Some(())

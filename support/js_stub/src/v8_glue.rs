@@ -3557,19 +3557,30 @@ mod tests {
             let module = BoundModule::compile(source, "https://example.org/m.js", 1, None).unwrap();
             assert!(module.link());
             for _ in 0..2 {
-                let (resolver, weak) = with_scope(|scope| {
+                let (resolver, promise, weak) = with_scope(|scope| {
                     let resolver = v8::PromiseResolver::new(scope).unwrap();
                     let promise = resolver.get_promise(scope);
                     promise.mark_as_handled();
-                    (ImportResolver(v8::Global::new(scope, resolver)), v8::Weak::new(scope, promise))
+                    (
+                        ImportResolver(v8::Global::new(scope, resolver)),
+                        v8::Global::new(scope, promise),
+                        v8::Weak::new(scope, promise),
+                    )
                 });
                 assert!(module.evaluate_import(&resolver));
+                drop(resolver);
+                with_scope(|scope| {
+                    assert_eq!(v8::Local::new(scope, &promise).state(), v8::PromiseState::Pending);
+                });
                 promises::checkpoint();
                 with_scope(|scope| {
-                    let resolver = v8::Local::new(scope, &resolver.0);
-                    assert_eq!(resolver.get_promise(scope).state(), expected);
+                    let promise = v8::Local::new(scope, &promise);
+                    assert_eq!(promise.state(), expected);
+                    if expected == v8::PromiseState::Rejected {
+                        assert_eq!(promise.result(scope).integer_value(scope), Some(42));
+                    }
                 });
-                drop(resolver);
+                drop(promise);
                 collect_garbage();
                 assert!(weak.is_empty());
             }

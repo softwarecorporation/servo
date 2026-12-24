@@ -3348,7 +3348,7 @@ impl GlobalScope {
     /// <https://html.spec.whatwg.org/multipage/#add-module-to-resolved-module-set>
     pub(crate) fn add_module_to_resolved_module_set(
         &self,
-        base_url: &str,
+        base_url: &ServoUrl,
         specifier: &str,
         specifier_url: Option<ServoUrl>,
     ) {
@@ -3358,8 +3358,7 @@ impl GlobalScope {
             // Step 3. Let record be a new specifier resolution record, with serialized base URL
             // set to serializedBaseURL, specifier set to normalizedSpecifier, and specifier as
             // a URL set to asURL.
-            let record =
-                ResolvedModule::new(base_url.to_owned(), specifier.to_owned(), specifier_url);
+            let record = ResolvedModule::new(base_url, specifier, specifier_url);
             // Step 4. Append record to global's resolved module set.
             self.resolved_module_set.borrow_mut().insert(record);
         }

@@ -439,11 +439,7 @@ impl ModuleTree {
             Some(result) => {
                 // Step 13.1 Add module to resolved module set given settingsObject, serializedBaseURL,
                 // normalizedSpecifier, and asURL.
-                global.add_module_to_resolved_module_set(
-                    serialized_base_url,
-                    normalized_specifier,
-                    as_url.clone(),
-                );
+                global.add_module_to_resolved_module_set(base_url, specifier, as_url);
                 // Step 13.2 Return result.
                 Ok(result)
             },
@@ -1228,27 +1224,34 @@ pub(crate) type ModuleSpecifierMap = IndexMap<String, Option<ServoUrl>>;
 pub(crate) type ModuleIntegrityMap = IndexMap<ServoUrl, String>;
 
 /// <https://html.spec.whatwg.org/multipage/#specifier-resolution-record>
-#[derive(Default, Eq, Hash, JSTraceable, MallocSizeOf, PartialEq)]
+#[derive(Eq, Hash, JSTraceable, MallocSizeOf, PartialEq)]
 pub(crate) struct ResolvedModule {
-    /// <https://html.spec.whatwg.org/multipage/#specifier-resolution-record-serialized-base-url>
-    base_url: String,
-    /// <https://html.spec.whatwg.org/multipage/#specifier-resolution-record-specifier>
-    specifier: String,
-    /// <https://html.spec.whatwg.org/multipage/#specifier-resolution-record-as-url>
     #[no_trace]
-    specifier_url: Option<ServoUrl>,
+    base_url: ServoUrl,
+    #[no_trace]
+    specifier: ResolvedSpecifier,
+}
+
+// A URL-like specifier's normalized spelling is already stored in its URL.
+#[derive(Eq, Hash, MallocSizeOf, PartialEq)]
+enum ResolvedSpecifier {
+    Bare(String),
+    Url(ServoUrl),
 }
 
 impl ResolvedModule {
-    pub(crate) fn new(
-        base_url: String,
-        specifier: String,
-        specifier_url: Option<ServoUrl>,
-    ) -> Self {
-        Self {
-            base_url,
-            specifier,
-            specifier_url,
+    pub(crate) fn new(base_url: &ServoUrl, specifier: &str, as_url: Option<ServoUrl>) -> Self {
+        let specifier = match as_url {
+            Some(url) => ResolvedSpecifier::Url(url),
+            None => ResolvedSpecifier::Bare(specifier.to_owned()),
+        };
+        Self { base_url: base_url.clone(), specifier }
+    }
+
+    fn normalized_specifier(&self) -> &str {
+        match &self.specifier {
+            ResolvedSpecifier::Bare(name) => name,
+            ResolvedSpecifier::Url(url) => url.as_str(),
         }
     }
 }
@@ -1318,26 +1321,28 @@ fn merge_existing_and_new_import_maps(
     for (scope_prefix, mut scope_imports) in new_import_map_scopes {
         // Step 4.1. For each record of global's resolved module set:
         for record in resolved_module_set.iter() {
+            if scope_imports.is_empty() {
+                break;
+            }
             // If scopePrefix is record's serialized base URL, or if scopePrefix ends with
             // U+002F (/) and scopePrefix is a code unit prefix of record's serialized base URL, then:
             let prefix = scope_prefix.as_str();
-            if prefix == record.base_url ||
-                (record.base_url.starts_with(prefix) && prefix.ends_with('\u{002f}'))
+            let base_url = record.base_url.as_str();
+            if prefix == base_url || (prefix.ends_with('/') && base_url.starts_with(prefix))
             {
+                let specifier = record.normalized_specifier();
+                let allow_prefix = match &record.specifier {
+                    ResolvedSpecifier::Bare(_) => true,
+                    ResolvedSpecifier::Url(url) => url.is_special_scheme(),
+                };
                 // For each specifierKey → resolutionResult of scopeImports:
                 scope_imports.retain(|key, val| {
                     // If specifierKey is record's specifier, or if all of the following conditions are true:
                     // specifierKey ends with U+002F (/);
                     // specifierKey is a code unit prefix of record's specifier;
                     // either record's specifier as a URL is null or is special,
-                    if *key == record.specifier ||
-                        (key.ends_with('\u{002f}') &&
-                            record.specifier.starts_with(key) &&
-                            (record.specifier_url.is_none() ||
-                                record
-                                    .specifier_url
-                                    .as_ref()
-                                    .is_some_and(|u| u.is_special_scheme())))
+                    if key == specifier ||
+                        (allow_prefix && key.ends_with('/') && specifier.starts_with(key))
                     {
                         // The user agent may report a warning to the console indicating the ignored rule.
                         // They may choose to avoid reporting if the rule is identical to an existing one.
@@ -1383,13 +1388,17 @@ fn merge_existing_and_new_import_maps(
 
     // Step 6. For each record of global's resolved module set:
     for record in resolved_module_set.iter() {
+        if new_import_map_imports.is_empty() {
+            break;
+        }
+        let normalized = record.normalized_specifier();
         // For each specifier → url of newImportMapImports:
         new_import_map_imports.retain(|specifier, val| {
             // If specifier starts with record's specifier, then:
             //
             // Note: Spec is wrong, we need to check if record's specifier starts with specifier
             // See: https://github.com/whatwg/html/issues/11875
-            if record.specifier.starts_with(specifier) {
+            if normalized.starts_with(specifier) {
                 // The user agent may report a warning to the console indicating the ignored rule.
                 // They may choose to avoid reporting if the rule is identical to an existing one.
                 Console::internal_warn(
