@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
@@ -40,7 +41,9 @@ pub struct IDBDatabase {
     /// <https://w3c.github.io/IndexedDB/#database-version>
     version: Cell<u64>,
     /// <https://w3c.github.io/IndexedDB/#object-store>
-    object_store_names: DomRefCell<Vec<DOMString>>,
+    // Each getter returns a fresh list, but existing snapshots keep the old names.
+    #[conditional_malloc_size_of]
+    object_store_names: DomRefCell<Rc<Vec<DOMString>>>,
     /// <https://w3c.github.io/IndexedDB/#database-upgrade-transaction>
     upgrade_transaction: MutNullableDom<IDBTransaction>,
 
@@ -60,14 +63,14 @@ impl IDBDatabase {
         version: u64,
         object_store_names: Vec<String>,
     ) -> IDBDatabase {
+        let mut names: Vec<_> = object_store_names.into_iter().map(Into::into).collect();
+        names.sort_unstable_by(DOMStringList::compare_names);
         IDBDatabase {
             eventtarget: EventTarget::new_inherited(),
             name,
             id,
             version: Cell::new(version),
-            object_store_names: DomRefCell::new(
-                object_store_names.into_iter().map(Into::into).collect(),
-            ),
+            object_store_names: DomRefCell::new(Rc::new(names)),
             upgrade_transaction: Default::default(),
             close_pending: Cell::new(false),
         }
@@ -101,28 +104,33 @@ impl IDBDatabase {
         self.name.clone()
     }
 
+    pub(super) fn close_pending(&self) -> bool {
+        self.close_pending.get()
+    }
+
     pub fn object_stores(&self, cx: &mut JSContext) -> DomRoot<DOMStringList> {
         DOMStringList::new(cx, &self.global(), self.object_store_names.borrow().clone())
     }
 
-    pub(crate) fn object_store_names_snapshot(&self) -> Vec<DOMString> {
-        // https://w3c.github.io/IndexedDB/#abort-an-upgrade-transaction
-        // Step 4. Set connection’s object store set to the set of object stores in database if database previously existed,
-        // or the empty set if database was newly created.
-        self.object_store_names.borrow().clone()
-    }
-
-    pub(crate) fn restore_object_store_names(&self, names: Vec<DOMString>) {
+    pub(crate) fn restore_object_store_names(&self, names: &DOMStringList) {
         // https://w3c.github.io/IndexedDB/#abort-an-upgrade-transaction
         // Step 4. NOTE: This reverts the value of objectStoreNames returned by the IDBDatabase object.
-        *self.object_store_names.borrow_mut() = names;
+        *self.object_store_names.borrow_mut() = names.snapshot();
     }
 
     pub(crate) fn rename_object_store_name(&self, old_name: &DOMString, new_name: DOMString) {
         let mut object_store_names = self.object_store_names.borrow_mut();
         if let Some(position) = object_store_names.iter().position(|name| name == old_name) {
-            object_store_names[position] = new_name;
+            let names = Rc::make_mut(&mut object_store_names);
+            names.remove(position);
+            Self::insert_name(names, new_name);
         }
+    }
+
+    fn insert_name(names: &mut Vec<DOMString>, name: DOMString) {
+        let index =
+            names.partition_point(|other| DOMStringList::compare_names(other, &name).is_lt());
+        names.insert(index, name);
     }
 
     pub(crate) fn object_store_exists(&self, name: &DOMString) -> bool {
@@ -206,9 +214,7 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
             StringOrStringSequence::String(name) => vec![name],
             StringOrStringSequence::StringSequence(sequence) => sequence,
         };
-        scope.sort_unstable_by(|left, right| {
-            left.str().encode_utf16().cmp(right.str().encode_utf16())
-        });
+        scope.sort_unstable_by(DOMStringList::compare_names);
         scope.dedup();
 
         // Step 4. If any string in scope is not the name of an object store in
@@ -231,7 +237,7 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
         // connection, mode, options’ durability member, and the set of object
         // stores named in scope.
         let durability = options.durability;
-        let scope = DOMStringList::new(cx, &self.global(), scope);
+        let scope = DOMStringList::new(cx, &self.global(), Rc::new(scope));
         let transaction = IDBTransaction::new(cx, &self.global(), self, mode, durability, &scope);
 
         // Step 8. Set transaction’s cleanup event loop to the current event loop.
@@ -278,8 +284,8 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
 
         // Step 5. If keyPath is not null and is not a valid key path, throw a
         // "SyntaxError" DOMException.
-        if let Some(path) = key_path &&
-            !is_valid_key_path(path)
+        if let Some(path) = key_path
+            && !is_valid_key_path(path)
         {
             return Err(Error::Syntax(None));
         }
@@ -354,7 +360,10 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
             return Err(Error::InvalidState(None));
         };
 
-        self.object_store_names.borrow_mut().push(name);
+        Self::insert_name(
+            Rc::make_mut(&mut self.object_store_names.borrow_mut()),
+            name,
+        );
         transaction.register_object_store_handle(&object_store.get_name(), &object_store);
 
         // Step 10. Return a new object store handle associated with store and transaction.
@@ -381,8 +390,7 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
         }
 
         // Step 5
-        self.object_store_names
-            .borrow_mut()
+        Rc::make_mut(&mut self.object_store_names.borrow_mut())
             .retain(|store_name| *store_name != name);
 
         // Step 6
@@ -425,7 +433,7 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbdatabase-objectstorenames>
     fn ObjectStoreNames(&self, cx: &mut JSContext) -> DomRoot<DOMStringList> {
-        DOMStringList::new_sorted(cx, &self.global(), &*self.object_store_names.borrow())
+        self.object_stores(cx)
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbdatabase-close>

@@ -271,8 +271,12 @@ impl IDBFactory {
                     );
                 };
 
-                // https://w3c.github.io/IndexedDB/#upgrade-transaction-steps
-                // Step 3. Set transaction’s scope to connection’s object store set.
+                // Closing during upgrade leaves the committed schema intact, but
+                // the open request must not return a closed connection.
+                if upgraded && request.connection().close_pending() {
+                    self.dispatch_error(cx, name, id, Error::Abort(None));
+                    return;
+                }
                 let connection = request.get_or_init_connection(
                     cx,
                     &self.global(),

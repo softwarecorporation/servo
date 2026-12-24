@@ -63,9 +63,6 @@ pub struct IDBTransaction {
     committing: Cell<bool>,
     commit_started: Cell<bool>,
     version_change_old_version: Cell<Option<u64>>,
-    // https://w3c.github.io/IndexedDB/#abort-an-upgrade-transaction
-    // Step 4. NOTE: This reverts the value of objectStoreNames returned by the IDBDatabase object.
-    version_change_old_object_store_names: DomRefCell<Option<Vec<DOMString>>>,
     // https://w3c.github.io/IndexedDB/#transaction-concept
     // “A transaction optionally has a cleanup event loop which is an event loop.”
     #[no_trace]
@@ -111,10 +108,6 @@ impl IDBTransaction {
             committing: Cell::new(false),
             commit_started: Cell::new(false),
             version_change_old_version: Cell::new(None),
-            version_change_old_object_store_names: DomRefCell::new(
-                (mode == IDBTransactionMode::Versionchange)
-                    .then(|| connection.object_store_names_snapshot()),
-            ),
             cleanup_event_loop: Cell::new(None),
             registered_in_global: Cell::new(false),
             pending_request_count: Cell::new(0),
@@ -489,14 +482,7 @@ impl IDBTransaction {
             // https://w3c.github.io/IndexedDB/#abort-an-upgrade-transaction
             // Step 4. Set connection’s object store set to the set of object stores in database if database previously existed,
             // or the empty set if database was newly created.
-            if let Some(names) = self
-                .version_change_old_object_store_names
-                .borrow()
-                .as_ref()
-                .cloned()
-            {
-                self.db.restore_object_store_names(names);
-            }
+            self.db.restore_object_store_names(&self.object_store_names);
             self.restore_associated_object_store_handles_after_abort(cx);
         }
         self.abort_initiated.set(true);
@@ -608,7 +594,6 @@ impl IDBTransaction {
                 // Step 6: When a transaction is committed or aborted, its state is set to finished.
                 this.finished.set(true);
                 this.version_change_old_version.set(None);
-                this.version_change_old_object_store_names.borrow_mut().take();
                 this.notify_backend_transaction_finished();
                 if this.registered_in_global.get() {
                     this.global().get_indexeddb(cx).unregister_indexeddb_transaction(&this);
@@ -632,9 +617,6 @@ impl IDBTransaction {
                 this.committing.set(false);
                 this.commit_started.set(false);
                 this.version_change_old_version.set(None);
-                this.version_change_old_object_store_names
-                    .borrow_mut()
-                    .take();
                 if this.mode == IDBTransactionMode::Versionchange {
                     // https://w3c.github.io/IndexedDB/#commit-transaction
                     // Step 5.1: If transaction is an upgrade transaction, then set transaction’s connection’s

@@ -2,8 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::rc::Rc;
+
 use dom_struct::dom_struct;
-use itertools::Itertools;
 use js::context::JSContext;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 
@@ -15,42 +16,40 @@ use crate::dom::globalscope::GlobalScope;
 #[dom_struct]
 pub(crate) struct DOMStringList {
     reflector_: Reflector,
-    strings: Vec<DOMString>,
+    #[conditional_malloc_size_of]
+    strings: Rc<Vec<DOMString>>,
 }
 
 impl DOMStringList {
-    pub(crate) fn new_inherited(strings: Vec<DOMString>) -> DOMStringList {
-        DOMStringList {
-            reflector_: Reflector::new(),
-            strings,
-        }
-    }
-
     pub(crate) fn new(
         cx: &mut JSContext,
         global: &GlobalScope,
-        strings: Vec<DOMString>,
+        strings: Rc<Vec<DOMString>>,
     ) -> DomRoot<DOMStringList> {
-        reflect_dom_object_with_cx(Box::new(DOMStringList::new_inherited(strings)), global, cx)
+        let list = Self {
+            reflector_: Reflector::new(),
+            strings,
+        };
+        reflect_dom_object_with_cx(Box::new(list), global, cx)
+    }
+
+    pub(crate) fn snapshot(&self) -> Rc<Vec<DOMString>> {
+        self.strings.clone()
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#sorted-name-list>
+    pub(crate) fn compare_names(left: &DOMString, right: &DOMString) -> std::cmp::Ordering {
+        left.str().encode_utf16().cmp(right.str().encode_utf16())
+    }
+
     pub(crate) fn new_sorted<'a>(
         cx: &mut JSContext,
         global: &GlobalScope,
         strings: impl IntoIterator<Item = &'a DOMString>,
     ) -> DomRoot<DOMStringList> {
-        let sorted = strings
-            .into_iter()
-            .map(|dom_string| dom_string.str().encode_utf16().collect::<Vec<u16>>())
-            .sorted_unstable()
-            .map(|utf16_str| {
-                String::from_utf16(utf16_str.as_slice())
-                    .expect("can't convert object store name from utf16 back to utf8")
-                    .into()
-            })
-            .collect();
-        Self::new(cx, global, sorted)
+        let mut sorted: Vec<_> = strings.into_iter().cloned().collect();
+        sorted.sort_unstable_by(Self::compare_names);
+        Self::new(cx, global, Rc::new(sorted))
     }
 }
 
