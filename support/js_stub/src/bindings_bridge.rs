@@ -543,6 +543,7 @@ pub(crate) fn create_function(
     op: Native,
     construct: Option<Native>,
     length: i32,
+    html_constructor: bool,
 ) -> Option<*mut jsapi::JSObject> {
     let index = CALLS.with(|calls| {
         let mut calls = calls.borrow_mut();
@@ -551,7 +552,7 @@ pub(crate) fn create_function(
         Some(index)
     })?;
     let data = v8::Integer::new_from_unsigned(cs, index);
-    let function = v8::Function::builder(native_callback)
+    let function = v8::Function::builder(native_callback::<false>)
         .data(data.into())
         .constructor_behavior(if construct.is_some() {
             v8::ConstructorBehavior::Allow
@@ -561,12 +562,27 @@ pub(crate) fn create_function(
         .length(length)
         .build(cs)?;
     function.set_name(v8::String::new(cs, name)?);
-    let handle = v8_glue::store_object(cs, function.into());
+    // An ordinary V8 constructor reads newTarget.prototype to allocate `this`
+    // before HTML can check the registry. Intercept only [[Construct]] instead.
+    let public = if html_constructor {
+        let handler = v8::Object::new(cs);
+        handler.set_prototype(cs, v8::null(cs).into())?.then_some(())?;
+        let trap = v8::Function::builder(native_callback::<true>)
+            .data(data.into())
+            .constructor_behavior(v8::ConstructorBehavior::Throw)
+            .build(cs)?;
+        let key = v8::String::new(cs, "construct")?;
+        handler.create_data_property(cs, key.into(), trap.into())?.then_some(())?;
+        v8::Proxy::new(cs, function.into(), handler)?.into()
+    } else {
+        function.into()
+    };
+    let handle = v8_glue::store_object(cs, public);
     CALLS.with(|calls| calls.borrow_mut()[index as usize].1 = handle);
     Some(handle)
 }
 
-fn native_callback(
+fn native_callback<const HTML_TRAP: bool>(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     rv: v8::ReturnValue,
@@ -579,13 +595,24 @@ fn native_callback(
         return;
     };
     let _realm = v8_glue::enter_binding_realm(scope);
-    invoke_native(scope, args, rv, op, callee, construct, false);
+    if HTML_TRAP {
+        // construct(target, argumentsList, newTarget). [HTMLConstructor] takes
+        // no IDL arguments; the public proxy, not the target, is the callee.
+        let mut vp = [
+            jsapi::JSVal::from_object(callee),
+            jsapi::JSVal::undefined(),
+            v8_to_jsval(scope, args.get(2)),
+        ];
+        dispatch_native(scope, rv, construct.expect("HTML constructor"), &mut vp, true, None);
+    } else {
+        invoke_native(scope, args, rv, op, callee, construct, false);
+    }
 }
 
 fn invoke_native(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue,
+    rv: v8::ReturnValue,
     op: Native,
     callee: *mut jsapi::JSObject,
     construct: Option<Native>,
@@ -641,6 +668,18 @@ fn invoke_native(
     } else {
         op
     };
+    dispatch_native(scope, rv, op, vp, constructing, setter_value);
+}
+
+fn dispatch_native(
+    scope: &mut v8::PinScope,
+    mut rv: v8::ReturnValue,
+    op: Native,
+    vp: &mut [jsapi::JSVal],
+    constructing: bool,
+    setter_value: Option<v8_glue::CallbackString>,
+) {
+    let argc = vp.len() - 2 - usize::from(constructing);
     let previous = CONSTRUCTING.with(|slot| {
         slot.replace(if constructing {
             vp.as_mut_ptr()

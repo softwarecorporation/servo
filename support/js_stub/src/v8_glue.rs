@@ -719,7 +719,7 @@ pub fn js_new_object() -> *mut jsapi::JSObject {
 
 pub fn callback_interface(name: &std::ffi::CStr, call: jsapi::NativeCallback) -> *mut jsapi::JSObject {
     with_scope(|scope| {
-        crate::bindings_bridge::create_function(scope, name.to_str().ok()?, call, None, 0)
+        crate::bindings_bridge::create_function(scope, name.to_str().ok()?, call, None, 0, false)
     })
     .expect("create WebIDL callback interface")
 }
@@ -749,13 +749,14 @@ pub fn interface_constructor(
     name: &std::ffi::CStr,
     prototype: *mut jsapi::JSObject,
     length: i32,
+    html_constructor: bool,
 ) -> *mut jsapi::JSObject {
     let handle = with_scope(|scope| {
         use v8::PropertyAttribute as Attr;
         let handle = crate::bindings_bridge::create_function(
-            scope, name.to_str().ok()?, call, Some(construct), length,
+            scope, name.to_str().ok()?, call, Some(construct), length, html_constructor,
         )?;
-        let ctor = v8::Local::<v8::Function>::try_from(object_value(scope, handle)?).ok()?;
+        let ctor = object_local(scope, handle)?;
         let proto = v8::Local::new(scope, lookup_object(prototype)?);
         let key = v8::String::new(scope, "prototype")?;
         let attrs = Attr::DONT_ENUM | Attr::DONT_DELETE | Attr::READ_ONLY;

@@ -3894,6 +3894,7 @@ create_noncallback_interface_object::<D>(cx,
                                     prototype.handle(),
                                     {properties['name']},
                                     {properties['length']},
+                                    {str(self.descriptor.hasHTMLConstructor()).lower()},
                                     {properties['legacyWindowAliases']},
                                     interface.handle_mut());
 assert!(!interface.is_null());"""))

@@ -214,6 +214,7 @@ pub(crate) fn create_noncallback_interface_object<D: DomTypes>(
     interface_prototype_object: HandleObject,
     name: &CStr,
     length: u32,
+    html_constructor: bool,
     legacy_window_alias_names: &[&CStr],
     mut rval: MutableHandleObject,
 ) {
@@ -226,6 +227,7 @@ pub(crate) fn create_noncallback_interface_object<D: DomTypes>(
         name,
         interface_prototype_object.get(),
         i32::try_from(length).expect("constructor arity"),
+        html_constructor,
     );
     rval.set(js::v8_glue::set_prototype(constructor, *proto));
     define_guarded_methods::<D>(cx, rval.handle(), static_methods, global);
@@ -257,6 +259,7 @@ pub(crate) fn create_named_constructors(
             name,
             interface_prototype_object.get(),
             i32::try_from(arity).expect("constructor arity"),
+            false,
         ));
         js::v8_glue::define_interface(global.get(), name, constructor.get());
     }
