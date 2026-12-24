@@ -65,11 +65,14 @@ impl StylesheetContentsCacheKey {
 }
 
 thread_local! {
-    static STYLESHEETCONTENTS_CACHE: RefCell<HashMap<StylesheetContentsCacheKey, ServoArc<StylesheetContents>>> =
-       RefCell::default();
+    static STYLESHEETCONTENTS_CACHE: RefCell<StylesheetContentsCache> = RefCell::default();
 }
 
-pub(crate) struct StylesheetContentsCache;
+#[derive(Default)]
+pub(crate) struct StylesheetContentsCache {
+    entries: HashMap<StylesheetContentsCacheKey, ServoArc<StylesheetContents>>,
+    sweep_at: usize,
+}
 
 impl StylesheetContentsCache {
     fn contents_can_be_cached(contents: &StylesheetContents, shared_lock: &SharedRwLock) -> bool {
@@ -92,8 +95,18 @@ impl StylesheetContentsCache {
     ) {
         let cache_key =
             StylesheetContentsCacheKey::new(stylesheet_text, url_data.as_str(), quirks_mode);
-        STYLESHEETCONTENTS_CACHE.with_borrow_mut(|stylesheetcontents_cache| {
-            let entry = stylesheetcontents_cache.entry(cache_key);
+        STYLESHEETCONTENTS_CACHE.with_borrow_mut(|cache| {
+            // Keep recently detached sheets reusable, but don't retain every distinct
+            // style block for the lifetime of the script thread. Only the map owns
+            // idle keys. Live keys need the map's reference for copy-on-write.
+            if cache.entries.len() >= cache.sweep_at {
+                cache
+                    .entries
+                    .retain(|key, _| Rc::strong_count(&key.stylesheet_text) > 1);
+                let live = cache.entries.len();
+                cache.sweep_at = live + live.max(64);
+            }
+            let entry = cache.entries.entry(cache_key);
             match entry {
                 Entry::Occupied(occupied_entry) => {
                     // Use a copy of the cache key from `Entry` instead of the newly created one above
@@ -132,8 +145,6 @@ impl StylesheetContentsCache {
     }
 
     pub(crate) fn remove(cache_key: StylesheetContentsCacheKey) {
-        STYLESHEETCONTENTS_CACHE.with_borrow_mut(|stylesheetcontents_cache| {
-            stylesheetcontents_cache.remove(&cache_key)
-        });
+        STYLESHEETCONTENTS_CACHE.with_borrow_mut(|cache| cache.entries.remove(&cache_key));
     }
 }

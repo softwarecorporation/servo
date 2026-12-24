@@ -232,7 +232,8 @@ impl HTMLStyleElement {
 
     pub(crate) fn will_modify_stylesheet(&self, cx: &mut JSContext) {
         if let Some(stylesheet_with_owned_contents) = self.create_owned_contents_stylesheet() {
-            self.remove_stylesheet();
+            // Only the backing sheet changes. Keep the owner and its reflected rules live.
+            self.unregister_stylesheet();
             if let Some(cssom_stylesheet) = self.cssom_stylesheet.get() {
                 let guard = stylesheet_with_owned_contents.shared_lock.read();
                 cssom_stylesheet.update_style_stylesheet(&stylesheet_with_owned_contents, &guard);
@@ -307,6 +308,10 @@ impl HTMLStyleElement {
 
     fn remove_stylesheet(&self) {
         self.clean_stylesheet_ownership();
+        self.unregister_stylesheet();
+    }
+
+    fn unregister_stylesheet(&self) {
         if let Some(s) = self.stylesheet.borrow_mut().take() {
             self.stylesheet_list_owner()
                 .remove_stylesheet(StylesheetSource::Element(Dom::from_ref(self.upcast())), &s);
