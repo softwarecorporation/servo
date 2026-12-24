@@ -376,7 +376,14 @@ impl ModuleTree {
             // FIXME(#37553): Is this the correct current settings object?
             None => (global, &global.api_base_url()),
         };
+        Self::resolve_with_base(global, base_url, specifier)
+    }
 
+    fn resolve_with_base(
+        global: &GlobalScope,
+        base_url: &ServoUrl,
+        specifier: &str,
+    ) -> Fallible<ServoUrl> {
         // Step 4. Let importMap be an empty import map.
         // Step 5. If settingsObject's global object implements Window, then set importMap to settingsObject's
         // global object's import map.
@@ -727,8 +734,8 @@ pub(crate) fn initialize_module_hooks() {
 fn import_meta_resolve(cx: &mut JSContext, base: String, specifier: String) -> Option<String> {
     let realm = CurrentRealm::assert(cx);
     let global = GlobalScope::from_current_realm(&realm);
-    let script = ModuleScript::from_origin((base, None))?;
-    ModuleTree::resolve_module_specifier(&global, Some(&script), &specifier)
+    let base_url = global.module_base_url(&base)?;
+    ModuleTree::resolve_with_base(&global, &base_url, &specifier)
         .ok()
         .map(|url| url.as_str().to_owned())
 }

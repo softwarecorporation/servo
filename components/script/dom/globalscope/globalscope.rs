@@ -381,6 +381,10 @@ pub(crate) struct GlobalScope {
     /// <https://html.spec.whatwg.org/multipage/#import-maps>
     import_map: DomRefCell<ImportMap>,
 
+    /// Share a parsed base across consecutive import.meta.resolve calls, never their results.
+    #[no_trace]
+    last_module_base: DomRefCell<Option<ServoUrl>>,
+
     /// <https://html.spec.whatwg.org/multipage/#resolved-module-set>
     resolved_module_set: DomRefCell<HashSet<ResolvedModule>>,
 
@@ -729,6 +733,7 @@ impl GlobalScope {
             count_queuing_strategy_size_function: OnceCell::new(),
             notification_permission_request_callback_map: Default::default(),
             import_map: Default::default(),
+            last_module_base: Default::default(),
             resolved_module_set: Default::default(),
             font_context,
             fetch_group: Default::default(),
@@ -3339,6 +3344,16 @@ impl GlobalScope {
 
     pub(crate) fn import_map_mut(&self) -> RefMut<'_, ImportMap> {
         self.import_map.borrow_mut()
+    }
+
+    pub(crate) fn module_base_url(&self, serialized: &str) -> Option<ServoUrl> {
+        let mut last = self.last_module_base.borrow_mut();
+        if let Some(url) = last.as_ref().filter(|url| url.as_str() == serialized) {
+            return Some(url.clone());
+        }
+        let url = ServoUrl::parse(serialized).ok()?;
+        *last = Some(url.clone());
+        Some(url)
     }
 
     pub(crate) fn resolved_module_set(&self) -> Ref<'_, HashSet<ResolvedModule>> {
