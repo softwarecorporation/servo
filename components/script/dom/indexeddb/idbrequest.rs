@@ -220,12 +220,13 @@ impl RequestListener {
                     };
                 },
                 IdbResult::Values(serialized_values) => {
-                    rooted!(&in(cx) let mut values = vec![JSVal::default(); serialized_values.len()]);
-                    for (i, serialized_data) in serialized_values.into_iter().enumerate() {
+                    use js::structured_clone::{ReadTarget, StoredArray};
+                    let mut values = StoredArray::default();
+                    for serialized_data in serialized_values {
                         let result = postcard::from_bytes(&serialized_data)
                             .map_err(|_| Error::Data(None))
                             .and_then(|data| {
-                                structuredclone::read(cx, &global, data, values.handle_mut_at(i))
+                                structuredclone::read_into(cx, &global, data, ReadTarget::Array(&mut values))
                             });
                         if let Err(e) = result {
                             warn!("Error reading structuredclone data");
@@ -239,7 +240,7 @@ impl RequestListener {
                             return;
                         };
                     }
-                    answer.handle_mut().set(js::v8_glue::sequence_to_jsval(values.take()));
+                    answer.handle_mut().set(values.finish());
                 },
                 IdbResult::Count(count) => {
                     answer.handle_mut().set(DoubleValue(count as f64));

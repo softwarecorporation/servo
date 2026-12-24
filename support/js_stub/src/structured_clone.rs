@@ -238,11 +238,27 @@ impl v8::ValueDeserializerImpl for Reader {
 struct BufferReader;
 impl v8::ValueDeserializerImpl for BufferReader {}
 
-pub fn read(
-    data: &[u8],
-    host: &mut impl HostReader,
-    destination: Destination,
-) -> Option<JSVal> {
+/// Hold decoded rows only until the result array owns them. Registering every
+/// row as a JSVal would keep each object alive independently of that array.
+#[derive(Default)]
+pub struct StoredArray(Vec<v8::Global<v8::Value>>);
+
+impl StoredArray {
+    pub fn finish(self) -> JSVal {
+        with_scope(|scope| {
+            let values: Vec<_> = self.0.iter().map(|v| v8::Local::new(scope, v)).collect();
+            let array = v8::Array::new_with_elements(scope, &values);
+            v8_to_jsval(scope, array.into())
+        })
+    }
+}
+
+pub enum ReadTarget<'a> {
+    Value(crate::rust::MutableHandleValue<'a>, Destination),
+    Array(&'a mut StoredArray),
+}
+
+pub fn read(data: &[u8], host: &mut impl HostReader, mut target: ReadTarget<'_>) -> Option<()> {
     // V8 forbids even Map builtins during ReadHostObject. Construct reflectors
     // before borrowing the isolate, including for asynchronous message delivery.
     let (body, len) = data.split_last_chunk::<8>()?;
@@ -285,11 +301,16 @@ pub fn read(
         if graph.read_header(context) != Some(true) {
             return None;
         }
-        let native_return = matches!(destination, Destination::NativeReturn(_));
-        let (stores, chunks) = match destination {
-            Destination::Stored => (Vec::new(), Vec::new()),
-            Destination::NativeReturn(stores) => (stores, Vec::new()),
-            Destination::Worker(chunks) => (Vec::new(), chunks),
+        let (stores, chunks) = match &mut target {
+            ReadTarget::Value(_, Destination::NativeReturn(stores)) => {
+                (std::mem::take(stores), Vec::new())
+            },
+            ReadTarget::Value(_, Destination::Worker(chunks)) => {
+                (Vec::new(), std::mem::take(chunks))
+            },
+            ReadTarget::Value(_, Destination::Stored) | ReadTarget::Array(_) => {
+                (Vec::new(), Vec::new())
+            },
         };
         let mut stores = stores.into_iter();
         let mut chunks = chunks.into_iter();
@@ -312,14 +333,23 @@ pub fn read(
             graph.transfer_array_buffer(id, buffer);
         }
         let value = graph.read_value(context)?;
-        if native_return
+        let (mut out, destination) = match target {
+            ReadTarget::Value(out, destination) => (out, destination),
+            ReadTarget::Array(array) => {
+                array.0.push(v8::Global::new(scope, value));
+                return Some(());
+            },
+        };
+        if matches!(destination, Destination::NativeReturn(_))
             && let Ok(object) = v8::Local::<v8::Object>::try_from(value)
             && object_handle(scope, object).is_none()
         {
-            return Some(JSVal::from_object(crate::v8_glue::store_return_object(
+            out.set(JSVal::from_object(crate::v8_glue::store_return_object(
                 scope, object,
             )));
+        } else {
+            out.set(v8_to_jsval(scope, value));
         }
-        Some(v8_to_jsval(scope, value))
+        Some(())
     })
 }

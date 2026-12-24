@@ -3599,6 +3599,60 @@ mod tests {
     }
 
     #[test]
+    fn stored_rows_are_owned_by_the_result_array() {
+        use crate::structured_clone::{
+            self, Destination, HostReader, HostWriter, ReadTarget, StoredArray,
+        };
+        struct Plain;
+        impl HostWriter for Plain {
+            fn can_transfer(&self, _: *mut jsapi::JSObject) -> bool {
+                false
+            }
+            fn transfer(&mut self, _: *mut jsapi::JSObject) -> Option<(u32, u64)> {
+                None
+            }
+            fn serialize(&mut self, _: *mut jsapi::JSObject) -> Option<(u32, u32, u32)> {
+                None
+            }
+        }
+        impl HostReader for Plain {
+            fn receive(&mut self, _: u32, _: u64) -> Option<*mut jsapi::JSObject> {
+                None
+            }
+            fn deserialize(&mut self, _: u32, _: u32, _: u32) -> Option<*mut jsapi::JSObject> {
+                None
+            }
+        }
+
+        create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let original =
+            evaluate_script_value("({date: new Date(42), data: new Uint8Array([9])})").unwrap();
+        let bytes =
+            structured_clone::write(original, &[], &mut Plain, &mut Destination::Stored).unwrap();
+        let roots = || OBJECT_MAP.with_borrow(|map| map.len());
+        let before = roots();
+        let mut rows = StoredArray::default();
+        for _ in 0..128 {
+            structured_clone::read(&bytes, &mut Plain, ReadTarget::Array(&mut rows)).unwrap();
+        }
+        assert_eq!(roots(), before);
+        collect_garbage();
+        let result = rows.finish();
+        assert_eq!(roots(), before + 1);
+        let weak = with_scope(|scope| {
+            let array = object_local(scope, result.to_object()).unwrap();
+            let first = array.get_index(scope, 0).unwrap();
+            let last = array.get_index(scope, 127).unwrap();
+            assert!(!first.strict_equals(last));
+            let weak = v8::Weak::new(scope, first);
+            assert_eq!(array.delete_index(scope, 0), Some(true));
+            weak
+        });
+        collect_garbage();
+        assert!(weak.is_empty());
+    }
+
+    #[test]
     fn cached_modules_do_not_retain_finished_imports() {
         create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
         for (source, expected) in [

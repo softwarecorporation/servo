@@ -10,7 +10,7 @@ use js::jsapi::{Heap, JSObject};
 use js::realm::CurrentRealm;
 use js::rust::wrappers2::JS_IsExceptionPending;
 use js::rust::{CustomAutoRooterGuard, HandleValue, MutableHandleValue};
-use js::structured_clone::{self, Destination, HostReader, HostWriter};
+use js::structured_clone::{self, Destination, HostReader, HostWriter, ReadTarget};
 use rustc_hash::FxHashMap;
 use script_bindings::conversions::IDLInterface;
 use servo_base::id::{
@@ -510,8 +510,7 @@ pub(crate) fn read_worker(
         cx,
         global,
         message.data,
-        rval,
-        Destination::Worker(message.buffers),
+        ReadTarget::Value(rval, Destination::Worker(message.buffers)),
     )
 }
 
@@ -524,7 +523,7 @@ pub(crate) fn clone_into(
 ) -> Fallible<()> {
     let mut destination = Destination::NativeReturn(Vec::new());
     let data = write_with_transfers(cx, message, Some(transfer), &mut destination)?;
-    read_into(cx, global, data, rval, destination)?;
+    read_into(cx, global, data, ReadTarget::Value(rval, destination))?;
     Ok(())
 }
 
@@ -579,21 +578,14 @@ pub(crate) fn read(
     data: StructuredSerializedData,
     rval: MutableHandleValue,
 ) -> Fallible<Vec<DomRoot<MessagePort>>> {
-    read_into(
-        cx,
-        global,
-        data,
-        rval,
-        structured_clone::Destination::Stored,
-    )
+    read_into(cx, global, data, ReadTarget::Value(rval, Destination::Stored))
 }
 
-fn read_into(
+pub(crate) fn read_into(
     cx: &mut JSContext,
     global: &GlobalScope,
     mut data: StructuredSerializedData,
-    mut rval: MutableHandleValue,
-    destination: structured_clone::Destination,
+    target: ReadTarget<'_>,
 ) -> Fallible<Vec<DomRoot<MessagePort>>> {
     // AutoRealm switches globals, but its context token is not the caller's context.
     let mut context = *cx;
@@ -625,7 +617,7 @@ fn read_into(
         data: &mut sc_reader,
         ports: Vec::new(),
     };
-    let Some(value) = structured_clone::read(&data.serialized, &mut host, destination) else {
+    let Some(()) = structured_clone::read(&data.serialized, &mut host, target) else {
         return Err(if unsafe { JS_IsExceptionPending(host.cx) } {
             Error::JSFailed
         } else {
@@ -635,6 +627,5 @@ fn read_into(
     if host.data.port_impls.is_some() {
         return Err(Error::DataClone(None));
     }
-    rval.set(value);
     Ok(host.ports)
 }
