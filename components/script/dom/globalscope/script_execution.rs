@@ -254,6 +254,7 @@ impl GlobalScope {
 
             if let Some(record) = &module_tree.javascript
                 && !record.evaluate()
+                && js::v8_glue::is_exception_pending()
             {
                 module_tree.set_rethrow_error(RethrowError::from_pending_exception(cx));
                 module_tree.report_error(cx, self);

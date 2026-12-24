@@ -2761,6 +2761,7 @@ impl Document {
         // Step 6. Run any unloading document cleanup steps for document that
         // are defined by this specification and other applicable specifications.
         self.unloading_cleanup_steps();
+        exited_window.as_global_scope().revoke_object_urls();
 
         // Step 7. Remove any tasks whose document is document from any task queue
         // (without running those tasks).

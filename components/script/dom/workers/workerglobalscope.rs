@@ -16,7 +16,7 @@ use encoding_rs::UTF_8;
 use fonts::FontContext;
 use headers::{HeaderMapExt, ReferrerPolicy as ReferrerPolicyHeader};
 use js::context::JSContext;
-use js::jsapi::{Heap, JSContext as RawJSContext, Value};
+use js::jsapi::{Heap, Value};
 use js::realm::CurrentRealm;
 use js::rust::{HandleValue, MutableHandleValue, ParentRuntime};
 use mime::Mime;
@@ -449,6 +449,7 @@ impl WorkerGlobalScope {
 
     /// Clear various items when the worker event-loop shuts-down.
     pub(crate) fn clear_js_runtime(&self) {
+        self.upcast::<GlobalScope>().clean_up_all_file_resources();
         self.upcast::<GlobalScope>()
             .remove_web_messaging_and_dedicated_workers_infra();
 
@@ -601,7 +602,6 @@ impl WorkerGlobalScope {
     }
 
     /// onComplete algorithm defined inside <https://html.spec.whatwg.org/multipage/#run-a-worker>
-    #[expect(unsafe_code)]
     pub(crate) fn on_complete(&self, cx: &mut JSContext, script: Option<Script>) {
         // Step 1. If script is null or if script's error to rethrow is non-null, then:
         let script = match script {
@@ -626,11 +626,6 @@ impl WorkerGlobalScope {
             },
         };
 
-        unsafe {
-            // Handle interrupt requests
-            js::rust::wrappers2::JS_AddInterruptCallback(cx, Some(interrupt_callback));
-        }
-
         if self.is_closing() {
             return;
         }
@@ -639,6 +634,15 @@ impl WorkerGlobalScope {
             let mut realm = enter_auto_realm(cx, self);
             let cx = &mut realm.current_realm();
             define_all_exposed_interfaces(cx, self.upcast());
+            self.runtime
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .thread_safe_js_context()
+                .enable_worker_termination();
+            if self.is_closing() {
+                return;
+            }
             // Step 9. Set inside settings's execution ready flag.
             self.execution_ready.store(true, Ordering::Relaxed);
             match script {
@@ -1132,23 +1136,6 @@ impl WorkerGlobalScope {
             _ => debug!("got an unusable devtools control message inside the worker!"),
         }
     }
-}
-
-#[expect(unsafe_code)]
-unsafe extern "C" fn interrupt_callback(cx: *mut RawJSContext) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(std::ptr::NonNull::new(cx).unwrap()) };
-    let realm = CurrentRealm::assert(&mut cx);
-
-    let global = GlobalScope::from_current_realm(&realm);
-
-    // If we are running the debugger script, just exit immediately.
-    let Some(worker) = global.downcast::<WorkerGlobalScope>() else {
-        return false;
-    };
-
-    // A false response causes the script to terminate.
-    !worker.is_closing()
 }
 
 struct WorkerCspProcessor {

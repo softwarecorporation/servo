@@ -151,6 +151,14 @@ impl FileManager {
             FileManagerThreadMsg::DecRef(id, origin, sender) => {
                 let _ = sender.send(self.store.dec_ref(&id, &origin));
             },
+            FileManagerThreadMsg::ReleaseBlobResources { files, urls, origin } => {
+                for id in urls {
+                    let _ = self.store.set_blob_url_validity(false, &id, &origin);
+                }
+                for id in files {
+                    let _ = self.store.dec_ref(&id, &origin);
+                }
+            },
             FileManagerThreadMsg::RevokeBlobURL(id, origin, sender) => {
                 let _ = sender.send(self.store.set_blob_url_validity(false, &id, &origin));
             },

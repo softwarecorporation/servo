@@ -3463,7 +3463,7 @@ unsafe {{
     rooted!(&in(cx) let mut obj = ptr::null_mut::<JSObject>());
     create_global_object::<D>(
         cx,
-        &Class.get().base,
+        Class.get(),
         raw.as_ptr() as *const libc::c_void,
         obj.handle_mut(),
         origin,

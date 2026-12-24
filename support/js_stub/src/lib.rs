@@ -4971,13 +4971,16 @@ pub mod rust {
         }
     }
 
-    pub struct Runtime;
+    #[derive(Default)]
+    pub struct Runtime {
+        interrupt: ThreadSafeJSContext,
+    }
     impl Runtime {
         pub fn new(_engine: JSEngineHandle) -> Self {
-            Self
+            Self::default()
         }
         pub unsafe fn create_with_parent(_parent: ParentRuntime) -> Self {
-            Self
+            Self::default()
         }
         pub fn prepare_for_new_child(&self) -> ParentRuntime {
             ParentRuntime
@@ -4995,7 +4998,7 @@ pub mod rust {
             ptr::null_mut()
         }
         pub fn thread_safe_js_context(&self) -> ThreadSafeJSContext {
-            ThreadSafeJSContext
+            self.interrupt.clone()
         }
     }
 
@@ -5302,10 +5305,27 @@ pub mod rust {
     pub struct JSEngineHandle;
     pub struct ParentRuntime;
     pub struct Stencil;
-    #[derive(Clone)]
-    pub struct ThreadSafeJSContext;
+    #[derive(Clone, Default)]
+    pub struct ThreadSafeJSContext {
+        #[cfg(feature = "v8")]
+        worker: std::sync::Arc<std::sync::OnceLock<rusty_v8::IsolateHandle>>,
+    }
     impl ThreadSafeJSContext {
-        pub fn request_interrupt_callback(&self) {}
+        /// The parent receives the handle before the worker's realm exists. Only
+        /// arm it after WebIDL setup, when termination can unwind user script.
+        #[cfg(feature = "v8")]
+        pub fn enable_worker_termination(&self) {
+            self.worker.get_or_init(|| {
+                crate::v8_glue::with_scope(|scope| scope.thread_safe_handle())
+            });
+        }
+
+        pub fn request_interrupt_callback(&self) {
+            #[cfg(feature = "v8")]
+            if let Some(worker) = self.worker.get() {
+                worker.terminate_execution();
+            }
+        }
     }
     impl JSEngine {
         pub fn init() -> Result<Self, ()> {

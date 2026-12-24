@@ -222,6 +222,10 @@ pub(crate) struct GlobalScope {
     /// The blobs managed by this global, if any.
     blob_state: DomRefCell<HashMapTracedValues<BlobId, BlobInfo, FxBuildHasher>>,
 
+    /// A URL belongs to its creator, which can differ from the Blob's realm.
+    #[no_trace]
+    object_urls: DomRefCell<HashSet<Uuid>>,
+
     /// <https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-registration-object-map>
     registration_map: DomRefCell<
         HashMapTracedValues<
@@ -428,9 +432,6 @@ pub(crate) struct BlobInfo {
     /// The data and logic backing the DOM object.
     #[no_trace]
     blob_impl: BlobImpl,
-    /// Whether this blob has an outstanding URL,
-    /// <https://w3c.github.io/FileAPI/#url>.
-    has_url: bool,
 }
 
 /// The result of looking-up the data for a Blob,
@@ -692,6 +693,7 @@ impl GlobalScope {
             broadcast_channel_state: DomRefCell::new(BroadcastChannelState::UnManaged),
             constellation_interest_counts: RefCell::new(HashMap::new()),
             blob_state: Default::default(),
+            object_urls: Default::default(),
             eventtarget: EventTarget::new_inherited(),
             registration_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             indexeddb: Default::default(),
@@ -1744,7 +1746,6 @@ impl GlobalScope {
         let blob_info = BlobInfo {
             blob_impl,
             tracker: BlobTracker::Blob(WeakRef::new(dom_blob)),
-            has_url: false,
         };
 
         self.track_blob_info(blob_info, blob_id);
@@ -1757,54 +1758,83 @@ impl GlobalScope {
         let blob_info = BlobInfo {
             blob_impl,
             tracker: BlobTracker::File(WeakRef::new(file)),
-            has_url: false,
         };
 
         self.track_blob_info(blob_info, blob_id);
     }
 
-    /// Clean-up any file or blob that is unreachable from script,
-    /// unless it has an oustanding blob url.
+    pub(crate) fn create_object_url_id(&self, blob: &Blob) -> Uuid {
+        let id = blob.get_blob_url_id();
+        self.object_urls.borrow_mut().insert(id);
+        id
+    }
+
+    pub(crate) fn revoke_object_url(&self, id: Uuid) {
+        let origin = self.origin().immutable().clone();
+        let (tx, rx) = profile_generic_channel::channel(self.time_profiler_chan().clone()).unwrap();
+        self.send_to_file_manager(FileManagerThreadMsg::RevokeBlobURL(id, origin, tx));
+        if let Ok(Ok(())) = rx.recv() {
+            self.object_urls.borrow_mut().remove(&id);
+        }
+    }
+
+    pub(crate) fn revoke_object_urls(&self) {
+        self.release_blob_resources(Vec::new(), self.object_urls.borrow_mut().drain().collect());
+    }
+
+    /// The file manager retains URL and request claims independently of script references.
     /// <https://w3c.github.io/FileAPI/#lifeTime>
     fn perform_a_blob_garbage_collection_checkpoint(&self) {
         let mut blob_state = self.blob_state.borrow_mut();
-        blob_state.0.retain(|_id, blob_info| {
-            let garbage_collected = match &blob_info.tracker {
+        // An unpromoted slice references the original data by ID, not by a DOM root.
+        let mut parents = HashSet::<_, FxBuildHasher>::default();
+        let mut dead = Vec::new();
+        for (id, info) in &blob_state.0 {
+            let garbage_collected = match &info.tracker {
                 BlobTracker::File(weak) => weak.root().is_none(),
                 BlobTracker::Blob(weak) => weak.root().is_none(),
             };
-            if garbage_collected && !blob_info.has_url {
-                if let BlobData::File(f) = blob_info.blob_impl.blob_data() {
-                    self.decrement_file_ref(f.get_id());
-                }
-                false
-            } else {
-                true
+            if garbage_collected {
+                dead.push(*id);
+            } else if let BlobData::Sliced(parent, _) = info.blob_impl.blob_data() {
+                parents.insert(*parent);
             }
-        });
+        }
+        let mut files = Vec::new();
+        for id in dead {
+            if !parents.contains(&id) &&
+                let Some(info) = blob_state.0.remove(&id) &&
+                let BlobData::File(file) = info.blob_impl.blob_data()
+            {
+                files.push(file.get_id());
+            }
+        }
+        self.release_blob_resources(files, Vec::new());
     }
 
-    /// Clean-up all file related resources on document unload.
+    /// Release file resources on document unload or worker shutdown.
     /// <https://w3c.github.io/FileAPI/#lifeTime>
     pub(crate) fn clean_up_all_file_resources(&self) {
-        self.blob_state
+        let files = self
+            .blob_state
             .borrow_mut()
             .drain()
-            .for_each(|(_id, blob_info)| {
-                if let BlobData::File(f) = blob_info.blob_impl.blob_data() {
-                    self.decrement_file_ref(f.get_id());
-                }
-            });
+            .filter_map(|(_, info)| match info.blob_impl.blob_data() {
+                BlobData::File(file) => Some(file.get_id()),
+                _ => None,
+            })
+            .collect();
+        self.release_blob_resources(files, self.object_urls.borrow_mut().drain().collect());
     }
 
-    fn decrement_file_ref(&self, id: Uuid) {
-        let origin = self.origin().immutable().clone();
-
-        let (tx, rx) = profile_generic_channel::channel(self.time_profiler_chan().clone()).unwrap();
-
-        let msg = FileManagerThreadMsg::DecRef(id, origin, tx);
-        self.send_to_file_manager(msg);
-        let _ = rx.recv();
+    fn release_blob_resources(&self, files: Vec<Uuid>, urls: Vec<Uuid>) {
+        if !files.is_empty() || !urls.is_empty() {
+            self.send_to_file_manager(FileManagerThreadMsg::ReleaseBlobResources {
+                files,
+                urls,
+                origin: self.origin().immutable().clone(),
+            });
+        }
     }
 
     fn blob_source(&self, blob_id: &BlobId) -> (Ref<'_, BlobData>, RelativePos) {
@@ -1905,9 +1935,6 @@ impl GlobalScope {
             let blob_info = blob_state
                 .get_mut(blob_id)
                 .expect("get_blob_url_id called for a unknown blob.");
-
-            // Keep track of blobs with outstanding URLs.
-            blob_info.has_url = true;
 
             match blob_info.blob_impl.blob_data() {
                 BlobData::Sliced(parent, rel_pos) => Some((*parent, *rel_pos)),

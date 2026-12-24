@@ -123,7 +123,7 @@ impl InterfaceConstructorBehavior {
 /// Create a global object with the given class.
 pub(crate) unsafe fn create_global_object<D: DomTypes>(
     cx: &mut js::context::JSContext,
-    class: &'static JSClass,
+    class: &'static DOMJSClass,
     private: *const libc::c_void,
     mut rval: MutableHandleObject,
     origin: &MutableOrigin,
@@ -133,9 +133,10 @@ pub(crate) unsafe fn create_global_object<D: DomTypes>(
 
     let principal = ServoJSPrincipals::new::<D>(origin);
     rval.set(js::v8_glue::create_agent_global(
-        class,
+        &class.base,
         principal.as_raw().cast(),
         can_block,
+        class.dom_class.global.contains(Globals::WINDOW),
     ));
     assert!(!rval.is_null());
 

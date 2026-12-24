@@ -492,19 +492,19 @@ pub fn create_dom_global(
     clasp: *const jsapi::JSClass,
     principal: *mut std::ffi::c_void,
 ) -> *mut jsapi::JSObject {
-    create_agent_global(clasp, principal, false)
+    create_agent_global(clasp, principal, false, true)
 }
 
 pub fn create_agent_global(
     clasp: *const jsapi::JSClass,
     principal: *mut std::ffi::c_void,
     can_block: bool,
+    is_window: bool,
 ) -> *mut jsapi::JSObject {
     crate::ensure_v8();
 
     let create = |hs: &mut v8::PinScope<'_, '_, ()>| {
-        // The visible prototype and the global itself are both immutable.
-        // V8 creates the former from the global constructor's prototype template.
+        // V8 creates the visible prototype from the global constructor's template.
         fn illegal_constructor(
             scope: &mut v8::PinScope,
             _: v8::FunctionCallbackArguments,
@@ -514,20 +514,24 @@ pub fn create_agent_global(
             let error = v8::Exception::type_error(scope, message);
             scope.throw_exception(error);
         }
-        // Interceptors on a prototype template otherwise introduce an extra
-        // mutable prototype. Give V8 the complete immutable inheritance chain.
-        let event_target = v8::FunctionTemplate::new(hs, illegal_constructor);
-        event_target.prototype_template(hs).set_immutable_proto();
-        let names = v8::FunctionTemplate::new(hs, illegal_constructor);
-        names.inherit(event_target);
-        let named_proto = names.prototype_template(hs);
-        named_proto.set_immutable_proto();
-        window_properties::install_names(named_proto);
         let constructor = v8::FunctionTemplate::new(hs, illegal_constructor);
-        constructor.inherit(names);
-        constructor.prototype_template(hs).set_immutable_proto();
+        // Only Window has an immutable named-properties chain and indexed frames.
+        let names = is_window.then(|| {
+            let event_target = v8::FunctionTemplate::new(hs, illegal_constructor);
+            event_target.prototype_template(hs).set_immutable_proto();
+            let names = v8::FunctionTemplate::new(hs, illegal_constructor);
+            names.inherit(event_target);
+            let named_proto = names.prototype_template(hs);
+            named_proto.set_immutable_proto();
+            window_properties::install_names(named_proto);
+            constructor.inherit(names);
+            constructor.prototype_template(hs).set_immutable_proto();
+            names
+        });
         let global_template = constructor.instance_template(hs);
-        window_properties::install_frames(global_template);
+        if is_window {
+            window_properties::install_frames(global_template);
+        }
         global_template.set_immutable_proto();
         let context = v8::Context::new(
             hs,
@@ -545,15 +549,17 @@ pub fn create_agent_global(
 
         let cs = &mut v8::ContextScope::new(hs, context);
         let global_obj = context.global(cs);
-        let key = v8::String::new(cs, "prototype").unwrap();
-        let named_proto = names
-            .get_function(cs)
-            .unwrap()
-            .get(cs, key.into())
-            .unwrap()
-            .cast::<v8::Object>();
-        let key = v8::String::new(cs, "constructor").unwrap();
-        named_proto.delete(cs, key.into()).unwrap();
+        if let Some(names) = names {
+            let key = v8::String::new(cs, "prototype").unwrap();
+            let named_proto = names
+                .get_function(cs)
+                .unwrap()
+                .get(cs, key.into())
+                .unwrap()
+                .cast::<v8::Object>();
+            let key = v8::String::new(cs, "constructor").unwrap();
+            named_proto.delete(cs, key.into()).unwrap();
+        }
         let global = store_object(cs, global_obj);
         CURRENT_GLOBAL_HANDLE.with(|current| {
             *current.borrow_mut() = Some(global as usize);
@@ -2102,7 +2108,7 @@ fn call_page_function(
                 true
             },
             None => {
-                if let Some(exception) = try_catch.exception() {
+                if !try_catch.has_terminated() && let Some(exception) = try_catch.exception() {
                     set_pending_exception(crate::bindings_bridge::v8_to_jsval(try_catch, exception));
                 }
                 false
@@ -3193,7 +3199,8 @@ fn run_script(
         let run = prepare(scope).and_then(|script| script.run(scope));
         // A script that failed leaves its exception for the caller to report.
         let Some(value) = run else {
-            if let Some(exception) = scope.exception() {
+            // V8's termination sentinel is not a JavaScript throw (including `throw null`).
+            if !scope.has_terminated() && let Some(exception) = scope.exception() {
                 set_pending_exception(crate::bindings_bridge::v8_to_jsval(scope, exception));
             }
             return None;
@@ -3538,7 +3545,7 @@ mod tests {
         for (can_block, expected) in [(true, "timed-out"), (false, "TypeError")] {
             std::thread::spawn(move || {
                 for _ in 0..2 {
-                    create_agent_global(&GLOBAL_CLASS, ptr::null_mut(), can_block);
+                    create_agent_global(&GLOBAL_CLASS, ptr::null_mut(), can_block, !can_block);
                     let result = evaluate_to_string(
                         "(() => {
                             const memory = new WebAssembly.Memory({shared:true, initial:1, maximum:1});

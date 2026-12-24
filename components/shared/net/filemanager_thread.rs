@@ -158,6 +158,13 @@ pub enum FileManagerThreadMsg {
     /// Register a separate URL for an existing file without copying its bytes.
     CreateBlobURL(Uuid, Uuid, ImmutableOrigin),
 
+    /// Drop script references and creator URLs without waiting on each entry at teardown.
+    ReleaseBlobResources {
+        files: Vec<Uuid>,
+        urls: Vec<Uuid>,
+        origin: ImmutableOrigin,
+    },
+
     /// Revoke Blob URL and send back the acknowledgement
     RevokeBlobURL(
         Uuid,

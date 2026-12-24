@@ -149,6 +149,9 @@ impl BoundModule {
             v8::tc_scope!(scope, hs);
             let module = v8::Local::new(scope, &self.module);
             let result = module.evaluate(scope);
+            if scope.has_terminated() {
+                return false;
+            }
             if let Some(error) = scope.exception() {
                 set_pending_exception(v8_to_jsval(scope, error));
                 return false;

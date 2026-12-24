@@ -268,6 +268,20 @@ fn prototype(
     handle
 }
 
+pub fn worker_prototype(
+    class: &'static jsapi::JSClass,
+    proto: *mut jsapi::JSObject,
+) -> *mut jsapi::JSObject {
+    // The global is immutable. Populate its V8-created prototype and connect
+    // that ordinary object to the worker's generated WebIDL parent.
+    let handle = with_scope(|scope| prototype(scope, 1, proto));
+    super::object_classes()
+        .lock()
+        .unwrap()
+        .insert(handle as usize, std::ptr::from_ref(class) as usize);
+    super::set_prototype(handle, proto)
+}
+
 pub fn interface_prototype(
     class: &'static jsapi::JSClass,
     proto: *mut jsapi::JSObject,

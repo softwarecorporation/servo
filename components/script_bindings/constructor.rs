@@ -210,6 +210,18 @@ pub(crate) unsafe fn create_interface<D: DomTypes>(
             prototype_proto.get(),
             matches!(init.prototype_id, PrototypeList::ID::Window),
         ));
+    } else if matches!(
+        init.prototype_id,
+        PrototypeList::ID::DedicatedWorkerGlobalScope |
+            PrototypeList::ID::SharedWorkerGlobalScope |
+            PrototypeList::ID::ServiceWorkerGlobalScope
+    ) && let Ok(class) = unsafe { crate::conversions::get_dom_class(global.get()) } &&
+        class.interface_chain[class.depth as usize] == init.prototype_id
+    {
+        prototype.set(js::v8_glue::window_properties::worker_prototype(
+            init.prototype_class,
+            prototype_proto.get(),
+        ));
     }
     create_interface_prototype_object::<D>(
         cx,
