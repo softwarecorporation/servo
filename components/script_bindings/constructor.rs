@@ -118,12 +118,10 @@ pub(crate) unsafe fn create_namespace_interface_objects<D: DomTypes>(
     cache: *mut ProtoOrIfaceArray,
 ) {
     rooted!(&in(cx) let mut proto: *mut JSObject = std::ptr::null_mut());
-    unsafe {
-        if init.is_proto_hack {
-            proto.set(GetRealmObjectPrototype(cx))
-        } else {
-            proto.set(JS_NewPlainObject(cx))
-        };
+    if init.is_proto_hack {
+        proto.set(GetRealmObjectPrototype(cx));
+    } else {
+        proto.set(JS_NewPlainObject(cx));
     }
 
     assert!(!proto.is_null());
@@ -176,13 +174,13 @@ pub(crate) unsafe fn create_interface<D: DomTypes>(
 ) -> *mut JSObject {
     rooted!(&in(cx) let mut prototype_proto = ptr::null_mut::<JSObject>());
     match init.init_type {
-        InitType::RealmErrorPrototype => unsafe {
+        InitType::RealmErrorPrototype => {
             prototype_proto.set(GetRealmErrorPrototype(cx));
         },
-        InitType::RealmIteratorPrototype => unsafe {
+        InitType::RealmIteratorPrototype => {
             prototype_proto.set(GetRealmIteratorPrototype(cx));
         },
-        InitType::RealmObjectPrototype => unsafe {
+        InitType::RealmObjectPrototype => {
             prototype_proto.set(GetRealmObjectPrototype(cx));
         },
         InitType::Parent(f) => f(cx, global, prototype_proto.handle_mut()),

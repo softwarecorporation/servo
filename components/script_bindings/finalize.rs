@@ -60,7 +60,7 @@ pub(crate) unsafe fn finalize_weak_referenceable<T: WeakReferenceable>(
     this: *const T,
 ) {
     let mut slot = UndefinedValue();
-    unsafe { JS_GetReservedSlot(obj, DOM_WEAK_SLOT, &mut slot) };
+    JS_GetReservedSlot(obj, DOM_WEAK_SLOT, &mut slot);
     let weak_box_ptr = slot.to_private() as *mut WeakBox<T>;
     if !weak_box_ptr.is_null() {
         let count = {

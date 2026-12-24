@@ -131,9 +131,7 @@ impl FromJSValConvertible for USVString {
         };
 
         // FIXME(ajeffrey): Convert directly from DOMString to USVString
-        Ok(ConversionResult::Success(USVString(unsafe {
-            jsstr_to_string(cx, jsstr)
-        })))
+        Ok(ConversionResult::Success(USVString(jsstr_to_string(cx, jsstr))))
     }
 }
 
@@ -414,7 +412,7 @@ pub fn jsid_to_string(cx: &js::context::JSContext, id: HandleId) -> Option<DOMSt
     let id_raw = *id;
     if id_raw.is_string() {
         let jsstr = ptr::NonNull::new(id_raw.to_string()).unwrap();
-        return Some(unsafe { jsstr_to_string(cx, jsstr) }.into());
+        return Some(jsstr_to_string(cx, jsstr).into());
     }
 
     if id_raw.is_int() {

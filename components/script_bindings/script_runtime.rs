@@ -6,7 +6,6 @@ use std::cell::Cell;
 use std::marker::PhantomData;
 
 use js::context::JSContext as JsContext;
-use js::jsapi::JSContext as RawJSContext;
 use js::realm::{AutoRealm, CurrentRealm};
 
 /// Servo bindings view of the active JS context.

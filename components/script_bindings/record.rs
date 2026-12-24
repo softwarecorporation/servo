@@ -160,7 +160,7 @@ where
     }
 
     fn safe_to_jsval(&self, cx: &mut JSContext, mut rval: MutableHandleValue) {
-        rooted!(&in(cx) let js_object = unsafe { JS_NewPlainObject(cx) });
+        rooted!(&in(cx) let js_object = JS_NewPlainObject(cx));
         assert!(!js_object.handle().is_null());
 
         rooted!(&in(cx) let mut js_value = UndefinedValue());

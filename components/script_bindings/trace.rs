@@ -60,14 +60,12 @@ pub(crate) unsafe fn trace_object(
     description: &str,
     obj: &Heap<*mut JSObject>,
 ) {
-    unsafe {
-        trace!("tracing {}", description);
-        CallObjectTracer(
-            tracer,
-            obj.get() as *mut _,
-            GCTraceKindToAscii(TraceKind::Object),
-        );
-    }
+    trace!("tracing {}", description);
+    CallObjectTracer(
+        tracer,
+        obj.get() as *mut _,
+        GCTraceKindToAscii(TraceKind::Object),
+    );
 }
 
 /// For use on non-jsmanaged types

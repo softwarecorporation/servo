@@ -154,27 +154,25 @@ pub fn get_array_index_from_id(id: HandleId) -> Option<u32> {
         return None;
     }
 
-    unsafe {
-        let atom = raw_id.to_string() as *mut JSAtom;
-        let s = AtomToLinearString(atom);
-        if GetLinearStringLength(s) == 0 {
-            return None;
-        }
+    let atom = raw_id.to_string() as *mut JSAtom;
+    let s = AtomToLinearString(atom);
+    if GetLinearStringLength(s) == 0 {
+        return None;
+    }
 
-        let chars = [GetLinearStringCharAt(s, 0)];
-        let first_char = char::decode_utf16(chars.iter().cloned())
-            .next()
-            .map_or('\0', |r| r.unwrap_or('\0'));
-        if first_char.is_ascii_lowercase() {
-            return None;
-        }
+    let chars = [GetLinearStringCharAt(s, 0)];
+    let first_char = char::decode_utf16(chars.iter().cloned())
+        .next()
+        .map_or('\0', |r| r.unwrap_or('\0'));
+    if first_char.is_ascii_lowercase() {
+        return None;
+    }
 
-        let mut i = 0;
-        if StringIsArrayIndex(s, &mut i) {
-            Some(i)
-        } else {
-            None
-        }
+    let mut i = 0;
+    if StringIsArrayIndex(s, &mut i) {
+        Some(i)
+    } else {
+        None
     }
 
     /*let s = jsstr_to_string(cx, RUST_JSID_TO_STRING(raw_id));
@@ -214,7 +212,7 @@ pub(crate) fn find_enum_value<'a, T>(
 ) -> Result<(Option<&'a T>, DOMString), ()> {
     match NonNull::new(unsafe { ToString(cx, v) }) {
         Some(jsstr) => {
-            let search = unsafe { jsstr_to_string(cx, jsstr) }.into();
+            let search = jsstr_to_string(cx, jsstr).into();
             Ok((
                 pairs
                     .iter()

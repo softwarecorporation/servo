@@ -307,9 +307,7 @@ pub(crate) fn define_guarded_methods<D: DomTypes>(
 ) {
     for guard in methods {
         if let Some(specs) = guard.expose::<D>(cx, obj, global) {
-            unsafe {
-                define_methods(cx, obj, specs).unwrap();
-            }
+            define_methods(cx, obj, specs).unwrap();
         }
     }
 }
@@ -323,9 +321,7 @@ pub(crate) fn define_guarded_properties<D: DomTypes>(
 ) {
     for guard in properties {
         if let Some(specs) = guard.expose::<D>(cx, obj, global) {
-            unsafe {
-                define_properties(cx, obj, specs).unwrap();
-            }
+            define_properties(cx, obj, specs).unwrap();
         }
     }
 }

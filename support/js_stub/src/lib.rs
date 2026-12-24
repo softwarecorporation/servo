@@ -29,7 +29,6 @@ static V8_INIT: Once = Once::new();
 thread_local! {
     static V8_ISOLATE: RefCell<Option<v8::OwnedIsolate>> = RefCell::new(None);
     static V8_CONTEXTS: RefCell<HashMap<usize, v8::Global<v8::Context>>> = RefCell::new(HashMap::new());
-    static V8_SLOTS: RefCell<Vec<Box<dyn std::any::Any>>> = RefCell::new(Vec::new());
 }
 
 #[cfg(feature = "v8")]
@@ -51,6 +50,7 @@ pub fn ensure_v8() {
 
 // ── Core types ──────────────────────────────────────────────────────────────
 
+#[expect(non_snake_case, reason = "Servo callers use the generated glue names")]
 pub mod glue {
     use super::jsapi;
     use std::cell::RefCell;
@@ -488,7 +488,8 @@ pub mod glue {
         argc: u32,
         vp: *mut jsapi::JSVal,
     ) -> bool {
-        crate::v8_glue::call_jit_method_op(info, unsafe { cx.raw_cx() }, obj, this, argc, vp)
+        // SAFETY: the caller supplies the live context, receiver and argument frame for this JIT op.
+        unsafe { crate::v8_glue::call_jit_method_op(info, cx.raw_cx(), obj, this, argc, vp) }
     }
 
     #[cfg(not(feature = "v8"))]
@@ -609,7 +610,6 @@ pub mod glue {
     pub fn IsProxyHandlerFamily(obj: *mut jsapi::JSObject) -> bool {
         !obj.is_null()
     }
-    glue_stub!(pub fn GetProxyHandlerFamily() -> *const std::ffi::c_void);
     pub fn CreateRustJSPrincipals<C>(
         _callbacks: C,
         private: *mut std::ffi::c_void,
@@ -713,6 +713,7 @@ pub mod glue {
     }
 }
 
+#[expect(nonstandard_style, reason = "Match JSAPI names in generated WebIDL bindings")]
 pub mod jsapi {
     use super::*;
 
@@ -1285,7 +1286,6 @@ pub mod jsapi {
             Self
         }
     }
-    pub type JSAutoCompartment = *mut std::ffi::c_void;
     pub type GCContext = *mut std::ffi::c_void;
 
     #[derive(Debug)]
@@ -1777,8 +1777,8 @@ pub mod jsapi {
             }
         }
         pub unsafe fn get_unsafe(&self) -> *mut T {
-            (*self.cell.get())
-                .as_mut()
+            // SAFETY: the caller guarantees exclusive access to the slot.
+            unsafe { (*self.cell.get()).as_mut() }
                 .map(|value| &mut **value as *mut T)
                 .unwrap_or(ptr::null_mut())
         }
@@ -2266,7 +2266,6 @@ pub mod jsapi {
 
     pub mod JS {
         pub const ProtoKey: u32 = 0;
-        pub type CompartmentIterResult = super::CompartmentIterResult;
         #[derive(Copy, Clone)]
         pub struct TaggedColumnNumberOneOrigin {
             pub value_: u32,
@@ -2558,6 +2557,7 @@ pub mod jsapi {
         RegExp,
     }
     #[derive(Copy, Clone, PartialEq, Eq)]
+    #[repr(u32)]
     pub enum CompilationType {
         Function,
         Script,
@@ -3619,63 +3619,6 @@ pub mod jsapi {
     pub fn CheckedUnwrapStatic(_obj: *mut JSObject) -> *mut JSObject {
         ptr::null_mut()
     }
-    pub type Compartment = std::ffi::c_void;
-    pub enum CompartmentSpecifier {
-        NewCompartmentAndZone,
-        NewCompartmentInSystemZone,
-        NewCompartmentInExistingZone,
-        ExistingCompartment,
-    }
-    pub enum CompartmentIterResult {
-        KeepGoing,
-        Stop,
-    }
-    #[repr(C)]
-    pub union RealmCreationOptionsCompartment {
-        pub comp_: *mut Compartment,
-        pub zone_: *mut std::ffi::c_void,
-    }
-    #[repr(C)]
-    pub struct RealmCreationOptions {
-        pub traceGlobal_: Option<unsafe extern "C" fn(*mut JSTracer, *mut JSObject)>,
-        pub compSpec_: CompartmentSpecifier,
-        pub __bindgen_anon_1: RealmCreationOptionsCompartment,
-        pub sharedMemoryAndAtomics_: bool,
-    }
-    #[repr(C)]
-    pub struct RealmOptions {
-        pub creationOptions_: RealmCreationOptions,
-    }
-    impl RealmOptions {
-        pub fn new() -> Self {
-            Self {
-                creationOptions_: RealmCreationOptions {
-                    traceGlobal_: None,
-                    compSpec_: CompartmentSpecifier::NewCompartmentAndZone,
-                    __bindgen_anon_1: RealmCreationOptionsCompartment {
-                        zone_: ptr::null_mut(),
-                    },
-                    sharedMemoryAndAtomics_: false,
-                },
-            }
-        }
-    }
-    impl Default for RealmOptions {
-        fn default() -> Self {
-            Self::new()
-        }
-    }
-    impl std::ops::Deref for RealmOptions {
-        type Target = RealmOptions;
-        fn deref(&self) -> &RealmOptions {
-            self
-        }
-    }
-    impl std::ops::DerefMut for RealmOptions {
-        fn deref_mut(&mut self) -> &mut RealmOptions {
-            self
-        }
-    }
     #[cfg(not(feature = "v8"))]
     pub fn GetNonCCWObjectGlobal(_obj: *mut JSObject) -> *mut JSObject {
         ptr::null_mut()
@@ -3692,12 +3635,6 @@ pub mod jsapi {
     pub fn GetRealmGlobalOrNull<C: ?Sized>(_cx: &C) -> *mut JSObject {
         crate::v8_glue::current_global_object()
     }
-    pub fn IsSharableCompartment(_comp: *mut std::ffi::c_void) -> bool {
-        false
-    }
-    pub fn IsSystemCompartment(_comp: *mut std::ffi::c_void) -> bool {
-        false
-    }
     #[cfg(not(feature = "v8"))]
     pub fn JS_GetFunctionObject<F>(_fun: F) -> *mut JSObject {
         ptr::null_mut()
@@ -3708,12 +3645,6 @@ pub mod jsapi {
         F: ToFunctionObjectPtr,
     {
         fun.to_function_object_ptr()
-    }
-    pub fn JS_IterateCompartments<C>(
-        _cx: *mut JSContext,
-        _data: *mut std::ffi::c_void,
-        _callback: C,
-    ) {
     }
     #[cfg(not(feature = "v8"))]
     pub fn JS_NewFunction<N>(
@@ -3738,26 +3669,6 @@ pub mod jsapi {
     {
         let name = crate::v8_glue::property_name_from_raw(name.to_byte_ptr());
         crate::v8_glue::js_new_function(cx, call, nargs, flags as u32, name)
-    }
-    #[cfg(not(feature = "v8"))]
-    pub fn JS_NewGlobalObject<C, O>(
-        _cx: C,
-        _clasp: *const JSClass,
-        _principal: *mut std::ffi::c_void,
-        _hook: OnNewGlobalHookOption,
-        _options: O,
-    ) -> *mut JSObject {
-        ptr::null_mut()
-    }
-    #[cfg(feature = "v8")]
-    pub fn JS_NewGlobalObject<C, O>(
-        _cx: C,
-        clasp: *const JSClass,
-        principal: *mut std::ffi::c_void,
-        _hook: OnNewGlobalHookOption,
-        _options: O,
-    ) -> *mut JSObject {
-        crate::v8_glue::create_dom_global(std::ptr::NonNull::dangling().as_ptr(), clasp, principal)
     }
     pub fn JS_SetTrustedPrincipals(_cx: *mut JSContext, _p: *mut std::ffi::c_void) -> bool {
         false
@@ -3787,10 +3698,6 @@ pub mod jsapi {
         getElements: None,
         funToString: None,
     };
-    pub enum OnNewGlobalHookOption {
-        FireOnNewGlobalHook,
-        DontFireOnNewGlobalHook,
-    }
     pub const TrueHandleValue: *const JSVal = std::ptr::null();
     pub enum TraceKind {
         Object,
@@ -3880,22 +3787,8 @@ pub mod jsapi {
     pub fn JS_IdToValue(_cx: *mut JSContext, id: jsid, vp: *mut JSVal) -> bool {
         crate::v8_glue::id_to_value(id, vp)
     }
-    pub enum DOMProxyShadowsResult {
-        Shadows,
-        DoesntShadow,
-        DoesntShadowUnique,
-        ShadowsViaDirectExpando,
-        ShadowsViaIndirectExpando,
-        ShadowCheckFailed,
-    }
     pub fn GetStaticPrototype(_obj: *mut JSObject) -> *mut JSObject {
         ptr::null_mut()
-    }
-    pub fn SetDOMProxyInformation<F, C>(
-        _domProxyHandlerFamily: F,
-        _callback: C,
-        _class: *const std::ffi::c_void,
-    ) {
     }
     pub fn HideScriptedCaller(_cx: *mut JSContext) {}
     pub fn UnhideScriptedCaller(_cx: *mut JSContext) {}
@@ -3984,68 +3877,8 @@ pub mod jsapi {
     }
 }
 
-// ── V8-backed runtime types ─────────────────────────────────────────────────
-
-#[cfg(feature = "v8")]
-pub struct V8Runtime {
-    isolate: v8::OwnedIsolate,
-}
-
-#[cfg(feature = "v8")]
-impl V8Runtime {
-    pub fn new() -> Self {
-        ensure_v8();
-        let isolate = V8_ISOLATE.with(|cell| {
-            let mut iso = cell.borrow_mut();
-            if iso.is_none() {
-                *iso = Some(v8::Isolate::new(v8::CreateParams::default()));
-            }
-            iso.take().unwrap()
-        });
-        Self { isolate }
-    }
-}
-
-#[cfg(feature = "v8")]
-pub struct V8Context {
-    global: v8::Global<v8::Context>,
-}
-
-#[cfg(feature = "v8")]
-impl V8Context {
-    pub fn new(isolate: &mut v8::OwnedIsolate) -> Self {
-        v8::scope!(let scope, isolate);
-        let context = v8::Context::new(scope, Default::default());
-        let global = v8::Global::new(scope, context);
-        Self { global }
-    }
-}
-
-#[cfg(feature = "v8")]
-pub struct V8Object {
-    handle: Option<v8::Global<v8::Object>>,
-}
-
-#[cfg(feature = "v8")]
-impl V8Object {
-    pub fn new(scope: &v8::PinScope, obj: v8::Local<v8::Object>) -> Self {
-        Self {
-            handle: Some(v8::Global::new(scope, obj)),
-        }
-    }
-}
-
-pub struct V8String;
-pub struct V8Value;
-pub struct V8Tracer;
-
-#[cfg(feature = "v8")]
-pub struct JSAutoRealmDef {
-    _cx: *mut V8Context,
-    _saved: Option<v8::Global<v8::Context>>,
-}
-
 // ── Rust wrappers ───────────────────────────────────────────────────────────
+#[expect(non_snake_case, reason = "Wrapper names mirror JSAPI entry points")]
 pub mod rust {
     use std::ptr;
 
@@ -4202,30 +4035,6 @@ pub mod rust {
         {
             result.set_jsapi_object_out(crate::v8_glue::get_prototype(obj.into()));
             true
-        }
-        #[cfg(not(feature = "v8"))]
-        pub unsafe fn JS_NewGlobalObject<C: ToJsContextPtr, O>(
-            _cx: C,
-            _clasp: *const jsapi::JSClass,
-            _principal: *mut std::ffi::c_void,
-            _hook: jsapi::OnNewGlobalHookOption,
-            _options: O,
-        ) -> *mut jsapi::JSObject {
-            ptr::null_mut()
-        }
-        #[cfg(feature = "v8")]
-        pub unsafe fn JS_NewGlobalObject<C: ToJsContextPtr, O>(
-            cx: C,
-            clasp: *const jsapi::JSClass,
-            principal: *mut std::ffi::c_void,
-            _hook: jsapi::OnNewGlobalHookOption,
-            _options: O,
-        ) -> *mut jsapi::JSObject {
-            crate::v8_glue::create_dom_global(
-                cx.to_js_context_ptr(),
-                clasp,
-                principal,
-            )
         }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn JS_DefineProperty<C: ?Sized, O, N, V>(
@@ -5281,7 +5090,7 @@ pub mod rust {
     }
 
     pub mod conversions {
-        use super::super::conversions::{ConversionBehavior, ConversionResult};
+        use super::super::conversions::ConversionResult;
         use super::super::jsapi;
 
         pub trait ToJSValConvertible {
@@ -5355,7 +5164,6 @@ pub mod rust {
     pub fn maybe_wrap_object<C, O>(_cx: &C, _obj: O) -> bool {
         false
     }
-    pub type RealmOptions = super::jsapi::RealmOptions;
     #[cfg(not(feature = "v8"))]
     pub fn define_methods<C: ?Sized, O>(
         _cx: &C,
@@ -5802,7 +5610,7 @@ pub mod rust {
             JS_ErrorFromException, JS_FireOnNewGlobalObject, JS_ForwardGetPropertyTo,
             JS_GetPromiseResult, JS_GetPrototype, JS_HasOwnProperty, JS_HasProperty,
             JS_HasPropertyById, JS_IdToValue, JS_InitializePropertiesFromCompatibleNativeObject,
-            JS_NewFunction, JS_NewGlobalObject,
+            JS_NewFunction,
             JS_NewObjectWithoutMetadata, JS_SetImmutablePrototype,
             JS_SetProperty, JS_Stringify, JS_TransplantObject, JS_TypeOfValue, JS_ValueToSource,
             NewProxyObject, NewWindowProxy, ObjectIsRegExp,
@@ -5827,7 +5635,7 @@ pub mod rust {
         pub use super::super::jsapi::{
             AddRawValueRoot, GetObjectProto, GetRealmErrorPrototype, GetRealmFunctionPrototype,
             GetRealmIteratorPrototype, JS_DefinePropertyById, JS_GetPropertyDescriptorById,
-            JS_IterateCompartments, JS_SetTrustedPrincipals,
+            JS_SetTrustedPrincipals,
         };
         pub use crate::glue::{CallJitGetterOp, CallJitMethodOp, CallJitSetterOp, RUST_JSID_IS_VOID};
 
@@ -6667,7 +6475,6 @@ pub mod rust {
 
 pub mod gc {
     use super::jsapi;
-    use std::ptr;
 
     pub use crate::rust::CustomAutoRooterGuard;
     pub use super::jsapi::MutableHandle;
@@ -7004,7 +6811,6 @@ pub mod gc {
 
 pub mod context {
     use super::jsapi;
-    use super::*;
 
     pub use super::jsapi::JSContext as RawJSContext;
 
@@ -7094,6 +6900,7 @@ pub mod context {
 
 // ── Realm management ────────────────────────────────────────────────────────
 
+#[expect(non_snake_case, reason = "Servo uses JSAPI realm entry points")]
 pub mod realms {
     use super::jsapi;
     use std::ptr;
@@ -7279,7 +7086,6 @@ pub mod realms {
 // ── Error handling ──────────────────────────────────────────────────────────
 
 pub mod error {
-    use super::jsapi;
     use std::borrow::Cow;
     use std::ffi::{CStr, CString};
 
@@ -7446,8 +7252,10 @@ pub mod conversions {
         String::new()
     }
     #[cfg(feature = "v8")]
+    #[expect(non_snake_case, reason = "Servo calls this conversion by its JSAPI name")]
     pub unsafe fn ToString(_cx: *mut jsapi::JSContext, val: jsapi::JSVal) -> String {
-        let string = crate::rust::ToString(&(), val);
+        // SAFETY: the caller supplies a live JS value for the active isolate.
+        let string = unsafe { crate::rust::ToString(&(), val) };
         crate::v8_glue::string_text(string).unwrap_or_default()
     }
 
@@ -7601,7 +7409,7 @@ pub mod conversions {
 
         /// A script value as a number, following the conversions that occur for
         /// WebIDL `double` arguments and results.
-        unsafe fn to_f64(value: jsapi::HandleValue<'_>) -> f64 {
+        fn to_f64(value: jsapi::HandleValue<'_>) -> f64 {
             let value = value.get();
             if value.is_undefined() {
                 return f64::NAN;
@@ -7627,7 +7435,7 @@ pub mod conversions {
         }
 
         /// A script value as a boolean, following ToBoolean.
-        unsafe fn to_boolean(value: jsapi::HandleValue<'_>) -> bool {
+        fn to_boolean(value: jsapi::HandleValue<'_>) -> bool {
             let value = value.get();
             if value.is_undefined() || value.is_null() {
                 return false;
@@ -7702,7 +7510,7 @@ pub mod conversions {
                         } else {
                             to_f64(value)
                         };
-                        to_integer(number, option, <$ty>::BITS, <$ty>::MIN < 0)
+                        to_integer(number, option, <$ty>::BITS, <$ty>::MIN != 0)
                             .map(|integer| ConversionResult::Success(integer as $ty))
                             .map_err(|()| v8_glue::throw_error(false, "Integer outside the allowed range"))
                     }
@@ -7751,11 +7559,12 @@ pub mod conversions {
             type Config = ();
 
             unsafe fn from_jsval(
-                cx: *mut jsapi::JSContext,
+                _cx: *mut jsapi::JSContext,
                 value: jsapi::HandleValue,
                 _option: Self::Config,
             ) -> Result<ConversionResult<Self>, ()> {
-                let string = crate::rust::ToString(&(), value);
+                // SAFETY: the caller keeps the handle live during conversion.
+                let string = unsafe { crate::rust::ToString(&(), value) };
                 if string.is_null() {
                     return Err(());
                 }
@@ -7802,15 +7611,15 @@ pub mod conversions {
         }
     }
     impl<T: ToJSValConvertible> ToJSValConvertible for [T] {
-        unsafe fn to_jsval(&self, _cx: *mut jsapi::JSContext, mut rval: jsapi::MutableHandleValue) {
+        unsafe fn to_jsval(&self, cx: *mut jsapi::JSContext, mut rval: jsapi::MutableHandleValue) {
             let values: Vec<jsapi::JSVal> = self
                 .iter()
                 .map(|item| {
                     let mut value = jsapi::JSVal::default();
-                    item.to_jsval(
-                        std::ptr::null_mut(),
-                        jsapi::MutableHandle::from_raw(&mut value as *mut jsapi::JSVal),
-                    );
+                    // SAFETY: forward the caller's context and exclusively borrow the local slot for this call.
+                    unsafe {
+                        item.to_jsval(cx, jsapi::MutableHandle::from_raw(&raw mut value));
+                    }
                     value
                 })
                 .collect();
@@ -7950,9 +7759,8 @@ pub mod conversions {
 
 // ── JSVal ───────────────────────────────────────────────────────────────────
 
+#[expect(non_snake_case, non_upper_case_globals, reason = "Match generated JS value constructors and constants")]
 pub mod jsval {
-    use std::ptr;
-
     pub use super::conversions;
 
     pub type JSVal = super::jsapi::JSVal;
@@ -8074,8 +7882,6 @@ pub mod jsval {
     }
 
     pub mod glue {
-        use super::super::jsapi;
-        use super::*;
         pub fn IsWrapper(_obj: *mut super::super::jsapi::JSObject) -> bool {
             false
         }
@@ -8200,7 +8006,7 @@ pub mod typedarray {
                 _phantom: PhantomData,
             })
         }
-        pub fn create<C, R>(_cx: C, with: CreateWith<'_, T::Element>, mut rval: R) -> Result<(), ()>
+        pub fn create<C, R>(_cx: C, with: CreateWith<'_, T::Element>, rval: R) -> Result<(), ()>
         where
             R: jsapi::SetJsapiObjectOut,
         {
@@ -8245,7 +8051,7 @@ pub mod typedarray {
             }
             #[cfg(not(feature = "v8"))]
             {
-                let _ = (with, &mut rval);
+                let _ = (with, &rval);
                 Ok(())
             }
         }
@@ -8304,6 +8110,7 @@ pub mod typedarray {
 
 // ── Misc modules ────────────────────────────────────────────────────────────
 
+#[expect(non_snake_case, reason = "Match JSAPI property ID fields and constructors")]
 pub mod jsid {
     #[derive(Copy, Clone)]
     pub struct SymbolId {
@@ -8381,6 +8188,7 @@ pub fn JS_CALLEE<C>(_cx: C, _vp: *mut jsapi::JSVal) -> jsapi::JSVal {
     jsapi::JSVal::default()
 }
 #[cfg(feature = "v8")]
+#[expect(non_snake_case, reason = "Generated callbacks use JS_CALLEE")]
 pub fn JS_CALLEE<C>(_cx: C, vp: *mut jsapi::JSVal) -> jsapi::JSVal {
     // vp[0] holds the callee while a native runs.
     unsafe { *vp }

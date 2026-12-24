@@ -12,29 +12,29 @@ use std::ptr::NonNull;
 
 use js::context::{JSContext, RawJSContext};
 use js::conversions::{ToJSValConvertible, jsstr_to_string};
-use js::glue::{GetProxyHandler, GetProxyHandlerFamily, GetProxyPrivate, SetProxyPrivate};
+use js::glue::{GetProxyHandler, GetProxyPrivate, SetProxyPrivate};
 use js::jsapi::{
-    DOMProxyShadowsResult, GetObjectRealmOrNull, GetRealmPrincipals, GetStaticPrototype,
-    Handle as RawHandle, HandleId as RawHandleId, HandleObject as RawHandleObject,
+    GetObjectRealmOrNull, GetRealmPrincipals, GetStaticPrototype, Handle as RawHandle,
+    HandleId as RawHandleId, HandleObject as RawHandleObject,
     HandleValue as RawHandleValue, HandleValueArray, IsWindowProxy, JSErrNum, JSFunctionSpec,
     JSITER_HIDDEN, JSITER_OWNONLY, JSITER_SYMBOLS, JSObject, JSPROP_READONLY, JSPropertySpec,
     JSString, MutableHandleIdVector as RawMutableHandleIdVector,
     MutableHandleObject as RawMutableHandleObject, ObjectOpResult, PropertyDescriptor,
-    SetDOMProxyInformation, SymbolCode, jsid,
+    SymbolCode, jsid,
 };
 use js::jsid::SymbolId;
 use js::jsval::{ObjectValue, UndefinedValue};
 use js::realm::{AutoRealm, CurrentRealm};
 use js::rust::wrappers2::{
     AppendToIdVector, Call, GetObjectProto, GetPropertyKeys, GetWellKnownSymbol,
-    InvokeGetOwnPropertyDescriptor, JS_AlreadyHasOwnPropertyById, JS_AtomizeAndPinString,
-    JS_DefineFunctions, JS_DefineProperties, JS_DefinePropertyById, JS_DeletePropertyById,
+    InvokeGetOwnPropertyDescriptor, JS_AtomizeAndPinString, JS_DefineFunctions,
+    JS_DefineProperties, JS_DefinePropertyById, JS_DeletePropertyById,
     JS_GetOwnPropertyDescriptorById, JS_IdToValue, JS_IsExceptionPending,
     JS_NewObjectWithGivenProto, JS_ValueToSource, RUST_INTERNED_STRING_TO_JSID, RUST_JSID_IS_VOID,
     SetDataPropertyDescriptor, SetPropertyIgnoringNamedGetter, int_to_jsid,
 };
 use js::rust::{
-    Handle, HandleId, HandleObject, HandleValue, IntoHandle, MutableHandle, MutableHandleObject,
+    Handle, HandleId, HandleObject, HandleValue, MutableHandle, MutableHandleObject,
     MutableHandleValue,
 };
 
@@ -45,52 +45,6 @@ use crate::interfaces::{DomHelpers, GlobalScopeHelpers};
 use crate::principals::ServoJSPrincipalsRef;
 use crate::reflector::DomObject;
 use crate::str::DOMString;
-
-/// Determine if this id shadows any existing properties for this proxy.
-///
-/// # Safety
-/// `cx` must point to a valid, non-null JSContext.
-pub(crate) unsafe extern "C" fn shadow_check_callback(
-    cx: *mut RawJSContext,
-    object: RawHandleObject,
-    id: RawHandleId,
-) -> DOMProxyShadowsResult {
-    // TODO: support OverrideBuiltins when #12978 is fixed.
-
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());
-    let cx = &mut cx;
-
-    let object = HandleObject::from_raw(object);
-    rooted!(&in(cx) let mut expando = ptr::null_mut::<JSObject>());
-    get_expando_object(object, expando.handle_mut());
-    if !expando.get().is_null() {
-        let mut has_own = false;
-        let raw_id = Handle::from_raw(id);
-
-        if !JS_AlreadyHasOwnPropertyById(cx, expando.handle(), raw_id, &mut has_own) {
-            return DOMProxyShadowsResult::ShadowCheckFailed;
-        }
-
-        if has_own {
-            return DOMProxyShadowsResult::ShadowsViaDirectExpando;
-        }
-    }
-
-    // Our expando, if any, didn't shadow, so we're not shadowing at all.
-    DOMProxyShadowsResult::DoesntShadow
-}
-
-/// Initialize the infrastructure for DOM proxy objects.
-pub fn init() {
-    unsafe {
-        SetDOMProxyInformation(
-            GetProxyHandlerFamily(),
-            Some(shadow_check_callback),
-            ptr::null(),
-        );
-    }
-}
 
 /// Defines an expando on the given `proxy`.
 ///
@@ -241,7 +195,7 @@ pub fn set_property_descriptor(
     attrs: u32,
     is_none: &mut bool,
 ) {
-    unsafe { SetDataPropertyDescriptor(desc, value, attrs) };
+    SetDataPropertyDescriptor(desc, value, attrs);
     *is_none = false;
 }
 
@@ -1015,7 +969,7 @@ where
 /// <https://html.spec.whatwg.org/multipage/#isplatformobjectsameorigin-(-o-)>
 pub(crate) fn is_platform_object_same_origin(realm: &CurrentRealm, obj: HandleObject) -> bool {
     let subject_realm = realm.realm().as_ptr();
-    let obj_realm = unsafe { GetObjectRealmOrNull(*obj) };
+    let obj_realm = GetObjectRealmOrNull(*obj);
     assert!(!obj_realm.is_null());
 
     let subject_principals =

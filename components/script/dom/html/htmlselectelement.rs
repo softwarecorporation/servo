@@ -58,7 +58,6 @@ use keyboard_types::{Key, Modifiers, NamedKey};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use style::attr::AttrValue;
-use stylo_atoms::Atom;
 use stylo_dom::ElementState;
 
 const DEFAULT_SELECT_SIZE: u32 = 0;

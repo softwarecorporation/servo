@@ -74,7 +74,7 @@ impl Drop for ServoJSPrincipals {
     #[inline]
     fn drop(&mut self) {
         if let Some(cx) = Runtime::get() {
-            unsafe { JS_DropPrincipals(cx.as_ptr(), self.as_raw()) };
+            JS_DropPrincipals(cx.as_ptr(), self.as_raw());
         }
     }
 }

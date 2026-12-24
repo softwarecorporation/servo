@@ -1584,7 +1584,7 @@ def outparamTypeFromReturnType(type: IDLType, isInnerType: bool = False) -> str:
     elif type.isSequence():
         assert isinstance(type, IDLSequenceType)
         inner_typename = outparamTypeFromReturnType(type.inner, isInnerType=True)
-        return f"&mut RootedVec<Box<Heap<{inner_typename}>>>"
+        return f"&mut js::gc::RootedVec<Box<Heap<{inner_typename}>>>"
     else:
         raise TypeError(f"Don't know how to handle {type} as an outparam")
 

@@ -73,9 +73,7 @@ pub fn run_a_callback<D: DomTypes, R>(global: &D::GlobalScope, f: impl FnOnce() 
     let cx = Runtime::get().expect("Creating a new incumbent script after runtime shutdown");
     // <https://html.spec.whatwg.org/multipage/#prepare-to-run-a-callback>
     // Step 2-3.
-    unsafe {
-        HideScriptedCaller(cx.as_ptr());
-    }
+    HideScriptedCaller(cx.as_ptr());
     settings_stack.with(|stack| {
         trace!("Prepare to run a callback with {:p}", global);
         // Step 1.
@@ -103,9 +101,7 @@ pub fn run_a_callback<D: DomTypes, R>(global: &D::GlobalScope, f: impl FnOnce() 
             &*entry.global
         );
     });
-    unsafe {
-        // Step 1-2.
-        UnhideScriptedCaller(cx.as_ptr());
-    }
+    // Step 1-2.
+    UnhideScriptedCaller(cx.as_ptr());
     result
 }
