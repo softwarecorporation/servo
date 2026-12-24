@@ -196,7 +196,9 @@ bitflags! {
         /// this element.
         const CLICK_IN_PROGRESS = 1 << 2;
 
-        // There are three free bits here.
+        /// Parser-created null registry boundary on an element or shadow root.
+        /// This persists even if the corresponding attribute is removed.
+        const KEEP_CUSTOM_ELEMENT_REGISTRY_NULL = 1 << 3;
 
         /// Specifies whether the parser has set an associated form owner for
         /// this element. Only applicable for form-associatable elements.
@@ -2280,6 +2282,15 @@ impl Node {
 
     /// <https://dom.spec.whatwg.org/#concept-node-adopt>
     pub(crate) fn adopt(cx: &mut JSContext, node: &Node, document: &Document) {
+        Self::adopt_with_context(cx, node, document, None);
+    }
+
+    pub(crate) fn adopt_with_context(
+        cx: &mut JSContext,
+        node: &Node,
+        document: &Document,
+        fragment_context: Option<&Node>,
+    ) {
         document.add_script_and_layout_blocker();
 
         // Step 1. Let oldDocument be node’s node document.
@@ -2291,10 +2302,45 @@ impl Node {
 
         // Step 3. If document is not oldDocument:
         if &*old_doc != document {
+            let global_registry = document
+                .custom_element_registry()
+                .filter(|r| !r.is_scoped());
             // Step 3.1. For each inclusiveDescendant in node’s shadow-including inclusive descendants:
             for descendant in node.traverse_preorder_non_rooting(cx.no_gc(), ShadowIncluding::Yes) {
-                // Step 3.1.1 Set inclusiveDescendant’s node document to document.
+                // Read the old registry before changing owner: global elements implicitly
+                // follow their document. Parents have already been adopted in tree order.
+                let keep_null = descendant.get_flag(NodeFlags::KEEP_CUSTOM_ELEMENT_REGISTRY_NULL);
+                let needs_registry = descendant.downcast::<Element>()
+                    .is_some_and(|element| element.custom_element_registry().is_none());
                 descendant.set_owner_doc(document);
+                if let Some(shadow) = descendant.downcast::<ShadowRoot>() {
+                    let registry = shadow.custom_element_registry();
+                    if (registry.is_none() && !keep_null) ||
+                        CustomElementRegistry::is_a_global_element_registry(registry.as_deref())
+                    {
+                        shadow
+                            .document_or_shadow_root()
+                            .set_custom_element_registry(global_registry.as_deref());
+                    }
+                } else if needs_registry && let Some(element) = descendant.downcast::<Element>()
+                {
+                    // Parsed children inherit the insertion context's registry. Ordinary
+                    // adoption can supply a global registry, never a scoped one.
+                    let registry = if keep_null {
+                        None
+                    } else if let Some(context) = fragment_context {
+                        let parent = descendant.GetParentNode();
+                        CustomElementRegistry::lookup_a_custom_element_registry(parent.as_deref().unwrap_or(context))
+                    } else if let Some(parent) = descendant.GetParentNode() &&
+                        (parent.is::<Element>() || parent.is::<ShadowRoot>())
+                    {
+                        CustomElementRegistry::lookup_a_custom_element_registry(&parent)
+                            .filter(|r| !r.is_scoped())
+                    } else {
+                        global_registry.clone()
+                    };
+                    element.set_custom_element_registry(registry.as_deref());
+                }
 
                 // Step 3.1.2 If inclusiveDescendant is an element, then set the node document of each
                 // attribute in inclusiveDescendant’s attribute list to document.
@@ -2905,13 +2951,26 @@ impl Node {
         Some(index)
     }
 
+    fn registry_for_clone(
+        registry: Option<DomRoot<CustomElementRegistry>>,
+        document: &Document,
+    ) -> Option<DomRoot<CustomElementRegistry>> {
+        if CustomElementRegistry::is_a_global_element_registry(registry.as_deref()) {
+            document
+                .custom_element_registry()
+                .filter(|r| !r.is_scoped())
+        } else {
+            registry
+        }
+    }
+
     /// <https://dom.spec.whatwg.org/#concept-node-clone>
     pub(crate) fn clone(
         cx: &mut JSContext,
         node: &Node,
         maybe_doc: Option<&Document>,
         clone_children: CloneChildrenFlag,
-        registry: Option<DomRoot<CustomElementRegistry>>,
+        mut fallback_registry: Option<DomRoot<CustomElementRegistry>>,
     ) -> DomRoot<Node> {
         // Step 1. If document is not given, let document be node’s node document.
         let document = match maybe_doc {
@@ -2958,27 +3017,29 @@ impl Node {
             NodeTypeId::Document(_) => {
                 // Step 1. Set copy’s encoding, content type, URL, origin, type, mode,
                 // and allow declarative shadow roots, to those of node.
-                let document = node.downcast::<Document>().unwrap();
-                let document = document.clone_document(cx);
+                let source = node.downcast::<Document>().unwrap();
+                let document = source.clone_document(cx);
                 // Step 2. If node’s custom element registry’s is scoped is true,
                 // then set copy’s custom element registry to node’s custom element registry.
-                // TODO
+                if let Some(registry) = source.custom_element_registry().filter(|r| r.is_scoped()) {
+                    document.set_custom_element_registry(&registry);
+                }
                 DomRoot::upcast::<Node>(document)
             },
             // Step 2. If node is an element:
             NodeTypeId::Element(..) => {
                 let element = node.downcast::<Element>().unwrap();
                 // Step 2.1. Let registry be node’s custom element registry.
-                // Step 2.2. If registry is null, then set registry to fallbackRegistry.
-                let registry = element.custom_element_registry().or(registry);
-                // Step 2.3. If registry is a global custom element registry, then
-                // set registry to document’s effective global custom element registry.
-                let registry =
-                    if CustomElementRegistry::is_a_global_element_registry(registry.as_deref()) {
-                        document.custom_element_registry()
-                    } else {
-                        registry
-                    };
+                let registry = element.custom_element_registry();
+                let keep_null = node.get_flag(NodeFlags::KEEP_CUSTOM_ELEMENT_REGISTRY_NULL);
+                // A parser-created null boundary also cuts off fallback for its descendants.
+                if registry.is_none() && keep_null {
+                    fallback_registry = None;
+                }
+                let registry = Self::registry_for_clone(
+                    registry.or_else(|| fallback_registry.clone()),
+                    &document,
+                );
                 // Step 2.4. Set copy to the result of creating an element,
                 // given document, node’s local name, node’s namespace,
                 // node’s namespace prefix, node’s is value, false, and registry.
@@ -2987,7 +3048,7 @@ impl Node {
                     ns: element.namespace().clone(),
                     local: element.local_name().clone(),
                 };
-                let element = Element::create(
+                let element = Element::create_with_registry(
                     cx,
                     name,
                     element.get_is(),
@@ -2995,9 +3056,13 @@ impl Node {
                     ElementCreator::ScriptCreated,
                     CustomElementCreationMode::Asynchronous,
                     None,
+                    registry.as_deref(),
                 );
-                // TODO: Move this into `Element::create`
-                element.set_custom_element_registry(registry.as_deref());
+                if keep_null {
+                    element
+                        .upcast::<Node>()
+                        .set_flag(NodeFlags::KEEP_CUSTOM_ELEMENT_REGISTRY_NULL, true);
+                }
                 DomRoot::upcast::<Node>(element)
             },
         };
@@ -3036,7 +3101,13 @@ impl Node {
         // result of cloning child with document and the clone children flag set, to copy.
         if clone_children == CloneChildrenFlag::CloneChildren {
             for child in node.children() {
-                let child_copy = Node::clone(cx, &child, Some(&document), clone_children, None);
+                let child_copy = Node::clone(
+                    cx,
+                    &child,
+                    Some(&document),
+                    clone_children,
+                    fallback_registry.clone(),
+                );
                 let _inserted_node = Node::pre_insert(cx, &child_copy, &copy, None);
             }
         }
@@ -3054,23 +3125,35 @@ impl Node {
                 // Step 7.2 Run attach a shadow root with copy, node’s shadow root’s mode, true,
                 // node’s shadow root’s serializable, node’s shadow root’s delegates focus,
                 // and node’s shadow root’s slot assignment.
-                let copy_shadow_root =
-                    copy_elem.attach_shadow(
-                        cx,
-                        IsUserAgentWidget::No,
-                        shadow_root.Mode(),
-                        shadow_root.Clonable(),
-                        shadow_root.Serializable(),
-                        shadow_root.DelegatesFocus(),
-                        shadow_root.SlotAssignment(),
-                    )
-                    .expect("placement of attached shadow root must be valid, as this is a copy of an existing one");
+                let registry =
+                    Self::registry_for_clone(shadow_root.custom_element_registry(), &document);
+                let Ok(copy_shadow_root) = copy_elem.attach_shadow_with_registry(
+                    cx,
+                    IsUserAgentWidget::No,
+                    shadow_root.Mode(),
+                    shadow_root.Clonable(),
+                    shadow_root.Serializable(),
+                    shadow_root.DelegatesFocus(),
+                    shadow_root.SlotAssignment(),
+                    registry.as_deref(),
+                ) else {
+                    // A definition in the target registry can disable shadow attachment.
+                    return copy;
+                };
 
                 // Step 7.3 Set copy’s shadow root’s declarative to node’s shadow root’s declarative.
                 copy_shadow_root.set_declarative(shadow_root.is_declarative());
+                if shadow_root.is_declarative() {
+                    copy_shadow_root.set_available_to_element_internals(true);
+                }
+                let keep_null = NodeFlags::KEEP_CUSTOM_ELEMENT_REGISTRY_NULL;
+                copy_shadow_root
+                    .upcast::<Node>()
+                    .set_flag(keep_null, shadow_root.upcast::<Node>().get_flag(keep_null));
 
                 // Step 7.4 For each child child of node’s shadow root, in tree order: append the result of
                 // cloning child with document and the clone children flag set, to copy’s shadow root.
+                // The light tree's fallback registry deliberately does not cross this boundary.
                 for child in shadow_root.upcast::<Node>().children() {
                     let child_copy = Node::clone(
                         cx,

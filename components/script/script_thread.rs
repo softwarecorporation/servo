@@ -3638,6 +3638,7 @@ impl ScriptThread {
             .insert(incomplete.pipeline_id, &document);
 
         window.init_document(&document);
+        window.CustomElements(cx);
 
         // Initialize the browsing context for the window.
         let window_proxy = self.window_proxies.local_window_proxy(

@@ -1,0 +1,57 @@
+<!doctype html>
+<title>Parser constructors after registry boundaries</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+setup({allow_uncaught_exception: true});
+const observations = [];
+customElements.define('x-timing', class extends HTMLElement {
+  constructor() {
+    super();
+    observations.push([this.isConnected, this.hasAttribute('data-flag'), this.childNodes.length]);
+  }
+});
+</script>
+<body>
+<template><x-timing data-flag></x-timing></template>
+<x-timing data-flag></x-timing>
+<div customelementregistry><x-timing data-flag></x-timing></div>
+<x-timing data-flag></x-timing>
+<script>
+test(() => {
+  assert_equals(observations.length, 2);
+  for (const state of observations) assert_array_equals(state, [false, false, 0]);
+}, 'Only global siblings construct, before the parser attaches attributes or inserts them');
+</script>
+<script>
+const errors = [];
+const capture = event => {
+  errors.push(event.error.name);
+  event.preventDefault();
+};
+window.addEventListener('error', capture);
+class InvalidAttribute extends HTMLElement {
+  constructor() { super(); this.setAttribute('added', 'yes'); }
+}
+class InvalidChild extends HTMLElement {
+  constructor() { super(); this.appendChild(document.createElement('span')); }
+}
+customElements.define('x-invalid-attr', InvalidAttribute);
+customElements.define('x-invalid-child', InvalidChild);
+</script>
+<x-invalid-attr id="attr"><b>original</b></x-invalid-attr>
+<x-invalid-child id="child">original</x-invalid-child>
+<script>
+window.removeEventListener('error', capture);
+test(() => {
+  assert_array_equals(errors, ['NotSupportedError', 'NotSupportedError']);
+  const attr = document.getElementById('attr');
+  const child = document.getElementById('child');
+  assert_true(attr instanceof HTMLUnknownElement);
+  assert_true(child instanceof HTMLUnknownElement);
+  assert_false(attr.hasAttribute('added'));
+  assert_equals(attr.innerHTML, '<b>original</b>');
+  assert_equals(child.innerHTML, 'original');
+}, 'Invalid synchronous constructors after a template produce fresh fallback elements');
+</script>

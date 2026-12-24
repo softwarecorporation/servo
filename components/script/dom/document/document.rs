@@ -2979,18 +2979,65 @@ impl Document {
             return None;
         }
 
-        // Step 2
-        if !self.has_browsing_context {
-            return None;
-        }
-
-        // Step 3
-        let registry = self.custom_element_registry()?;
-
-        registry.lookup_definition(local_name, is)
+        self.custom_element_registry()?
+            .lookup_definition(local_name, is)
     }
 
-    pub(crate) fn enqueue_custom_element_upgrades(&self, definition: &Rc<CustomElementDefinition>) {
+    pub(crate) fn validate_custom_element_registry(
+        &self,
+        registry: Option<&CustomElementRegistry>,
+    ) -> Fallible<()> {
+        if CustomElementRegistry::is_a_global_element_registry(registry) &&
+            registry != self.custom_element_registry().as_deref()
+        {
+            return Err(Error::NotSupported(Some(
+                "The global custom element registry belongs to another document.".into(),
+            )));
+        }
+        Ok(())
+    }
+
+    fn create_element_with_options(
+        &self,
+        cx: &mut JSContext,
+        name: QualName,
+        options: StringOrElementCreationOptions,
+    ) -> Fallible<DomRoot<Element>> {
+        let (is, registry) = match options {
+            StringOrElementCreationOptions::String(_) => (None, None),
+            StringOrElementCreationOptions::ElementCreationOptions(options) => (
+                options.is.as_ref().map(LocalName::from),
+                options.customElementRegistry,
+            ),
+        };
+        let registry = if let Some(registry) = registry {
+            if is.is_some() {
+                return Err(Error::NotSupported(Some(
+                    "Cannot specify both is and customElementRegistry.".into(),
+                )));
+            }
+            self.validate_custom_element_registry(registry.as_deref())?;
+            registry
+        } else {
+            self.custom_element_registry()
+        };
+        Ok(Element::create_with_registry(
+            cx,
+            name,
+            is,
+            self,
+            ElementCreator::ScriptCreated,
+            CustomElementCreationMode::Synchronous,
+            None,
+            registry.as_deref(),
+        ))
+    }
+
+    pub(crate) fn enqueue_custom_element_upgrades(
+        &self,
+        registry: &CustomElementRegistry,
+        definition: &Rc<CustomElementDefinition>,
+    ) {
         // The document version also advances for mutations inside shadow roots. Cache
         // names only: a possible hit still walks the live tree in shadow-including order.
         let root = self.upcast::<Node>();
@@ -3021,8 +3068,9 @@ impl Document {
                     names.insert(name.clone());
                 }
             }
-            if *local == definition.local_name
-                && (definition.is_autonomous() || is.as_ref() == Some(&definition.name))
+            if *local == definition.local_name &&
+                (definition.is_autonomous() || is.as_ref() == Some(&definition.name)) &&
+                candidate.custom_element_registry().as_deref() == Some(registry)
             {
                 self.custom_element_reaction_stack
                     .enqueue_upgrade_reaction(&candidate, definition.clone());
@@ -5652,21 +5700,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         };
 
         let name = QualName::new(None, ns, LocalName::from(local_name));
-        let is = match options {
-            StringOrElementCreationOptions::String(_) => None,
-            StringOrElementCreationOptions::ElementCreationOptions(options) => {
-                options.is.as_ref().map(LocalName::from)
-            },
-        };
-        Ok(Element::create(
-            cx,
-            name,
-            is,
-            self,
-            ElementCreator::ScriptCreated,
-            CustomElementCreationMode::Synchronous,
-            None,
-        ))
+        self.create_element_with_options(cx, name, options)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-document-createelementns>
@@ -5683,26 +5717,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         let (namespace, prefix, local_name) =
             domname::validate_and_extract(namespace, &qualified_name, context)?;
 
-        // Step 2. Let is be null.
-        // Step 3. If options is a dictionary and options["is"] exists, then set is to it.
         let name = QualName::new(prefix, namespace, local_name);
-        let is = match options {
-            StringOrElementCreationOptions::String(_) => None,
-            StringOrElementCreationOptions::ElementCreationOptions(options) => {
-                options.is.as_ref().map(LocalName::from)
-            },
-        };
-
-        // Step 4. Return the result of creating an element given document, localName, namespace, prefix, is, and true.
-        Ok(Element::create(
-            cx,
-            name,
-            is,
-            self,
-            ElementCreator::ScriptCreated,
-            CustomElementCreationMode::Synchronous,
-            None,
-        ))
+        self.create_element_with_options(cx, name, options)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-document-createattribute>
@@ -5841,14 +5857,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
                 let registry = if let Some(registry) = options.customElementRegistry {
                     // Step 5.3. If registry's is scoped is false and registry
                     // is not this's custom element registry, then throw a "NotSupportedError" DOMException.
-                    let this_registry = self
-                        .custom_element_registry()
-                        .expect("Document must have a custom element registry");
-                    if !registry.is_scoped() && registry != this_registry {
-                        return Err(Error::NotSupported(Some(
-                            "Imported customElementRegistry is not scoped and does not match existing registry.".into()
-                        )));
-                    }
+                    self.validate_custom_element_registry(Some(&registry))?;
                     Some(registry)
                 } else {
                     None

@@ -219,6 +219,7 @@ pub(crate) struct Tokenizer {
     #[conditional_malloc_size_of]
     custom_element_reaction_stack: Rc<CustomElementReactionStack>,
     current_line: Cell<u64>,
+    registry_state: super::ParserRegistry,
     has_ended: Cell<bool>,
 }
 
@@ -248,6 +249,7 @@ impl Tokenizer {
             parsing_algorithm: algorithm,
             custom_element_reaction_stack,
             current_line: Cell::new(1),
+            registry_state: Default::default(),
             has_ended: Cell::new(false),
         };
         tokenizer.insert_node(0, Dom::from_ref(document.upcast()));
@@ -429,6 +431,7 @@ impl Tokenizer {
             node,
             self.parsing_algorithm,
             &self.custom_element_reaction_stack,
+            &self.registry_state,
         );
     }
 
@@ -448,6 +451,7 @@ impl Tokenizer {
             node,
             self.parsing_algorithm,
             &self.custom_element_reaction_stack,
+            &self.registry_state,
         );
     }
 
@@ -495,9 +499,10 @@ impl Tokenizer {
                     attrs,
                     &self.document,
                     ElementCreator::ParserCreated(current_line),
-                    ParsingAlgorithm::Normal,
+                    self.parsing_algorithm,
                     &self.custom_element_reaction_stack,
                     had_duplicate_attributes,
+                    &self.registry_state,
                 );
                 self.insert_node(node, Dom::from_ref(element.upcast()));
             },
@@ -628,8 +633,13 @@ impl Tokenizer {
                     })
                     .collect();
 
-                let did_succeed =
-                    attach_declarative_shadow_inner(cx, &location, &template, &attributes);
+                let constructed = self.registry_state.constructed_node(&location);
+                let did_succeed = attach_declarative_shadow_inner(
+                    cx,
+                    constructed.as_deref().unwrap_or(&location),
+                    &template,
+                    &attributes,
+                );
                 sender.send(did_succeed).unwrap();
             },
         }

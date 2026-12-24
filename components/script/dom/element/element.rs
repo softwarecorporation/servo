@@ -117,7 +117,6 @@ use crate::dom::domtokenlist::DOMTokenList;
 use crate::dom::element::attributes::storage::{
     AttrRef, AttrValueRef, AttributeEntry, AttributeStorage, ContentAttributeData,
 };
-use crate::dom::element::create::create_element;
 use crate::dom::elementinternals::ElementInternals;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
@@ -290,7 +289,16 @@ impl Element {
         mode: CustomElementCreationMode,
         proto: Option<HandleObject>,
     ) -> DomRoot<Element> {
-        create_element(cx, name, is, document, creator, mode, proto)
+        Self::create_with_registry(
+            cx,
+            name,
+            is,
+            document,
+            creator,
+            mode,
+            proto,
+            document.custom_element_registry().as_deref(),
+        )
     }
 
     pub(crate) fn new_inherited(
@@ -630,6 +638,30 @@ impl Element {
         delegates_focus: bool,
         slot_assignment_mode: SlotAssignmentMode,
     ) -> Fallible<DomRoot<ShadowRoot>> {
+        self.attach_shadow_with_registry(
+            cx,
+            is_ua_widget,
+            mode,
+            clonable,
+            serializable,
+            delegates_focus,
+            slot_assignment_mode,
+            self.node.owner_doc().custom_element_registry().as_deref(),
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn attach_shadow_with_registry(
+        &self,
+        cx: &mut JSContext,
+        is_ua_widget: IsUserAgentWidget,
+        mode: ShadowRootMode,
+        clonable: bool,
+        serializable: bool,
+        delegates_focus: bool,
+        slot_assignment_mode: SlotAssignmentMode,
+        registry: Option<&CustomElementRegistry>,
+    ) -> Fallible<DomRoot<ShadowRoot>> {
         // Step 1. If element’s namespace is not the HTML namespace,
         // then throw a "NotSupportedError" DOMException.
         if self.namespace != ns!(html) {
@@ -655,9 +687,10 @@ impl Element {
         // or element’s is value is non-null
         if is_valid_custom_element_name(self.local_name()) || self.get_is().is_some() {
             // Step 3.1. Let definition be the result of looking up a custom element definition
-            // given element’s node document, its namespace, its local name, and its is value.
-
-            let definition = self.get_custom_element_definition();
+            // given the host's registry, not the new shadow root's registry.
+            let definition = self.custom_element_registry().and_then(|registry| {
+                registry.lookup_definition(self.local_name(), self.get_is().as_ref())
+            });
             // Step 3.2. If definition is not null and definition’s disable shadow
             //  is true, then throw a "NotSupportedError" DOMException.
             if definition.is_some_and(|definition| definition.disable_shadow) {
@@ -735,6 +768,9 @@ impl Element {
 
         // Step 11. Set shadow's serializable to serializable
         shadow_root.set_serializable(serializable);
+        shadow_root
+            .document_or_shadow_root()
+            .set_custom_element_registry(registry);
 
         // Step 12. Set element’s shadow root to shadow
         self.ensure_rare_data().shadow_root = Some(Dom::from_ref(&*shadow_root));
@@ -1743,15 +1779,29 @@ impl Element {
     }
 
     pub(crate) fn set_custom_element_registry(&self, registry: Option<&CustomElementRegistry>) {
-        self.ensure_rare_data().custom_element_registry = registry.map(Dom::from_ref);
+        if CustomElementRegistry::is_a_global_element_registry(registry) ||
+            (registry.is_none() && self.node.owner_doc().custom_element_registry().is_none())
+        {
+            if let Some(data) = self.rare_data_mut().as_mut() {
+                data.custom_element_registry = None;
+            }
+        } else {
+            self.ensure_rare_data().custom_element_registry = Some(registry.map(Dom::from_ref));
+        }
     }
 
     pub(crate) fn custom_element_registry(&self) -> Option<DomRoot<CustomElementRegistry>> {
-        self.rare_data()
-            .as_ref()?
-            .custom_element_registry
-            .as_deref()
-            .map(DomRoot::from_ref)
+        if let Some(registry) = self
+            .rare_data()
+            .as_ref()
+            .and_then(|data| data.custom_element_registry.as_ref())
+        {
+            return registry.as_deref().map(DomRoot::from_ref);
+        }
+        self.node
+            .owner_doc()
+            .custom_element_registry()
+            .filter(|registry| !registry.is_scoped())
     }
 
     pub(crate) fn attrs(&self) -> &AttributeStorage {
@@ -2680,9 +2730,19 @@ impl Element {
         markup: DOMString,
         cx: &mut JSContext,
     ) -> Fallible<DomRoot<DocumentFragment>> {
+        self.parse_fragment_for(markup, cx, self.upcast(), false)
+    }
+
+    pub(crate) fn parse_fragment_for(
+        &self,
+        markup: DOMString,
+        cx: &mut JSContext,
+        target: &Node,
+        allow_declarative_shadow_roots: bool,
+    ) -> Fallible<DomRoot<DocumentFragment>> {
         // Steps 1-2.
         // TODO(#11995): XML case.
-        let new_children = ServoParser::parse_html_fragment(cx, self, markup, false);
+        let new_children = ServoParser::parse_html_fragment(cx, self, markup, allow_declarative_shadow_roots);
         // Step 3.
         // See https://github.com/w3c/DOM-Parsing/issues/61.
         let context_document = {
@@ -2693,9 +2753,17 @@ impl Element {
             }
         };
         let fragment = DocumentFragment::new(cx, &context_document);
+        let registry = CustomElementRegistry::lookup_a_custom_element_registry(target);
+        let needs_context = !CustomElementRegistry::is_a_global_element_registry(registry.as_deref()) &&
+            !self.is::<HTMLTemplateElement>();
         // Step 4.
         for child in new_children {
-            fragment.upcast::<Node>().AppendChild(cx, &child).unwrap();
+            // The parser uses an inert document. Apply a non-default registry before
+            // insertion queues upgrades, without crossing into template contents.
+            if needs_context {
+                Node::adopt_with_context(cx, &child, &context_document, Some(target));
+            }
+            fragment.upcast::<Node>().AppendChild(cx, &child)?;
         }
         // Step 5.
         Ok(fragment)
@@ -3817,7 +3885,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 6: Let fragment be the result of invoking the
         // fragment parsing algorithm steps given parent and compliantString.
-        let frag = parent.parse_fragment(value, cx)?;
+        let frag = parent.parse_fragment_for(value, cx, &context_parent, false)?;
         // Step 7: Replace this with fragment within this's parent.
         context_parent.ReplaceChild(cx, frag.upcast(), context_node)?;
         Ok(())
@@ -4036,7 +4104,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         };
 
         // Step 4.
-        let context = Element::fragment_parsing_context(
+        let parser_context = Element::fragment_parsing_context(
             cx,
             &context.owner_doc(),
             context.downcast::<Element>(),
@@ -4044,7 +4112,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 5: Let fragment be the result of invoking the
         // fragment parsing algorithm steps with context and compliantString.
-        let fragment = context.parse_fragment(text, cx)?;
+        let fragment = parser_context.parse_fragment_for(text, cx, &context, false)?;
 
         // Step 6.
         self.insert_adjacent(cx, position, fragment.upcast())
@@ -4158,9 +4226,14 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         cx: &mut JSContext,
         init: &ShadowRootInit,
     ) -> Fallible<DomRoot<ShadowRoot>> {
-        // Step 1. Run attach a shadow root with this, init["mode"], init["clonable"], init["serializable"],
-        // init["delegatesFocus"], and init["slotAssignment"].
-        let shadow_root = self.attach_shadow(
+        let document = self.node.owner_doc();
+        let registry = if let Some(registry) = &init.customElementRegistry {
+            document.validate_custom_element_registry(registry.as_deref())?;
+            registry.clone()
+        } else {
+            document.custom_element_registry()
+        };
+        self.attach_shadow_with_registry(
             cx,
             IsUserAgentWidget::No,
             init.mode,
@@ -4168,10 +4241,8 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             init.serializable,
             init.delegatesFocus,
             init.slotAssignment,
-        )?;
-
-        // Step 2. Return this’s shadow root.
-        Ok(shadow_root)
+            registry.as_deref(),
+        )
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-shadowroot>

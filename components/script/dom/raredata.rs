@@ -75,7 +75,8 @@ pub(crate) struct ElementRareData {
     /// <https://dom.spec.whatwg.org/#concept-element-custom-element-state>
     pub(crate) custom_element_state: CustomElementState,
     /// <https://dom.spec.whatwg.org/#dom-element-customelementregistry>
-    pub(crate) custom_element_registry: Option<Dom<CustomElementRegistry>>,
+    /// No override follows the document's global registry. Some(None) means null.
+    pub(crate) custom_element_registry: Option<Option<Dom<CustomElementRegistry>>>,
     /// The "name" content attribute; not used as frequently as id, but used
     /// in named getter loops so it's worth looking up quickly when present
     #[no_trace]

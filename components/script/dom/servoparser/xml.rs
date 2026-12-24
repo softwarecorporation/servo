@@ -36,6 +36,7 @@ impl Tokenizer {
             current_line: Cell::new(1),
             script: Default::default(),
             parsing_algorithm: ParsingAlgorithm::Normal,
+            registry_state: Default::default(),
             custom_element_reaction_stack: document.custom_element_reaction_stack(),
         };
 

@@ -6,7 +6,6 @@ use html5ever::{LocalName, Prefix, QualName, local_name, ns};
 use js::context::JSContext;
 use js::rust::HandleObject;
 
-use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::customelementregistry::{
     CustomElementRegistry, CustomElementState, is_valid_custom_element_name, upgrade_element,
@@ -123,17 +122,11 @@ fn create_html_element(
     creator: ElementCreator,
     mode: CustomElementCreationMode,
     proto: Option<HandleObject>,
+    registry: Option<&CustomElementRegistry>,
 ) -> DomRoot<Element> {
     assert_eq!(name.ns, ns!(html));
 
-    // Step 2. If registry is "default", then set registry
-    // to the result of looking up a custom element registry given document.
-    // TODO: We don't pass in any other value than "default" atm
-    let registry = CustomElementRegistry::lookup_a_custom_element_registry(document.upcast());
-
-    // Step 3. Let definition be the result of looking up a custom element
-    // definition given document, namespace, localName, and is.
-    let definition = document.lookup_custom_element_definition(&name.ns, &name.local, is.as_ref());
+    let definition = registry.and_then(|r| r.lookup_definition(&name.local, is.as_ref()));
 
     // Step 4. If definition is non-null...
     if let Some(definition) = definition {
@@ -146,7 +139,7 @@ fn create_html_element(
             let element = create_native_html_element(cx, name, prefix, document, creator, proto);
             element.set_is(definition.name.clone());
             element.set_custom_element_state(CustomElementState::Undefined);
-            element.set_custom_element_registry(registry.as_deref());
+            element.set_custom_element_registry(registry);
 
             match mode {
                 // Step 4.3. If synchronousCustomElements is true, then run this step while catching any exceptions:
@@ -170,12 +163,7 @@ fn create_html_element(
                     let local_name = name.local;
                     // TODO(jdm) Pass proto to create_element?
                     // Steps 4.1.1-4.1.11
-                    return match definition.create_element(
-                        cx,
-                        document,
-                        prefix.clone(),
-                        registry.as_deref(),
-                    ) {
+                    return match definition.create_element(cx, document, prefix.clone(), registry) {
                         Ok(element) => {
                             element.set_custom_element_definition(definition.clone());
                             element
@@ -189,7 +177,7 @@ fn create_html_element(
                                 cx, local_name, prefix, document, proto,
                             ));
                             element.set_custom_element_state(CustomElementState::Failed);
-                            element.set_custom_element_registry(registry.as_deref());
+                            element.set_custom_element_registry(registry);
                             element
                         },
                     };
@@ -205,7 +193,7 @@ fn create_html_element(
                         cx, name.local, prefix, document, proto,
                     ));
                     result.set_custom_element_state(CustomElementState::Undefined);
-                    result.set_custom_element_registry(registry.as_deref());
+                    result.set_custom_element_registry(registry);
                     // Step 4.2.2. Enqueue a custom element upgrade reaction given result and definition.
                     ScriptThread::enqueue_upgrade_reaction(&result, definition);
                     return result;
@@ -221,18 +209,17 @@ fn create_html_element(
     // custom element state set to "uncustomized", custom element definition set to null,
     // is value set to is, and node document set to document.
     let result = create_native_html_element(cx, name.clone(), prefix, document, creator, proto);
+    result.set_custom_element_registry(registry);
     // Step 5.3. If namespace is the HTML namespace, and either localName is a valid custom element name or
     // is is non-null, then set result’s custom element state to "undefined".
     match is {
         Some(is) => {
             result.set_is(is);
             result.set_custom_element_state(CustomElementState::Undefined);
-            result.set_custom_element_registry(registry.as_deref());
         },
         None => {
             if is_valid_custom_element_name(&name.local) {
                 result.set_custom_element_state(CustomElementState::Undefined);
-                result.set_custom_element_registry(registry.as_deref());
             } else {
                 // Note: This is a performance optimization. See the doc comment of the method for
                 // more information.
@@ -420,20 +407,34 @@ pub(crate) fn create_native_html_element(
     }
 }
 
-pub(crate) fn create_element(
-    cx: &mut JSContext,
-    name: QualName,
-    is: Option<LocalName>,
-    document: &Document,
-    creator: ElementCreator,
-    mode: CustomElementCreationMode,
-    proto: Option<HandleObject>,
-) -> DomRoot<Element> {
-    let prefix = name.prefix.clone();
-    match name.ns {
-        ns!(html) => create_html_element(cx, name, prefix, is, document, creator, mode, proto),
-        ns!(svg) => create_svg_element(cx, name, prefix, document, proto),
-        ns!(mathml) => DomRoot::upcast(MathMLElement::new(cx, name.local, prefix, document, proto)),
-        _ => Element::new(cx, name.local, name.ns, prefix, document, proto),
+impl Element {
+    /// <https://dom.spec.whatwg.org/#concept-create-element>
+    /// The caller has resolved the default; `None` means a null registry.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn create_with_registry(
+        cx: &mut JSContext,
+        name: QualName,
+        is: Option<LocalName>,
+        document: &Document,
+        creator: ElementCreator,
+        mode: CustomElementCreationMode,
+        proto: Option<HandleObject>,
+        registry: Option<&CustomElementRegistry>,
+    ) -> DomRoot<Element> {
+        let prefix = name.prefix.clone();
+        let element = match name.ns {
+            ns!(html) => {
+                return create_html_element(
+                    cx, name, prefix, is, document, creator, mode, proto, registry,
+                );
+            },
+            ns!(svg) => create_svg_element(cx, name, prefix, document, proto),
+            ns!(mathml) => {
+                DomRoot::upcast(MathMLElement::new(cx, name.local, prefix, document, proto))
+            },
+            _ => Element::new(cx, name.local, name.ns, prefix, document, proto),
+        };
+        element.set_custom_element_registry(registry);
+        element
     }
 }

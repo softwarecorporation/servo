@@ -60,6 +60,7 @@ impl Tokenizer {
             current_line: Cell::new(1),
             script: Default::default(),
             parsing_algorithm,
+            registry_state: Default::default(),
             custom_element_reaction_stack,
         };
 
@@ -362,6 +363,19 @@ pub(crate) fn serialize_html_fragment<S: Serializer>(
 
                 if shadow_root.Clonable() {
                     push_attribute("shadowrootclonable", "");
+                }
+
+                // Only omit the boundary when both registries are null or both global.
+                let registry = shadow_root.custom_element_registry();
+                let document_registry = shadow_root
+                    .upcast::<Node>()
+                    .owner_doc()
+                    .custom_element_registry();
+                if registry.is_some() != document_registry.is_some() ||
+                    registry.is_some_and(|r| r.is_scoped()) ||
+                    document_registry.is_some_and(|r| r.is_scoped())
+                {
+                    push_attribute("shadowrootcustomelementregistry", "");
                 }
 
                 let name = QualName::new(None, ns!(), local_name!("template"));

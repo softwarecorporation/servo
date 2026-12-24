@@ -36,6 +36,7 @@ use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::dom::bindings::conversions::{ConversionResult, StringificationBehavior, get_property};
+use crate::dom::bindings::domname::is_valid_element_local_name;
 use crate::dom::bindings::error::{
     Error, ErrorResult, Fallible, report_pending_exception, throw_dom_exception,
 };
@@ -43,6 +44,7 @@ use crate::dom::bindings::inheritance::{Castable, DocumentFragmentTypeId, NodeTy
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{AsHandleValue, Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::weakref::WeakRef;
 use crate::dom::document::Document;
 use crate::dom::domexception::{DOMErrorName, DOMException};
 use crate::dom::element::Element;
@@ -50,7 +52,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
 use crate::dom::iterators::ShadowIncluding;
-use crate::dom::node::{Node, NodeTraits};
+use crate::dom::node::{Node, NodeFlags, NodeTraits};
 use crate::dom::promise::Promise;
 use crate::dom::shadowroot::ShadowRoot;
 use crate::dom::window::Window;
@@ -96,6 +98,7 @@ pub(crate) struct CustomElementRegistry {
     // Definitions root their callbacks. These are stable bridge handles, not moving V8 addresses.
     #[no_trace]
     constructor_names: DomRefCell<FxHashMap<usize, LocalName>>,
+    scoped_documents: DomRefCell<Vec<WeakRef<Document>>>,
 }
 
 impl CustomElementRegistry {
@@ -108,6 +111,7 @@ impl CustomElementRegistry {
             is_scoped: Cell::new(false),
             definitions: DomRefCell::new(HashMapTracedValues::new_fx()),
             constructor_names: DomRefCell::new(FxHashMap::default()),
+            scoped_documents: Default::default(),
         }
     }
 
@@ -131,6 +135,14 @@ impl CustomElementRegistry {
     /// <https://html.spec.whatwg.org/multipage/#is-scoped>
     pub(crate) fn is_scoped(&self) -> bool {
         self.is_scoped.get()
+    }
+
+    fn track_document(&self, document: &Document) {
+        let mut documents = self.scoped_documents.borrow_mut();
+        if !documents.iter().any(|entry| entry == document) {
+            documents.retain(WeakRef::is_alive);
+            documents.push(WeakRef::new(document));
+        }
     }
 
     /// Cleans up any active promises
@@ -533,16 +545,13 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
             .borrow_mut()
             .insert(name.clone(), definition.clone());
 
-        // TODO Step 17: If this's is scoped is true, then for each document of
-        // this's scoped document set: upgrade particular elements within a
-        // document given this, document, definition, and localName.
+        // Steps 17-18. Only visit documents associated with this registry.
         if self.is_scoped.get() {
-            // TODO: Need implementation for scoped document set.
+            for document in self.scoped_documents.borrow().iter().filter_map(WeakRef::root) {
+                document.enqueue_custom_element_upgrades(self, &definition);
+            }
         } else {
-            // Step 18: Otherwise, upgrade particular elements within a document given
-            // this, this's relevant global object's associated Document, definition,
-            // localName, and name.
-            self.window.Document().enqueue_custom_element_upgrades(&definition);
+            self.window.Document().enqueue_custom_element_upgrades(self, &definition);
         }
 
         // Step 19: If this's when-defined promise map[name] exists:
@@ -624,7 +633,7 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
             // then continue.
             if element
                 .custom_element_registry()
-                .is_some_and(|registry| *registry != *self)
+                .is_none_or(|registry| *registry != *self)
             {
                 continue;
             }
@@ -643,7 +652,7 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
             let registry_mismatch = root
                 .owner_doc()
                 .custom_element_registry()
-                .is_some_and(|registry| *registry != *self);
+                .is_none_or(|registry| *registry != *self);
             if is_document || registry_mismatch {
                 return Err(Error::NotSupported(Some(
                     "Initialize is not allowed on a non-scoped registry for this root".to_owned(),
@@ -664,6 +673,7 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
             shadow_root.custom_element_registry().is_none()
         {
             shadow_root.set_custom_element_registry(self);
+            root.set_flag(NodeFlags::KEEP_CUSTOM_ELEMENT_REGISTRY_NULL, false);
         }
 
         // Step 4. For each inclusive descendant inclusiveDescendant of root, in tree order:
@@ -677,12 +687,12 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
             if element.custom_element_registry().is_none() {
                 // Step 4.2.1. Set inclusiveDescendant's custom element registry to this.
                 element.set_custom_element_registry(Some(self));
+                node.set_flag(NodeFlags::KEEP_CUSTOM_ELEMENT_REGISTRY_NULL, false);
 
                 // Step 4.2.2. If this's is scoped is true, then append
                 // inclusiveDescendant's node document to this's scoped document set.
-                // TODO: scoped_document_set needs to be added to CustomElementRegistry.
                 if self.is_scoped.get() {
-                    // TODO: self.scoped_document_set.borrow_mut().push(...)
+                    self.track_document(&element.owner_document());
                 }
             // Step 4.3. If inclusiveDescendant's custom element registry is not this, then continue.
             } else if element
@@ -832,7 +842,10 @@ impl CustomElementDefinition {
             run_a_script::<DomTypeHolder, _, _>(cx, window.upcast(), |cx| {
                 run_a_callback::<DomTypeHolder, _>(window.upcast(), || {
                     let args = HandleValueArray::empty();
-                    if unsafe { !Construct1(cx, constructor.handle(), &args, element.handle_mut()) }
+                    let stack = document.custom_element_reaction_stack();
+                    if !stack.with_constructor(self, registry, || unsafe {
+                        Construct1(cx, constructor.handle(), &args, element.handle_mut())
+                    })
                     {
                         Err(Error::JSFailed)
                     } else {
@@ -1034,14 +1047,16 @@ fn run_upgrade_constructor(
         // https://webidl.spec.whatwg.org/#construct-a-callback-function
         run_a_script::<DomTypeHolder, _, _>(cx, window.upcast(), |cx| {
             run_a_callback::<DomTypeHolder, _>(window.upcast(), || {
-                if unsafe {
-                    !Construct1(
+                let stack = element.owner_document().custom_element_reaction_stack();
+                let registry = element.custom_element_registry();
+                if !stack.with_constructor(definition, registry.as_deref(), || unsafe {
+                    Construct1(
                         cx,
                         constructor_val.handle(),
                         &args,
                         construct_result.handle_mut(),
                     )
-                } {
+                }) {
                     Err(Error::JSFailed)
                 } else {
                     Ok(())
@@ -1074,15 +1089,16 @@ fn run_upgrade_constructor(
 
 /// <https://html.spec.whatwg.org/multipage/#concept-try-upgrade>
 pub(crate) fn try_upgrade_element(element: &Element) {
-    // Step 1. Let definition be the result of looking up a custom element definition given element's node document,
-    // element's namespace, element's local name, and element's is value.
-    let document = element.owner_document();
-    let namespace = element.namespace();
-    let local_name = element.local_name();
-    let is = element.get_is();
-    if let Some(definition) =
-        document.lookup_custom_element_definition(namespace, local_name, is.as_ref())
-    {
+    if element.get_custom_element_state() != CustomElementState::Undefined {
+        return;
+    }
+    let Some(registry) = element.custom_element_registry() else {
+        return;
+    };
+    if registry.is_scoped() {
+        registry.track_document(&element.owner_document());
+    }
+    if let Some(definition) = registry.lookup_definition(element.local_name(), element.get_is().as_ref()) {
         // Step 2. If definition is not null, then enqueue a custom element upgrade reaction given
         // element and definition.
         ScriptThread::enqueue_upgrade_reaction(element, definition);
@@ -1154,6 +1170,7 @@ enum BackupElementQueueFlag {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_in_rc)]
 pub(crate) struct CustomElementReactionStack {
+    active_constructors: DomRefCell<Vec<(usize, Option<Dom<CustomElementRegistry>>)>>,
     stack: DomRefCell<Vec<ElementQueue>>,
     backup_queue: ElementQueue,
     processing_backup_element_queue: Cell<BackupElementQueueFlag>,
@@ -1162,10 +1179,33 @@ pub(crate) struct CustomElementReactionStack {
 impl CustomElementReactionStack {
     pub(crate) fn new() -> CustomElementReactionStack {
         CustomElementReactionStack {
+            active_constructors: Default::default(),
             stack: DomRefCell::new(Vec::new()),
             backup_queue: ElementQueue::new(),
             processing_backup_element_queue: Cell::new(BackupElementQueueFlag::NotProcessing),
         }
+    }
+
+    // Nested constructions may use the same constructor in two different registries.
+    fn with_constructor(
+        &self,
+        definition: &CustomElementDefinition,
+        registry: Option<&CustomElementRegistry>,
+        construct: impl FnOnce() -> bool,
+    ) -> bool {
+        self.active_constructors.borrow_mut().push((
+            definition.constructor.callback() as usize,
+            registry.map(Dom::from_ref),
+        ));
+        let result = construct();
+        self.active_constructors.borrow_mut().pop();
+        result
+    }
+
+    pub(crate) fn active_registry(&self, target: HandleObject) -> Option<DomRoot<CustomElementRegistry>> {
+        self.active_constructors.borrow().iter().rev()
+            .find(|(key, _)| *key == target.get() as usize)
+            .and_then(|(_, registry)| registry.as_deref().map(DomRoot::from_ref))
     }
 
     pub(crate) fn push_new_element_queue(&self) {
@@ -1425,27 +1465,11 @@ impl ElementQueue {
 
 /// <https://html.spec.whatwg.org/multipage/#valid-custom-element-name>
 pub(crate) fn is_valid_custom_element_name(name: &str) -> bool {
-    // Custom elment names must match:
-    // PotentialCustomElementName ::= [a-z] (PCENChar)* '-' (PCENChar)*
-    let mut chars = name.chars();
-    if !chars.next().is_some_and(|c| c.is_ascii_lowercase()) {
-        return false;
-    }
-
-    let mut has_dash = false;
-
-    for c in chars {
-        if c == '-' {
-            has_dash = true;
-            continue;
-        }
-
-        if !is_potential_custom_element_char(c) {
-            return false;
-        }
-    }
-
-    if !has_dash {
+    if !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase) ||
+        !name.contains('-') ||
+        name.bytes().any(|b| b.is_ascii_uppercase()) ||
+        !is_valid_element_local_name(name)
+    {
         return false;
     }
 
@@ -1462,29 +1486,6 @@ pub(crate) fn is_valid_custom_element_name(name: &str) -> bool {
     }
 
     true
-}
-
-/// Check if this character is a PCENChar
-/// <https://html.spec.whatwg.org/multipage/#prod-pcenchar>
-fn is_potential_custom_element_char(c: char) -> bool {
-    c == '-' ||
-        c == '.' ||
-        c == '_' ||
-        c == '\u{B7}' ||
-        c.is_ascii_digit() ||
-        c.is_ascii_lowercase() ||
-        ('\u{C0}'..='\u{D6}').contains(&c) ||
-        ('\u{D8}'..='\u{F6}').contains(&c) ||
-        ('\u{F8}'..='\u{37D}').contains(&c) ||
-        ('\u{37F}'..='\u{1FFF}').contains(&c) ||
-        ('\u{200C}'..='\u{200D}').contains(&c) ||
-        ('\u{203F}'..='\u{2040}').contains(&c) ||
-        ('\u{2070}'..='\u{218F}').contains(&c) ||
-        ('\u{2C00}'..='\u{2FEF}').contains(&c) ||
-        ('\u{3001}'..='\u{D7FF}').contains(&c) ||
-        ('\u{F900}'..='\u{FDCF}').contains(&c) ||
-        ('\u{FDF0}'..='\u{FFFD}').contains(&c) ||
-        ('\u{10000}'..='\u{EFFFF}').contains(&c)
 }
 
 fn is_extendable_element_interface(element: &str) -> bool {
