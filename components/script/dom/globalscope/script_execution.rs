@@ -28,7 +28,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::window::Window;
 use crate::realms::enter_auto_realm;
 use crate::script_module::{
-    ModuleScript, ModuleSource, ModuleTree, RethrowError, ScriptFetchOptions,
+    ModuleSource, ModuleTree, RethrowError, ScriptFetchOptions,
 };
 use crate::unminify::unminify_js;
 
@@ -36,8 +36,6 @@ use crate::unminify::unminify_js;
 pub(crate) struct CompiledScript {
     #[no_trace]
     script: BoundScript,
-    #[no_trace]
-    _metadata: ModuleScript,
 }
 
 /// <https://html.spec.whatwg.org/multipage/#classic-script>
@@ -94,7 +92,8 @@ impl GlobalScope {
         };
         unminify_js(&mut script_source);
 
-        // TODO Step 1. If mutedErrors is true, then set baseURL to about:blank.
+        // BoundScript uses about:blank as the import base for muted scripts,
+        // while retaining the original filename for diagnostics.
 
         // TODO Step 2. If scripting is disabled for settings, then set source to the empty string.
 
@@ -104,16 +103,14 @@ impl GlobalScope {
 
         let mut realm = enter_auto_realm(cx, self);
         let cx = &mut *realm;
-        let record = BoundScript::compile(
+        let record = BoundScript::compile_with_options(
             &script_source.source.str(),
             url.as_str(),
             line_number,
             matches!(muted_errors, ErrorReporting::Muted),
+            fetch_options.import_options().as_deref(),
         )
-        .map(|script| CompiledScript {
-            script,
-            _metadata: ModuleScript::new(url, fetch_options, None),
-        })
+        .map(|script| CompiledScript { script })
         .ok_or_else(|| RethrowError::from_pending_exception(cx));
         ClassicScript {
             record,

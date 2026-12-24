@@ -2901,9 +2901,6 @@ pub mod jsapi {
         let name = crate::v8_glue::property_name_from_raw(name.to_byte_ptr());
         crate::v8_glue::js_new_function(ptr::null_mut(), native, nargs, flags, name)
     }
-    pub fn SetModuleDynamicImportHook<C, F>(_cx: C, _hook: F) {
-        let _ = (_cx, _hook);
-    }
     pub fn SetModuleMetadataHook<C, F>(_cx: C, _hook: F) {
         let _ = (_cx, _hook);
     }
@@ -6101,9 +6098,6 @@ pub mod rust {
                 fun
             }
         }
-        pub unsafe fn GetModuleNamespace<C, M>(_cx: &C, _module: M) -> *mut jsapi::JSObject {
-            ptr::null_mut()
-        }
         pub unsafe fn GetModuleRequestSpecifier<M, I>(
             _module: M,
             _index: I,
@@ -6232,27 +6226,6 @@ pub mod rust {
         pub unsafe fn JS_SetGlobalJitCompilerOption<C, O, V>(_cx: &C, _option: O, _value: V) {}
         pub unsafe fn JS_SetOffthreadIonCompilationEnabled<C>(_cx: &C, _enabled: bool) {}
         pub unsafe fn JS_SetSecurityCallbacks<C, S>(_cx: &C, _callbacks: S) {}
-        #[cfg(not(feature = "v8"))]
-        pub unsafe fn ModuleEvaluate<C, M, R>(_cx: &C, _module: M, _rval: R) -> bool {
-            false
-        }
-        #[cfg(feature = "v8")]
-        pub unsafe fn ModuleEvaluate<C, M, R>(_cx: &C, _module: M, rval: R) -> bool
-        where
-            R: jsapi::SetJsapiValOut,
-        {
-            let promise = crate::v8_glue::promises::pending();
-            rval.set_jsapi_val_out(jsapi::JSVal::from_object(promise));
-            true
-        }
-        #[cfg(not(feature = "v8"))]
-        pub unsafe fn ModuleLink<C, M>(_cx: &C, _module: M) -> bool {
-            false
-        }
-        #[cfg(feature = "v8")]
-        pub unsafe fn ModuleLink<C, M>(_cx: &C, _module: M) -> bool {
-            true
-        }
         pub unsafe fn SetDOMCallbacks<C, D>(_cx: &C, _callbacks: D) {}
         pub unsafe fn SetJobQueue<C, Q>(_cx: &C, _queue: Q) {}
         pub unsafe fn SetPreserveWrapperCallbacks<C, A, B>(_cx: &C, _preserve: A, _has_released: B) {
@@ -6291,9 +6264,6 @@ pub mod rust {
             let val = crate::v8_glue::get_array_element(obj.into(), idx);
             vp.set_jsapi_val_out(val.unwrap_or_else(jsapi::JSVal::undefined));
             true
-        }
-        pub unsafe fn JS_GetScriptedCallerPrivate<C, V>(_cx: &C, _vp: V) -> bool {
-            false
         }
         pub unsafe fn MapEntries<C, O, V>(_cx: &C, _obj: O, _iterator: V) -> bool {
             false

@@ -13,25 +13,43 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use js::context::JSContext;
-use js::jsapi::{HandleValue as RawHandleValue, ModuleType};
-use js::jsval::{ObjectValue, UndefinedValue};
-use js::realm::{AutoRealm, CurrentRealm};
-use js::rust::wrappers2::{GetModuleNamespace, ModuleEvaluate, ModuleLink};
+use js::jsapi::ModuleType;
+use js::jsval::ObjectValue;
+use js::realm::CurrentRealm;
+use js::rust::wrappers2::JS_IsExceptionPending;
 use js::rust::HandleValue;
+use js::v8_glue::BoundModule;
 use net_traits::request::{Destination, Referrer};
-use script_bindings::reflector::DomObject;
+use script_bindings::settings_stack::run_a_script;
 use servo_url::ServoUrl;
 
+use crate::DomTypeHolder;
 use crate::dom::bindings::error::Error;
-use crate::dom::bindings::root::DomRoot;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
+use crate::realms::enter_auto_realm;
 use crate::script_module::{
-    ModuleFetchClient, ModuleHandler, ModuleObject, ModuleTree, RethrowError, ScriptFetchOptions,
-    fetch_a_single_module_script, gen_type_error, module_script_from_reference_private,
+    ModuleFetchClient, ModuleHandler, ModuleScript, ModuleTree, RethrowError, ScriptFetchOptions,
+    fetch_a_single_module_script, fetch_the_descendants_and_link_module_script, gen_type_error,
 };
 use crate::script_runtime::IntroductionType;
+
+#[derive(JSTraceable, MallocSizeOf)]
+struct OnEvaluatedHandler {
+    #[conditional_malloc_size_of]
+    promise: Rc<Promise>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "V8 module record"]
+    record: Rc<BoundModule>,
+}
+
+impl Callback for OnEvaluatedHandler {
+    fn callback(&self, cx: &mut CurrentRealm, _: HandleValue) {
+        rooted!(&in(cx) let namespace = ObjectValue(self.record.namespace()));
+        self.promise.resolve(cx, namespace.handle());
+    }
+}
 
 #[derive(JSTraceable, MallocSizeOf)]
 struct OnRejectedHandler {
@@ -134,13 +152,11 @@ fn inner_module_loading(
                 Some(module) => inner_module_loading(cx, state, module),
                 // iii. Else,
                 None => {
-                    rooted!(&in(cx) let referrer = UndefinedValue());
-
                     // 1. Perform HostLoadImportedModule(module, request, state.[[HostDefined]], state).
                     host_load_imported_module(
                         cx,
                         Some(module.clone()),
-                        referrer.handle().into_handle(),
+                        None,
                         specifier.clone(),
                         module_type,
                         state.load_state.clone(),
@@ -248,106 +264,63 @@ fn continue_dynamic_import(
     promise: Rc<Promise>,
     module_completion: Result<Rc<ModuleTree>, RethrowError>,
 ) {
-    // Step 1. If moduleCompletion is an abrupt completion, then
-    if let Err(exception) = module_completion {
-        // a. Perform ! Call(promiseCapability.[[Reject]], undefined, « moduleCompletion.[[Value]] »).
-        promise.reject(cx, exception.handle());
-
-        // b. Return unused.
-        return;
-    }
-
-    let realm = CurrentRealm::assert(&mut *cx);
-    let global = GlobalScope::from_current_realm(&realm);
-
-    // Step 2. Let module be moduleCompletion.[[Value]].
-    let module = module_completion.unwrap();
-    let Some(record) = module.get_record() else {
-        promise.reject_error(cx, Error::Type(c"Dynamic import is unavailable".to_owned()));
-        return;
+    let module = match module_completion {
+        Ok(module) => module,
+        Err(exception) => return promise.reject(cx, exception.handle()),
     };
-    let record = ModuleObject::new(record.handle());
-
-    // Step 4. Let rejectedClosure be a new Abstract Closure with parameters (reason)
-    // that captures promiseCapability and performs the following steps when called:
-    // Step 5. Let onRejected be CreateBuiltinFunction(rejectedClosure, 1, "", « »).
-    // Note: implemented by OnRejectedHandler.
-
+    let global = GlobalScope::from_current_realm(cx);
     let global_scope = global.clone();
-    let inner_promise = promise.clone();
-    let fulfilled_promise = promise.clone();
-
-    // Step 6. Let linkAndEvaluateClosure be a new Abstract Closure with no parameters that captures
-    // module, promiseCapability, and onRejected and performs the following steps when called:
-    // Step 7. Let linkAndEvaluate be CreateBuiltinFunction(linkAndEvaluateClosure, 0, "", « »).
-    let link_and_evaluate = ModuleHandler::new(Box::new(
-        task!(link_and_evaluate: |cx, global_scope: DomRoot<GlobalScope>, inner_promise: Rc<Promise>, record: ModuleObject| {
-            let mut realm = AutoRealm::new(
-                cx,
-                std::ptr::NonNull::new(global_scope.reflector().get_jsobject().get()).unwrap(),
-            );
+    fetch_the_descendants_and_link_module_script(
+        cx,
+        &global,
+        module,
+        ModuleFetchClient::from_global_scope(&global),
+        Destination::Script,
+        move |cx, module| {
+            let mut realm = enter_auto_realm(cx, &*global_scope);
             let cx = &mut realm.current_realm();
-            // a. Let link be Completion(module.Link()).
-            let link = unsafe { ModuleLink(cx, record.handle()) };
-
-            // b. If link is an abrupt completion, then
-            if !link {
-                // i. Perform ! Call(promiseCapability.[[Reject]], undefined, « link.[[Value]] »).
-                let exception = RethrowError::from_pending_exception(cx);
-                inner_promise.reject(cx, exception.handle());
-
-                // ii. Return NormalCompletion(undefined).
-                return;
+            let Some(module) = module else {
+                return promise.reject_error(cx, Error::Type(c"Module fetching failed".to_owned()));
+            };
+            if let Some(error) = module.get_rethrow_error().borrow().as_ref() {
+                return promise.reject(cx, error.handle());
             }
+            let Some(record) = &module.javascript else {
+                return promise.reject_error(cx, Error::Type(c"Unsupported module type".to_owned()));
+            };
 
-            rooted!(&in(cx) let mut rval = UndefinedValue());
-
-            // c. Let evaluatePromise be module.Evaluate().
-            assert!(unsafe { ModuleEvaluate(cx, record.handle(), rval.handle_mut()) });
-
-            if !rval.is_object() {
-                let error = RethrowError::from_pending_exception(cx);
-                return inner_promise.reject(cx, error.handle());
-            }
-
-            rooted!(&in(cx) let evaluate_promise = rval.to_object());
-            let evaluate_promise = Promise::new_with_js_promise(cx, evaluate_promise.handle());
-
-            // d. Let fulfilledClosure be a new Abstract Closure with no parameters that captures
-            // module and promiseCapability and performs the following steps when called:
-            // e. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 0, "", « »).
-            let on_fulfilled = ModuleHandler::new(Box::new(
-                task!(on_fulfilled: |cx, fulfilled_promise: Rc<Promise>, record: ModuleObject| {
-
-                    // i. Let namespace be GetModuleNamespace(module).
-                    rooted!(&in(cx) let rval = unsafe { GetModuleNamespace(cx, record.handle()) });
-                    rooted!(&in(cx) let namespace = ObjectValue(rval.get()));
-
-                    // ii. Perform ! Call(promiseCapability.[[Resolve]], undefined, « namespace »).
-                    fulfilled_promise.resolve(cx, namespace.handle());
-
-                    // iii. Return NormalCompletion(undefined).
-            })));
-
-            // f. Perform PerformPromiseThen(evaluatePromise, onFulfilled, onRejected).
-            let handler = PromiseNativeHandler::new(cx, &global_scope,
-                Some(Box::new(on_fulfilled)),
-                Some(Box::new(OnRejectedHandler { promise: inner_promise })));
-            evaluate_promise.append_native_handler(cx, &handler);
-
-            // g. Return unused.
-        }),
-    ));
-
-    link_and_evaluate.enqueue(cx, &global);
-    // Step 9. Return unused.
+            run_a_script::<DomTypeHolder, _, _>(cx, &global_scope, |cx| {
+                let Some(evaluation) = record.evaluate_promise() else {
+                    // V8 can terminate execution without leaving a catchable exception.
+                    if unsafe { JS_IsExceptionPending(cx) } {
+                        let error = RethrowError::from_pending_exception(cx);
+                        promise.reject(cx, error.handle());
+                    }
+                    return;
+                };
+                // Top-level await can keep evaluation pending after Evaluate returns.
+                rooted!(&in(cx) let evaluation = evaluation);
+                let evaluation = Promise::new_with_js_promise(cx, evaluation.handle());
+                let handler = PromiseNativeHandler::new(
+                    cx,
+                    &global_scope,
+                    Some(Box::new(OnEvaluatedHandler {
+                        promise: promise.clone(),
+                        record: record.clone(),
+                    })),
+                    Some(Box::new(OnRejectedHandler { promise })),
+                );
+                evaluation.append_native_handler(cx, &handler);
+            });
+        },
+    );
 }
 
 /// <https://html.spec.whatwg.org/multipage/#hostloadimportedmodule>
 pub(crate) fn host_load_imported_module(
     cx: &mut CurrentRealm,
     referrer_module: Option<Rc<ModuleTree>>,
-    referrer: RawHandleValue,
+    referrer: Option<&ModuleScript>,
     specifier: String,
     module_type: ModuleType,
     load_state: Option<Rc<LoadState>>,
@@ -363,7 +336,7 @@ pub(crate) fn host_load_imported_module(
     // Step 6.1. Set referencingScript to referrer.[[HostDefined]].
     let referencing_script = match &referrer_module {
         Some(module) => module.metadata.as_ref(),
-        None => unsafe { module_script_from_reference_private(&referrer) },
+        None => referrer,
     };
 
     // Step 6. If referrer is a Script Record or a Cyclic Module Record, then:

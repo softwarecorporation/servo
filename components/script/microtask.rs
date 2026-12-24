@@ -98,6 +98,12 @@ impl js::v8_glue::promises::HostMicrotask for Microtask {
         let queue = ScriptThread::microtask_queue();
         let job = queue.script_jobs.borrow_mut().remove(&id);
         match job {
+            Some(Microtask::Module(pipeline, task)) => {
+                if let Some(document) = ScriptThread::find_document(pipeline) {
+                    let mut realm = enter_auto_realm(cx, document.window().as_global_scope());
+                    task.run(&mut realm);
+                }
+            },
             Some(Microtask::ContinueRead(task)) => task.run(cx),
             Some(Microtask::PipeRead(task)) => task.run(cx),
             Some(Microtask::ImageElement(task)) => {
@@ -133,7 +139,8 @@ impl MicrotaskQueue {
     pub(crate) fn enqueue_script(&self, job: Microtask) {
         if matches!(
             job,
-            Microtask::ImageElement(_) |
+            Microtask::Module(..) |
+                Microtask::ImageElement(_) |
                 Microtask::ContinueRead(_) |
                 Microtask::PipeRead(_) |
                 Microtask::NotifyMutationObservers |

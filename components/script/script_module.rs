@@ -24,7 +24,7 @@ use js::jsapi::{
     CallArgs, ExceptionStackBehavior, GetFunctionNativeReserved, GetModuleResolveHook,
     Handle as RawHandle, HandleValue as RawHandleValue, Heap, JS_GetFunctionObject,
     JSContext as RawJSContext, JSObject, JSPROP_ENUMERATE, JSRuntime, ModuleType,
-    SetFunctionNativeReserved, SetModuleDynamicImportHook, SetModuleMetadataHook,
+    SetFunctionNativeReserved, SetModuleMetadataHook,
     SetModuleResolveHook, SetScriptPrivateReferenceHooks, Value,
 };
 use js::jsval::{JSVal, UndefinedValue};
@@ -151,6 +151,14 @@ pub(crate) struct ModuleScript {
 }
 
 impl ModuleScript {
+    pub(crate) fn from_origin((base, options): (String, Option<String>)) -> Option<Self> {
+        let url = ServoUrl::parse(&base).ok()?;
+        let options = options.map_or_else(ScriptFetchOptions::default_classic_script, |data| {
+            serde_json::from_str(&data).expect("options encoded by ScriptFetchOptions")
+        });
+        Some(Self::new(url, options, None))
+    }
+
     pub(crate) fn new(
         base_url: ServoUrl,
         options: ScriptFetchOptions,
@@ -312,16 +320,33 @@ impl ModuleTree {
         };
         crate::unminify::unminify_js(&mut module_source);
 
-        let javascript =
-            BoundModule::compile(&module_source.source.str(), url.as_str(), line_number);
+        let metadata = ModuleScript::new(url.clone(), options, None);
+        let mut javascript = BoundModule::compile(
+            &module_source.source.str(),
+            url.as_str(),
+            line_number,
+            metadata.options.import_options().as_deref(),
+        );
         let parse_error = OnceCell::new();
-        if javascript.is_none() {
+        if let Some(record) = &javascript {
+            // Resolution failures belong to the parsed script, so all importers
+            // observe the same exception even when they race the initial fetch.
+            for request in record.requests() {
+                if let Err(error) =
+                    Self::resolve_module_specifier(global, Some(&metadata), request.clone().into())
+                {
+                    let _ = parse_error.set(gen_type_error(cx, global, error));
+                    javascript = None;
+                    break;
+                }
+            }
+        } else {
             let _ = parse_error.set(RethrowError::from_pending_exception(cx));
         }
         ModuleTree {
             url: url.clone(),
             javascript,
-            metadata: Some(ModuleScript::new(url.clone(), options, None)),
+            metadata: Some(metadata),
             record: OnceCell::new(),
             parse_error,
             rethrow_error: DomRefCell::new(None),
@@ -806,7 +831,7 @@ pub(crate) unsafe fn EnsureModuleHooksInitialized(rt: *mut JSRuntime) {
             Some(host_add_ref_top_level_script),
             Some(host_release_top_level_script),
         );
-        SetModuleDynamicImportHook(rt, Some(host_import_module_dynamically));
+        js::v8_glue::set_dynamic_import_handler(host_import_module_dynamically);
     }
 }
 
@@ -822,40 +847,30 @@ unsafe extern "C" fn host_release_top_level_script(value: *const Value) {
     let _val = unsafe { Rc::from_raw((*value).to_private() as *const ModuleScript) };
 }
 
-#[expect(unsafe_code)]
 /// <https://tc39.es/ecma262/#sec-hostimportmoduledynamically>
 /// <https://html.spec.whatwg.org/multipage/#hostimportmoduledynamically(referencingscriptormodule,-specifier,-promisecapability)>
-pub(crate) unsafe extern "C" fn host_import_module_dynamically(
-    cx: *mut RawJSContext,
-    reference_private: RawHandleValue,
-    specifier: RawHandle<*mut JSObject>,
-    promise: RawHandle<*mut JSObject>,
-) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let cx = &mut cx;
-    let promise = Promise::new_with_js_promise(cx, unsafe { Handle::from_raw(promise) });
-
-    let jsstr = unsafe { GetModuleRequestSpecifier(&mut *cx, Handle::from_raw(specifier)) };
-    let module_type = unsafe { GetModuleRequestType(&mut *cx, Handle::from_raw(specifier)) };
-    let specifier = unsafe { jsstr_to_string(&mut *cx, NonNull::new(jsstr).unwrap()) };
-
-    let mut realm = CurrentRealm::assert(&mut *cx);
-    let payload = Payload::PromiseRecord(promise);
+fn host_import_module_dynamically(
+    cx: &mut JSContext,
+    origin: Option<(String, Option<String>)>,
+    specifier: String,
+) -> *mut JSObject {
+    let mut realm = CurrentRealm::assert(cx);
+    let promise = Promise::new_in_realm(&mut realm);
+    let handle = promise.promise_obj().get();
+    let referrer = origin.and_then(ModuleScript::from_origin);
     host_load_imported_module(
         &mut realm,
         None,
-        reference_private,
+        referrer.as_ref(),
         specifier,
-        module_type,
+        ModuleType::JavaScript,
         None,
-        payload,
+        Payload::PromiseRecord(promise),
     );
-
-    true
+    handle
 }
 
-#[derive(Clone, Debug, JSTraceable, MallocSizeOf)]
+#[derive(Clone, Debug, JSTraceable, MallocSizeOf, PartialEq, serde::Deserialize, serde::Serialize)]
 /// <https://html.spec.whatwg.org/multipage/#script-fetch-options>
 pub(crate) struct ScriptFetchOptions {
     pub(crate) integrity_metadata: String,
@@ -873,6 +888,11 @@ pub(crate) struct ScriptFetchOptions {
 }
 
 impl ScriptFetchOptions {
+    pub(crate) fn import_options(&self) -> Option<String> {
+        (self != &Self::default_classic_script())
+            .then(|| serde_json::to_string(self).expect("serializable script options"))
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#default-classic-script-fetch-options>
     pub(crate) fn default_classic_script() -> ScriptFetchOptions {
         Self {
@@ -1298,7 +1318,7 @@ pub(crate) fn fetch_inline_module_script(
 }
 
 /// <https://html.spec.whatwg.org/multipage/#fetch-the-descendants-of-and-link-a-module-script>
-fn fetch_the_descendants_and_link_module_script(
+pub(crate) fn fetch_the_descendants_and_link_module_script(
     cx: &mut JSContext,
     global: &GlobalScope,
     module_script: Rc<ModuleTree>,

@@ -12,9 +12,8 @@ use std::time::{Duration, Instant};
 use deny_public_fields::DenyPublicFields;
 use js::context::JSContext;
 use js::jsapi::Heap;
-use js::jsval::{JSVal, UndefinedValue};
-use js::rust::wrappers2::JS_GetScriptedCallerPrivate;
-use js::rust::{HandleValue, IntoHandle};
+use js::jsval::JSVal;
+use js::rust::HandleValue;
 use net_traits::request::ParserMetadata;
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
@@ -44,7 +43,7 @@ use crate::dom::testbinding::TestBindingCallback;
 use crate::dom::trustedtypes::trustedscript::TrustedScript;
 use crate::dom::types::{Window, WorkerGlobalScope};
 use crate::dom::xmlhttprequest::XHRTimeoutCallback;
-use crate::script_module::{ScriptFetchOptions, module_script_from_reference_private};
+use crate::script_module::{ModuleScript, ScriptFetchOptions};
 use crate::script_runtime::IntroductionType;
 use crate::script_thread::ScriptThread;
 use crate::task_source::SendableTaskSource;
@@ -658,7 +657,7 @@ impl JsTimers {
                     &sink,
                 )?;
 
-                let initiating_script_fetch_info = active_script_fetch_info(cx, global);
+                let initiating_script_fetch_info = active_script_fetch_info(global);
 
                 // Step 9.6.3. Perform EnsureCSPDoesNotBlockStringCompilation(realm, « », handler, handler, timer, « », handler).
                 // If this throws an exception, catch it, report it for global, and abort these steps.
@@ -915,16 +914,10 @@ struct InitiatingScriptFetchInfo {
     base_url: ServoUrl,
 }
 
-#[expect(unsafe_code)]
 /// <https://html.spec.whatwg.org/multipage/#timer-initialisation-steps>
-fn active_script_fetch_info(cx: &mut JSContext, global: &GlobalScope) -> InitiatingScriptFetchInfo {
-    rooted!(&in(cx) let mut value = UndefinedValue());
-    unsafe { JS_GetScriptedCallerPrivate(cx, value.handle_mut()) };
-
-    let reference_private = value.handle().into_handle();
-
+fn active_script_fetch_info(global: &GlobalScope) -> InitiatingScriptFetchInfo {
     // Step 7. Let initiating script be the active script.
-    let initiating_script = unsafe { module_script_from_reference_private(&reference_private) };
+    let initiating_script = js::v8_glue::current_script_origin().and_then(ModuleScript::from_origin);
 
     let (fetch_options, base_url) = match initiating_script {
         // Step 9.6.7. If initiating script is not null, then:
@@ -932,7 +925,7 @@ fn active_script_fetch_info(cx: &mut JSContext, global: &GlobalScope) -> Initiat
             // Step 9.6.7.1. Set fetch options to a script fetch options whose
             ScriptFetchOptions {
                 // cryptographic nonce is initiating script's fetch options's cryptographic nonce,
-                cryptographic_nonce: script.options.cryptographic_nonce.clone(),
+                cryptographic_nonce: script.options.cryptographic_nonce,
                 // integrity metadata is the empty string,
                 integrity_metadata: String::new(),
                 // parser metadata is "not-parser-inserted",
@@ -945,7 +938,7 @@ fn active_script_fetch_info(cx: &mut JSContext, global: &GlobalScope) -> Initiat
                 render_blocking: false,
             },
             // Step 9.6.7.2. Set base URL to initiating script's base URL.
-            script.base_url.clone(),
+            script.base_url,
         ),
         None => (
             // Step 9.6.5. Let fetch options be the default script fetch options.

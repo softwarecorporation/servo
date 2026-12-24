@@ -3,11 +3,79 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use super::{CURRENT_REALM, set_pending_exception, with_scope};
-use crate::bindings_bridge::v8_to_jsval;
+use crate::bindings_bridge::{handle_for_object, v8_to_jsval};
 use rusty_v8 as v8;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use std::sync::OnceLock;
+
+type ScriptOrigin = (String, Option<String>);
+type DynamicImport = fn(
+    &mut crate::context::JSContext,
+    Option<ScriptOrigin>,
+    String,
+) -> *mut crate::jsapi::JSObject;
+static DYNAMIC_IMPORT: OnceLock<DynamicImport> = OnceLock::new();
+
+pub fn set_dynamic_import_handler(handler: DynamicImport) {
+    let _ = DYNAMIC_IMPORT.set(handler);
+}
+
+// V8 retains these primitives with the script, even when only a function survives.
+// Keep the original base independent of sourceURL comments and display names.
+pub(super) fn import_options<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    base: v8::Local<'s, v8::String>,
+    options: Option<&str>,
+) -> Option<v8::Local<'s, v8::Data>> {
+    if base.length() == 0 {
+        return None;
+    }
+    let data = v8::PrimitiveArray::new(scope, 1 + usize::from(options.is_some()));
+    data.set(scope, 0, base.into());
+    if let Some(options) = options {
+        data.set(scope, 1, v8::String::new(scope, options)?.into());
+    }
+    Some(data.into())
+}
+
+fn script_origin(scope: &v8::PinScope, options: v8::Local<v8::Data>) -> Option<ScriptOrigin> {
+    let data = v8::Local::<v8::FixedArray>::try_from(options).ok()?;
+    let field = |index| {
+        let item = data.get(scope, index)?;
+        Some(v8::Local::<v8::String>::try_from(item).ok()?.to_rust_string_lossy(scope))
+    };
+    Some((field(0)?, field(1)))
+}
+
+pub fn current_script_origin() -> Option<ScriptOrigin> {
+    with_scope(|scope| script_origin(scope, scope.get_current_host_defined_options()?))
+}
+
+pub(super) fn dynamic_import<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    options: v8::Local<'s, v8::Data>,
+    _: v8::Local<'s, v8::Value>,
+    specifier: v8::Local<'s, v8::String>,
+    attributes: v8::Local<'s, v8::FixedArray>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let _realm = super::enter_binding_realm(scope);
+    if let Some(handler) = DYNAMIC_IMPORT.get()
+        && attributes.length() == 0
+        && let Some(mut cx) = super::thread_js_context()
+    {
+        let origin = script_origin(scope, options);
+        let specifier = specifier.to_rust_string_lossy(scope);
+        let handle = super::in_caller_scope(scope, || handler(&mut cx, origin, specifier));
+        return super::object_value(scope, handle)?.try_into().ok();
+    }
+    let resolver = v8::PromiseResolver::new(scope)?;
+    let message = v8::String::new(scope, "Unsupported module import")?;
+    let error = v8::Exception::type_error(scope, message);
+    resolver.reject(scope, error)?;
+    Some(resolver.get_promise(scope))
+}
 
 /// Servo's module map owns the records. Import cycles must not keep them alive.
 pub struct BoundModule {
@@ -45,7 +113,12 @@ fn resolve<'s>(
 }
 
 impl BoundModule {
-    pub fn compile(source: &str, filename: &str, line: u32) -> Option<Rc<Self>> {
+    pub fn compile(
+        source: &str,
+        filename: &str,
+        line: u32,
+        options: Option<&str>,
+    ) -> Option<Rc<Self>> {
         let realm = CURRENT_REALM.with(|current| *current.borrow())?;
         with_scope(|hs| {
             v8::tc_scope!(scope, hs);
@@ -62,7 +135,7 @@ impl BoundModule {
                 false,
                 false,
                 true,
-                None,
+                import_options(scope, name, options),
             );
             let mut source = v8::script_compiler::Source::new(text, Some(&origin));
             let Some(module) = v8::script_compiler::compile_module(scope, &mut source) else {
@@ -136,6 +209,9 @@ impl BoundModule {
             context.set_slot(Rc::new(graph));
             let linked = module.instantiate_module(scope, resolve);
             context.remove_slot::<Graph>();
+            if scope.has_terminated() {
+                return false;
+            }
             if let Some(error) = scope.exception() {
                 set_pending_exception(v8_to_jsval(scope, error));
             }
@@ -143,24 +219,64 @@ impl BoundModule {
         })
     }
 
-    pub fn evaluate(&self) -> bool {
+    fn with_evaluation<T>(
+        &self,
+        finish: impl FnOnce(&v8::PinScope, v8::Local<v8::Module>, v8::Local<v8::Value>) -> Option<T>,
+    ) -> Option<T> {
         let _realm = crate::realms::AutoRealm::new((), self.realm as *mut crate::jsapi::JSObject);
         with_scope(|hs| {
             v8::tc_scope!(scope, hs);
             let module = v8::Local::new(scope, &self.module);
+            // V8 reuses the cycle root's promise, including pending TLA and rejections.
+            if !matches!(
+                module.get_status(),
+                v8::ModuleStatus::Instantiated
+                    | v8::ModuleStatus::Evaluated
+                    | v8::ModuleStatus::Errored
+            ) {
+                return None;
+            }
             let result = module.evaluate(scope);
             if scope.has_terminated() {
-                return false;
+                return None;
             }
             if let Some(error) = scope.exception() {
                 set_pending_exception(v8_to_jsval(scope, error));
-                return false;
+                return None;
             }
+            finish(scope, module, result?)
+        })
+    }
+
+    pub fn evaluate(&self) -> bool {
+        self.with_evaluation(|scope, module, _| {
             if module.get_status() == v8::ModuleStatus::Errored {
                 set_pending_exception(v8_to_jsval(scope, module.get_exception()));
-                return false;
+                return None;
             }
-            result.is_some()
+            Some(())
+        })
+        .is_some()
+    }
+
+    pub fn evaluate_promise(&self) -> Option<*mut crate::jsapi::JSObject> {
+        self.with_evaluation(|scope, _, result| {
+            let promise = v8::Local::<v8::Promise>::try_from(result).ok()?;
+            handle_for_object(scope, promise.into())
+        })
+    }
+
+    pub fn namespace(&self) -> *mut crate::jsapi::JSObject {
+        let _realm = crate::realms::AutoRealm::new((), self.realm as *mut crate::jsapi::JSObject);
+        with_scope(|scope| {
+            let module = v8::Local::new(scope, &self.module);
+            if matches!(
+                module.get_status(),
+                v8::ModuleStatus::Uninstantiated | v8::ModuleStatus::Instantiating
+            ) {
+                return std::ptr::null_mut();
+            }
+            v8_to_jsval(scope, module.get_module_namespace()).to_object()
         })
     }
 }

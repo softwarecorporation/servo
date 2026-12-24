@@ -627,6 +627,7 @@ pub fn create_agent_global(
             let mut borrow = cell.borrow_mut();
             let isolate = borrow.get_or_insert_with(|| {
                 let mut isolate = v8::Isolate::new(Default::default());
+                isolate.set_host_import_module_dynamically_callback(modules::dynamic_import);
                 if GC_OBSERVER.get().is_some() {
                     let all = v8::GCType::kGCTypeAll;
                     isolate.add_gc_prologue_callback(notify_gc::<true>, ptr::null_mut(), all);
@@ -2888,9 +2889,8 @@ pub fn dispatchable_run(_cx: *mut jsapi::JSContext) {
 // ── Module operations ──────────────────────────────────────────────────────
 
 mod modules;
-pub use modules::BoundModule;
+pub use modules::{BoundModule, current_script_origin, set_dynamic_import_handler};
 
-pub fn set_module_dynamic_import_hook(_hook: usize) {}
 pub fn set_module_metadata_hook(_hook: usize) {}
 pub fn get_module_resolve_hook() -> Option<usize> {
     None
@@ -2965,6 +2965,16 @@ fn take_source_text(source: *const std::ffi::c_void) -> Option<String> {
 
 impl BoundScript {
     pub fn compile(source: &str, filename: &str, line: u32, opaque: bool) -> Option<Self> {
+        Self::compile_with_options(source, filename, line, opaque, None)
+    }
+
+    pub fn compile_with_options(
+        source: &str,
+        filename: &str,
+        line: u32,
+        opaque: bool,
+        options: Option<&str>,
+    ) -> Option<Self> {
         let realm = CURRENT_REALM.with(|current| *current.borrow())?;
         with_scope(|hs| {
             v8::tc_scope!(scope, hs);
@@ -2981,7 +2991,7 @@ impl BoundScript {
                 opaque,
                 false,
                 false,
-                None,
+                modules::import_options(scope, if opaque { v8::String::new(scope, "about:blank")? } else { name }, options),
             );
             let Some(script) = v8::Script::compile(scope, source, Some(&origin)) else {
                 if let Some(exception) = scope.exception() {
