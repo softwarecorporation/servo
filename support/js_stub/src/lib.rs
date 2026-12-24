@@ -2901,10 +2901,6 @@ pub mod jsapi {
         let name = crate::v8_glue::property_name_from_raw(name.to_byte_ptr());
         crate::v8_glue::js_new_function(ptr::null_mut(), native, nargs, flags, name)
     }
-    pub fn SetModuleMetadataHook<C, F>(_cx: C, _hook: F) {
-        let _ = (_cx, _hook);
-    }
-    pub fn SetScriptPrivateReferenceHooks<C, A, B>(_cx: C, _add: A, _release: B) {}
     pub fn JS_WriteBytes<W>(_writer: W, _data: *const std::ffi::c_void, _len: usize) -> bool {
         false
     }
@@ -3292,15 +3288,6 @@ pub mod jsapi {
         V: IntoScriptPrivateValue,
     {
         crate::v8_glue::set_module_private(_module.into_js_object(), value.into_script_private_value());
-    }
-    pub fn GetModuleResolveHook<C>(_rt: C) -> Option<*mut std::ffi::c_void> {
-        None // ponytail: module resolve hook not yet bridged
-    }
-    pub fn SetModulePrivateReferenceHooks<C, G, S>(_cx: C, _get: G, _set: S) {
-        let _ = (_cx, _get, _set);
-    }
-    pub fn SetModuleResolveHook<C, H>(_cx: C, _hook: H) {
-        let _ = (_cx, _hook);
     }
     #[cfg(not(feature = "v8"))]
     pub fn SetScriptPrivate<S, V>(_script: S, _value: V) {}
@@ -6097,32 +6084,6 @@ pub mod rust {
             } else {
                 fun
             }
-        }
-        pub unsafe fn GetModuleRequestSpecifier<M, I>(
-            _module: M,
-            _index: I,
-        ) -> *mut jsapi::JSString {
-            ptr::null_mut()
-        }
-        pub unsafe fn GetModuleRequestType<M, I>(_module: M, _index: I) -> jsapi::ModuleType {
-            jsapi::ModuleType::JavaScript
-        }
-        pub unsafe fn GetRequestedModuleSpecifier<C: ?Sized, M, I>(
-            _cx: &C,
-            _module: M,
-            _index: I,
-        ) -> *mut jsapi::JSString {
-            ptr::null_mut()
-        }
-        pub unsafe fn GetRequestedModuleType<C: ?Sized, M, I>(
-            _cx: &C,
-            _module: M,
-            _index: I,
-        ) -> jsapi::ModuleType {
-            jsapi::ModuleType::JavaScript
-        }
-        pub unsafe fn GetRequestedModulesCount<C, M>(_cx: &C, _module: M) -> u32 {
-            0
         }
         pub unsafe fn InitConsumeStreamCallback<C, F, E>(_cx: &C, _callback: F, _error: E) {}
         pub unsafe fn JS_AddExtraGCRootsTracer<C, F, D>(_cx: &C, _tracer: F, _data: D) {}

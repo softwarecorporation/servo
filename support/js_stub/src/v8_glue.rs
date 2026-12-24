@@ -628,6 +628,8 @@ pub fn create_agent_global(
             let isolate = borrow.get_or_insert_with(|| {
                 let mut isolate = v8::Isolate::new(Default::default());
                 isolate.set_host_import_module_dynamically_callback(modules::dynamic_import);
+                isolate
+                    .set_host_initialize_import_meta_object_callback(modules::initialize_import_meta);
                 if GC_OBSERVER.get().is_some() {
                     let all = v8::GCType::kGCTypeAll;
                     isolate.add_gc_prologue_callback(notify_gc::<true>, ptr::null_mut(), all);
@@ -2889,44 +2891,9 @@ pub fn dispatchable_run(_cx: *mut jsapi::JSContext) {
 // ── Module operations ──────────────────────────────────────────────────────
 
 mod modules;
-pub use modules::{BoundModule, current_script_origin, set_dynamic_import_handler};
-
-pub fn set_module_metadata_hook(_hook: usize) {}
-pub fn get_module_resolve_hook() -> Option<usize> {
-    None
-}
-pub fn set_module_resolve_hook(_hook: usize) {}
-pub fn set_module_private_reference_hooks(_get: usize, _set: usize) {}
-
-pub fn get_module_request_specifier(
-    _module: *mut jsapi::JSObject,
-    _index: u32,
-) -> *mut jsapi::JSObject {
-    ptr::null_mut()
-}
-
-pub fn get_module_request_type(_module: *mut jsapi::JSObject, _index: u32) -> jsapi::ModuleType {
-    jsapi::ModuleType::JavaScript
-}
-
-pub fn get_requested_module_specifier(
-    _module: *mut jsapi::JSObject,
-    _index: u32,
-) -> *mut jsapi::JSObject {
-    ptr::null_mut()
-}
-
-pub fn get_requested_module_type(_module: *mut jsapi::JSObject, _index: u32) -> jsapi::ModuleType {
-    jsapi::ModuleType::JavaScript
-}
-
-pub fn get_requested_modules_count(_module: *mut jsapi::JSObject) -> u32 {
-    0
-}
-
-pub fn is_cyclic_module(_obj: *mut jsapi::JSObject) -> bool {
-    false
-}
+pub use modules::{
+    BoundModule, current_script_origin, set_dynamic_import_handler, set_import_meta_resolver,
+};
 
 mod pattern;
 pub use pattern::pattern_mismatch;
@@ -2991,7 +2958,11 @@ impl BoundScript {
                 opaque,
                 false,
                 false,
-                modules::import_options(scope, if opaque { v8::String::new(scope, "about:blank")? } else { name }, options),
+                modules::import_options(
+                    scope,
+                    if opaque { v8::String::new(scope, "about:blank")? } else { name },
+                    options,
+                ),
             );
             let Some(script) = v8::Script::compile(scope, source, Some(&origin)) else {
                 if let Some(exception) = scope.exception() {

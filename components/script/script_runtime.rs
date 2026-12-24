@@ -96,7 +96,7 @@ use crate::dom::trustedtypes::trustedscript::TrustedScript;
 use crate::messaging::{CommonScriptMsg, ScriptEventLoopSender};
 use crate::microtask::{EnqueuedPromiseCallback, Microtask, MicrotaskQueue};
 use crate::realms::enter_auto_realm;
-use crate::script_module::EnsureModuleHooksInitialized;
+use crate::script_module::initialize_module_hooks;
 use crate::task_source::TaskSourceName;
 use crate::{DomTypeHolder, ScriptThread};
 
@@ -892,7 +892,7 @@ impl Runtime {
                 Some(invoke_script_environment_preparer),
             );
 
-            EnsureModuleHooksInitialized(runtime.rt());
+            initialize_module_hooks();
 
             let mut cx = runtime.cx();
 

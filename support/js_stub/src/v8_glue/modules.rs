@@ -53,6 +53,80 @@ pub fn current_script_origin() -> Option<ScriptOrigin> {
     with_scope(|scope| script_origin(scope, scope.get_current_host_defined_options()?))
 }
 
+type ImportMetaResolver = fn(&mut crate::context::JSContext, String, String) -> Option<String>;
+static IMPORT_META_RESOLVER: OnceLock<ImportMetaResolver> = OnceLock::new();
+
+pub fn set_import_meta_resolver(handler: ImportMetaResolver) {
+    let _ = IMPORT_META_RESOLVER.set(handler);
+}
+
+pub(super) extern "C" fn initialize_import_meta(
+    context: v8::Local<v8::Context>,
+    _: v8::Local<v8::Module>,
+    meta: v8::Local<v8::Object>,
+) {
+    // SAFETY: V8 calls this synchronously on the module's first import.meta access.
+    v8::callback_scope!(unsafe scope, context);
+    // The module is on the stack now, but a detached resolve can run from any
+    // script later. Capture the original base, not the writable meta.url.
+    let Some(options) = scope.get_current_host_defined_options() else {
+        return;
+    };
+    let Ok(options) = v8::Local::<v8::FixedArray>::try_from(options) else {
+        return;
+    };
+    let Some(base) = options
+        .get(scope, 0)
+        .and_then(|item| v8::Local::<v8::String>::try_from(item).ok())
+    else {
+        return;
+    };
+    let Some(resolve) = v8::Function::builder(import_meta_resolve)
+        .data(base.into())
+        .length(1)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+    else {
+        return;
+    };
+    let (Some(name), Some(url)) = (
+        v8::String::new(scope, "resolve"),
+        v8::String::new(scope, "url"),
+    ) else {
+        return;
+    };
+    resolve.set_name(name);
+    meta.create_data_property(scope, url.into(), base.into());
+    meta.create_data_property(scope, name.into(), resolve.into());
+}
+
+fn import_meta_resolve(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut result: v8::ReturnValue,
+) {
+    let _realm = super::enter_binding_realm(scope);
+    let Some(specifier) = args.get(0).to_string(scope) else {
+        return; // Preserve the exception from ToString.
+    };
+    if let Some(handler) = IMPORT_META_RESOLVER.get()
+        && let Some(mut cx) = super::thread_js_context()
+    {
+        let base = args.data().to_rust_string_lossy(scope);
+        let specifier = specifier.to_rust_string_lossy(scope);
+        if let Some(url) = super::in_caller_scope(scope, || handler(&mut cx, base, specifier))
+            && let Some(url) = v8::String::new(scope, &url)
+        {
+            result.set(url.into());
+            return;
+        }
+    }
+    if let Some(message) = v8::String::new(scope, "Could not resolve module specifier") {
+        let error = v8::Exception::type_error(scope, message);
+        scope.throw_exception(error);
+    }
+}
+
 pub(super) fn dynamic_import<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     options: v8::Local<'s, v8::Data>,
@@ -171,6 +245,17 @@ impl BoundModule {
 
     pub fn requests(&self) -> &[String] {
         &self.requests
+    }
+
+    pub fn is_linked(&self) -> bool {
+        with_scope(|scope| {
+            matches!(
+                v8::Local::new(scope, &self.module).get_status(),
+                v8::ModuleStatus::Instantiated |
+                    v8::ModuleStatus::Evaluating |
+                    v8::ModuleStatus::Evaluated
+            )
+        })
     }
 
     pub fn bind(&self, name: &str, dependency: &Rc<Self>) {

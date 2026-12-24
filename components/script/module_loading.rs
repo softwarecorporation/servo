@@ -99,6 +99,14 @@ pub(crate) fn load_requested_modules(
     fulfilled: ModuleHandler,
     rejected: ModuleHandler,
 ) {
+    // V8 can only link a record once its whole graph is loaded. Preserve the
+    // fulfillment job and evaluation promise, including pending top-level await.
+    if module.javascript.as_ref().is_some_and(|record| record.is_linked()) {
+        let global = GlobalScope::from_current_realm(cx);
+        fulfilled.enqueue(cx, &global);
+        return;
+    }
+
     // Step 3. Let state be the GraphLoadingState Record
     // { [[IsLoading]]: true, [[PendingModulesCount]]: 1, [[Visited]]: « », [[PromiseCapability]]: pc, [[HostDefined]]: hostDefined }.
     let state = GraphLoadingState {
@@ -364,10 +372,6 @@ pub(crate) fn host_load_imported_module(
     }
 
     let global = &global_scope.clone();
-
-    // Step 7 If referrer is a Cyclic Module Record and moduleRequest is equal to the first element of referrer.[[RequestedModules]], then:
-    // Note: These substeps are implemented by `GetRequestedModuleSpecifier`,
-    // setting loadState.[[ErrorToRethrow]] is done by `inner_module_loading`.
 
     // Step 8 Let url be the result of resolving a module specifier given referencingScript and moduleRequest.[[Specifier]],
     // catching any exceptions. If they throw an exception, let resolutionError be the thrown exception.
