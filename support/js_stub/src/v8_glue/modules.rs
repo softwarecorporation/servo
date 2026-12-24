@@ -4,6 +4,7 @@
 
 use super::{CURRENT_REALM, set_pending_exception, with_scope};
 use crate::bindings_bridge::{handle_for_object, v8_to_jsval};
+use crate::jsapi::ModuleType;
 use rusty_v8 as v8;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -15,6 +16,7 @@ type DynamicImport = fn(
     &mut crate::context::JSContext,
     Option<ScriptOrigin>,
     String,
+    ModuleType,
 ) -> *mut crate::jsapi::JSObject;
 static DYNAMIC_IMPORT: OnceLock<DynamicImport> = OnceLock::new();
 
@@ -40,13 +42,17 @@ pub(super) fn import_options<'s>(
     Some(data.into())
 }
 
+fn string_field(scope: &v8::PinScope, data: &v8::FixedArray, index: usize) -> Option<String> {
+    let value = v8::Local::<v8::String>::try_from(data.get(scope, index)?).ok()?;
+    Some(value.to_rust_string_lossy(scope))
+}
+
 fn script_origin(scope: &v8::PinScope, options: v8::Local<v8::Data>) -> Option<ScriptOrigin> {
     let data = v8::Local::<v8::FixedArray>::try_from(options).ok()?;
-    let field = |index| {
-        let item = data.get(scope, index)?;
-        Some(v8::Local::<v8::String>::try_from(item).ok()?.to_rust_string_lossy(scope))
-    };
-    Some((field(0)?, field(1)))
+    Some((
+        string_field(scope, &data, 0)?,
+        string_field(scope, &data, 1),
+    ))
 }
 
 pub fn current_script_origin() -> Option<ScriptOrigin> {
@@ -127,6 +133,31 @@ fn import_meta_resolve(
     }
 }
 
+enum AttributeError {
+    UnsupportedKey,
+    UnsupportedType,
+}
+
+// Static attributes include a source offset after each pair; dynamic ones do not.
+fn import_type(
+    scope: &v8::PinScope,
+    attributes: v8::Local<v8::FixedArray>,
+    entry_length: usize,
+) -> Result<ModuleType, AttributeError> {
+    if attributes.length() == 0 {
+        return Ok(ModuleType::JavaScript);
+    }
+    if attributes.length() != entry_length
+        || string_field(scope, &attributes, 0).as_deref() != Some("type")
+    {
+        return Err(AttributeError::UnsupportedKey);
+    }
+    if string_field(scope, &attributes, 1).as_deref() != Some("json") {
+        return Err(AttributeError::UnsupportedType);
+    }
+    Ok(ModuleType::JSON)
+}
+
 pub(super) fn dynamic_import<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     options: v8::Local<'s, v8::Data>,
@@ -136,12 +167,13 @@ pub(super) fn dynamic_import<'s>(
 ) -> Option<v8::Local<'s, v8::Promise>> {
     let _realm = super::enter_binding_realm(scope);
     if let Some(handler) = DYNAMIC_IMPORT.get()
-        && attributes.length() == 0
+        && let Ok(module_type) = import_type(scope, attributes, 2)
         && let Some(mut cx) = super::thread_js_context()
     {
         let origin = script_origin(scope, options);
         let specifier = specifier.to_rust_string_lossy(scope);
-        let handle = super::in_caller_scope(scope, || handler(&mut cx, origin, specifier));
+        let handle =
+            super::in_caller_scope(scope, || handler(&mut cx, origin, specifier, module_type));
         return super::object_value(scope, handle)?.try_into().ok();
     }
     let resolver = v8::PromiseResolver::new(scope)?;
@@ -155,8 +187,8 @@ pub(super) fn dynamic_import<'s>(
 pub struct BoundModule {
     module: v8::Global<v8::Module>,
     realm: usize,
-    requests: Vec<String>,
-    dependencies: RefCell<HashMap<String, Weak<BoundModule>>>,
+    requests: Vec<(String, ModuleType)>,
+    dependencies: RefCell<HashMap<(String, ModuleType), Weak<BoundModule>>>,
 }
 
 type Graph = HashMap<i32, Rc<BoundModule>>;
@@ -164,18 +196,19 @@ type Graph = HashMap<i32, Rc<BoundModule>>;
 fn resolve<'s>(
     context: v8::Local<'s, v8::Context>,
     specifier: v8::Local<'s, v8::String>,
-    _: v8::Local<'s, v8::FixedArray>,
+    attributes: v8::Local<'s, v8::FixedArray>,
     referrer: v8::Local<'s, v8::Module>,
 ) -> Option<v8::Local<'s, v8::Module>> {
     // SAFETY: V8 invokes this callback synchronously during instantiation.
     v8::callback_scope!(unsafe scope, context);
     let name = specifier.to_rust_string_lossy(scope);
     let dependency = context.get_slot::<Graph>().and_then(|graph| {
+        let module_type = import_type(scope, attributes, 3).ok()?;
         graph
             .get(&referrer.script_id()?)?
             .dependencies
             .borrow()
-            .get(&name)?
+            .get(&(name, module_type))?
             .upgrade()
     });
     if let Some(record) = dependency {
@@ -186,7 +219,51 @@ fn resolve<'s>(
     None
 }
 
+fn evaluate_json<'s>(
+    context: v8::Local<'s, v8::Context>,
+    _: v8::Local<'s, v8::Module>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    // SAFETY: V8 invokes this callback synchronously during synthetic evaluation.
+    v8::callback_scope!(unsafe scope, context);
+    let resolver = v8::PromiseResolver::new(scope)?;
+    resolver.resolve(scope, v8::undefined(scope).into())?;
+    Some(resolver.get_promise(scope).into())
+}
+
 impl BoundModule {
+    pub fn compile_json(source: &str, filename: &str) -> Option<Rc<Self>> {
+        let realm = CURRENT_REALM.with(|current| *current.borrow())?;
+        with_scope(|hs| {
+            v8::tc_scope!(scope, hs);
+            let text = v8::String::new(scope, source)?;
+            let Some(value) = v8::json::parse(scope, text) else {
+                if let Some(error) = scope.exception() {
+                    set_pending_exception(v8_to_jsval(scope, error));
+                }
+                return None;
+            };
+            let name = v8::String::new(scope, filename)?;
+            let default = v8::String::new(scope, "default")?;
+            let module =
+                v8::Module::create_synthetic_module(scope, name, &[default], evaluate_json);
+            // JSON has no dependencies. Instantiate now so the export cell owns the parsed value.
+            if module.instantiate_module(scope, resolve) != Some(true)
+                || module.set_synthetic_module_export(scope, default, value) != Some(true)
+            {
+                if let Some(error) = scope.exception() {
+                    set_pending_exception(v8_to_jsval(scope, error));
+                }
+                return None;
+            }
+            Some(Rc::new(Self {
+                module: v8::Global::new(scope, module),
+                realm,
+                requests: Vec::new(),
+                dependencies: RefCell::default(),
+            }))
+        })
+    }
+
     pub fn compile(
         source: &str,
         filename: &str,
@@ -223,16 +300,25 @@ impl BoundModule {
             for index in 0..imports.length() {
                 let request =
                     v8::Local::<v8::ModuleRequest>::try_from(imports.get(scope, index)?).ok()?;
-                if request.get_import_attributes().length() != 0
-                    || request.get_phase() != v8::ModuleImportPhase::kEvaluation
-                {
-                    let msg =
-                        v8::String::new(scope, "Unsupported module import attributes or phase")?;
-                    let error = v8::Exception::type_error(scope, msg);
-                    set_pending_exception(v8_to_jsval(scope, error));
-                    return None;
-                }
-                requests.push(request.get_specifier().to_rust_string_lossy(scope));
+                let module_type = match import_type(scope, request.get_import_attributes(), 3) {
+                    Ok(kind) if request.get_phase() == v8::ModuleImportPhase::kEvaluation => kind,
+                    Err(AttributeError::UnsupportedKey) => {
+                        let msg = v8::String::new(scope, "Unsupported import attribute key")?;
+                        let error = v8::Exception::syntax_error(scope, msg);
+                        set_pending_exception(v8_to_jsval(scope, error));
+                        return None;
+                    }
+                    _ => {
+                        let msg = v8::String::new(scope, "Unsupported module type or phase")?;
+                        let error = v8::Exception::type_error(scope, msg);
+                        set_pending_exception(v8_to_jsval(scope, error));
+                        return None;
+                    }
+                };
+                requests.push((
+                    request.get_specifier().to_rust_string_lossy(scope),
+                    module_type,
+                ));
             }
             Some(Rc::new(Self {
                 module: v8::Global::new(scope, module),
@@ -243,7 +329,7 @@ impl BoundModule {
         })
     }
 
-    pub fn requests(&self) -> &[String] {
+    pub fn requests(&self) -> &[(String, ModuleType)] {
         &self.requests
     }
 
@@ -251,18 +337,18 @@ impl BoundModule {
         with_scope(|scope| {
             matches!(
                 v8::Local::new(scope, &self.module).get_status(),
-                v8::ModuleStatus::Instantiated |
-                    v8::ModuleStatus::Evaluating |
-                    v8::ModuleStatus::Evaluated
+                v8::ModuleStatus::Instantiated
+                    | v8::ModuleStatus::Evaluating
+                    | v8::ModuleStatus::Evaluated
             )
         })
     }
 
-    pub fn bind(&self, name: &str, dependency: &Rc<Self>) {
+    pub fn bind(&self, name: &str, module_type: ModuleType, dependency: &Rc<Self>) {
         if dependency.realm == self.realm {
             self.dependencies
                 .borrow_mut()
-                .insert(name.to_owned(), Rc::downgrade(dependency));
+                .insert((name.to_owned(), module_type), Rc::downgrade(dependency));
         }
     }
 

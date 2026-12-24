@@ -4,7 +4,6 @@
 
 //! An implementation of ecma262's [LoadRequestedModules](https://tc39.es/ecma262/#sec-LoadRequestedModules)
 //! Partly inspired by mozjs implementation: <https://searchfox.org/firefox-main/source/js/src/vm/Modules.cpp#1450>
-//! Since we can't access ModuleObject internals (eg. ModuleRequest records), we deviate from the spec in some aspects.
 
 #![expect(unsafe_code)]
 
@@ -33,7 +32,6 @@ use crate::script_module::{
     ModuleFetchClient, ModuleHandler, ModuleScript, ModuleTree, RethrowError, ScriptFetchOptions,
     fetch_a_single_module_script, fetch_the_descendants_and_link_module_script, gen_type_error,
 };
-use crate::script_runtime::IntroductionType;
 
 #[derive(JSTraceable, MallocSizeOf)]
 struct OnEvaluatedHandler {
@@ -65,7 +63,11 @@ impl Callback for OnRejectedHandler {
 }
 
 pub(crate) enum Payload {
-    GraphRecord(Rc<GraphLoadingState>),
+    GraphRecord {
+        state: Rc<GraphLoadingState>,
+        referrer: Rc<ModuleTree>,
+        request_index: usize,
+    },
     PromiseRecord(Rc<Promise>),
 }
 
@@ -101,7 +103,7 @@ pub(crate) fn load_requested_modules(
 ) {
     // V8 can only link a record once its whole graph is loaded. Preserve the
     // fulfillment job and evaluation promise, including pending top-level await.
-    if module.javascript.as_ref().is_some_and(|record| record.is_linked()) {
+    if module.record.as_ref().is_some_and(|record| record.is_linked()) {
         let global = GlobalScope::from_current_realm(cx);
         fulfilled.enqueue(cx, &global);
         return;
@@ -132,7 +134,7 @@ fn inner_module_loading(
 
     // Inline modules can share a base URL without sharing a record.
     let first_visit = state.visited.borrow_mut().insert(Rc::as_ptr(&module));
-    if let Some(record) = &module.javascript
+    if let Some(record) = &module.record
         && first_visit
     {
         let requested_modules_count = record.requests().len() as u32;
@@ -144,16 +146,14 @@ fn inner_module_loading(
             .set(pending_modules_count + requested_modules_count);
 
         // d. For each ModuleRequest Record request of module.[[RequestedModules]], do
-        for specifier in record.requests() {
-            let module_type = ModuleType::JavaScript;
-
+        for (request_index, (specifier, module_type)) in record.requests().iter().enumerate() {
             let realm = CurrentRealm::assert(&mut *cx);
             let global = GlobalScope::from_current_realm(&realm);
 
             // ii. Else if module.[[LoadedModules]] contains a LoadedModuleRequest Record record
             // such that ModuleRequestsEqual(record, request) is true, then
             let loaded_module =
-                module.find_descendant_inside_module_map(&global, specifier, module_type);
+                module.find_descendant_inside_module_map(&global, request_index, *module_type);
 
             match loaded_module {
                 // 1. Perform InnerModuleLoading(state, record.[[Module]]).
@@ -163,12 +163,15 @@ fn inner_module_loading(
                     // 1. Perform HostLoadImportedModule(module, request, state.[[HostDefined]], state).
                     host_load_imported_module(
                         cx,
-                        Some(module.clone()),
-                        None,
-                        specifier.clone(),
-                        module_type,
+                        module.metadata.as_ref(),
+                        specifier,
+                        *module_type,
                         state.load_state.clone(),
-                        Payload::GraphRecord(state.clone()),
+                        Payload::GraphRecord {
+                            state: state.clone(),
+                            referrer: module.clone(),
+                            request_index,
+                        },
                     );
                 },
             }
@@ -238,20 +241,19 @@ fn continue_module_loading(
 /// <https://tc39.es/ecma262/#sec-FinishLoadingImportedModule>
 fn finish_loading_imported_module(
     cx: &mut CurrentRealm,
-    referrer_module: Option<Rc<ModuleTree>>,
-    module_request_specifier: String,
     payload: Payload,
     result: Result<Rc<ModuleTree>, RethrowError>,
 ) {
     match payload {
         // Step 2. If payload is a GraphLoadingState Record, then
-        Payload::GraphRecord(state) => {
-            let module_tree =
-                referrer_module.expect("Module must not be None in non dynamic imports");
-
+        Payload::GraphRecord {
+            state,
+            referrer,
+            request_index,
+        } => {
             // Step 1. If result is a normal completion, then
             if let Ok(ref module) = result {
-                module_tree.insert_module_dependency(module, module_request_specifier);
+                referrer.insert_module_dependency(module, request_index);
             }
 
             // a. Perform ContinueModuleLoading(payload, result).
@@ -293,7 +295,7 @@ fn continue_dynamic_import(
             if let Some(error) = module.get_rethrow_error().borrow().as_ref() {
                 return promise.reject(cx, error.handle());
             }
-            let Some(record) = &module.javascript else {
+            let Some(record) = &module.record else {
                 return promise.reject_error(cx, Error::Type(c"Unsupported module type".to_owned()));
             };
 
@@ -327,9 +329,8 @@ fn continue_dynamic_import(
 /// <https://html.spec.whatwg.org/multipage/#hostloadimportedmodule>
 pub(crate) fn host_load_imported_module(
     cx: &mut CurrentRealm,
-    referrer_module: Option<Rc<ModuleTree>>,
-    referrer: Option<&ModuleScript>,
-    specifier: String,
+    referencing_script: Option<&ModuleScript>,
+    specifier: &str,
     module_type: ModuleType,
     load_state: Option<Rc<LoadState>>,
     payload: Payload,
@@ -339,13 +340,6 @@ pub(crate) fn host_load_imported_module(
     let mut global_scope = GlobalScope::from_current_realm(&realm);
 
     // TODO Step 2. If settingsObject's global object implements WorkletGlobalScope or ServiceWorkerGlobalScope and loadState is undefined, then:
-
-    // Step 3. Let referencingScript be null.
-    // Step 6.1. Set referencingScript to referrer.[[HostDefined]].
-    let referencing_script = match &referrer_module {
-        Some(module) => module.metadata.as_ref(),
-        None => referrer,
-    };
 
     // Step 6. If referrer is a Script Record or a Cyclic Module Record, then:
     let (original_fetch_options, fetch_referrer) = match referencing_script {
@@ -375,8 +369,7 @@ pub(crate) fn host_load_imported_module(
 
     // Step 8 Let url be the result of resolving a module specifier given referencingScript and moduleRequest.[[Specifier]],
     // catching any exceptions. If they throw an exception, let resolutionError be the thrown exception.
-    let url =
-        ModuleTree::resolve_module_specifier(global, referencing_script, specifier.clone().into());
+    let url = ModuleTree::resolve_module_specifier(global, referencing_script, specifier);
 
     // Step 9 If the previous step threw an exception, then:
     if let Err(error) = url {
@@ -392,13 +385,7 @@ pub(crate) fn host_load_imported_module(
         });
 
         // Step 9.2. Perform FinishLoadingImportedModule(referrer, moduleRequest, payload, ThrowCompletion(resolutionError)).
-        finish_loading_imported_module(
-            cx,
-            referrer_module,
-            specifier,
-            payload,
-            Err(resolution_error),
-        );
+        finish_loading_imported_module(cx, payload, Err(resolution_error));
 
         // Step 9.3. Return.
         return;
@@ -460,13 +447,12 @@ pub(crate) fn host_load_imported_module(
             };
 
             // Step 5. Perform FinishLoadingImportedModule(referrer, moduleRequest, payload, completion).
-            finish_loading_imported_module(cx, referrer_module, specifier, payload, completion);
+            finish_loading_imported_module(cx, payload, completion);
         };
 
     // Step 14 Fetch a single imported module script given url, fetchClient, destination, fetchOptions, settingsObject,
     // fetchReferrer, moduleRequest, and onSingleFetchComplete as defined below.
     // If loadState is not undefined and loadState.[[PerformFetch]] is not null, pass loadState.[[PerformFetch]] along as well.
-    // Note: we don't have access to the requested `ModuleObject`, so we pass only its type.
     fetch_a_single_imported_module_script(
         cx,
         url,
@@ -493,11 +479,6 @@ fn fetch_a_single_imported_module_script(
     module_type: ModuleType,
     on_complete: impl FnOnce(&mut JSContext, Option<Rc<ModuleTree>>) + 'static,
 ) {
-    // TODO Step 1. Assert: moduleRequest.[[Attributes]] does not contain any Record entry such that entry.[[Key]] is not "type",
-    // because we only asked for "type" attributes in HostGetSupportedImportAttributes.
-
-    // TODO Step 2. Let moduleType be the result of running the module type from module request steps given moduleRequest.
-
     // Step 3. If the result of running the module type allowed steps given moduleType and settingsObject is false,
     // then run onComplete given null, and return.
     match module_type {
@@ -517,7 +498,6 @@ fn fetch_a_single_imported_module_script(
         referrer,
         Some(module_type),
         false,
-        Some(IntroductionType::IMPORTED_MODULE),
         on_complete,
     );
 }

@@ -249,7 +249,7 @@ impl GlobalScope {
                 }
             }
 
-            if let Some(record) = &module_tree.javascript
+            if let Some(record) = &module_tree.record
                 && !record.evaluate()
                 && js::v8_glue::is_exception_pending()
             {

@@ -1521,11 +1521,6 @@ impl IntroductionType {
     pub const INJECTED_SCRIPT: &CStr = c"injectedScript";
     pub const INJECTED_SCRIPT_STR: &str = "injectedScript";
 
-    /// `introductionType` for code that was loaded indirectly by being imported by another script
-    /// using ESM static or dynamic imports.
-    pub const IMPORTED_MODULE: &CStr = c"importedModule";
-    pub const IMPORTED_MODULE_STR: &str = "importedModule";
-
     /// `introductionType` for code presented in `javascript:` URLs.
     pub const JAVASCRIPT_URL: &CStr = c"javascriptURL";
     pub const JAVASCRIPT_URL_STR: &str = "javascriptURL";

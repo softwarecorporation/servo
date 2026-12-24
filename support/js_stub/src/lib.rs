@@ -2602,14 +2602,6 @@ pub mod jsapi {
         false
     }
     #[cfg(not(feature = "v8"))]
-    pub fn IsCyclicModule<O>(_obj: O) -> bool {
-        false
-    }
-    #[cfg(feature = "v8")]
-    pub fn IsCyclicModule<O>(_obj: O) -> bool {
-        false // ponytail: cyclic detection not yet bridged
-    }
-    #[cfg(not(feature = "v8"))]
     pub fn IsPromiseObject<O>(_obj: O) -> bool {
         false
     }
@@ -5988,22 +5980,6 @@ pub mod rust {
             S: super::SourceTextPtr,
         {
             crate::v8_glue::compile_script_from_source_ptr(source.as_source_ptr())
-        }
-        #[cfg(not(feature = "v8"))]
-        pub unsafe fn CompileJsonModule1<C: ?Sized, O, S>(
-            _cx: &C,
-            _options: O,
-            _source: S,
-        ) -> *mut jsapi::JSObject {
-            ptr::null_mut()
-        }
-        #[cfg(feature = "v8")]
-        pub unsafe fn CompileJsonModule1<C: ?Sized, O, S>(
-            _cx: &C,
-            _options: O,
-            _source: S,
-        ) -> *mut jsapi::JSObject {
-            crate::v8_glue::js_new_object()
         }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn CompileModule1<C: ?Sized, O, S>(
