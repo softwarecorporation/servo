@@ -140,15 +140,16 @@ impl CustomElementRegistry {
         local_name: &LocalName,
         is: Option<&LocalName>,
     ) -> Option<Rc<CustomElementDefinition>> {
-        self.definitions
-            .borrow()
-            .0
-            .values()
-            .find(|definition| {
-                // Step 4-5
-                definition.local_name == *local_name &&
-                    (definition.name == *local_name || Some(&definition.name) == is)
-            })
+        let definitions = self.definitions.borrow();
+        // An autonomous definition takes precedence over the `is` option.
+        if let Some(definition) = definitions.get(local_name) &&
+            definition.is_autonomous()
+        {
+            return Some(definition.clone());
+        }
+        definitions
+            .get(is?)
+            .filter(|definition| definition.local_name == *local_name)
             .cloned()
     }
 
