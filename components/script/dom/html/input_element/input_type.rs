@@ -350,14 +350,6 @@ pub(crate) trait SpecificInputType {
         None
     }
 
-    fn legacy_canceled_activation_behavior(
-        &self,
-        _cx: &mut JSContext,
-        _input: &HTMLInputElement,
-        _cache: InputActivationState,
-    ) {
-    }
-
     fn show_the_picker_if_applicable(&self, _input: &HTMLInputElement) {}
 
     fn select_files(&self, _input: &HTMLInputElement, _test_paths: Option<Vec<DOMString>>) {}

@@ -81,43 +81,8 @@ impl SpecificInputType for RadioInputType {
             &root,
         )
         .find(|r| r.Checked());
-        let was_checked = input.Checked();
         input.SetChecked(cx, true);
-        Some(InputActivationState {
-            checked: was_checked,
-            indeterminate: false,
-            checked_radio: checked_member.as_deref().map(DomRoot::from_ref),
-            was_radio: true,
-            was_checkbox: false,
-        })
-    }
-
-    /// <https://html.spec.whatwg.org/multipage/#the-input-element:legacy-canceled-activation-behavior>
-    fn legacy_canceled_activation_behavior(
-        &self,
-        cx: &mut JSContext,
-        input: &HTMLInputElement,
-        cache: InputActivationState,
-    ) {
-        if let Some(ref o) = cache.checked_radio {
-            let tree_root = input
-                .upcast::<Node>()
-                .GetRootNode(&GetRootNodeOptions::empty());
-            // Avoiding iterating through the whole tree here, instead
-            // we can check if the conditions for radio group siblings apply
-            if in_same_group(
-                o,
-                input.form_owner().as_deref(),
-                input.radio_group_name().as_ref(),
-                Some(&*tree_root),
-            ) {
-                o.SetChecked(cx, true);
-            } else {
-                input.SetChecked(cx, false);
-            }
-        } else {
-            input.SetChecked(cx, false);
-        }
+        Some(InputActivationState::Radio(checked_member))
     }
 
     fn update_shadow_tree(&self, cx: &mut JSContext, input: &HTMLInputElement) {

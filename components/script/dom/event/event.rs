@@ -39,7 +39,7 @@ use crate::dom::element::Element;
 use crate::dom::eventtarget::{EventListenerEntry, EventListeners, EventTarget, ListenerPhase};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlslotelement::HTMLSlotElement;
-use crate::dom::html::input_element::InputActivationState;
+use crate::dom::html::input_element::{HTMLInputElement, InputActivationState};
 use crate::dom::mouseevent::MouseEvent;
 use crate::dom::node::virtualmethods::vtable_for;
 use crate::dom::node::{Node, NodeTraits};
@@ -667,18 +667,15 @@ impl Event {
 
         // Step 12. If activationTarget is non-null:
         if let Some(activation_target) = activation_target {
-            // NOTE: The activation target may have been disabled by an event handler
-            if let Some(activatable) = activation_target.as_maybe_activatable() {
-                // Step 12.1. If event’s canceled flag is unset, then run activationTarget’s
-                // activation behavior with event.
-                if !self.DefaultPrevented() {
+            if !self.DefaultPrevented() {
+                if let Some(activatable) = activation_target.as_maybe_activatable() {
                     activatable.activation_behavior(cx, self, &target);
                 }
-                // Step 12.2. Otherwise, if activationTarget has legacy-canceled-activation behavior, then run
-                // activationTarget’s legacy-canceled-activation behavior.
-                else {
-                    activatable.legacy_canceled_activation_behavior(cx, pre_activation_result);
-                }
+            } else if let Some(state) = pre_activation_result &&
+                let Some(input) = activation_target.downcast::<HTMLInputElement>()
+            {
+                // A listener may have changed the type or disabled the input.
+                state.restore(cx, input);
             }
         }
 

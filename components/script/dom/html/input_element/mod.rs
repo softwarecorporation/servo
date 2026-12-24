@@ -163,13 +163,40 @@ pub(crate) struct HTMLInputElement {
 }
 
 #[derive(JSTraceable)]
-pub(crate) struct InputActivationState {
-    indeterminate: bool,
-    checked: bool,
-    checked_radio: Option<DomRoot<HTMLInputElement>>,
-    was_radio: bool,
-    was_checkbox: bool,
-    // was_mutable is implied: pre-activation would return None if it wasn't
+pub(crate) enum InputActivationState {
+    Checkbox { checked: bool, indeterminate: bool },
+    Radio(Option<DomRoot<HTMLInputElement>>),
+}
+
+impl InputActivationState {
+    /// <https://html.spec.whatwg.org/multipage/#the-input-element:legacy-canceled-activation-behavior>
+    pub(crate) fn restore(self, cx: &mut JSContext, input: &HTMLInputElement) {
+        match self {
+            Self::Checkbox {
+                checked,
+                indeterminate,
+            } => {
+                input.SetIndeterminate(cx, indeterminate);
+                input.SetChecked(cx, checked);
+            },
+            Self::Radio(Some(previous)) if &*previous == input => input.SetChecked(cx, true),
+            Self::Radio(previous) => {
+                input.SetChecked(cx, false);
+                if let Some(previous) = previous {
+                    let root = input.upcast::<Node>().GetRootNode(&GetRootNodeOptions::empty());
+                    if radio_input_type::in_same_group(
+                        &previous,
+                        input.form_owner().as_deref(),
+                        input.radio_group_name().as_ref(),
+                        Some(&root),
+                    ) {
+                        previous.SetChecked(cx, true);
+                    }
+                }
+            },
+        }
+        input.value_changed(cx);
+    }
 }
 
 static DEFAULT_INPUT_SIZE: u32 = 20;
@@ -2653,37 +2680,6 @@ impl Activatable for HTMLInputElement {
         }
 
         activation_state
-    }
-
-    /// <https://dom.spec.whatwg.org/#eventtarget-legacy-canceled-activation-behavior>
-    fn legacy_canceled_activation_behavior(
-        &self,
-        cx: &mut JSContext,
-        cache: Option<InputActivationState>,
-    ) {
-        // Step 1
-        let ty = self.input_type();
-        let cache = match cache {
-            Some(cache) => {
-                if (cache.was_radio && !matches!(*ty, InputType::Radio(_))) ||
-                    (cache.was_checkbox && !matches!(*ty, InputType::Checkbox(_)))
-                {
-                    // Type changed, abandon ship
-                    // https://www.w3.org/Bugs/Public/show_bug.cgi?id=27414
-                    return;
-                }
-                cache
-            },
-            None => {
-                return;
-            },
-        };
-
-        // Step 2 and 3
-        ty.as_specific()
-            .legacy_canceled_activation_behavior(cx, self, cache);
-
-        self.value_changed(cx);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#input-activation-behavior>

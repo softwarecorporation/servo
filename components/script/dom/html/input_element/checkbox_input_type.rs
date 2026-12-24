@@ -39,24 +39,10 @@ impl SpecificInputType for CheckboxInputType {
         let was_indeterminate = input.Indeterminate();
         input.SetIndeterminate(cx, false);
         input.SetChecked(cx, !was_checked);
-        Some(InputActivationState {
+        Some(InputActivationState::Checkbox {
             checked: was_checked,
             indeterminate: was_indeterminate,
-            checked_radio: None,
-            was_radio: false,
-            was_checkbox: true,
         })
-    }
-
-    /// <https://html.spec.whatwg.org/multipage/#the-input-element:legacy-canceled-activation-behavior>
-    fn legacy_canceled_activation_behavior(
-        &self,
-        cx: &mut JSContext,
-        input: &HTMLInputElement,
-        cache: InputActivationState,
-    ) {
-        input.SetIndeterminate(cx, cache.indeterminate);
-        input.SetChecked(cx, cache.checked);
     }
 
     fn update_shadow_tree(&self, cx: &mut JSContext, input: &HTMLInputElement) {
