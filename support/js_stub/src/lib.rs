@@ -265,34 +265,6 @@ pub mod glue {
 
     pub type DispatchablePointer = *mut std::ffi::c_void;
 
-    pub struct JobQueueTraps {
-        pub getHostDefinedData: Option<
-            unsafe extern "C" fn(
-                *const std::ffi::c_void,
-                *mut jsapi::JSContext,
-                jsapi::MutableHandleObject<'_>,
-            ) -> bool,
-        >,
-        pub enqueuePromiseJob: Option<
-            unsafe extern "C" fn(
-                *const std::ffi::c_void,
-                *mut jsapi::JSContext,
-                jsapi::HandleObject<'_>,
-                jsapi::HandleObject<'_>,
-                jsapi::HandleObject<'_>,
-                jsapi::HandleObject<'_>,
-            ) -> bool,
-        >,
-        pub runJobs: Option<unsafe extern "C" fn(*const std::ffi::c_void, *mut jsapi::JSContext)>,
-        pub empty: Option<unsafe extern "C" fn(*const std::ffi::c_void) -> bool>,
-        pub pushNewInterruptQueue:
-            Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> *const std::ffi::c_void>,
-        pub popInterruptQueue:
-            Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> *const std::ffi::c_void>,
-        pub dropInterruptQueues: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
-    }
-    unsafe impl Sync for JobQueueTraps {}
-
     pub struct JSPrincipalsCallbacks {
         pub write: Option<
             unsafe extern "C" fn(
@@ -554,30 +526,6 @@ pub mod glue {
     #[cfg(feature = "v8")]
     pub fn SetProxyReservedSlot<V: ToSlotValue>(_proxy: *mut jsapi::JSObject, _slot: u32, _val: V) {
         crate::v8_glue::set_reserved_slot(_proxy, _slot, _val.to_slot_value())
-    }
-
-    #[cfg(not(feature = "v8"))]
-    pub fn CreateJobQueue<T, Q, I>(
-        _traps: T,
-        _queue: Q,
-        _interrupt_queues: I,
-    ) -> *mut jsapi::JobQueue {
-        ::std::ptr::null_mut()
-    }
-    #[cfg(feature = "v8")]
-    pub fn CreateJobQueue<T, Q, I>(
-        _traps: T,
-        _queue: Q,
-        _interrupt_queues: I,
-    ) -> *mut jsapi::JobQueue {
-        crate::v8_glue::create_job_queue()
-    }
-
-    #[cfg(not(feature = "v8"))]
-    glue_stub!(pub fn DeleteJobQueue(_queue: *mut jsapi::JobQueue));
-    #[cfg(feature = "v8")]
-    pub fn DeleteJobQueue(queue: *mut jsapi::JobQueue) {
-        crate::v8_glue::delete_job_queue(queue)
     }
 
     #[cfg(not(feature = "v8"))]
@@ -2433,7 +2381,6 @@ pub mod jsapi {
     unsafe impl Sync for JSSecurityCallbacks {}
     pub type JSStructuredCloneReader = std::ffi::c_void;
     pub type JSStructuredCloneWriter = std::ffi::c_void;
-    pub type JobQueue = std::ffi::c_void;
     pub type MimeType = std::ffi::c_void;
     #[derive(Copy, Clone, PartialEq, Eq)]
     #[repr(u32)]
@@ -2459,13 +2406,6 @@ pub mod jsapi {
         Pending = 0,
         Fulfilled = 1,
         Rejected = 2,
-    }
-    #[derive(Copy, Clone, PartialEq, Eq)]
-    #[repr(u32)]
-    pub enum PromiseUserInputEventHandlingState {
-        DontCare = 0,
-        HadUserInteractionAtCreation = 1,
-        DidntHaveUserInteractionAtCreation = 2,
     }
     #[derive(Copy, Clone)]
     #[repr(u32)]
@@ -2862,9 +2802,6 @@ pub mod jsapi {
         V: Into<MutableHandleIdVector>,
     {
         crate::v8_glue::get_property_keys(obj.into(), props.into())
-    }
-    pub fn GetPromiseUserInputEventHandlingState<P: ?Sized>(_promise: &P) -> PromiseUserInputEventHandlingState {
-        PromiseUserInputEventHandlingState::DontCare
     }
     pub fn GetRealmPrincipals<T>(realm: *mut T) -> *mut JSPrincipals {
         crate::v8_glue::realm_principals(realm.cast())
@@ -6164,7 +6101,6 @@ pub mod rust {
         pub unsafe fn JS_SetOffthreadIonCompilationEnabled<C>(_cx: &C, _enabled: bool) {}
         pub unsafe fn JS_SetSecurityCallbacks<C, S>(_cx: &C, _callbacks: S) {}
         pub unsafe fn SetDOMCallbacks<C, D>(_cx: &C, _callbacks: D) {}
-        pub unsafe fn SetJobQueue<C, Q>(_cx: &C, _queue: Q) {}
         pub unsafe fn SetPreserveWrapperCallbacks<C, A, B>(_cx: &C, _preserve: A, _has_released: B) {
         }
         pub unsafe fn SetPromiseRejectionTrackerCallback<C, F, D>(_cx: &C, _callback: F, _data: D) {}

@@ -2861,22 +2861,6 @@ pub fn get_proxy_reserved_slot(proxy: *mut jsapi::JSObject, slot: u32, out: *mut
 pub fn js_get_reserved_slot() {}
 pub fn set_proxy_reserved_slot() {}
 
-// ── Job queue (promise microtask integration) ──────────────────────────────
-
-pub fn create_job_queue() -> *mut jsapi::JobQueue {
-    Box::into_raw(Box::new(0_u8)) as *mut jsapi::JobQueue
-}
-
-pub fn delete_job_queue(queue: *mut jsapi::JobQueue) {
-    if queue.is_null() {
-        return;
-    }
-    // SAFETY: create_job_queue returns Box<u8> cast to JobQueue pointer.
-    unsafe {
-        drop(Box::from_raw(queue as *mut u8));
-    }
-}
-
 pub fn dispatchable_run(_cx: *mut jsapi::JSContext) {
     // An iframe can finish initialization on the parent script's stack.
     // V8 drains its microtasks when that outer invocation returns.

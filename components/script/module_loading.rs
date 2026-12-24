@@ -25,7 +25,7 @@ use crate::dom::bindings::error::Error;
 use crate::dom::globalscope::GlobalScope;
 use crate::realms::enter_auto_realm;
 use crate::script_module::{
-    ModuleFetchClient, ModuleHandler, ModuleScript, ModuleTree, RethrowError, ScriptFetchOptions,
+    ModuleFetchClient, ModuleHandler, ModuleScript, ModuleStatus, ModuleTree, RethrowError, ScriptFetchOptions,
     fetch_a_single_module_script, fetch_the_descendants_and_link_module_script, gen_type_error,
 };
 
@@ -68,14 +68,6 @@ pub(crate) fn load_requested_modules(
     fulfilled: ModuleHandler,
     rejected: ModuleHandler,
 ) {
-    // V8 can only link a record once its whole graph is loaded. Preserve the
-    // fulfillment job and evaluation promise, including pending top-level await.
-    if module.record.as_ref().is_some_and(|record| record.is_linked()) {
-        let global = GlobalScope::from_current_realm(cx);
-        fulfilled.enqueue(cx, &global);
-        return;
-    }
-
     // Step 3. Let state be the GraphLoadingState Record
     // { [[IsLoading]]: true, [[PendingModulesCount]]: 1, [[Visited]]: « », [[PromiseCapability]]: pc, [[HostDefined]]: hostDefined }.
     let state = GraphLoadingState {
@@ -345,6 +337,15 @@ pub(crate) fn host_load_imported_module(
     };
 
     let url = url.unwrap();
+
+    // A successful dynamic import can reuse the typed module map entry before
+    // constructing fetch options or snapshotting the client's policy container.
+    if load_state.is_none() &&
+        let Some(ModuleStatus::Loaded(Some(module))) = global.get_module_map_entry(&(url.clone(), module_type)) &&
+        module.get_parse_error().is_none()
+    {
+        return finish_loading_imported_module(cx, payload, Ok(module));
+    }
 
     // Step 10. Let fetchOptions be the result of getting the descendant script fetch options given
     // originalFetchOptions, url, and settingsObject.

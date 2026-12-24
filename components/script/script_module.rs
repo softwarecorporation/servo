@@ -1034,6 +1034,16 @@ pub(crate) fn fetch_the_descendants_and_link_module_script(
         return;
     }
 
+    // Linked graphs still need the fulfillment job for import() ordering, but
+    // cannot fail loading again. Evaluation may still be pending on top-level await.
+    if module_script.record.as_ref().is_some_and(|record| record.is_linked()) {
+        let handler = ModuleHandler::new(Box::new(task!(linked_steps: |cx, module_script: Rc<ModuleTree>| {
+            on_complete(cx, Some(module_script));
+        })));
+        handler.enqueue(cx, global);
+        return;
+    }
+
     // Step 3. Let state be Record
     // { [[ErrorToRethrow]]: null, [[Destination]]: destination, [[PerformFetch]]: null, [[FetchClient]]: fetchClient }.
     let state = Rc::new(LoadState {
@@ -1345,23 +1355,13 @@ fn merge_existing_and_new_import_maps(
             }
         }
 
-        // Step 4.2 If scopePrefix exists in oldImportMap's scopes
-        if old_import_map.scopes.contains_key(&scope_prefix) {
-            // set oldImportMap's scopes[scopePrefix] to the result of
-            // merging module specifier maps, given scopeImports and oldImportMap's scopes[scopePrefix].
-            let merged_module_specifier_map = merge_module_specifier_maps(
-                cx,
-                global,
-                scope_imports,
-                &old_import_map.scopes[&scope_prefix],
-            );
-            old_import_map
-                .scopes
-                .insert(scope_prefix, merged_module_specifier_map);
-        } else {
-            // Step 4.3 Otherwise, set oldImportMap's scopes[scopePrefix] to scopeImports.
-            old_import_map.scopes.insert(scope_prefix, scope_imports);
-        }
+        // Steps 4.2–4.3. Merge an existing scope or install the new one.
+        merge_module_specifier_maps(
+            cx,
+            global,
+            scope_imports,
+            old_import_map.scopes.entry(scope_prefix).or_default(),
+        );
     }
 
     // Step 5. For each url → integrity of newImportMap's integrity:
@@ -1407,9 +1407,7 @@ fn merge_existing_and_new_import_maps(
 
     // Step 7. Set oldImportMap's imports to the result of merge module specifier maps,
     // given newImportMapImports and oldImportMap's imports.
-    let merged_module_specifier_map =
-        merge_module_specifier_maps(cx, global, new_import_map_imports, &old_import_map.imports);
-    old_import_map.imports = merged_module_specifier_map;
+    merge_module_specifier_maps(cx, global, new_import_map_imports, &mut old_import_map.imports);
 
     // https://html.spec.whatwg.org/multipage/#the-resolution-algorithm
     // Sort scopes to ensure entries are visited from most-specific to least-specific.
@@ -1423,28 +1421,32 @@ fn merge_module_specifier_maps(
     cx: &mut JSContext,
     global: &GlobalScope,
     new_map: ModuleSpecifierMap,
-    old_map: &ModuleSpecifierMap,
-) -> ModuleSpecifierMap {
-    // Step 1. Let mergedMap be a deep copy of oldMap.
-    let mut merged_map = old_map.clone();
-
-    // Step 2. For each specifier → url of newMap:
-    for (specifier, url) in new_map {
-        // Step 2.1 If specifier exists in oldMap, then:
-        if old_map.contains_key(&specifier) {
-            // Step 2.1.1 The user agent may report a warning to the console indicating the ignored rule.
-            // They may choose to avoid reporting if the rule is identical to an existing one.
-            Console::internal_warn(cx, global, format!("Ignored rule: {specifier} -> {url:?}."));
-
-            // Step 2.1.2 Continue.
-            continue;
-        }
-
-        // Step 2.2 Set mergedMap[specifier] to url.
-        merged_map.insert(specifier, url);
+    old_map: &mut ModuleSpecifierMap,
+) {
+    if old_map.is_empty() {
+        *old_map = new_map;
+        return;
     }
 
-    merged_map
+    let previous_len = old_map.len();
+    for (specifier, url) in new_map {
+        match old_map.entry(specifier) {
+            Entry::Occupied(entry) => {
+                Console::internal_warn(
+                    cx,
+                    global,
+                    format!("Ignored rule: {} -> {url:?}.", entry.key()),
+                );
+            },
+            Entry::Vacant(entry) => {
+                entry.insert(url);
+            },
+        }
+    }
+    // A later map can introduce a longer package prefix than an earlier one.
+    if old_map.len() != previous_len {
+        old_map.sort_by(|a, _, b, _| b.cmp(a));
+    }
 }
 
 /// <https://html.spec.whatwg.org/multipage/#parse-an-import-map-string>
@@ -1760,31 +1762,21 @@ fn resolve_imports_match(
     as_url: Option<&ServoUrl>,
     specifier_map: &ModuleSpecifierMap,
 ) -> Fallible<Option<ServoUrl>> {
-    // Step 1. For each specifierKey → resolutionResult of specifierMap:
+    // Exact matches, including blocked entries, always precede package prefixes.
+    if let Some(result) = specifier_map.get(normalized_specifier) {
+        return result.clone().map(Some).ok_or_else(|| {
+            Error::Type(c"Resolution of specifierKey was blocked by a null entry.".to_owned())
+        });
+    }
+    if as_url.is_some_and(|url| !url.is_special_scheme()) || !normalized_specifier.contains('/') {
+        return Ok(None);
+    }
     for (specifier_key, resolution_result) in specifier_map {
-        // Step 1.1 If specifierKey is normalizedSpecifier, then:
-        if specifier_key == normalized_specifier {
-            if let Some(resolution_result) = resolution_result {
-                // Step 1.1.2 Assert: resolutionResult is a URL.
-                // This is checked by Url type already.
-                // Step 1.1.3 Return resolutionResult.
-                return Ok(Some(resolution_result.clone()));
-            } else {
-                // Step 1.1.1 If resolutionResult is null, then throw a TypeError.
-                return Err(Error::Type(
-                    c"Resolution of specifierKey was blocked by a null entry.".to_owned(),
-                ));
-            }
-        }
-
         // Step 1.2 If all of the following are true:
         // - specifierKey ends with U+002F (/)
         // - specifierKey is a code unit prefix of normalizedSpecifier
         // - either asURL is null, or asURL is special, then:
-        if specifier_key.ends_with('\u{002f}') &&
-            normalized_specifier.starts_with(specifier_key) &&
-            (as_url.is_none() || as_url.is_some_and(|u| u.is_special_scheme()))
-        {
+        if specifier_key.ends_with('/') && normalized_specifier.starts_with(specifier_key) {
             // Step 1.2.1 If resolutionResult is null, then throw a TypeError.
             // Step 1.2.2 Assert: resolutionResult is a URL.
             let Some(resolution_result) = resolution_result else {

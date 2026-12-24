@@ -16,7 +16,6 @@ use script_bindings::cell::DomRefCell;
 use servo_base::id::PipelineId;
 
 use crate::dom::bindings::callback::ExceptionHandling;
-use crate::dom::bindings::codegen::Bindings::PromiseBinding::PromiseJobCallback;
 use crate::dom::bindings::codegen::Bindings::VoidFunctionBinding::VoidFunction;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::globalscope::GlobalScope;
@@ -47,7 +46,6 @@ pub(crate) struct MicrotaskQueue {
 #[derive(JSTraceable, MallocSizeOf)]
 pub(crate) enum Microtask {
     Module(#[no_trace] PipelineId, crate::script_module::ModuleHandler),
-    Promise(EnqueuedPromiseCallback),
     User(UserMicrotask),
     MediaElement(MediaElementMicrotask),
     ImageElement(ImageElementMicrotask),
@@ -66,18 +64,7 @@ pub(crate) trait MicrotaskRunnable {
     fn enter_realm<'cx>(&self, cx: &'cx mut js::context::JSContext) -> AutoRealm<'cx>;
 }
 
-/// A promise callback scheduled to run during the next microtask checkpoint (#4283).
-#[derive(JSTraceable, MallocSizeOf)]
-pub(crate) struct EnqueuedPromiseCallback {
-    #[conditional_malloc_size_of]
-    pub(crate) callback: Rc<PromiseJobCallback>,
-    #[no_trace]
-    pub(crate) pipeline: PipelineId,
-    pub(crate) is_user_interacting: bool,
-}
-
-/// A microtask that comes from a queueMicrotask() Javascript call,
-/// identical to EnqueuedPromiseCallback once it's on the queue
+/// A microtask queued by JavaScript's `queueMicrotask()`.
 #[derive(JSTraceable, MallocSizeOf)]
 pub(crate) struct UserMicrotask {
     #[conditional_malloc_size_of]
@@ -202,14 +189,6 @@ impl MicrotaskQueue {
                             task.run(&mut realm);
                         }
                     },
-                    Microtask::Promise(ref job) => {
-                        if let Some(target) = target_provider(job.pipeline) {
-                            let _guard = ScriptThread::user_interacting_guard();
-                            let mut realm = enter_auto_realm(cx, &*target);
-                            let cx = &mut realm;
-                            let _ = job.callback.Call_(cx, &*target, ExceptionHandling::Report);
-                        }
-                    },
                     Microtask::User(ref job) => {
                         if let Some(target) = target_provider(job.pipeline) {
                             job.run(cx, &target);
@@ -274,10 +253,6 @@ impl MicrotaskQueue {
         // Step 7. Set the event loop's performing a microtask checkpoint to false.
         self.performing_a_microtask_checkpoint.set(false);
         // TODO: Step 8. Record timing info for microtask checkpoint.
-    }
-
-    pub(crate) fn empty(&self) -> bool {
-        self.microtask_queue.borrow().is_empty() && self.script_jobs.borrow().is_empty()
     }
 
     pub(crate) fn clear(&self) {
