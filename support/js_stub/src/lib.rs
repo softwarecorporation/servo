@@ -2914,9 +2914,6 @@ pub mod jsapi {
         let _ = (_cx, _hook);
     }
     pub fn SetScriptPrivateReferenceHooks<C, A, B>(_cx: C, _add: A, _release: B) {}
-    pub fn ToPrimitive<C, H>(_cx: C, _obj: *mut JSObject, _ty: JSType, _rval: H) -> bool {
-        false
-    }
     pub fn JS_WriteBytes<W>(_writer: W, _data: *const std::ffi::c_void, _len: usize) -> bool {
         false
     }
@@ -5555,7 +5552,6 @@ pub mod rust {
             JS_NewUint8ClampedArrayWithBuffer, JS_NewUint16ArrayWithBuffer,
             JS_NewUint32ArrayWithBuffer, JS_ValueToFunction, NewArrayBuffer,
             NewFunctionWithReserved,
-            ToPrimitive,
         };
         pub use crate::glue::{CollectServoSizes, DispatchableRun};
         pub use super::super::jsapi::{
