@@ -315,6 +315,13 @@ impl<T: ClipboardProvider> TextInput<T> {
             .map(|old| !self.rope.contents_equal(old.as_bytes()))
     }
 
+    pub(crate) fn set_segmented_value(&mut self, value: DOMString) -> bool {
+        self.before_user_edit.get_or_insert_with(|| self.rope.contents());
+        let changed = self.set_content(value);
+        self.was_last_change_by_set_content = false;
+        changed
+    }
+
     fn replace_from_user(&mut self, insert: &DOMString) {
         self.before_user_edit.get_or_insert_with(|| self.rope.contents());
         self.replace_selection(insert);

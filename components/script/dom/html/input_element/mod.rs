@@ -13,6 +13,7 @@ use html5ever::{LocalName, Prefix, local_name};
 use js::context::JSContext;
 use js::jsapi::JSObject;
 use js::rust::{HandleObject, MutableHandleObject};
+use keyboard_types::{Key, Modifiers, NamedKey};
 use layout_api::{ScriptSelection, SharedSelection};
 use num_traits::ToPrimitive;
 use script_bindings::cell::{DomRefCell, Ref};
@@ -60,6 +61,7 @@ use crate::dom::htmlinputelement::radio_input_type::{
     broadcast_radio_checked, perform_radio_group_validation,
 };
 use crate::dom::input_element::input_type::{InputActivationType, InputType, SpecificInputType};
+use crate::dom::input_element::temporal_editor::{TemporalEditor, TemporalKind, TemporalReaction};
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::keyboardevent::KeyboardEvent;
 use crate::dom::node::virtualmethods::VirtualMethods;
@@ -94,6 +96,7 @@ pub(crate) mod search_input_type;
 mod step;
 pub(crate) mod submit_input_type;
 pub(crate) mod tel_input_type;
+mod temporal_editor;
 pub(crate) mod text_input_type;
 pub(crate) mod text_input_widget;
 pub(crate) mod text_value_widget;
@@ -139,6 +142,8 @@ pub(crate) struct HTMLInputElement {
     minlength: Cell<i32>,
     #[no_trace = "TextInput rope state is not JS-managed"]
     textinput: DomRefCell<TextInput<EmbedderClipboardProvider>>,
+    /// Partial date and time segments are visible but never exposed as the HTML value.
+    temporal_editor: DomRefCell<Option<Box<TemporalEditor>>>,
     /// <https://html.spec.whatwg.org/multipage/#concept-input-value-dirty-flag>
     value_dirty: Cell<bool>,
     /// A [`SharedSelection`] that is shared with layout. This can be updated dyanmnically
@@ -191,6 +196,7 @@ impl HTMLInputElement {
                 document,
             ),
             input_type: DomRefCell::new(InputType::new_text()),
+            temporal_editor: Default::default(),
             is_textual_or_password: Cell::new(true),
             placeholder: DomRefCell::new(DOMString::new()),
             checked_changed: Cell::new(false),
@@ -748,7 +754,7 @@ impl HTMLInputElement {
     /// <https://html.spec.whatwg.org/multipage/#suffering-from-bad-input>
     fn suffers_from_bad_input(&self, value: &DOMString) -> bool {
         if value.is_empty() {
-            return false;
+            return self.temporal_editor.borrow().as_deref().is_some_and(TemporalEditor::has_input);
         }
 
         self.input_type()
@@ -846,6 +852,73 @@ impl HTMLInputElement {
     fn may_have_embedder_control(&self) -> bool {
         let el = self.upcast::<Element>();
         matches!(*self.input_type(), InputType::Color(_)) && !el.disabled_state()
+    }
+
+    fn temporal_kind(&self) -> Option<TemporalKind> {
+        match *self.input_type() {
+            InputType::Date(_) => Some(TemporalKind::Date),
+            InputType::Time(_) => Some(TemporalKind::Time),
+            InputType::DatetimeLocal(_) => Some(TemporalKind::DatetimeLocal),
+            _ => None,
+        }
+    }
+
+    fn edit_temporal(&self, cx: &mut JSContext, kind: TemporalKind, key: &KeyboardEvent) {
+        let event = key.upcast::<Event>();
+        if !event.IsTrusted() || !self.is_mutable() ||
+            !(key.modifiers() - Modifiers::SHIFT).is_empty()
+        {
+            return;
+        }
+        let pressed = key.key();
+        let key_name = match &pressed {
+            Key::Named(NamedKey::Tab) => "Tab",
+            Key::Named(NamedKey::Backspace) => "Backspace",
+            Key::Named(NamedKey::Delete) => "Delete",
+            Key::Named(NamedKey::Enter) => {
+                self.implicit_submission(cx);
+                event.mark_as_handled();
+                return;
+            },
+            Key::Character(text) => text,
+            _ => return,
+        };
+        let candidate = {
+            let mut state = self.temporal_editor.borrow_mut();
+            let fresh = state.is_none();
+            let editor = state.get_or_insert_with(|| {
+                Box::new(TemporalEditor::new(kind, &self.Value().str()))
+            });
+            match editor.handle_key(key_name, key.modifiers().contains(Modifiers::SHIFT)) {
+                TemporalReaction::Unhandled => {
+                    if fresh {
+                        state.take();
+                    }
+                    return;
+                },
+                TemporalReaction::Navigate => None,
+                TemporalReaction::Edit => Some(DOMString::from(editor.candidate())),
+            }
+        };
+        event.mark_as_handled();
+        if let Some(mut value) = candidate {
+            self.sanitize_value(&mut value);
+            self.value_dirty.set(true);
+            let changed = self.textinput.borrow_mut().set_segmented_value(value);
+            self.value_changed(cx);
+            if changed {
+                self.validity_state(cx).set_user_validity(true);
+                self.textinput.borrow().queue_input_event(
+                    self.upcast(),
+                    None,
+                    IsComposing::NotComposing,
+                    crate::textinput::InputType::Nothing,
+                );
+            }
+        } else {
+            self.maybe_update_shared_selection();
+            self.input_type().as_specific().update_shadow_tree(cx, self);
+        }
     }
 
     fn handle_key_reaction(&self, cx: &mut JSContext, action: KeyReaction, event: &Event) {
@@ -998,6 +1071,19 @@ impl TextControlElement for HTMLInputElement {
     }
 
     fn maybe_update_shared_selection(&self) {
+        if let Some(editor) = self.temporal_editor.borrow().as_ref() {
+            let (_, active) = editor.display();
+            let selection = ScriptSelection {
+                range: TextByteRange::new(ByteIndex(active.start), ByteIndex(active.end)),
+                character_range: active,
+                enabled: self.upcast::<Element>().focus_state(),
+            };
+            if *self.shared_selection.borrow() != selection {
+                *self.shared_selection.borrow_mut() = selection;
+                self.owner_window().layout().set_needs_new_display_list();
+            }
+            return;
+        }
         let offsets = self.textinput.borrow().sorted_selection_offsets_range();
         let (start, end) = (offsets.start.0, offsets.end.0);
         let range = TextByteRange::new(ByteIndex(start), ByteIndex(end));
@@ -1037,6 +1123,9 @@ impl TextControlElement for HTMLInputElement {
     }
 
     fn value_text(&self) -> DOMString {
+        if let Some(editor) = self.temporal_editor.borrow().as_ref() {
+            return editor.display().0.into();
+        }
         self.Value()
     }
 }
@@ -1176,6 +1265,7 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-value>
     fn SetValue(&self, cx: &mut JSContext, mut value: DOMString) -> ErrorResult {
+        self.temporal_editor.borrow_mut().take();
         match self.value_mode() {
             ValueMode::Value => {
                 {
@@ -1730,6 +1820,7 @@ impl HTMLInputElement {
     /// > then invoke the value sanitization algorithm, if the type attribute's current
     /// > state defines one.
     pub(crate) fn reset(&self, cx: &mut JSContext) {
+        self.temporal_editor.borrow_mut().take();
         self.textinput.borrow_mut().take_user_change();
         self.value_dirty.set(false);
 
@@ -1758,6 +1849,7 @@ impl HTMLInputElement {
     /// <https://w3c.github.io/webdriver/#ref-for-dfn-clear-algorithm-3>
     /// Used by WebDriver to clear the input element.
     pub(crate) fn clear(&self, cx: &mut JSContext) {
+        self.temporal_editor.borrow_mut().take();
         // Step 1. Reset dirty value and dirty checkedness flags.
         self.value_dirty.set(false);
         self.checked_changed.set(false);
@@ -2080,6 +2172,7 @@ impl VirtualMethods for HTMLInputElement {
                         let (old_value_mode, old_idl_value) = (self.value_mode(), self.Value());
                         let previously_selectable = self.selection_api_applies();
 
+                        self.temporal_editor.borrow_mut().take();
                         *self.input_type.borrow_mut() = new_type;
                         self.is_textual_or_password
                             .set(self.input_type().is_textual_or_password());
@@ -2165,6 +2258,7 @@ impl VirtualMethods for HTMLInputElement {
                             return;
                         }
                         self.input_type().as_specific().signal_type_change(cx, self);
+                        self.temporal_editor.borrow_mut().take();
                         *self.input_type.borrow_mut() = InputType::new_text();
                         self.is_textual_or_password
                             .set(self.input_type().is_textual_or_password());
@@ -2181,6 +2275,7 @@ impl VirtualMethods for HTMLInputElement {
                     .update_placeholder_contents(cx, self);
             },
             local_name!("value") if !self.value_dirty.get() => {
+                self.temporal_editor.borrow_mut().take();
                 // This is only run when the `value` or `defaultValue` attribute is set. It
                 // has a different behavior than `SetValue` which is triggered by setting the
                 // value property in script.
@@ -2330,15 +2425,18 @@ impl VirtualMethods for HTMLInputElement {
             self.input_type().is_textual_or_password()
         {
             if let Some(keyevent) = event.downcast::<KeyboardEvent>() {
-                // This can't be inlined, as holding on to textinput.borrow_mut()
-                // during self.implicit_submission will cause a panic.
-                let action = self.textinput.borrow_mut().handle_keydown(keyevent);
-                self.handle_key_reaction(cx, action, event);
+                if let Some(kind) = self.temporal_kind() {
+                    self.edit_temporal(cx, kind, keyevent);
+                } else {
+                    // Release the borrow before implicit submission can run script.
+                    let action = self.textinput.borrow_mut().handle_keydown(keyevent);
+                    self.handle_key_reaction(cx, action, event);
+                }
             }
         } else if (event.type_() == atom!("compositionstart") ||
             event.type_() == atom!("compositionupdate") ||
             event.type_() == atom!("compositionend")) &&
-            self.input_type().is_textual_or_password()
+            self.input_type().is_textual_or_password() && self.temporal_kind().is_none()
         {
             if let Some(compositionevent) = event.downcast::<CompositionEvent>() {
                 if event.type_() == atom!("compositionend") {
@@ -2363,7 +2461,9 @@ impl VirtualMethods for HTMLInputElement {
                 }
                 event.mark_as_handled();
             }
-        } else if let Some(clipboard_event) = event.downcast::<ClipboardEvent>() {
+        } else if let Some(clipboard_event) = event.downcast::<ClipboardEvent>() &&
+            self.temporal_kind().is_none()
+        {
             let reaction = self
                 .textinput
                 .borrow_mut()
