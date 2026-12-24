@@ -3,9 +3,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::collections::HashMap;
 
 use dom_struct::dom_struct;
-use html5ever::local_name;
+use html5ever::{LocalName, local_name};
 use js::context::JSContext;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
@@ -72,6 +73,10 @@ pub(crate) struct ElementInternals {
     form_owner: MutNullableDom<HTMLFormElement>,
     labels_node_list: MutNullableDom<NodeList>,
 
+    /// Accessibility defaults are independent of the target's content attributes.
+    #[no_trace]
+    default_aria_attributes: DomRefCell<Option<Box<HashMap<LocalName, DOMString>>>>,
+
     /// <https://html.spec.whatwg.org/multipage/#dom-elementinternals-states>
     states: MutNullableDom<CustomStateSet>,
 }
@@ -90,6 +95,7 @@ impl ElementInternals {
             state: DomRefCell::new(SubmissionValue::None),
             form_owner: MutNullableDom::new(None),
             labels_node_list: MutNullableDom::new(None),
+            default_aria_attributes: DomRefCell::new(None),
             states: MutNullableDom::new(None),
         }
     }
@@ -101,6 +107,33 @@ impl ElementInternals {
             &*global,
             can_gc,
         )
+    }
+
+    fn get_default_aria_attribute(&self, name: &LocalName) -> Option<DOMString> {
+        self.default_aria_attributes
+            .borrow()
+            .as_ref()?
+            .get(name)
+            .cloned()
+    }
+
+    fn set_default_aria_attribute(&self, name: LocalName, value: Option<DOMString>) {
+        let mut attributes = self.default_aria_attributes.borrow_mut();
+        match value {
+            Some(value) => {
+                attributes
+                    .get_or_insert_with(Default::default)
+                    .insert(name, value);
+            },
+            None => {
+                if let Some(map) = attributes.as_mut() {
+                    map.remove(&name);
+                    if map.is_empty() {
+                        *attributes = None;
+                    }
+                }
+            },
+        }
     }
 
     fn is_target_form_associated(&self) -> bool {
@@ -201,7 +234,66 @@ impl ElementInternals {
     }
 }
 
+macro_rules! default_aria_accessors {
+    ($($getter:ident, $setter:ident, $name:tt;)*) => {$(
+        fn $getter(&self) -> Option<DOMString> {
+            self.get_default_aria_attribute(&local_name!($name))
+        }
+
+        fn $setter(&self, value: Option<DOMString>) {
+            self.set_default_aria_attribute(local_name!($name), value);
+        }
+    )*};
+}
+
 impl ElementInternalsMethods<crate::DomTypeHolder> for ElementInternals {
+    default_aria_accessors! {
+        GetRole, SetRole, "role";
+        GetAriaAtomic, SetAriaAtomic, "aria-atomic";
+        GetAriaAutoComplete, SetAriaAutoComplete, "aria-autocomplete";
+        GetAriaBrailleLabel, SetAriaBrailleLabel, "aria-braillelabel";
+        GetAriaBrailleRoleDescription, SetAriaBrailleRoleDescription, "aria-brailleroledescription";
+        GetAriaBusy, SetAriaBusy, "aria-busy";
+        GetAriaChecked, SetAriaChecked, "aria-checked";
+        GetAriaColCount, SetAriaColCount, "aria-colcount";
+        GetAriaColIndex, SetAriaColIndex, "aria-colindex";
+        GetAriaColIndexText, SetAriaColIndexText, "aria-colindextext";
+        GetAriaColSpan, SetAriaColSpan, "aria-colspan";
+        GetAriaCurrent, SetAriaCurrent, "aria-current";
+        GetAriaDescription, SetAriaDescription, "aria-description";
+        GetAriaDisabled, SetAriaDisabled, "aria-disabled";
+        GetAriaExpanded, SetAriaExpanded, "aria-expanded";
+        GetAriaHasPopup, SetAriaHasPopup, "aria-haspopup";
+        GetAriaHidden, SetAriaHidden, "aria-hidden";
+        GetAriaInvalid, SetAriaInvalid, "aria-invalid";
+        GetAriaKeyShortcuts, SetAriaKeyShortcuts, "aria-keyshortcuts";
+        GetAriaLabel, SetAriaLabel, "aria-label";
+        GetAriaLevel, SetAriaLevel, "aria-level";
+        GetAriaLive, SetAriaLive, "aria-live";
+        GetAriaModal, SetAriaModal, "aria-modal";
+        GetAriaMultiLine, SetAriaMultiLine, "aria-multiline";
+        GetAriaMultiSelectable, SetAriaMultiSelectable, "aria-multiselectable";
+        GetAriaOrientation, SetAriaOrientation, "aria-orientation";
+        GetAriaPlaceholder, SetAriaPlaceholder, "aria-placeholder";
+        GetAriaPosInSet, SetAriaPosInSet, "aria-posinset";
+        GetAriaPressed, SetAriaPressed, "aria-pressed";
+        GetAriaReadOnly, SetAriaReadOnly, "aria-readonly";
+        GetAriaRelevant, SetAriaRelevant, "aria-relevant";
+        GetAriaRequired, SetAriaRequired, "aria-required";
+        GetAriaRoleDescription, SetAriaRoleDescription, "aria-roledescription";
+        GetAriaRowCount, SetAriaRowCount, "aria-rowcount";
+        GetAriaRowIndex, SetAriaRowIndex, "aria-rowindex";
+        GetAriaRowIndexText, SetAriaRowIndexText, "aria-rowindextext";
+        GetAriaRowSpan, SetAriaRowSpan, "aria-rowspan";
+        GetAriaSelected, SetAriaSelected, "aria-selected";
+        GetAriaSetSize, SetAriaSetSize, "aria-setsize";
+        GetAriaSort, SetAriaSort, "aria-sort";
+        GetAriaValueMax, SetAriaValueMax, "aria-valuemax";
+        GetAriaValueMin, SetAriaValueMin, "aria-valuemin";
+        GetAriaValueNow, SetAriaValueNow, "aria-valuenow";
+        GetAriaValueText, SetAriaValueText, "aria-valuetext";
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-elementinternals-shadowroot>
     fn GetShadowRoot(&self) -> Option<DomRoot<ShadowRoot>> {
         // Step 1. Let target be this's target element.
