@@ -2158,6 +2158,9 @@ pub fn get_pending_exception() -> Option<jsapi::JSVal> {
 pub(crate) fn to_number(value: jsapi::JSVal) -> Result<f64, ()> {
     use crate::bindings_bridge::{jsval_to_v8, v8_to_jsval};
 
+    if value.is_number() {
+        return Ok(value.to_number());
+    }
     with_scope(|hs| {
         v8::tc_scope!(scope, hs);
         let value = jsval_to_v8(scope, value).ok_or(())?;
@@ -3233,7 +3236,7 @@ pub fn js_type_of_value(val: jsapi::JSVal) -> jsapi::JSType {
         jsapi::JSType::JSTYPE_NULL
     } else if val.is_boolean() {
         jsapi::JSType::JSTYPE_BOOLEAN
-    } else if val.is_number() || val.is_private_number() {
+    } else if val.is_number() {
         jsapi::JSType::JSTYPE_NUMBER
     } else if val.is_string() {
         jsapi::JSType::JSTYPE_STRING

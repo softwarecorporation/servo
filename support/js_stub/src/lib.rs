@@ -891,6 +891,17 @@ pub mod jsapi {
         const INT32: u64 = 0x0700_0000_0000_0000;
         const UINT32: u64 = 0x0800_0000_0000_0000;
         const NATIVE_PRIMITIVE: u64 = 0x0900_0000_0000_0000;
+        // Only tiny positive doubles can overlap the reserved high bytes.
+        const BOXED_DOUBLE: u64 = 0x0a00_0000_0000_0000;
+
+        pub(crate) fn from_double(number: f64) -> Self {
+            let bits = number.to_bits();
+            if bits & Self::TAG_MASK > Self::BOXED_DOUBLE {
+                return Self { asBits_: bits };
+            }
+            let index = crate::jsval::box_double(bits);
+            Self { asBits_: Self::BOXED_DOUBLE | index as u64 }
+        }
 
         pub(crate) fn from_native_primitive(index: usize) -> Self {
             Self { asBits_: Self::NATIVE_PRIMITIVE | index as u64 }
@@ -957,15 +968,8 @@ pub mod jsapi {
             self.is_null() || self.is_undefined()
         }
         pub fn is_number(&self) -> bool {
-            matches!(self.asBits_ & Self::TAG_MASK, Self::INT32 | Self::UINT32)
-        }
-        /// A number that is not an exact `i32`. `DoubleValue` stores its `f64`
-        /// bits under the private tag.
-        pub fn is_private_number(&self) -> bool {
-            (self.asBits_ & Self::TAG_MASK) == Self::PRIVATE
-        }
-        pub fn to_double(&self) -> f64 {
-            crate::jsval::fractional((self.asBits_ & Self::PAYLOAD_MASK) as usize)
+            let tag = self.asBits_ & Self::TAG_MASK;
+            matches!(tag, Self::INT32 | Self::UINT32) || tag >= Self::BOXED_DOUBLE
         }
         pub fn is_boolean(&self) -> bool {
             matches!(self.asBits_, Self::TRUE | Self::FALSE)
@@ -983,6 +987,8 @@ pub mod jsapi {
             match self.asBits_ & Self::TAG_MASK {
                 Self::INT32 => self.to_int32() as f64,
                 Self::UINT32 => (self.asBits_ & u32::MAX as u64) as u32 as f64,
+                Self::BOXED_DOUBLE => crate::jsval::unbox_double((self.asBits_ & Self::PAYLOAD_MASK) as usize),
+                tag if tag > Self::BOXED_DOUBLE => f64::from_bits(self.asBits_),
                 _ => 0.0,
             }
         }
@@ -7279,33 +7285,6 @@ pub mod conversions {
             }
         }
 
-        /// A script value as a number, following the conversions that occur for
-        /// WebIDL `double` arguments and results.
-        fn to_f64(value: jsapi::HandleValue<'_>) -> f64 {
-            let value = value.get();
-            if value.is_undefined() {
-                return f64::NAN;
-            }
-            if value.is_null() {
-                return 0.0;
-            }
-            if value.is_boolean() {
-                return if value.to_boolean() { 1.0 } else { 0.0 };
-            }
-            if value.is_number() {
-                return value.to_number();
-            }
-            if value.is_private_number() {
-                return value.to_double();
-            }
-            if value.is_string() {
-                return v8_glue::string_text(value.to_string())
-                    .and_then(|text| text.trim().parse::<f64>().ok())
-                    .unwrap_or(f64::NAN);
-            }
-            f64::NAN
-        }
-
         /// A script value as a boolean, following ToBoolean.
         fn to_boolean(value: jsapi::HandleValue<'_>) -> bool {
             let value = value.get();
@@ -7316,13 +7295,11 @@ pub mod conversions {
                 return value.to_boolean();
             }
             if value.is_number() {
-                return value.to_number() != 0.0;
-            }
-            if value.is_private_number() {
-                return value.to_double() != 0.0 && !value.to_double().is_nan();
+                let number = value.to_number();
+                return number != 0.0 && !number.is_nan();
             }
             if value.is_string() {
-                return v8_glue::string_text(value.to_string()).is_some_and(|text| !text.is_empty());
+                return v8_glue::string_len(value.to_string()) != 0;
             }
             true
         }
@@ -7332,37 +7309,34 @@ pub mod conversions {
         /// `EnforceRange` rejects it.
         fn to_integer(value: f64, behavior: ConversionBehavior, bits: u32, signed_type: bool) -> Result<i128, ()> {
             let span = 1i128 << bits;
-            let min = if signed_type { -(span >> 1) } else { 0 };
-            let max = if signed_type { (span >> 1) - 1 } else { span - 1 };
+            // Clamp and EnforceRange use the ECMAScript safe range for 64-bit types.
+            let limit = (1i128 << 53) - 1;
+            let min = if signed_type { -(span >> 1).min(limit) } else { 0 };
+            let max = if signed_type { (span >> 1) - 1 } else { span - 1 }.min(limit);
             if value.is_nan() {
                 return match behavior {
                     ConversionBehavior::EnforceRange => Err(()),
-                    _ => Ok(min),
+                    _ => Ok(0),
                 };
             }
-            let truncated = value.trunc();
             match behavior {
                 ConversionBehavior::EnforceRange => {
-                    // WebIDL limits 64-bit arguments to ECMAScript safe integers.
-                    let limit = (1i128 << 53) - 1;
-                    if truncated < min.max(-limit) as f64 || truncated > max.min(limit) as f64 {
+                    let truncated = value.trunc();
+                    if truncated < min as f64 || truncated > max as f64 {
                         Err(())
                     } else {
                         Ok(truncated as i128)
                     }
                 },
-                ConversionBehavior::Clamp => {
-                    if !truncated.is_finite() {
-                        return Ok(if truncated.is_sign_negative() { min } else { max });
-                    }
-                    Ok(truncated.clamp(min as f64, max as f64) as i128)
-                },
+                ConversionBehavior::Clamp => Ok(value.clamp(min as f64, max as f64).round_ties_even() as i128),
                 ConversionBehavior::Default => {
-                    if !truncated.is_finite() {
-                        return Ok(min);
+                    if !value.is_finite() {
+                        return Ok(0);
                     }
-                    let offset = if signed_type { truncated as i128 - min } else { truncated as i128 };
-                    Ok(offset.rem_euclid(span) + min)
+                    // The final narrowing cast wraps the low bits. Reduce large values
+                    // before casting so a saturating float conversion cannot change them.
+                    let reduced = if value.abs() < span as f64 { value } else { value % span as f64 };
+                    Ok(reduced as i128)
                 },
             }
         }
@@ -7377,11 +7351,7 @@ pub mod conversions {
                         value: jsapi::HandleValue,
                         option: Self::Config,
                     ) -> Result<ConversionResult<Self>, ()> {
-                        let number = if matches!(option, ConversionBehavior::EnforceRange) {
-                            v8_glue::to_number(value.get())?
-                        } else {
-                            to_f64(value)
-                        };
+                        let number = v8_glue::to_number(value.get())?;
                         to_integer(number, option, <$ty>::BITS, <$ty>::MIN != 0)
                             .map(|integer| ConversionResult::Success(integer as $ty))
                             .map_err(|()| v8_glue::throw_error(false, "Integer outside the allowed range"))
@@ -7399,7 +7369,7 @@ pub mod conversions {
                 value: jsapi::HandleValue,
                 _option: Self::Config,
             ) -> Result<ConversionResult<Self>, ()> {
-                Ok(ConversionResult::Success(to_f64(value)))
+                Ok(ConversionResult::Success(v8_glue::to_number(value.get())?))
             }
         }
 
@@ -7411,7 +7381,7 @@ pub mod conversions {
                 value: jsapi::HandleValue,
                 _option: Self::Config,
             ) -> Result<ConversionResult<Self>, ()> {
-                Ok(ConversionResult::Success(to_f64(value) as f32))
+                Ok(ConversionResult::Success(v8_glue::to_number(value.get())? as f32))
             }
         }
 
@@ -7658,32 +7628,16 @@ pub mod jsval {
         JSVal::from_bool(b)
     }
     thread_local! {
-        /// Distinct numbers that are not exact `i32` values. A script value holds
-        /// one as an index under the private tag, because the tag occupies the
-        /// top byte that a number needs.
-        static FRACTIONAL_NUMBERS: std::cell::RefCell<(
-            std::collections::HashMap<u64, usize>,
-            Vec<f64>,
-        )> = std::cell::RefCell::new((std::collections::HashMap::new(), Vec::new()));
+        static BOXED_DOUBLES: std::cell::RefCell<indexmap::IndexSet<u64>> =
+            std::cell::RefCell::new(indexmap::IndexSet::new());
     }
 
-    /// Store a number that is not an exact `i32` on this thread and return its index.
-    pub(crate) fn store_fractional(d: f64) -> usize {
-        FRACTIONAL_NUMBERS.with(|pool| {
-            let mut pool = pool.borrow_mut();
-            if let Some(&index) = pool.0.get(&d.to_bits()) {
-                return index;
-            }
-            let index = pool.1.len();
-            pool.1.push(d);
-            pool.0.insert(d.to_bits(), index);
-            index
-        })
+    pub(crate) fn box_double(bits: u64) -> usize {
+        BOXED_DOUBLES.with_borrow_mut(|pool| pool.insert_full(bits).0)
     }
 
-    /// The number stored at `index` on this thread.
-    pub(crate) fn fractional(index: usize) -> f64 {
-        FRACTIONAL_NUMBERS.with(|pool| pool.borrow().1.get(index).copied().unwrap_or(f64::NAN))
+    pub(crate) fn unbox_double(index: usize) -> f64 {
+        BOXED_DOUBLES.with_borrow(|pool| f64::from_bits(pool[index]))
     }
 
     pub fn DoubleValue(d: f64) -> JSVal {
@@ -7691,8 +7645,26 @@ pub mod jsval {
         {
             JSVal::from_int32(d as i32)
         } else {
-            JSVal::from_private(store_fractional(d) as *const std::ffi::c_void)
+            JSVal::from_double(d)
         }
+    }
+
+    #[test]
+    fn doubles_preserve_bits_across_every_tag_and_do_not_alias_pointers() {
+        for tag in 0..=255_u64 {
+            for bits in [tag << 56, (tag << 56) | 1, (tag << 56) | 0x00ff_ffff_ffff_ffff] {
+                let value = DoubleValue(f64::from_bits(bits));
+                assert!(value.is_number());
+                assert_eq!(value.to_number().to_bits(), bits);
+                assert!(value.to_private().is_null());
+            }
+        }
+        assert!(!PrivateValue(std::ptr::null()).is_number());
+        let before = BOXED_DOUBLES.with_borrow(|pool| pool.len());
+        for i in 0..10000 {
+            assert_eq!(DoubleValue(i as f64 + 0.25).to_number(), i as f64 + 0.25);
+        }
+        assert_eq!(BOXED_DOUBLES.with_borrow(|pool| pool.len()), before);
     }
     pub fn Int32Value(i: i32) -> JSVal {
         JSVal::from_int32(i)

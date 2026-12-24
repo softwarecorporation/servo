@@ -101,13 +101,8 @@ pub(crate) fn jsval_to_v8<'s>(
         Some(v8::null(scope).into())
     } else if val.is_boolean() {
         Some(v8::Boolean::new(scope, val.to_boolean()).into())
-    } else if val.is_number() || val.is_private_number() {
-        let number = if val.is_number() {
-            val.to_number()
-        } else {
-            val.to_double()
-        };
-        Some(v8::Number::new(scope, number).into())
+    } else if val.is_number() {
+        Some(v8::Number::new(scope, val.to_number()).into())
     } else if val.is_string() {
         v8_glue::string_value(scope, val.to_string())
     } else if val.is_object() {

@@ -91,6 +91,7 @@ pub(crate) mod radio_input_type;
 pub(crate) mod range_input_type;
 pub(crate) mod reset_input_type;
 pub(crate) mod search_input_type;
+mod step;
 pub(crate) mod submit_input_type;
 pub(crate) mod tel_input_type;
 pub(crate) mod text_input_type;
@@ -828,14 +829,10 @@ impl HTMLInputElement {
         }
 
         // https://html.spec.whatwg.org/multipage/#the-step-attribute%3Asuffering-from-a-step-mismatch
-        if let Some(step) = self.allowed_value_step() {
-            // TODO: Spec has some issues here, see https://github.com/whatwg/html/issues/5207.
-            // Chrome and Firefox parse values as decimals to get exact results,
-            // we probably should too.
-            let diff = (self.step_base() - value_as_number) % step / value_as_number;
-            if diff.abs() > 1e-12 {
-                failed_flags.insert(ValidationFlags::STEP_MISMATCH);
-            }
+        if let Some(step) = self.allowed_value_step() &&
+            step::step_mismatch(value_as_number, self.step_base(), step)
+        {
+            failed_flags.insert(ValidationFlags::STEP_MISMATCH);
         }
 
         failed_flags
