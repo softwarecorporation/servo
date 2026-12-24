@@ -433,7 +433,9 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea-value>
     fn SetValue(&self, cx: &mut JSContext, value: DOMString) {
-        let changed = self.textinput.borrow_mut().set_content(value);
+        let mut textinput = self.textinput.borrow_mut();
+        let was_user_edit = !textinput.was_last_change_by_set_content();
+        let changed = textinput.set_content(value);
 
         // Step 3: Set this element's dirty value flag to true.
         self.value_dirty.set(true);
@@ -443,8 +445,16 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
         // unselecting any selected text and resetting the selection direction to
         // "none".
         if changed {
-            self.textinput.borrow_mut().clear_selection_to_end();
+            textinput.clear_selection_to_end();
+        }
+        drop(textinput);
+        if changed {
             self.handle_text_content_changed(cx);
+        } else if was_user_edit {
+            self.validity_state(cx).perform_validation_and_update(
+                cx,
+                ValidationFlags::TOO_LONG | ValidationFlags::TOO_SHORT,
+            );
         }
     }
 

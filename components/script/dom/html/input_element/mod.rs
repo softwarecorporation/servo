@@ -1186,6 +1186,7 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
                     self.sanitize_value(&mut value);
 
                     let mut textinput = self.textinput.borrow_mut();
+                    let was_user_edit = !textinput.was_last_change_by_set_content();
 
                     // Step 5. If the element's value (after applying the value sanitization algorithm)
                     // is different from oldValue, and the element has a text entry cursor position,
@@ -1194,10 +1195,14 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
                     if textinput.set_content(value) {
                         textinput.clear_selection_to_end();
                     } else if matches!(*self.input_type(), InputType::Text(_) | InputType::Password(_)) {
-                        // The dirty flag can affect validity, but the displayed text and
-                        // selection are unchanged. Other types can have partial edits.
+                        // Only length limits distinguish a user edit from an equal script write.
                         drop(textinput);
-                        self.update_related_validity_states(cx);
+                        if was_user_edit {
+                            self.validity_state(cx).perform_validation_and_update(
+                                cx,
+                                ValidationFlags::TOO_LONG | ValidationFlags::TOO_SHORT,
+                            );
+                        }
                         return Ok(());
                     }
                 }
