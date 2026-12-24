@@ -176,6 +176,22 @@ impl SqliteEngine {
         key_range: IndexedDBKeyRange,
         column: object_data_model::Column,
     ) -> Result<Option<Vec<u8>>, Error> {
+        use object_data_model::Column;
+
+        // The composite primary key already guarantees one row. Binding a LIMIT
+        // here makes SQLite recompile the cached statement on each lookup.
+        if let Some(key) = key_range.as_singleton() {
+            let sql = match column {
+                Column::Key => "SELECT key FROM object_data WHERE object_store_id = ? AND key = ?",
+                Column::Data => "SELECT data FROM object_data WHERE object_store_id = ? AND key = ?",
+                _ => return Err(Error::InvalidQuery),
+            };
+            return connection
+                .prepare_cached(sql)?
+                .query_one(params![store.id, encoding::serialize(key)], |row| row.get(0))
+                .optional();
+        }
+
         let (sql, values) = Self::read_query(store.id, key_range, Some(1), false)
             .column(column)
             .build_rusqlite(SqliteQueryBuilder);
@@ -2278,6 +2294,14 @@ mod tests {
             SqliteEngine::get_key(&connection, &store, IndexedDBKeyRange::default()).unwrap(),
             Some(key.clone()),
         );
+        for (number, expected) in [(1.0, Some(key)), (2.0, None)] {
+            let range = IndexedDBKeyRange::only(IndexedDBKeyType::Number(number));
+            assert_eq!(
+                SqliteEngine::get_key(&connection, &store, range).unwrap(),
+                expected,
+            );
+        }
+
         assert_eq!(
             SqliteEngine::get_all_keys(
                 &connection,
