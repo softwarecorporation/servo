@@ -14,7 +14,7 @@ use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 use servo_arc::Arc;
 use servo_url::ServoUrl;
 use style::attr::AttrValue;
-use style::custom_properties::{ComputedCustomProperties, Name};
+use style::custom_properties::Name;
 use style::properties::{
     Importance, LonghandId, PropertyDeclarationBlock, PropertyId, ShorthandId,
     SourcePropertyDeclaration, parse_one_declaration_into, parse_style_attribute,
@@ -34,7 +34,7 @@ use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::element::Element;
 use crate::dom::node::{Node, NodeTraits};
-use crate::dom::window::Window;
+use crate::dom::window::{LayoutValue, Window};
 
 // http://dev.w3.org/csswg/cssom/#the-cssstyledeclaration-interface
 #[dom_struct]
@@ -45,14 +45,7 @@ pub(crate) struct CSSStyleDeclaration {
     #[no_trace]
     pseudo: Option<PseudoElement>,
     #[no_trace]
-    custom_names: RefCell<Option<Box<CustomNames>>>,
-}
-
-#[derive(MallocSizeOf)]
-struct CustomNames {
-    #[ignore_malloc_size_of = "shared Stylo maps"]
-    properties: ComputedCustomProperties,
-    names: Vec<Name>,
+    custom_names: RefCell<Option<Box<LayoutValue<Vec<Name>>>>>,
 }
 
 #[derive(JSTraceable, MallocSizeOf)]
@@ -314,9 +307,18 @@ impl CSSStyleDeclaration {
 
     fn with_custom_names<T>(&self, element: &Element, read: impl FnOnce(&[Name]) -> T) -> T {
         let node = element.upcast::<Node>();
-        let style = node
-            .owner_window()
-            .computed_style_query(node.to_trusted_node_address(), self.pseudo);
+        let document = node.owner_doc();
+        let window = document.window();
+        if let Some(names) = self
+            .custom_names
+            .borrow()
+            .as_ref()
+            .and_then(|entry| entry.get_for_window(window)) &&
+            !document.restyle_reason().needs_restyle()
+        {
+            return read(names);
+        }
+        let style = window.computed_style_query(node.to_trusted_node_address(), self.pseudo);
         let mut cache = self.custom_names.borrow_mut();
         let Some(properties) = style
             .as_ref()
@@ -326,10 +328,6 @@ impl CSSStyleDeclaration {
             *cache = None;
             return read(&[]);
         };
-        // Check the live maps on each access. Unchanged maps share their backing storage.
-        if let Some(previous) = cache.as_ref() && previous.properties == *properties {
-            return read(&previous.names);
-        }
         // Shared maps visit descendants first. Even an invalid override hides its ancestor.
         let mut seen = HashSet::new();
         let names = properties
@@ -338,12 +336,10 @@ impl CSSStyleDeclaration {
             .chain(properties.non_inherited.iter())
             .filter_map(move |(name, value)| (seen.insert(name) && value.is_some()).then_some(name))
             .cloned()
-            .collect();
-        let current = cache.insert(Box::new(CustomNames {
-            properties: properties.clone(),
-            names,
-        }));
-        read(&current.names)
+            .collect::<Vec<_>>();
+        let result = read(&names);
+        *cache = Some(Box::new(window.cache_layout_value(names)));
+        result
     }
 
     fn get_computed_style(&self, property: PropertyId) -> DOMString {

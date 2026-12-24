@@ -3799,7 +3799,7 @@ impl Window {
     /// Create a new cached instance of the given value.
     pub(crate) fn cache_layout_value<T>(&self, value: T) -> LayoutValue<T>
     where
-        T: Copy + MallocSizeOf,
+        T: MallocSizeOf,
     {
         LayoutValue::new(self.layout_marker.borrow().clone(), value)
     }
@@ -3823,7 +3823,7 @@ unsafe impl<T: JSTraceable + MallocSizeOf> JSTraceable for LayoutValue<T> {
     }
 }
 
-impl<T: Copy + MallocSizeOf> LayoutValue<T> {
+impl<T: MallocSizeOf> LayoutValue<T> {
     fn new(marker: Rc<Cell<bool>>, value: T) -> Self {
         LayoutValue {
             is_valid: marker,
@@ -3831,8 +3831,16 @@ impl<T: Copy + MallocSizeOf> LayoutValue<T> {
         }
     }
 
+    /// An adopted element may now belong to a different window whose layout is also clean.
+    pub(crate) fn get_for_window(&self, window: &Window) -> Option<&T> {
+        Rc::ptr_eq(&self.is_valid, &window.layout_marker.borrow()).then_some(&self.value)
+    }
+
     /// Retrieve the stored value if it is still valid.
-    pub(crate) fn get(&self) -> Result<T, ()> {
+    pub(crate) fn get(&self) -> Result<T, ()>
+    where
+        T: Copy,
+    {
         if self.is_valid.get() {
             return Ok(self.value);
         }
