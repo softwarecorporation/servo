@@ -420,6 +420,14 @@ pub fn create_dom_global(
     clasp: *const jsapi::JSClass,
     principal: *mut std::ffi::c_void,
 ) -> *mut jsapi::JSObject {
+    create_agent_global(clasp, principal, false)
+}
+
+pub fn create_agent_global(
+    clasp: *const jsapi::JSClass,
+    principal: *mut std::ffi::c_void,
+    can_block: bool,
+) -> *mut jsapi::JSObject {
     crate::ensure_v8();
 
     let create = |hs: &mut v8::PinScope<'_, '_, ()>| {
@@ -540,6 +548,8 @@ pub fn create_dom_global(
         crate::V8_ISOLATE.with(|cell| {
             let mut borrow = cell.borrow_mut();
             let isolate = borrow.get_or_insert_with(|| v8::Isolate::new(Default::default()));
+            // All realms on this script thread share the same agent.
+            isolate.set_allow_atomics_wait(can_block);
             v8::scope!(hs, isolate);
             create(hs)
         })
@@ -3414,6 +3424,28 @@ mod tests {
         ext: std::ptr::null(),
         oOps: std::ptr::null(),
     };
+
+    #[test]
+    fn atomics_wait_follows_the_agent_across_realms() {
+        for (can_block, expected) in [(true, "timed-out"), (false, "TypeError")] {
+            std::thread::spawn(move || {
+                for _ in 0..2 {
+                    create_agent_global(&GLOBAL_CLASS, ptr::null_mut(), can_block);
+                    let result = evaluate_to_string(
+                        "(() => {
+                            const memory = new WebAssembly.Memory({shared:true, initial:1, maximum:1});
+                            const view = new Int32Array(memory.buffer);
+                            try { return Atomics.wait(view, 0, 0, 0); }
+                            catch (e) { return e.name; }
+                        })()",
+                    );
+                    assert_eq!(result.as_deref(), Some(expected));
+                }
+            })
+            .join()
+            .unwrap();
+        }
+    }
 
     #[test]
     fn reserved_slots_preserve_independent_wrapper_values() {

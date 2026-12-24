@@ -33,8 +33,16 @@ thread_local! {
 }
 
 #[cfg(feature = "v8")]
+/// Servo does not create isolated agent clusters or transport shared stores yet.
+pub const CROSS_ORIGIN_ISOLATED: bool = false;
+
+#[cfg(feature = "v8")]
 pub fn ensure_v8() {
     V8_INIT.call_once(|| {
+        if !CROSS_ORIGIN_ISOLATED {
+            // V8 requires an embedder opt-in for each context under this flag.
+            v8::V8::set_flags_from_string("--enable-sharedarraybuffer-per-context");
+        }
         let platform = v8::new_default_platform(0, false).make_shared();
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();

@@ -3463,10 +3463,9 @@ unsafe {{
         cx,
         &Class.get().base,
         raw.as_ptr() as *const libc::c_void,
-        {TRACE_HOOK_NAME}::<D>,
         obj.handle_mut(),
         origin,
-        {"true" if self.descriptor.useSystemCompartment else "false"});
+        {"true" if name in ("DedicatedWorkerGlobalScope", "SharedWorkerGlobalScope") else "false"});
     assert!(!obj.is_null());
 
     let root = raw.reflect_with(obj.get());

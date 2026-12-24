@@ -10,22 +10,16 @@ use std::ptr;
 
 use js::error::throw_type_error;
 use js::glue::UncheckedUnwrapObject;
-use js::jsapi::JS::CompartmentIterResult;
 use js::jsapi::{
-    CallArgs, CheckedUnwrapStatic, Compartment, CompartmentSpecifier, GetNonCCWObjectGlobal,
-    HandleObject as RawHandleObject, IsSharableCompartment,
-    IsSystemCompartment, JS_NewStringCopyN, JS_SetReservedSlot,
-    JSClass, JSClassOps, JSContext, JSFunctionSpec, JSObject, JSPropertySpec, JSString, JSTracer, ObjectOps,
-    OnNewGlobalHookOption, Value,
+    CallArgs, CheckedUnwrapStatic, GetNonCCWObjectGlobal, HandleObject as RawHandleObject,
+    JS_NewStringCopyN, JS_SetReservedSlot, JSClass, JSClassOps, JSContext, JSFunctionSpec, JSObject,
+    JSPropertySpec, JSString, ObjectOps, Value,
 };
 use js::jsval::{JSVal, NullValue, PrivateValue};
 use js::realm::AutoRealm;
-use js::rust::wrappers2::{
-    JS_FireOnNewGlobalObject, JS_IterateCompartments,
-    JS_NewGlobalObject, JS_NewObjectWithGivenProto, JS_SetTrustedPrincipals,
-};
+use js::rust::wrappers2::{JS_FireOnNewGlobalObject, JS_NewObjectWithGivenProto};
 use js::rust::{
-    HandleObject, MutableHandleObject, RealmOptions, define_methods, define_properties,
+    HandleObject, MutableHandleObject, define_methods, define_properties,
     get_object_class, is_dom_class, maybe_wrap_object,
 };
 use servo_url::MutableOrigin;
@@ -126,51 +120,22 @@ impl InterfaceConstructorBehavior {
     }
 }
 
-/// A trace hook.
-pub(crate) type TraceHook = unsafe extern "C" fn(trc: *mut JSTracer, obj: *mut JSObject);
-
 /// Create a global object with the given class.
 pub(crate) unsafe fn create_global_object<D: DomTypes>(
     cx: &mut js::context::JSContext,
     class: &'static JSClass,
     private: *const libc::c_void,
-    trace: TraceHook,
     mut rval: MutableHandleObject,
     origin: &MutableOrigin,
-    use_system_compartment: bool,
+    can_block: bool,
 ) {
     assert!(rval.is_null());
 
-    let mut options = RealmOptions::default();
-    options.creationOptions_.traceGlobal_ = Some(trace);
-    options.creationOptions_.sharedMemoryAndAtomics_ = false;
-    if use_system_compartment {
-        options.creationOptions_.compSpec_ = CompartmentSpecifier::NewCompartmentAndZone;
-        options.creationOptions_.__bindgen_anon_1.comp_ = std::ptr::null_mut();
-    } else {
-        select_compartment(cx, &mut options);
-    }
-
-    // “System or addon” principals control JIT policy (IsBaselineJitEnabled, IsIonEnabled) and WASM policy
-    // (IsSimdPrivilegedContext, HasSupport). This is unrelated to the concept of “system” compartments, though WASM
-    // HasSupport describes checking this flag as “check trusted principals”, which seems to be a mistake.
-    // Servo currently creates all principals as non-system-or-addon principals.
     let principal = ServoJSPrincipals::new::<D>(origin);
-    if use_system_compartment {
-        // “System” compartments are those that have all “system” realms, which in turn are those that were
-        // created with the runtime’s global “trusted” principals. This influences the IsSystemCompartment() check
-        // in select_compartment() below [1], preventing compartment reuse in either direction between this global
-        // and any globals created with `use_system_compartment` set to false.
-        // [1] IsSystemCompartment() → Realm::isSystem() → Realm::isSystem_ → principals == trustedPrincipals()
-        JS_SetTrustedPrincipals(cx.raw_cx(), principal.as_raw());
-    }
-
-    rval.set(JS_NewGlobalObject(
-        cx.raw_cx(),
+    rval.set(js::v8_glue::create_agent_global(
         class,
-        principal.as_raw(),
-        OnNewGlobalHookOption::DontFireOnNewGlobalHook,
-        &*options,
+        principal.as_raw().cast(),
+        can_block,
     ));
     assert!(!rval.is_null());
 
@@ -187,43 +152,6 @@ pub(crate) unsafe fn create_global_object<D: DomTypes>(
     let cx = &mut cx;
 
     JS_FireOnNewGlobalObject(cx.raw_cx(), rval.handle());
-}
-
-/// Choose the compartment to create a new global object in.
-fn select_compartment(cx: &mut js::context::JSContext, options: &mut RealmOptions) {
-    type Data = *mut Compartment;
-    unsafe extern "C" fn callback(
-        _cx: *mut JSContext,
-        data: *mut libc::c_void,
-        compartment: *mut Compartment,
-    ) -> CompartmentIterResult {
-        let data = data as *mut Data;
-
-        if !IsSharableCompartment(compartment) || IsSystemCompartment(compartment) {
-            return CompartmentIterResult::KeepGoing;
-        }
-
-        // Choose any sharable, non-system compartment in this context to allow
-        // same-agent documents to share JS and DOM objects.
-        *data = compartment;
-        CompartmentIterResult::Stop
-    }
-
-    let mut compartment: Data = ptr::null_mut();
-    unsafe {
-        JS_IterateCompartments(
-            cx.raw_cx(),
-            (&mut compartment) as *mut Data as *mut libc::c_void,
-            Some(callback),
-        );
-    }
-
-    if compartment.is_null() {
-        options.creationOptions_.compSpec_ = CompartmentSpecifier::NewCompartmentAndZone;
-    } else {
-        options.creationOptions_.compSpec_ = CompartmentSpecifier::ExistingCompartment;
-        options.creationOptions_.__bindgen_anon_1.comp_ = compartment;
-    }
 }
 
 /// Create and define the interface object of a callback interface.

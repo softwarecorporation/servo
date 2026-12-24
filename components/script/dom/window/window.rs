@@ -2235,6 +2235,10 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         self.as_global_scope().is_secure_context()
     }
 
+    fn CrossOriginIsolated(&self) -> bool {
+        js::CROSS_ORIGIN_ISOLATED
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-window-nameditem>
     fn NamedGetter(&self, cx: &mut JSContext, name: DOMString) -> Option<NamedPropertyValue> {
         self.named_property(cx, &name.str())
