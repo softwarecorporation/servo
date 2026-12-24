@@ -198,19 +198,29 @@ impl ChildrenList {
         if index == 0 {
             return self.node.first_child().get();
         }
-        if index == len - 1 {
-            return self.node.last_child().get();
-        }
-
         let mut prefix = self.cached_prefix.borrow_mut();
-        while prefix.len() <= index as usize {
+        if let Some(child) = prefix.get(index as usize) {
+            return Some(DomRoot::from_ref(&**child));
+        }
+        // Bound backwards traversal so a reverse scan still takes linear time.
+        let from_end = len - 1 - index;
+        if from_end <= 8 && from_end <= index - prefix.len() as u32 {
+            let mut child = self.node.last_child().get()?;
+            for _ in 0..from_end {
+                child = child.prev_sibling().get()?;
+            }
+            return Some(child);
+        }
+        loop {
             let next = match prefix.last() {
                 Some(child) => child.next_sibling().get(),
                 None => self.node.first_child().get(),
             }?;
             prefix.push(Dom::from_ref(&*next));
+            if prefix.len() > index as usize {
+                return Some(next);
+            }
         }
-        Some(DomRoot::from_ref(&*prefix[index as usize]))
     }
 
     pub(crate) fn children_changed(&self, mutation: &ChildrenMutation) {
