@@ -165,7 +165,7 @@ impl CSSRule {
         match style_rule {
             StyleCssRule::Import(s) => {
                 if let Some(rule) = self.downcast::<CSSImportRule>() {
-                    rule.update_rule(s.clone());
+                    rule.update_rule(s.clone(), guard);
                 }
             },
             StyleCssRule::Style(s) => {

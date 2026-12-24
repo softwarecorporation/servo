@@ -22,9 +22,11 @@ use style::stylesheets::{
     StylesheetInDocument, UrlExtraData,
 };
 
+use super::cssrule::CSSRule;
 use super::cssrulelist::{CSSRuleList, RulesSource};
 use super::stylesheet::StyleSheet;
 use super::stylesheetlist::StyleSheetListOwner;
+use crate::dom::bindings::codegen::Bindings::CSSRuleBinding::CSSRuleMethods;
 use crate::dom::bindings::codegen::Bindings::CSSStyleSheetBinding::{
     CSSStyleSheetInit, CSSStyleSheetMethods,
 };
@@ -52,6 +54,9 @@ pub(crate) struct CSSStyleSheet {
 
     /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-owner-node>
     owner_node: MutNullableDom<Element>,
+
+    owner_rule: Option<Dom<CSSRule>>,
+    media_list: MutNullableDom<MediaList>,
 
     /// <https://drafts.csswg.org/cssom/#ref-for-concept-css-style-sheet-css-rules>
     rule_list: MutNullableDom<CSSRuleList>,
@@ -94,6 +99,8 @@ impl CSSStyleSheet {
         CSSStyleSheet {
             stylesheet: StyleSheet::new_inherited(type_, href, title),
             owner_node: MutNullableDom::new(owner),
+            owner_rule: None,
+            media_list: MutNullableDom::new(None),
             rule_list: MutNullableDom::new(None),
             style_shared_lock: stylesheet.shared_lock.clone(),
             style_stylesheet: DomRefCell::new(stylesheet),
@@ -127,6 +134,20 @@ impl CSSStyleSheet {
             window,
             can_gc,
         )
+    }
+
+    pub(super) fn new_imported(
+        window: &Window,
+        owner_rule: &CSSRule,
+        href: Option<DOMString>,
+        stylesheet: Arc<StyleStyleSheet>,
+        origin_clean: bool,
+        can_gc: CanGc,
+    ) -> DomRoot<Self> {
+        let mut sheet = Self::new_inherited(None, "text/css".into(), href, None, stylesheet, None);
+        sheet.owner_rule = Some(Dom::from_ref(owner_rule));
+        sheet.origin_clean.set(origin_clean);
+        reflect_dom_object(Box::new(sheet), window, can_gc)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -201,6 +222,10 @@ impl CSSStyleSheet {
         self.owner_node.get()
     }
 
+    pub(super) fn parent_stylesheet(&self) -> Option<DomRoot<CSSStyleSheet>> {
+        self.owner_rule.as_ref()?.GetParentStyleSheet()
+    }
+
     pub(crate) fn set_disabled(&self, disabled: bool) {
         if self.style_stylesheet.borrow().set_disabled(disabled) {
             self.notify_invalidations();
@@ -224,12 +249,14 @@ impl CSSStyleSheet {
     }
 
     pub(crate) fn medialist(&self, cx: &mut JSContext) -> DomRoot<MediaList> {
-        MediaList::new(
-            cx,
-            self.global().as_window(),
-            self,
-            self.style_stylesheet().media.clone(),
-        )
+        self.media_list.or_init(|| {
+            MediaList::new(
+                cx,
+                self.global().as_window(),
+                self,
+                self.style_stylesheet().media.clone(),
+            )
+        })
     }
 
     /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-constructed-flag>
@@ -261,6 +288,9 @@ impl CSSStyleSheet {
     }
 
     pub(crate) fn will_modify(&self, cx: &mut JSContext) {
+        if let Some(parent) = self.parent_stylesheet() {
+            return parent.will_modify(cx);
+        }
         let Some(node) = self.owner_node.get() else {
             return;
         };
@@ -284,6 +314,9 @@ impl CSSStyleSheet {
         // stored in the CSSOMs to ensure that modifications are made only
         // on the new copy.
         *self.style_stylesheet.borrow_mut() = style_stylesheet.clone();
+        if let Some(media) = self.media_list.get() {
+            media.update_media_list(style_stylesheet.media.clone());
+        }
         if let Some(rulelist) = self.rule_list.get() {
             let rules = style_stylesheet.contents(guard).rules.clone();
             rulelist.update_rules(RulesSource::Rules(rules), guard);
@@ -292,6 +325,9 @@ impl CSSStyleSheet {
 
     /// Invalidate all stylesheet set this stylesheet is a part on.
     pub(crate) fn notify_invalidations(&self) {
+        if let Some(parent) = self.parent_stylesheet() {
+            return parent.notify_invalidations();
+        }
         if let Some(owner) = self.owner_node() {
             owner.stylesheet_list_owner().invalidate_stylesheets();
         }
@@ -394,6 +430,11 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
             stylesheet,
             Some(&doc), // constructor_document
         ))
+    }
+
+    /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-ownerrule>
+    fn GetOwnerRule(&self) -> Option<DomRoot<CSSRule>> {
+        self.owner_rule.as_ref().map(|rule| DomRoot::from_ref(&**rule))
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-cssrules>

@@ -425,6 +425,10 @@ pub(crate) struct Document {
     /// objects. This is shared with the owning [`ScriptThread`].
     #[no_trace]
     shared_style_locks: SharedRwLocks,
+    /// Each successful clean import has its own URL allocation, retained across Stylo COW.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Shared with Stylo"]
+    clean_imports: DomRefCell<Vec<Arc<url::Url>>>,
     /// List of stylesheets associated with nodes in this document. |None| if the list needs to be refreshed.
     #[custom_trace]
     stylesheets: DomRefCell<DocumentStylesheetSet<ServoStylesheetInDocument>>,
@@ -3829,6 +3833,7 @@ impl Document {
             applets: Default::default(),
             iframes: RefCell::new(IFrameCollection::new()),
             shared_style_locks,
+            clean_imports: Default::default(),
             stylesheets: DomRefCell::new(DocumentStylesheetSet::new()),
             stylesheet_list: MutNullableDom::new(None),
             ready_state: Cell::new(ready_state),
@@ -4345,6 +4350,21 @@ impl Document {
     /// Return a reference to the per-ScriptThread shared lock used for author stylesheets.
     pub(crate) fn style_shared_author_lock(&self) -> &SharedRwLock {
         &self.shared_style_locks.author
+    }
+
+    pub(crate) fn register_clean_import(&self, response: Arc<url::Url>) {
+        let mut imports = self.clean_imports.borrow_mut();
+        if imports.len() == imports.capacity() {
+            imports.retain(|entry| !entry.is_unique());
+        }
+        imports.push(response);
+    }
+
+    pub(crate) fn is_clean_import(&self, response: &Arc<url::Url>) -> bool {
+        self.clean_imports
+            .borrow()
+            .iter()
+            .any(|entry| Arc::ptr_eq(entry, response))
     }
 
     /// Flushes the stylesheet list, and returns whether any stylesheet changed.

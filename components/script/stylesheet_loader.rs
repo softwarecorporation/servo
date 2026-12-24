@@ -179,9 +179,15 @@ impl StylesheetContext {
             .expect("Should never call parse without metadata.");
 
         let _span = profile_traits::trace_span!("ParseStylesheet").entered();
+        // Equal URLs can have different response tainting. Give each import a
+        // distinct identity that Stylo retains when cloning stylesheet contents.
+        let url = match &self.source {
+            StylesheetContextSource::Import(_) => Arc::new(metadata.final_url.as_url().clone()),
+            StylesheetContextSource::LinkElement => metadata.final_url.get_arc(),
+        };
         Arc::new(Stylesheet::from_bytes(
             &self.data,
-            UrlExtraData(metadata.final_url.get_arc()),
+            UrlExtraData(url),
             metadata.charset.as_deref(),
             // The CSS environment encoding is the result of running the following steps: [CSSSYNTAX]
             // If el has a charset attribute, get an encoding from that attribute's value. If that succeeds, return the resulting encoding. [ENCODING]
@@ -301,8 +307,14 @@ impl StylesheetContext {
                 // Note that even in the failure case, we should create an empty stylesheet.
                 // That's why `set_stylesheet` also removes the previous stylesheet
                 link.set_stylesheet(cx, stylesheet);
+                owner.set_origin_clean(self.origin_clean);
             },
             StylesheetContextSource::Import(import_rule) => {
+                if success && self.origin_clean {
+                    let guard = stylesheet.shared_lock.read();
+                    let response = &stylesheet.contents.read_with(&guard).url_data.0;
+                    document.register_clean_import(response.clone());
+                }
                 // Layout knows about this stylesheet, because Stylo added it to the Stylist,
                 // but Layout doesn't know about any new web fonts that it contains.
                 document.load_web_fonts_from_stylesheet(cx, &stylesheet);
@@ -317,7 +329,6 @@ impl StylesheetContext {
         } else {
             document.invalidate_stylesheets();
         }
-        owner.set_origin_clean(self.origin_clean);
 
         // Remaining steps are a combination of
         // https://html.spec.whatwg.org/multipage/#link-type-stylesheet%3Aprocess-the-linked-resource

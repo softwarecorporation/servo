@@ -117,8 +117,6 @@ impl CSSRuleList {
             panic!("Called insert_rule on non-CssRule-backed CSSRuleList");
         };
 
-        let global = self.global();
-        let window = global.as_window();
         let index = idx as usize;
 
         let parent_stylesheet = self.parent_stylesheet.style_stylesheet();
@@ -155,16 +153,14 @@ impl CSSRuleList {
             css_rules
                 .write_with(&mut guard)
                 .0
-                .insert(index, new_rule.clone());
+                .insert(index, new_rule);
         }
 
-        let parent_stylesheet = &*self.parent_stylesheet;
-        parent_stylesheet.will_modify(cx);
-        let dom_rule = CSSRule::new_specific(cx, window, parent_stylesheet, new_rule);
+        // insertRule returns the index. Reflect the rule only if item() needs it.
         self.dom_rules
             .borrow_mut()
-            .insert(index, MutNullableDom::new(Some(&*dom_rule)));
-        parent_stylesheet.notify_invalidations();
+            .insert(index, MutNullableDom::new(None));
+        self.parent_stylesheet.notify_invalidations();
         Ok(idx)
     }
 

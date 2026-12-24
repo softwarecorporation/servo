@@ -8,21 +8,25 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use script_bindings::reflector::reflect_dom_object_with_cx;
 use servo_arc::Arc;
-use style::shared_lock::{Locked, ToCssWithGuard};
-use style::stylesheets::import_rule::ImportLayer;
+use style::shared_lock::{Locked, SharedRwLockReadGuard, ToCssWithGuard};
+use style::stylesheets::import_rule::{ImportLayer, ImportSheet};
 use style::stylesheets::{CssRuleType, ImportRule};
 use style_traits::ToCss;
 
 use super::cssrule::{CSSRule, SpecificCSSRule};
 use super::cssstylesheet::CSSStyleSheet;
 use crate::dom::bindings::codegen::Bindings::CSSImportRuleBinding::CSSImportRuleMethods;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::window::Window;
+use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct CSSImportRule {
     css_rule: CSSRule,
+    child_sheet: MutNullableDom<CSSStyleSheet>,
     #[ignore_malloc_size_of = "Stylo"]
     #[no_trace]
     import_rule: RefCell<Arc<Locked<ImportRule>>>,
@@ -35,6 +39,7 @@ impl CSSImportRule {
     ) -> Self {
         CSSImportRule {
             css_rule: CSSRule::new_inherited(parent_stylesheet),
+            child_sheet: MutNullableDom::new(None),
             import_rule: RefCell::new(import_rule),
         }
     }
@@ -52,7 +57,16 @@ impl CSSImportRule {
         )
     }
 
-    pub(crate) fn update_rule(&self, import_rule: Arc<Locked<ImportRule>>) {
+    pub(crate) fn update_rule(
+        &self,
+        import_rule: Arc<Locked<ImportRule>>,
+        guard: &SharedRwLockReadGuard,
+    ) {
+        if let Some(child) = self.child_sheet.get() &&
+            let ImportSheet::Sheet(sheet) = &import_rule.read_with(guard).stylesheet
+        {
+            child.update_style_stylesheet(sheet, guard);
+        }
         *self.import_rule.borrow_mut() = import_rule;
     }
 }
@@ -73,6 +87,36 @@ impl SpecificCSSRule for CSSImportRule {
 }
 
 impl CSSImportRuleMethods<crate::DomTypeHolder> for CSSImportRule {
+    /// <https://drafts.csswg.org/cssom/#dom-cssimportrule-stylesheet>
+    fn GetStyleSheet(&self, can_gc: CanGc) -> Option<DomRoot<CSSStyleSheet>> {
+        if let Some(child) = self.child_sheet.get() {
+            return Some(child);
+        }
+
+        let global = self.global();
+        let window = global.as_window();
+        let (sheet, href, clean) = {
+            let guard = self.css_rule.shared_lock().read();
+            let rule = self.import_rule.borrow();
+            let rule = rule.read_with(&guard);
+            let ImportSheet::Sheet(sheet) = &rule.stylesheet else {
+                return None;
+            };
+            let response = &sheet.contents.read_with(&guard).url_data.0;
+            let clean = window.Document().is_clean_import(response);
+            // Never expose the redirect target of an opaque response.
+            let href = if clean {
+                Some(DOMString::from(response.as_str()))
+            } else {
+                rule.url.url().map(|url| DOMString::from(url.as_str()))
+            };
+            (sheet.clone(), href, clean)
+        };
+        let child = CSSStyleSheet::new_imported(window, &self.css_rule, href, sheet, clean, can_gc);
+        self.child_sheet.set(Some(&child));
+        Some(child)
+    }
+
     /// <https://drafts.csswg.org/cssom-1/#dom-cssimportrule-layername>
     fn GetLayerName(&self) -> Option<DOMString> {
         let guard = self.css_rule.shared_lock().read();
