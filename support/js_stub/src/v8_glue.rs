@@ -2338,7 +2338,7 @@ pub fn set_property_by_name(obj: *mut jsapi::JSObject, name: *const u8, val: jsa
     let Some(name) = property_name_from_ptr(name) else {
         return false;
     };
-    write_property_by_name(obj, &name, val, false)
+    write_property_by_name(obj, &name, val, None)
 }
 
 /// Defines `name` on `obj` as a data property.
@@ -2346,18 +2346,19 @@ pub fn define_property_by_name(
     obj: *mut jsapi::JSObject,
     name: *const u8,
     val: jsapi::JSVal,
+    flags: u32,
 ) -> bool {
     let Some(name) = property_name_from_ptr(name) else {
         return false;
     };
-    write_property_by_name(obj, &name, val, true)
+    write_property_by_name(obj, &name, val, Some(flags))
 }
 
 fn write_property_by_name(
     obj: *mut jsapi::JSObject,
     name: &str,
     val: jsapi::JSVal,
-    define: bool,
+    attributes: Option<u32>,
 ) -> bool {
     if obj.is_null() || !isolate_ready() {
         return false;
@@ -2367,8 +2368,9 @@ fn write_property_by_name(
         let target = v8::Local::new(scope, lookup_object(obj)?);
         let key = v8::String::new(scope, name)?;
         let value = crate::bindings_bridge::jsval_to_v8(scope, val)?;
-        let result = if define {
-            target.create_data_property(scope, key.into(), value)
+        let result = if let Some(flags) = attributes {
+            let attrs = crate::bindings_bridge::attributes(flags);
+            target.define_own_property(scope, key.into(), value, attrs)
         } else {
             target.set(scope, key.into(), value)
         };
@@ -2380,7 +2382,7 @@ fn write_property_by_name(
     });
     // A [Replaceable] setter must throw even in non-strict script. Never
     // publish a rejected definition to native property readers.
-    if written == Some(false) && define {
+    if written == Some(false) && attributes.is_some() {
         throw_error(false, &format!("Cannot redefine property: {name}"));
     }
     written == Some(true) &&
@@ -2389,7 +2391,7 @@ fn write_property_by_name(
 
 /// Defines `name` on `obj` as a data property.
 pub fn set_property(obj: *mut jsapi::JSObject, name: &str, val: jsapi::JSVal) -> bool {
-    write_property_by_name(obj, name, val, true)
+    write_property_by_name(obj, name, val, Some(jsapi::JSPROP_ENUMERATE))
 }
 
 pub fn get_property_by_name(obj: *mut jsapi::JSObject, name: *const u8) -> Option<jsapi::JSVal> {
@@ -2459,7 +2461,7 @@ pub fn set_property_by_jsid(obj: *mut jsapi::JSObject, id: jsapi::jsid, val: jsa
     let Some(name) = property_name_from_jsid(id) else {
         return false;
     };
-    write_property_by_name(obj, &name, val, false)
+    write_property_by_name(obj, &name, val, None)
 }
 
 /// Defines `id` on `obj` as a data property.
@@ -2477,7 +2479,7 @@ pub fn define_property_by_jsid(
     let Some(name) = property_name_from_jsid(id) else {
         return false;
     };
-    write_property_by_name(obj, &name, val, true)
+    set_property(obj, &name, val)
 }
 
 pub fn get_property_by_jsid(obj: *mut jsapi::JSObject, id: jsapi::jsid) -> Option<jsapi::JSVal> {

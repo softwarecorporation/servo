@@ -3914,18 +3914,14 @@ pub mod rust {
             obj: O,
             name: N,
             val: V,
-            _attrs: u32,
+            attrs: u32,
         ) -> bool
         where
             O: Into<*mut jsapi::JSObject>,
             N: jsapi::ToBytePtr,
             V: ToPropertyValue,
         {
-            crate::v8_glue::define_property_by_name(
-                obj.into(),
-                name.to_byte_ptr(),
-                val.to_property_value(),
-            )
+            JS_DefineProperty3(_cx, obj, name, val, attrs)
         }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn JS_GetProperty<C, O, N, V>(_cx: &C, _obj: O, _name: N, _vp: V) -> bool {
@@ -4324,7 +4320,7 @@ pub mod rust {
             obj: O,
             name: N,
             val: V,
-            _attrs: u32,
+            attrs: u32,
         ) -> bool
         where
             O: Into<*mut jsapi::JSObject>,
@@ -4335,44 +4331,11 @@ pub mod rust {
                 obj.into(),
                 name.to_byte_ptr(),
                 val.to_property_value(),
+                attrs,
             )
         }
-        pub fn JS_DefineProperty4<C: ?Sized, O, N, V>(
-            _cx: &C,
-            obj: O,
-            name: N,
-            val: V,
-            _attrs: u32,
-        ) -> bool
-        where
-            O: Into<*mut jsapi::JSObject>,
-            N: jsapi::ToBytePtr,
-            V: ToPropertyValue,
-        {
-            crate::v8_glue::define_property_by_name(
-                obj.into(),
-                name.to_byte_ptr(),
-                val.to_property_value(),
-            )
-        }
-        pub fn JS_DefineProperty5<C: ?Sized, O, N, V>(
-            _cx: &C,
-            obj: O,
-            name: N,
-            val: V,
-            _attrs: u32,
-        ) -> bool
-        where
-            O: Into<*mut jsapi::JSObject>,
-            N: jsapi::ToBytePtr,
-            V: ToPropertyValue,
-        {
-            crate::v8_glue::define_property_by_name(
-                obj.into(),
-                name.to_byte_ptr(),
-                val.to_property_value(),
-            )
-        }
+        pub use self::JS_DefineProperty3 as JS_DefineProperty4;
+        pub use self::JS_DefineProperty3 as JS_DefineProperty5;
         #[cfg(not(feature = "v8"))]
         pub fn JS_DefinePropertyById5<C: ?Sized, O, I, V>(
             _cx: &C,
@@ -5990,6 +5953,7 @@ pub mod rust {
                     obj.into(),
                     name_ptr,
                     jsapi::JSVal::from_object(fun_obj),
+                    attrs,
                 )
             {
                 ptr::null_mut()

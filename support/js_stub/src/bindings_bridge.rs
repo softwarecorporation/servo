@@ -505,7 +505,7 @@ fn holder_properties(
     Some(entries.into())
 }
 
-fn attributes(flags: u32) -> v8::PropertyAttribute {
+pub(crate) fn attributes(flags: u32) -> v8::PropertyAttribute {
     let mut attrs = v8::PropertyAttribute::NONE;
     if flags & jsapi::JSPROP_READONLY != 0 {
         attrs = attrs | v8::PropertyAttribute::READ_ONLY;
