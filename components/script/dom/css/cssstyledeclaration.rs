@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use dom_struct::dom_struct;
@@ -13,6 +14,7 @@ use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 use servo_arc::Arc;
 use servo_url::ServoUrl;
 use style::attr::AttrValue;
+use style::custom_properties::{ComputedCustomProperties, Name};
 use style::properties::{
     Importance, LonghandId, PropertyDeclarationBlock, PropertyId, ShorthandId,
     SourcePropertyDeclaration, parse_one_declaration_into, parse_style_attribute,
@@ -42,6 +44,15 @@ pub(crate) struct CSSStyleDeclaration {
     readonly: bool,
     #[no_trace]
     pseudo: Option<PseudoElement>,
+    #[no_trace]
+    custom_names: RefCell<Option<Box<CustomNames>>>,
+}
+
+#[derive(MallocSizeOf)]
+struct CustomNames {
+    #[ignore_malloc_size_of = "shared Stylo maps"]
+    properties: ComputedCustomProperties,
+    names: Vec<Name>,
 }
 
 #[derive(JSTraceable, MallocSizeOf)]
@@ -248,6 +259,7 @@ impl CSSStyleDeclaration {
             owner,
             readonly: modification_access == CSSModificationAccess::Readonly,
             pseudo,
+            custom_names: RefCell::default(),
         }
     }
 
@@ -279,6 +291,46 @@ impl CSSStyleDeclaration {
         } else {
             panic!("update_rule called on CSSStyleDeclaration with a Element owner");
         }
+    }
+
+    fn with_custom_names<T>(&self, read: impl FnOnce(&[Name]) -> T) -> T {
+        let CSSStyleOwner::Element(element) = &self.owner else {
+            return read(&[]);
+        };
+        let node = element.upcast::<Node>();
+        let style = if !node.is_connected() {
+            None
+        } else {
+            node.owner_window()
+                .computed_style_query(node.to_trusted_node_address(), self.pseudo)
+        };
+        let mut cache = self.custom_names.borrow_mut();
+        let Some(properties) = style
+            .as_ref()
+            .map(|s| s.custom_properties())
+            .filter(|p| !p.is_empty())
+        else {
+            *cache = None;
+            return read(&[]);
+        };
+        // Check the live maps on each access. Unchanged maps share their backing storage.
+        if let Some(previous) = cache.as_ref() && previous.properties == *properties {
+            return read(&previous.names);
+        }
+        // Shared maps visit descendants first. Even an invalid override hides its ancestor.
+        let mut seen = HashSet::new();
+        let names = properties
+            .inherited
+            .iter()
+            .chain(properties.non_inherited.iter())
+            .filter_map(move |(name, value)| (seen.insert(name) && value.is_some()).then_some(name))
+            .cloned()
+            .collect();
+        let current = cache.insert(Box::new(CustomNames {
+            properties: properties.clone(),
+            names,
+        }));
+        read(&current.names)
     }
 
     fn get_computed_style(&self, property: PropertyId) -> DOMString {
@@ -463,8 +515,8 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
 
         if self.readonly {
             // Readonly style declarations are used for getComputedStyle.
-            // TODO: include custom properties whose computed value is not the guaranteed-invalid value.
-            return ENABLED_LONGHAND_PROPERTIES.len() as u32;
+            let custom = self.with_custom_names(<[Name]>::len);
+            return (ENABLED_LONGHAND_PROPERTIES.len() + custom) as u32;
         }
         self.owner.with_block(|pdb| pdb.declarations().len() as u32)
     }
@@ -564,9 +616,13 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
         }
         if self.readonly {
             // Readonly style declarations are used for getComputedStyle.
-            // TODO: include custom properties whose computed value is not the guaranteed-invalid value.
-            let longhand = ENABLED_LONGHAND_PROPERTIES.get(index as usize)?;
-            return Some(DOMString::from(longhand.name()));
+            if let Some(longhand) = ENABLED_LONGHAND_PROPERTIES.get(index as usize) {
+                return Some(DOMString::from(longhand.name()));
+            }
+            return self.with_custom_names(|names| {
+                names.get(index as usize - ENABLED_LONGHAND_PROPERTIES.len())
+                    .map(|name| DOMString::from(format!("--{name}")))
+            });
         }
         self.owner.with_block(|pdb| {
             let declaration = pdb.declarations().get(index as usize)?;

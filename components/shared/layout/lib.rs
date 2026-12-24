@@ -380,6 +380,13 @@ pub trait Layout {
         node: Option<TrustedNodeAddress>,
         flags: ScrollContainerQueryFlags,
     ) -> Option<ScrollContainerResponse>;
+    fn query_computed_style(
+        &self,
+        node: TrustedNodeAddress,
+        pseudo: Option<PseudoElement>,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Option<ServoArc<ComputedValues>>;
     fn query_resolved_style(
         &self,
         node: TrustedNodeAddress,

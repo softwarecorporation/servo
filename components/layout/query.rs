@@ -213,32 +213,13 @@ pub fn process_resolved_style_request(
     pseudo: &Option<PseudoElement>,
     property: &PropertyId,
 ) -> String {
-    if node
-        .as_element()
-        .is_none_or(|element| element.style_data().is_none())
-    {
-        return process_resolved_style_request_for_unstyled_node(context, node, pseudo, property);
-    }
-
-    // We call process_resolved_style_request after performing a whole-document
-    // traversal, so in the common case, the element is styled.
-    let layout_element = node.as_element().unwrap();
-    let layout_element = match pseudo {
-        Some(pseudo_element_type) => {
-            match layout_element.with_pseudo(*pseudo_element_type) {
-                Some(layout_element) => layout_element,
-                None => {
-                    // The pseudo doesn't exist, return nothing.  Chrome seems to query
-                    // the element itself in this case, Firefox uses the resolved value.
-                    // https://www.w3.org/Bugs/Public/show_bug.cgi?id=29006
-                    return String::new();
-                },
-            }
-        },
-        None => layout_element,
+    let Some(style) = computed_style(context, node, *pseudo) else {
+        return String::new();
     };
-
-    let style = &*layout_element.style(context);
+    let style = &*style;
+    if node.as_element().is_some_and(|el| el.style_data().is_none()) {
+        return resolved_style_without_box(style, property);
+    }
     let longhand_id = match *property {
         PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
             Ok(longhand_id) => longhand_id,
@@ -518,15 +499,22 @@ fn resolve_grid_template(
 }
 
 #[expect(unsafe_code)]
-pub fn process_resolved_style_request_for_unstyled_node(
+pub(crate) fn computed_style(
     context: &SharedStyleContext,
     node: ServoLayoutNode<'_>,
-    pseudo: &Option<PseudoElement>,
-    property: &PropertyId,
-) -> String {
+    pseudo: Option<PseudoElement>,
+) -> Option<ServoArc<ComputedValues>> {
+    let element = node.as_element()?;
+    if element.style_data().is_some() {
+        let target = match pseudo {
+            Some(pseudo) => element.with_pseudo(pseudo)?,
+            None => element,
+        };
+        return Some(target.style(context));
+    }
     // In a display: none subtree. No pseudo-element exists.
     if pseudo.is_some() {
-        return String::new();
+        return None;
     }
 
     let mut tlc = ThreadLocalStyleContext::new();
@@ -535,7 +523,6 @@ pub fn process_resolved_style_request_for_unstyled_node(
         thread_local: &mut tlc,
     };
 
-    let element = node.as_element().unwrap();
     let styles = resolve_style(
         &mut context,
         unsafe { element.dangerous_style_element() },
@@ -543,7 +530,10 @@ pub fn process_resolved_style_request_for_unstyled_node(
         pseudo.as_ref(),
         None,
     );
-    let style = styles.primary();
+    Some(styles.primary().clone())
+}
+
+fn resolved_style_without_box(style: &ComputedValues, property: &PropertyId) -> String {
     let longhand_id = match *property {
         PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
             Ok(longhand_id) => longhand_id,

@@ -522,25 +522,20 @@ impl Layout for LayoutThread {
         animations: DocumentAnimationSet,
         animation_timeline_value: f64,
     ) -> String {
-        with_layout_state(|| {
-            let node = unsafe { ServoLayoutNode::new(&node) };
-            let document = unsafe { node.dangerous_style_node() }.owner_doc();
-            let shared_locks = document.shared_style_locks();
-            let guards = StylesheetGuards {
-                author: &shared_locks.author.read(),
-                ua_or_user: &shared_locks.ua_or_user.read(),
-            };
-            let snapshot_map = SnapshotMap::new();
+        self.with_style_context(node, animations, animation_timeline_value, |context, node| {
+            process_resolved_style_request(self, context, node, &pseudo, &property_id)
+        })
+    }
 
-            let shared_style_context = self.build_shared_style_context(
-                guards,
-                &snapshot_map,
-                animation_timeline_value,
-                &animations,
-                TraversalFlags::empty(),
-            );
-
-            process_resolved_style_request(self, &shared_style_context, node, &pseudo, &property_id)
+    fn query_computed_style(
+        &self,
+        node: TrustedNodeAddress,
+        pseudo: Option<PseudoElement>,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Option<ServoArc<ComputedValues>> {
+        self.with_style_context(node, animations, animation_timeline_value, |context, node| {
+            crate::query::computed_style(context, node, pseudo)
         })
     }
 
@@ -778,6 +773,33 @@ impl Layout for LayoutThread {
 }
 
 impl LayoutThread {
+    fn with_style_context<R>(
+        &self,
+        node: TrustedNodeAddress,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+        query: impl FnOnce(&SharedStyleContext, ServoLayoutNode<'_>) -> R,
+    ) -> R {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            let document = unsafe { node.dangerous_style_node() }.owner_doc();
+            let shared_locks = document.shared_style_locks();
+            let guards = StylesheetGuards {
+                author: &shared_locks.author.read(),
+                ua_or_user: &shared_locks.ua_or_user.read(),
+            };
+            let snapshot_map = SnapshotMap::new();
+            let context = self.build_shared_style_context(
+                guards,
+                &snapshot_map,
+                animation_timeline_value,
+                &animations,
+                TraversalFlags::empty(),
+            );
+            query(&context, node)
+        })
+    }
+
     fn new(config: LayoutConfig) -> LayoutThread {
         // Let webrender know about this pipeline by sending an empty display list.
         config

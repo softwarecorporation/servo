@@ -86,7 +86,7 @@ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::WebStorageType;
 use style::error_reporting::{ContextualParseError, ParseErrorReporter};
-use style::properties::PropertyId;
+use style::properties::{ComputedValues, PropertyId};
 use style::properties::style_structs::Font;
 use style::selector_parser::PseudoElement;
 use style::str::HTML_SPACE_CHARACTERS;
@@ -2957,6 +2957,21 @@ impl Window {
         // > Perform a scroll of box to position, element as the associated element and behavior as
         // > the scroll behavior.
         self.perform_a_scroll(cx, x, y, scroll_id, behavior, Some(element));
+    }
+
+    pub(crate) fn computed_style_query(
+        &self,
+        element: TrustedNodeAddress,
+        pseudo: Option<PseudoElement>,
+    ) -> Option<ServoArc<ComputedValues>> {
+        self.layout_reflow(QueryMsg::StyleQuery);
+        let document = self.Document();
+        self.layout.borrow().query_computed_style(
+            element,
+            pseudo,
+            document.animations().sets.clone(),
+            document.current_animation_timeline_value(),
+        )
     }
 
     pub(crate) fn resolved_style_query(
