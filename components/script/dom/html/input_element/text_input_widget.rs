@@ -211,7 +211,7 @@ impl TextInputWidgetShadowTree {
         };
 
         if let Some(character_data) = self.value_character_data() &&
-            character_data.Data() != value_text
+            *character_data.data() != value_text
         {
             character_data.SetData(cx, value_text);
         }

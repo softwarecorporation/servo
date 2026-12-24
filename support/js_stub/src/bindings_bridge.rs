@@ -119,18 +119,14 @@ pub(crate) fn v8_to_jsval<'a, 'b>(
     scope: &v8::PinScope<'a, '_>,
     value: v8::Local<'b, v8::Value>,
 ) -> jsapi::JSVal {
-    if value.is_undefined() {
+    if let Ok(number) = v8::Local::<v8::Number>::try_from(value) {
+        crate::jsval::DoubleValue(number.value())
+    } else if value.is_undefined() {
         jsapi::JSVal::undefined()
     } else if value.is_null() {
         jsapi::JSVal::null()
     } else if value.is_boolean() {
         jsapi::JSVal::from_bool(value.boolean_value(scope))
-    } else if value.is_int32() {
-        jsapi::JSVal::from_int32(value.int32_value(scope).unwrap_or(0))
-    } else if value.is_uint32() {
-        jsapi::JSVal::from_uint32(value.uint32_value(scope).unwrap_or(0))
-    } else if value.is_number() {
-        crate::jsval::DoubleValue(value.number_value(scope).unwrap_or(f64::NAN))
     } else if value.is_big_int() || value.is_symbol() {
         NATIVE_PRIMITIVES.with_borrow_mut(|values| {
             let (index, _) = values.insert_full(v8::Global::new(scope, value));
@@ -647,12 +643,17 @@ pub(crate) fn finish_native(
     vp: &[jsapi::JSVal],
     rv: &mut v8::ReturnValue,
 ) {
-    if ok {
-        let value = jsval_to_v8(scope, vp[0]).unwrap_or_else(|| v8::undefined(scope).into());
-        rv.set(value);
-        return;
+    if !ok {
+        throw_pending(scope);
+    } else if vp[0].is_number() {
+        rv.set_double(vp[0].to_number());
+    } else if vp[0].is_undefined() {
+        rv.set_undefined();
+    } else if vp[0].is_boolean() {
+        rv.set_bool(vp[0].to_boolean());
+    } else {
+        rv.set(jsval_to_v8(scope, vp[0]).unwrap_or_else(|| v8::undefined(scope).into()));
     }
-    throw_pending(scope);
 }
 
 /// Turn a failed native into a V8 exception, using the shim's pending exception
