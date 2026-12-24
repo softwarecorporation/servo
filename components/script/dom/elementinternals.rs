@@ -2,12 +2,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, local_name};
 use js::context::JSContext;
+use js::conversions::{ConversionResult, FromJSValConvertible};
+use js::jsval::NullValue;
+use js::rust::{HandleValue, MutableHandleValue};
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 
@@ -16,6 +19,7 @@ use crate::dom::bindings::codegen::Bindings::ElementInternalsBinding::{
 };
 use crate::dom::bindings::codegen::UnionTypes::FileOrUSVStringOrFormData;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+use crate::dom::bindings::frozenarray::CachedFrozenArray;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
@@ -56,6 +60,68 @@ impl From<Option<&FileOrUSVStringOrFormData>> for SubmissionValue {
     }
 }
 
+#[derive(JSTraceable, MallocSizeOf)]
+struct DefaultAriaElements {
+    elements: DomRefCell<Option<Vec<Dom<Element>>>>,
+    cached_elements: DomRefCell<Option<Vec<Dom<Element>>>>,
+    #[ignore_malloc_size_of = "Cached JavaScript array"]
+    frozen: CachedFrozenArray,
+}
+
+impl DefaultAriaElements {
+    fn new() -> Self {
+        Self {
+            elements: DomRefCell::new(None),
+            cached_elements: DomRefCell::new(None),
+            frozen: CachedFrozenArray::new(),
+        }
+    }
+
+    fn get(&self, cx: &mut JSContext, mut retval: MutableHandleValue) {
+        let elements = self.elements.borrow();
+        // Compare on read: A -> B -> A with no intervening getter must still
+        // return the last observed array for A, not a newly allocated snapshot.
+        if *elements != *self.cached_elements.borrow() {
+            self.frozen.clear();
+            *self.cached_elements.borrow_mut() = elements.clone();
+        }
+        let Some(elements) = elements.as_ref() else {
+            retval.set(NullValue());
+            return;
+        };
+        self.frozen.get_or_init(
+            cx,
+            || {
+                elements
+                    .iter()
+                    .map(|element| DomRoot::from_ref(&**element))
+                    .collect()
+            },
+            retval,
+        );
+    }
+
+    fn set(&self, cx: &mut JSContext, value: HandleValue) -> ErrorResult {
+        // Iteration can run arbitrary script, including reentrant assignment.
+        // Finish conversion before borrowing or changing either stored value.
+        let elements = match Option::<Vec<DomRoot<Element>>>::safe_from_jsval(cx, value, ()) {
+            Ok(ConversionResult::Success(elements)) => elements,
+            Ok(ConversionResult::Failure(message)) => {
+                return Err(Error::Type(message.into_owned()));
+            },
+            Err(()) => return Err(Error::JSFailed),
+        };
+        let elements = elements.map(|elements| {
+            elements
+                .iter()
+                .map(|element| Dom::from_ref(&**element))
+                .collect::<Vec<_>>()
+        });
+        *self.elements.borrow_mut() = elements;
+        Ok(())
+    }
+}
+
 #[dom_struct]
 pub(crate) struct ElementInternals {
     reflector_: Reflector,
@@ -77,6 +143,15 @@ pub(crate) struct ElementInternals {
     #[no_trace]
     default_aria_attributes: DomRefCell<Option<Box<HashMap<LocalName, DOMString>>>>,
 
+    default_aria_active_descendant: MutNullableDom<Element>,
+    default_aria_controls: OnceCell<Box<DefaultAriaElements>>,
+    default_aria_described_by: OnceCell<Box<DefaultAriaElements>>,
+    default_aria_details: OnceCell<Box<DefaultAriaElements>>,
+    default_aria_error_message: OnceCell<Box<DefaultAriaElements>>,
+    default_aria_flow_to: OnceCell<Box<DefaultAriaElements>>,
+    default_aria_labelled_by: OnceCell<Box<DefaultAriaElements>>,
+    default_aria_owns: OnceCell<Box<DefaultAriaElements>>,
+
     /// <https://html.spec.whatwg.org/multipage/#dom-elementinternals-states>
     states: MutNullableDom<CustomStateSet>,
 }
@@ -96,6 +171,14 @@ impl ElementInternals {
             form_owner: MutNullableDom::new(None),
             labels_node_list: MutNullableDom::new(None),
             default_aria_attributes: DomRefCell::new(None),
+            default_aria_active_descendant: MutNullableDom::new(None),
+            default_aria_controls: OnceCell::new(),
+            default_aria_described_by: OnceCell::new(),
+            default_aria_details: OnceCell::new(),
+            default_aria_error_message: OnceCell::new(),
+            default_aria_flow_to: OnceCell::new(),
+            default_aria_labelled_by: OnceCell::new(),
+            default_aria_owns: OnceCell::new(),
             states: MutNullableDom::new(None),
         }
     }
@@ -246,7 +329,40 @@ macro_rules! default_aria_accessors {
     )*};
 }
 
+macro_rules! default_aria_element_accessors {
+    ($($getter:ident, $setter:ident, $field:ident;)*) => {$(
+        fn $getter(&self, cx: &mut JSContext, mut retval: MutableHandleValue) {
+            match self.$field.get() {
+                Some(list) => list.get(cx, retval),
+                None => retval.set(NullValue()),
+            }
+        }
+
+        fn $setter(&self, cx: &mut JSContext, value: HandleValue) -> ErrorResult {
+            self.$field.get_or_init(|| Box::new(DefaultAriaElements::new())).set(cx, value)
+        }
+    )*};
+}
+
 impl ElementInternalsMethods<crate::DomTypeHolder> for ElementInternals {
+    fn GetAriaActiveDescendantElement(&self) -> Option<DomRoot<Element>> {
+        self.default_aria_active_descendant.get()
+    }
+
+    fn SetAriaActiveDescendantElement(&self, value: Option<&Element>) {
+        self.default_aria_active_descendant.set(value);
+    }
+
+    default_aria_element_accessors! {
+        AriaControlsElements, SetAriaControlsElements, default_aria_controls;
+        AriaDescribedByElements, SetAriaDescribedByElements, default_aria_described_by;
+        AriaDetailsElements, SetAriaDetailsElements, default_aria_details;
+        AriaErrorMessageElements, SetAriaErrorMessageElements, default_aria_error_message;
+        AriaFlowToElements, SetAriaFlowToElements, default_aria_flow_to;
+        AriaLabelledByElements, SetAriaLabelledByElements, default_aria_labelled_by;
+        AriaOwnsElements, SetAriaOwnsElements, default_aria_owns;
+    }
+
     default_aria_accessors! {
         GetRole, SetRole, "role";
         GetAriaAtomic, SetAriaAtomic, "aria-atomic";

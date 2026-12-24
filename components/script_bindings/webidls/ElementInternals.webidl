@@ -8,6 +8,18 @@ interface ElementInternals {
   // Shadow root access
   readonly attribute ShadowRoot? shadowRoot;
 
+  // Accessibility defaults belong to internals, not the host's attributes.
+  attribute Element? ariaActiveDescendantElement;
+  // FrozenArray is not supported by codegen. The implementation converts a
+  // nullable sequence<Element> on assignment and returns a cached frozen array.
+  [SetterThrows] attribute /* FrozenArray<Element>? */ any ariaControlsElements;
+  [SetterThrows] attribute /* FrozenArray<Element>? */ any ariaDescribedByElements;
+  [SetterThrows] attribute /* FrozenArray<Element>? */ any ariaDetailsElements;
+  [SetterThrows] attribute /* FrozenArray<Element>? */ any ariaErrorMessageElements;
+  [SetterThrows] attribute /* FrozenArray<Element>? */ any ariaFlowToElements;
+  [SetterThrows] attribute /* FrozenArray<Element>? */ any ariaLabelledByElements;
+  [SetterThrows] attribute /* FrozenArray<Element>? */ any ariaOwnsElements;
+
   // Form-associated custom elements
 
   [Throws] undefined setFormValue((File or USVString or FormData)? value,
