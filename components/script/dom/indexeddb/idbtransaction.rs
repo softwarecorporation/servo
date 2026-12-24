@@ -39,7 +39,6 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::indexeddb::idbdatabase::IDBDatabase;
 use crate::dom::indexeddb::idbobjectstore::{IDBObjectStore, IDBObjectStoreAbortState};
-use crate::dom::indexeddb::idbrequest::IDBRequest;
 
 #[dom_struct]
 pub struct IDBTransaction {
@@ -52,8 +51,6 @@ pub struct IDBTransaction {
 
     store_handles: DomRefCell<HashMap<String, Dom<IDBObjectStore>>>,
     deleted_handles: DomRefCell<Vec<Dom<IDBObjectStore>>>,
-    // https://www.w3.org/TR/IndexedDB-3/#transaction-request-list
-    requests: DomRefCell<Vec<Dom<IDBRequest>>>,
     // https://www.w3.org/TR/IndexedDB-3/#transaction-active-flag
     active: Cell<bool>,
     // https://www.w3.org/TR/IndexedDB-3/#transaction-finish
@@ -69,10 +66,7 @@ pub struct IDBTransaction {
     #[no_trace]
     cleanup_event_loop: Cell<Option<ScriptEventLoopId>>,
     registered_in_global: Cell<bool>,
-    // Tracks how many IDBRequest instances are still pending for this
-    // transaction. The value is incremented when a request is added to the
-    // transaction’s request list and decremented once the request has
-    // finished.
+    // RequestListener roots each pending request. Do not retain completed results here.
     pending_request_count: Cell<usize>,
     next_request_id: Cell<u64>,
     // Smallest request_id that has not yet been marked handled (all < this are handled).
@@ -102,7 +96,6 @@ impl IDBTransaction {
 
             store_handles: Default::default(),
             deleted_handles: Default::default(),
-            requests: Default::default(),
             active: Cell::new(true),
             finished: Cell::new(false),
             abort_initiated: Cell::new(false),
@@ -427,7 +420,8 @@ impl IDBTransaction {
 
     /// request_id is only required to be unique within this transaction.
     /// The backend keys “handled” state by (txn, request_id).
-    pub(crate) fn allocate_request_id(&self) -> u64 {
+    pub(crate) fn start_request(&self) -> u64 {
+        self.pending_request_count.set(self.pending_request_count.get() + 1);
         let id = self.next_request_id.get();
         self.next_request_id.set(id + 1);
         id
@@ -447,14 +441,6 @@ impl IDBTransaction {
         } else if request_id > current {
             self.handled_pending.borrow_mut().insert(request_id);
         }
-    }
-
-    pub fn add_request(&self, request: &IDBRequest) {
-        self.requests.borrow_mut().push(Dom::from_ref(request));
-        // Increase the number of outstanding requests so that we can detect when
-        // the transaction is allowed to finish.
-        self.pending_request_count
-            .set(self.pending_request_count.get() + 1);
     }
 
     pub fn request_finished(&self) {

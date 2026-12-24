@@ -1,7 +1,7 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
@@ -9,6 +9,7 @@ use js::context::JSContext;
 use js::jsval::UndefinedValue;
 use js::rust::HandleValue;
 use profile_traits::generic_callback::GenericCallback;
+use rustc_hash::FxBuildHasher;
 use script_bindings::cell::DomRefCell;
 use script_bindings::inheritance::Castable;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
@@ -53,7 +54,9 @@ pub struct IDBFactory {
 
     /// <https://www.w3.org/TR/IndexedDB-3/#transaction>
     /// Active transactions associated with this factory's global.
-    indexeddb_transactions: DomRefCell<HashMapTracedValues<DBName, Vec<Dom<IDBTransaction>>>>,
+    indexeddb_transactions: DomRefCell<HashMapTracedValues<u64, Dom<IDBTransaction>, FxBuildHasher>>,
+    // Only the first checkpoint after creation needs to deactivate a transaction.
+    pending_cleanup: DomRefCell<Vec<u64>>,
 
     #[no_trace]
     callback: DomRefCell<Option<GenericCallback<ConnectionMsg>>>,
@@ -65,113 +68,48 @@ impl IDBFactory {
             reflector_: Reflector::new(),
             connections: Default::default(),
             indexeddb_transactions: Default::default(),
+            pending_cleanup: Default::default(),
             callback: Default::default(),
         }
     }
 
     pub(crate) fn register_indexeddb_transaction(&self, txn: &IDBTransaction) {
-        let db_name = DBName(String::from(txn.get_db_name()));
-        let mut map = self.indexeddb_transactions.borrow_mut();
-        let bucket = map.entry(db_name).or_default();
-        if !bucket.iter().any(|entry| &**entry == txn) {
-            bucket.push(Dom::from_ref(txn));
-        }
+        let id = txn.get_serial_number();
+        self.indexeddb_transactions.borrow_mut().insert(id, Dom::from_ref(txn));
+        self.pending_cleanup.borrow_mut().push(id);
         txn.set_registered_in_global();
     }
 
     pub(crate) fn unregister_indexeddb_transaction(&self, txn: &IDBTransaction) {
-        let db_name = DBName(String::from(txn.get_db_name()));
-        let mut map = self.indexeddb_transactions.borrow_mut();
-        if let Some(bucket) = map.get_mut(&db_name) {
-            bucket.retain(|entry| &**entry != txn);
-            if bucket.is_empty() {
-                map.remove(&db_name);
-            }
-        }
+        self.indexeddb_transactions.borrow_mut().remove(&txn.get_serial_number());
         txn.clear_registered_in_global();
     }
 
     pub(crate) fn cleanup_indexeddb_transactions(&self, cx: &mut JSContext) -> bool {
-        // We implement the HTML-triggered deactivation effect by tracking script-created
-        // transactions on the global and deactivating them at the microtask checkpoint.
-        let snapshot: Vec<DomRoot<IDBTransaction>> = {
-            let mut map = self.indexeddb_transactions.borrow_mut();
-
-            // Transactions are normally unregistered when they finish (commit/abort),
-            // but unregister can occur in a queued task (e.g. finalize_abort), so we can
-            // briefly observe finished transactions here. Prune them defensively.
-            let keys: Vec<DBName> = map.iter().map(|(k, _)| k.clone()).collect();
-            for key in keys {
-                if let Some(bucket) = map.get_mut(&key) {
-                    bucket.retain(|txn| !txn.is_finished());
-                    if bucket.is_empty() {
-                        map.remove(&key);
-                    }
-                }
-            }
-
-            map.iter()
-                .flat_map(|(_db, bucket)| bucket.iter())
-                .map(|txn| DomRoot::from_ref(&**txn))
-                .collect()
-        };
-        // https://html.spec.whatwg.org/multipage/#perform-a-microtask-checkpoint
         // https://w3c.github.io/IndexedDB/#cleanup-indexed-database-transactions
-        // To cleanup Indexed Database transactions, run the following steps.
-        // They will return true if any transactions were cleaned up, or false otherwise.
-        // Step 1: If there are no transactions with cleanup event loop matching the current event loop, return false.
-        // Step 2: For each transaction transaction with cleanup event loop matching the current event loop:
-        // Step 2.1: Set transaction’s state to inactive.
-        // Step 2.2: Clear transaction’s cleanup event loop.
-        // Step 3: Return true.
-        let any_matching = snapshot
-            .iter()
-            .any(|txn| txn.cleanup_event_loop_matches_current());
-
-        if !any_matching {
-            return false;
-        }
-
-        for txn in snapshot {
-            if txn.cleanup_event_loop_matches_current() {
-                txn.set_active_flag(false);
-                txn.clear_cleanup_event_loop();
-                if txn.is_usable() {
-                    txn.maybe_commit(cx);
-                }
+        let mut cleaned = false;
+        let pending = std::mem::take(&mut *self.pending_cleanup.borrow_mut());
+        for id in pending {
+            let txn = self.indexeddb_transactions.borrow().get(&id).map(Dom::as_rooted);
+            let Some(txn) = txn else { continue };
+            if !txn.cleanup_event_loop_matches_current() {
+                self.pending_cleanup.borrow_mut().push(id);
+                continue;
             }
-        }
-
-        // Prune finished transactions again after maybe_commit() progress.
-        let mut map = self.indexeddb_transactions.borrow_mut();
-        let keys: Vec<DBName> = map.iter().map(|(k, _)| k.clone()).collect();
-        for key in keys {
-            if let Some(bucket) = map.get_mut(&key) {
-                bucket.retain(|txn| !txn.is_finished());
-                if bucket.is_empty() {
-                    map.remove(&key);
-                }
+            txn.set_active_flag(false);
+            txn.clear_cleanup_event_loop();
+            if txn.is_usable() {
+                txn.maybe_commit(cx);
             }
+            cleaned = true;
         }
-
-        true
+        cleaned
     }
 
-    pub(crate) fn maybe_commit_txn(&self, cx: &mut JSContext, db_name: &str, txn_serial: u64) {
-        let key = DBName(db_name.to_string());
-        let snapshot: Vec<DomRoot<IDBTransaction>> = {
-            let map = self.indexeddb_transactions.borrow();
-            let Some(bucket) = map.get(&key) else {
-                return;
-            };
-            bucket.iter().map(|t| DomRoot::from_ref(&**t)).collect()
-        };
-
-        for txn in snapshot {
-            if txn.get_serial_number() == txn_serial {
-                txn.maybe_commit(cx);
-                break;
-            }
+    fn maybe_commit_txn(&self, cx: &mut JSContext, txn_serial: u64) {
+        let txn = self.indexeddb_transactions.borrow().get(&txn_serial).map(Dom::as_rooted);
+        if let Some(txn) = txn {
+            txn.maybe_commit(cx);
         }
     }
 
@@ -385,14 +323,14 @@ impl IDBFactory {
                 // Step 10.4: fire a version change event named blocked at request with db’s version and version.
                 request.dispatch_blocked(cx, old_version, Some(version));
             },
-            ConnectionMsg::TxnMaybeCommit { db_name, txn } => {
+            ConnectionMsg::TxnMaybeCommit { txn, .. } => {
                 let factory = Trusted::new(self);
                 self.global()
                     .task_manager()
                     .dom_manipulation_task_source()
                     .queue(task!(indexeddb_maybe_commit_txn: move |cx| {
                         let factory = factory.root();
-                        factory.maybe_commit_txn(cx, &db_name, txn);
+                        factory.maybe_commit_txn(cx, txn);
                     }));
             },
         }
@@ -498,14 +436,15 @@ impl IDBFactory {
     }
 
     pub(crate) fn abandon_transactions(&self, global: &GlobalScope) {
-        for (name, transactions) in self.indexeddb_transactions.borrow().iter() {
+        let mut by_database = HashMap::<String, Vec<u64>>::new();
+        for (&id, txn) in self.indexeddb_transactions.borrow().iter() {
+            by_database.entry(txn.get_db_name().into()).or_default().push(id);
+        }
+        for (db_name, txns) in by_database {
             let operation = SyncOperation::AbandonTransactions {
                 origin: global.origin().immutable().clone(),
-                db_name: name.0.clone(),
-                txns: transactions
-                    .iter()
-                    .map(|txn| txn.get_serial_number())
-                    .collect(),
+                db_name,
+                txns,
             };
             if global
                 .storage_threads()

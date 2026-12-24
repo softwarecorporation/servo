@@ -572,8 +572,6 @@ impl IDBRequest {
             return Err(Error::TransactionInactive(None));
         }
 
-        let request_id = transaction.allocate_request_id();
-
         // Step 3: If request was not given, let request be a new request with source as source.
         let request = request.unwrap_or_else(|| {
             let new_request = IDBRequest::new(cx, &global);
@@ -586,7 +584,7 @@ impl IDBRequest {
         request.ready_state.set(IDBRequestReadyState::Pending);
 
         // Step 4: Add request to the end of transaction’s request list.
-        transaction.add_request(&request);
+        let request_id = transaction.start_request();
 
         // Step 5: Run the operation, and queue a returning task in parallel
         // the result will be put into `receiver`
