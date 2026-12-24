@@ -6691,12 +6691,19 @@ class CGDOMJSProxyHandler_hasOwn(CGAbstractExternMethod):
                 """)
 
         if indexedGetter:
+            # Native read-only indexed collections expose 0..Length(), just as
+            # own_property_keys does. A presence check must not reflect items.
+            if not self.descriptor.operations['IndexedSetter'] and not self.descriptor.operations['NamedGetter']:
+                needs_cx = "Length" in self.descriptor.cxMethods or "Length" in self.descriptor.cx_no_gcMethods
+                check = f"    *bp = index < this.Length({'cx' if needs_cx else ''});\n"
+            else:
+                check = (f"{CGIndenter(CGProxyIndexedGetter(self.descriptor)).define()}\n"
+                         "    *bp = result.is_some();\n")
             indexed += ("let index = get_array_index_from_id(id);\n"
                         "if let Some(index) = index {\n"
                         "    let this = UnwrapProxy::<D>(proxy.into());\n"
                         "    let this = &*this;\n"
-                        f"{CGIndenter(CGProxyIndexedGetter(self.descriptor)).define()}\n"
-                        "    *bp = result.is_some();\n"
+                        f"{check}"
                         "    return true;\n"
                         "}\n\n")
 
