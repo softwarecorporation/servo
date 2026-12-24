@@ -2401,6 +2401,29 @@ pub fn dictionary_member(obj: *mut jsapi::JSObject, name: &std::ffi::CStr) -> Op
     read_property(obj, name.to_str().ok()?)
 }
 
+/// Keep absence distinct from an own property whose value is undefined.
+pub fn own_property_value(
+    obj: *mut jsapi::JSObject,
+    name: &str,
+) -> Result<Option<jsapi::JSVal>, ()> {
+    with_scope(|hs| {
+        v8::tc_scope!(scope, hs);
+        let target = object_local(scope, obj).ok_or(())?;
+        let key = v8::String::new_from_utf8(scope, name.as_bytes(), v8::NewStringType::Internalized)
+            .ok_or(())?;
+        let value = match target.has_own_property(scope, key.into()) {
+            Some(false) => return Ok(None),
+            Some(true) => target.get(scope, key.into()),
+            None => None,
+        };
+        if let Some(error) = scope.exception() {
+            set_pending_exception(crate::bindings_bridge::v8_to_jsval(scope, error));
+            return Err(());
+        }
+        Ok(Some(crate::bindings_bridge::v8_to_jsval(scope, value.ok_or(())?)))
+    })
+}
+
 fn read_property(obj: *mut jsapi::JSObject, name: &str) -> Option<jsapi::JSVal> {
     with_scope(|hs| {
         v8::tc_scope!(scope, hs);
@@ -3614,6 +3637,20 @@ mod tests {
         assert_eq!(get_reserved_slot(object, 0), jsapi::JSVal::from_uint32(42));
         assert_eq!(get_reserved_slot(page, 0), jsapi::JSVal::default());
         assert_eq!(get_reserved_slot(object, 0), jsapi::JSVal::from_uint32(42));
+    }
+
+    #[test]
+    fn own_property_reads_distinguish_absence_undefined_and_exceptions() {
+        create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let obj = evaluate_script_value(
+            "({__proto__: {get inherited() { throw 1 }}, absentValue: undefined,
+               get 名() { return 42 }, get bad() { throw 99 }})",
+        ).unwrap().to_object();
+        assert!(own_property_value(obj, "inherited").unwrap().is_none());
+        assert!(own_property_value(obj, "absentValue").unwrap().unwrap().is_undefined());
+        assert_eq!(own_property_value(obj, "名").unwrap().unwrap().to_number(), 42.0);
+        assert!(own_property_value(obj, "bad").is_err());
+        assert_eq!(take_pending_exception().unwrap().to_number(), 99.0);
     }
 
     #[test]

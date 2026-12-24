@@ -2,7 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::ffi::CString;
 use std::ptr;
 use std::sync::LazyLock;
 
@@ -13,7 +12,6 @@ use js::jsapi::{
     JS_GetStringLength, JS_IsArrayBufferViewObject,
 };
 use js::jsval::{DoubleValue, ObjectValue, UndefinedValue};
-use js::rust::wrappers2::IsArrayObject;
 use js::rust::{HandleValue, MutableHandleValue};
 use js::typedarray::{ArrayBuffer, CreateWith};
 use storage_traits::indexeddb::{BackendError, IndexedDBKeyRange, IndexedDBKeyType};
@@ -21,12 +19,9 @@ use storage_traits::indexeddb::{BackendError, IndexedDBKeyRange, IndexedDBKeyTyp
 use crate::dom::bindings::codegen::Bindings::BlobBinding::BlobMethods;
 use crate::dom::bindings::codegen::Bindings::FileBinding::FileMethods;
 use crate::dom::bindings::codegen::UnionTypes::StringOrStringSequence as StrOrStringSequence;
-use crate::dom::bindings::conversions::{
-    get_property_jsval, root_from_handlevalue, root_from_object,
-};
+use crate::dom::bindings::conversions::{root_from_handlevalue, root_from_object};
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::str::DOMString;
-use crate::dom::bindings::utils::has_own_property;
 use crate::dom::blob::Blob;
 use crate::dom::file::File;
 use crate::dom::idbkeyrange::IDBKeyRange;
@@ -321,21 +316,6 @@ fn evaluate_key_path_on_value(
             continue;
         }
 
-        // If value is an Array and identifier is "length"
-        if identifier == "length" {
-            let mut is_array = false;
-            if unsafe { !IsArrayObject(cx, current_value.handle(), &mut is_array) } {
-                return Err(Error::JSFailed);
-            }
-            if is_array {
-                // Let value be ! ToLength(! Get(value, "length")).
-                rooted!(&in(cx) let object = current_value.to_object());
-                get_property_jsval(cx, object.handle(), c"length", current_value.handle_mut())?;
-
-                continue;
-            }
-        }
-
         // If value is a Blob and identifier is "size"
         if identifier == "size"
             && let Ok(blob) = root_from_handlevalue::<Blob>(current_value.handle(), cx.into())
@@ -394,25 +374,13 @@ fn evaluate_key_path_on_value(
             return Ok(EvaluationResult::Failure);
         }
 
-        rooted!(&in(cx) let object = current_value.to_object());
-        let identifier_name = CString::new(identifier).expect("Failed to convert str to CString");
-
-        // Let hop be ! HasOwnProperty(value, identifier).
-        let hop = has_own_property(cx, object.handle(), identifier_name.as_c_str())
-            .map_err(|_| Error::JSFailed)?;
-
-        // If hop is false, return failure.
-        if !hop {
+        // Array length is already an own data property in V8.
+        let Some(next) = js::v8_glue::own_property_value(current_value.to_object(), identifier)
+            .map_err(|()| Error::JSFailed)?
+        else {
             return Ok(EvaluationResult::Failure);
-        }
-
-        // Let value be ! Get(value, identifier).
-        get_property_jsval(
-            cx,
-            object.handle(),
-            identifier_name.as_c_str(),
-            current_value.handle_mut(),
-        )?;
+        };
+        current_value.set(next);
 
         // If value is undefined, return failure.
         if current_value.get().is_undefined() {
@@ -444,13 +412,9 @@ pub(crate) fn can_inject_key_into_value(
 ) -> Result<bool, Error> {
     // Step 1. Let identifiers be the result of strictly splitting keyPath on U+002E FULL STOP
     // characters (.).
-    let key_path_string = key_path.str();
-    let mut identifiers: Vec<&str> = key_path_string.split('.').collect();
-
-    // Step 2. Assert: identifiers is not empty.
-    let Some(_) = identifiers.pop() else {
-        return Ok(false);
-    };
+    let path = key_path.str();
+    let mut identifiers = path.split('.');
+    identifiers.next_back();
 
     rooted!(&in(cx) let mut current_value = *value);
 
@@ -461,29 +425,13 @@ pub(crate) fn can_inject_key_into_value(
             return Ok(false);
         }
 
-        rooted!(&in(cx) let current_object = current_value.to_object());
-        let identifier_name =
-            CString::new(identifier).expect("Failed to convert key path identifier to CString");
-
-        // Step 3.2. Let hop be ? HasOwnProperty(value, identifier).
-        let hop = has_own_property(cx, current_object.handle(), identifier_name.as_c_str())
-            .map_err(|_| Error::JSFailed)?;
-
-        // Step 3.3. If hop is false, set value to a new Object created as if by the expression
-        // ({}).
-        // We avoid mutating `value` during this check and can return true immediately because the
-        // remaining path can be created from scratch.
-        if !hop {
+        let Some(next) = js::v8_glue::own_property_value(current_value.to_object(), identifier)
+            .map_err(|()| Error::JSFailed)?
+        else {
+            // The remaining path can be created from scratch only for an absent property.
             return Ok(true);
-        }
-
-        // Step 3.4. Set value to ? Get(value, identifier).
-        get_property_jsval(
-            cx,
-            current_object.handle(),
-            identifier_name.as_c_str(),
-            current_value.handle_mut(),
-        )?;
+        };
+        current_value.set(next);
     }
 
     // Step 4. Return true if value is an Object or an Array, and false otherwise.
