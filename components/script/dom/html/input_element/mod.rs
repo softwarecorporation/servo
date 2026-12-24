@@ -1214,6 +1214,12 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
                         textinput.set_content(value);
 
                         textinput.clear_selection_to_end();
+                    } else if matches!(*self.input_type(), InputType::Text(_) | InputType::Password(_)) {
+                        // The dirty flag can affect validity, but the displayed text and
+                        // selection are unchanged. Other types can have partial edits.
+                        drop(textinput);
+                        self.update_related_validity_states(cx);
+                        return Ok(());
                     }
                 }
 
@@ -1221,7 +1227,6 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
                 // scope to prevent the borrow checker issue. This is normally
                 // being done in the attributed mutated.
                 self.update_placeholder_shown_state();
-                self.maybe_update_shared_selection();
             },
             ValueMode::Default | ValueMode::DefaultOn => {
                 self.upcast::<Element>()
@@ -2078,12 +2083,14 @@ impl VirtualMethods for HTMLInputElement {
             },
             local_name!("type") => {
                 match mutation {
-                    AttributeMutation::Set(previous_value, _) => {
+                    AttributeMutation::Set(..) => {
                         // https://html.spec.whatwg.org/multipage/#input-type-change
 
-                        // Ensure there was actually a change in type
-                        if previous_value
-                            .is_some_and(|previous_value| **previous_value == **attr.value())
+                        // Case changes and invalid text aliases must not discard the
+                        // current widget, selection or selected files.
+                        let new_type = InputType::new_from_atom(attr.value().as_atom());
+                        if std::mem::discriminant(&new_type) ==
+                            std::mem::discriminant(&*self.input_type())
                         {
                             return;
                         }
@@ -2091,8 +2098,7 @@ impl VirtualMethods for HTMLInputElement {
                         let (old_value_mode, old_idl_value) = (self.value_mode(), self.Value());
                         let previously_selectable = self.selection_api_applies();
 
-                        *self.input_type.borrow_mut() =
-                            InputType::new_from_atom(attr.value().as_atom());
+                        *self.input_type.borrow_mut() = new_type;
                         self.is_textual_or_password
                             .set(self.input_type().is_textual_or_password());
 
@@ -2105,7 +2111,7 @@ impl VirtualMethods for HTMLInputElement {
                         }
 
                         let new_value_mode = self.value_mode();
-                        match (&old_value_mode, old_idl_value.is_empty(), new_value_mode) {
+                        match (&old_value_mode, old_idl_value.is_empty(), &new_value_mode) {
                             // Step 1
                             (&ValueMode::Value, false, ValueMode::Default) |
                             (&ValueMode::Value, false, ValueMode::DefaultOn) => {
@@ -2143,7 +2149,13 @@ impl VirtualMethods for HTMLInputElement {
 
                         // Step 6
                         let mut textinput = self.textinput.borrow_mut();
-                        let mut value = textinput.get_content();
+                        // A clean value still follows the content attribute, not the
+                        // previous type's sanitized fallback (e.g. black for color).
+                        let mut value =
+                            match (old_value_mode, new_value_mode, self.value_dirty.get()) {
+                                (ValueMode::Value, ValueMode::Value, false) => self.DefaultValue(),
+                                _ => textinput.get_content(),
+                            };
                         self.sanitize_value(&mut value);
                         textinput.set_content(value);
                         self.upcast::<Node>().dirty(NodeDamage::Other);
@@ -2167,6 +2179,9 @@ impl VirtualMethods for HTMLInputElement {
                         }
                     },
                     AttributeMutation::Removed => {
+                        if matches!(*self.input_type(), InputType::Text(_)) {
+                            return;
+                        }
                         self.input_type().as_specific().signal_type_change(cx, self);
                         *self.input_type.borrow_mut() = InputType::new_text();
                         self.is_textual_or_password

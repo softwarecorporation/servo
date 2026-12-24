@@ -777,6 +777,13 @@ impl VirtualMethods for HTMLTextAreaElement {
             s.children_changed(cx, mutation);
         }
         if !self.value_dirty.get() {
+            if let ChildrenMutation::ReplaceAll { removed, .. } = mutation {
+                if !removed.is_empty() {
+                    // ReplaceAll coalesces removal and insertion notifications. The raw value
+                    // becomes empty between them, clamping both selection offsets to zero.
+                    self.textinput.borrow_mut().set_content(DOMString::new());
+                }
+            }
             self.reset(cx);
         }
     }
