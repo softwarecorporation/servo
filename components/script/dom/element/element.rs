@@ -309,12 +309,16 @@ impl Element {
     }
 
     pub(crate) fn new_inherited_with_state(
-        state: ElementState,
+        mut state: ElementState,
         local_name: LocalName,
         namespace: Namespace,
         prefix: Option<Prefix>,
         document: &Document,
     ) -> Element {
+        // Only HTML needs the registry lookup to decide initial definedness.
+        if namespace != ns!(html) {
+            state.insert(ElementState::DEFINED);
+        }
         Element {
             node: Node::new_inherited(document),
             local_name,
@@ -1731,7 +1735,11 @@ impl Element {
     }
 
     pub(crate) fn set_prefix(&self, prefix: Option<Prefix>) {
-        *self.prefix.borrow_mut() = prefix;
+        let mut current = self.prefix.borrow_mut();
+        if *current != prefix {
+            *current = prefix;
+            self.tag_name.clear();
+        }
     }
 
     pub(crate) fn set_custom_element_registry(&self, registry: Option<&CustomElementRegistry>) {

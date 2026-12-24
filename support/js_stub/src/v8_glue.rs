@@ -642,6 +642,7 @@ pub fn create_agent_global(
         let reflect_get = store_object(cs, reflect_function(cs, "get").unwrap().into());
         let reflect_set = store_object(cs, reflect_function(cs, "set").unwrap().into());
         let reflect_define = store_object(cs, reflect_function(cs, "defineProperty").unwrap().into());
+        let reflect_set_proto = store_object(cs, reflect_function(cs, "setPrototypeOf").unwrap().into());
         REALM_OBJECT_PROTOTYPE.with(|prototype| {
             *prototype.borrow_mut() = Some(object_proto as usize);
         });
@@ -669,6 +670,7 @@ pub fn create_agent_global(
                     reflect_get: reflect_get as usize,
                     reflect_set: reflect_set as usize,
                     reflect_define: reflect_define as usize,
+                    reflect_set_proto: reflect_set_proto as usize,
                     principals: principal as usize,
                 },
             );
@@ -1194,6 +1196,7 @@ struct Realm {
     reflect_get: usize,
     reflect_set: usize,
     reflect_define: usize,
+    reflect_set_proto: usize,
     principals: usize,
 }
 
@@ -2168,12 +2171,23 @@ pub fn set_prototype(
             }
             let parent = object_local(hs, proto)?;
             v8::tc_scope!(scope, hs);
-            let result = object.set_prototype(scope, parent.into());
+            // Object::SetPrototype suppresses exceptions thrown by proxy traps.
+            let result = if object.is_proxy() {
+                realm_reflect(scope, |realm| realm.reflect_set_proto)?
+                    .call(scope, object.into(), &[object.into(), parent.into()])
+                    .map(|value| value.is_true())
+            } else {
+                object.set_prototype(scope, parent.into())
+            };
+            if scope.has_terminated() {
+                return None;
+            }
             if let Some(exception) = scope.exception() {
                 set_pending_exception(crate::bindings_bridge::v8_to_jsval(scope, exception));
                 return None;
             }
-            result
+            // V8 can reject a non-extensible target without throwing.
+            Some(result.unwrap_or(false))
         });
         if changed != Some(true) {
             if changed == Some(false) {
@@ -4323,6 +4337,27 @@ mod tests {
                 accessor.get === Object.getOwnPropertyDescriptor(holder, 'own').get &&
                 destination.own === destination && reads === 1;
         })()"#).as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn rejected_prototype_changes_preserve_exceptions_and_identity() {
+        create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let parent = js_new_object();
+        let frozen = evaluate_script_value("Object.preventExtensions({})").unwrap().to_object();
+        let before = get_prototype(frozen);
+        assert!(set_prototype(frozen, parent).is_null());
+        let error = take_pending_exception().expect("missing TypeError");
+        assert_eq!(get_prototype(frozen), before);
+        let ty = evaluate_script_value("TypeError.prototype").unwrap().to_object();
+        with_scope(|scope| {
+            let error = object_local(scope, error.to_object()).unwrap();
+            assert_eq!(error.get_prototype(scope).unwrap(), object_local(scope, ty).unwrap());
+        });
+
+        let marker = evaluate_script_value("globalThis.marker = {}").unwrap();
+        let proxy = evaluate_script_value("new Proxy({}, { setPrototypeOf() { throw marker } })").unwrap();
+        assert!(set_prototype(proxy.to_object(), parent).is_null());
+        assert!(same_object(take_pending_exception().unwrap().to_object(), marker.to_object()));
     }
 
     #[test]

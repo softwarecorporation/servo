@@ -1,0 +1,39 @@
+<!doctype html>
+<title>Failed prototype changes during custom element upgrade</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/custom-elements.html#upgrades">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<main><x-item id="bad"></x-item><x-item id="good"></x-item></main>
+<script>
+setup({allow_uncaught_exception: true});
+test(t => {
+  const root = document.querySelector('main');
+  const bad = root.firstChild;
+  const good = root.lastChild;
+  const original = Object.getPrototypeOf(bad);
+  const calls = [];
+  const errors = [];
+  const onerror = event => {
+    errors.push(event.error);
+    event.preventDefault();
+  };
+  addEventListener('error', onerror);
+  t.add_cleanup(() => removeEventListener('error', onerror));
+  Object.preventExtensions(bad);
+  class Item extends HTMLElement {
+    constructor() {
+      super();
+      calls.push('made ' + this.id);
+    }
+    connectedCallback() { calls.push('connected ' + this.id); }
+  }
+  customElements.define('x-item', Item);
+  customElements.upgrade(root);
+  assert_equals(errors.length, 1);
+  assert_true(errors[0] instanceof TypeError);
+  assert_equals(Object.getPrototypeOf(bad), original);
+  assert_false(bad.matches(':defined'));
+  assert_true(good instanceof Item);
+  assert_array_equals(calls, ['made good', 'connected good']);
+}, 'A failed upgrade reports once, drops queued reactions and lets the next element upgrade');
+</script>
