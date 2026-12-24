@@ -295,12 +295,14 @@ impl CSSStyleDeclaration {
         if !node.is_in_flat_tree() {
             return None;
         }
-        let context = node.owner_doc().browsing_context()?;
-        if context
-            .frame_element()
-            .is_some_and(|frame| !frame.has_css_layout_box())
-        {
-            return None;
+        let document = node.owner_doc();
+        let context = document.browsing_context()?;
+        if let Some(frame) = context.frame_element() {
+            // Flush before checking the frame's box or reusing cached custom property names.
+            document.window().sync_iframe_viewport_for_style();
+            if !frame.has_css_layout_box() {
+                return None;
+            }
         }
         Some(element)
     }

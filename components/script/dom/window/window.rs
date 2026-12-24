@@ -157,7 +157,7 @@ use crate::dom::idbfactory::IDBFactory;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::location::Location;
 use crate::dom::medialist::MediaList;
-use crate::dom::mediaquerylist::{MediaQueryList, MediaQueryListMatchState};
+use crate::dom::mediaquerylist::MediaQueryList;
 use crate::dom::mediaquerylistevent::MediaQueryListEvent;
 use crate::dom::messageevent::MessageEvent;
 use crate::dom::navigator::Navigator;
@@ -266,6 +266,14 @@ struct PendingLayoutImageAncillaryData {
     destination: LayoutImageDestination,
 }
 
+#[derive(Clone, Copy, MallocSizeOf)]
+struct PendingResize {
+    /// A synchronous read already applied a size change awaiting notification.
+    applied: bool,
+    target: ViewportDetails,
+    size_type: WindowSizeType,
+}
+
 #[dom_struct]
 pub(crate) struct Window {
     globalscope: GlobalScope,
@@ -317,7 +325,7 @@ pub(crate) struct Window {
 
     /// Most recent unhandled resize event, if any.
     #[no_trace]
-    unhandled_resize_event: DomRefCell<Option<(ViewportDetails, WindowSizeType)>>,
+    unhandled_resize_event: Cell<Option<PendingResize>>,
 
     /// Platform theme.
     #[no_trace]
@@ -1950,6 +1958,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     // https://drafts.csswg.org/cssom-view/#dom-window-innerheight
     // TODO Include Scrollbar
     fn InnerHeight(&self) -> i32 {
+        self.sync_iframe_viewport_for_style();
         self.viewport_details
             .get()
             .size
@@ -1961,6 +1970,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     // https://drafts.csswg.org/cssom-view/#dom-window-innerwidth
     // TODO Include Scrollbar
     fn InnerWidth(&self) -> i32 {
+        self.sync_iframe_viewport_for_style();
         self.viewport_details.get().size.width.to_i32().unwrap_or(0)
     }
 
@@ -2155,6 +2165,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-matchmedia>
     fn MatchMedia(&self, query: DOMString) -> DomRoot<MediaQueryList> {
+        self.sync_iframe_viewport_for_style();
         let media_query_list = MediaList::parse_media_list(&query.str(), self);
         let document = self.Document();
         let mql = MediaQueryList::new(&document, media_query_list, CanGc::deprecated_note());
@@ -2993,6 +3004,33 @@ impl Window {
         ))
     }
 
+    /// Flush local ancestors outermost first so percentage-sized frames use the new viewport.
+    /// Parent layout queues the child's resize; leave it queued for the rendering steps.
+    pub(crate) fn sync_iframe_viewport_for_style(&self) {
+        if self.is_top_level() {
+            return;
+        }
+        let document = self.Document();
+        if !document.is_fully_active() {
+            return;
+        }
+        let Some(proxy) = document.browsing_context() else {
+            return;
+        };
+        let Some(frame) = proxy.frame_element() else {
+            return;
+        };
+        let parent = frame.owner_window();
+        parent.sync_iframe_viewport_for_style();
+        parent.layout_reflow(QueryMsg::InnerWindowDimensionsQuery);
+        if let Some(mut resize) = self.unhandled_resize_event.get() &&
+            self.apply_layout_viewport_size(resize.target)
+        {
+            resize.applied = true;
+            self.unhandled_resize_event.set(Some(resize));
+        }
+    }
+
     /// If the given |browsing_context_id| refers to an `<iframe>` that is an element
     /// in this [`Window`] and that `<iframe>` has been laid out, return its size.
     /// Otherwise, return `None`.
@@ -3251,18 +3289,16 @@ impl Window {
     }
 
     pub(crate) fn add_resize_event(&self, event: ViewportDetails, event_type: WindowSizeType) {
-        // Whenever we receive a new resize event we forget about all the ones that came before
-        // it, to avoid unnecessary relayouts
-        *self.unhandled_resize_event.borrow_mut() = Some((event, event_type))
-    }
-
-    pub(crate) fn take_unhandled_resize_event(&self) -> Option<(ViewportDetails, WindowSizeType)> {
-        self.unhandled_resize_event.borrow_mut().take()
+        self.unhandled_resize_event.set(Some(PendingResize {
+            applied: self.unhandled_resize_event.get().is_some_and(|r| r.applied),
+            target: event,
+            size_type: event_type,
+        }));
     }
 
     /// Whether or not this [`Window`] has any resize events that have not been processed.
     pub(crate) fn has_unhandled_resize_event(&self) -> bool {
-        self.unhandled_resize_event.borrow().is_some()
+        self.unhandled_resize_event.get().is_some()
     }
 
     pub(crate) fn suspend(&self, cx: &mut JSContext) {
@@ -3346,21 +3382,11 @@ impl Window {
         self.parent_info.is_none()
     }
 
-    /// Layout viewport part of:
-    /// <https://drafts.csswg.org/cssom-view/#document-run-the-resize-steps>
-    ///
-    /// Handle the pending viewport resize.
-    fn run_resize_steps_for_layout_viewport(&self, cx: &mut JSContext) -> bool {
-        let Some((new_size, size_type)) = self.take_unhandled_resize_event() else {
-            return false;
-        };
-
+    fn apply_layout_viewport_size(&self, new_size: ViewportDetails) -> bool {
         if self.viewport_details() == new_size {
             return false;
         }
 
-        let mut realm = enter_auto_realm(cx, self);
-        let cx = &mut realm.current_realm();
         debug!(
             "Resizing Window for pipeline {:?} from {:?} to {new_size:?}",
             self.pipeline_id(),
@@ -3379,9 +3405,25 @@ impl Window {
         if self.layout().device().used_viewport_size() {
             self.Document().dirty_all_nodes();
         }
+        self.media_query_lists.for_each(|mql| mql.update_matches());
+        true
+    }
+
+    /// Layout viewport part of:
+    /// <https://drafts.csswg.org/cssom-view/#document-run-the-resize-steps>
+    fn run_resize_steps_for_layout_viewport(&self, cx: &mut JSContext) -> bool {
+        let Some(resize) = self.unhandled_resize_event.take() else {
+            return false;
+        };
+
+        if !self.apply_layout_viewport_size(resize.target) && !resize.applied {
+            return false;
+        }
 
         // http://dev.w3.org/csswg/cssom-view/#resizing-viewports
-        if size_type == WindowSizeType::Resize {
+        if resize.size_type == WindowSizeType::Resize {
+            let mut realm = enter_auto_realm(cx, self);
+            let cx = &mut realm.current_realm();
             let uievent = UIEvent::new(
                 cx,
                 self,
@@ -3434,7 +3476,7 @@ impl Window {
         rooted_vec!(let mut mql_list);
 
         self.media_query_lists.for_each(|mql| {
-            if let MediaQueryListMatchState::Changed = mql.evaluate_changes() {
+            if mql.take_change() {
                 // Recording list of changed Media Queries
                 mql_list.push(Dom::from_ref(&*mql));
             }
