@@ -236,7 +236,7 @@ fn receiver_handle(
             return Some(page as *mut jsapi::JSObject);
         }
     }
-    handle_for_object(scope, this).map(v8_glue::resolve_window_proxy)
+    v8_glue::native_receiver(scope, this)
 }
 
 // ── Property tables ────────────────────────────────────────────────────────

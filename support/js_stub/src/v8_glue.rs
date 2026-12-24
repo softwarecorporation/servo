@@ -191,10 +191,42 @@ pub(crate) fn object_handle(
 
 /// Property tables use the lowest registered address for duplicate handles.
 fn remember_object(scope: &v8::PinScope, obj: v8::Local<v8::Object>, handle: *mut jsapi::JSObject) {
-    if object_handle(scope, obj).is_some_and(|known| known <= handle) {
-        return;
+    if let Some(known) = object_handle(scope, obj) {
+        if known <= handle {
+            return;
+        }
+        HOT_RECEIVER.set(None);
     }
     register_identity(scope, obj, handle);
+}
+
+thread_local! {
+    static HOT_RECEIVER: RefCell<Option<(v8::Global<v8::Object>, *mut jsapi::JSObject)>> = const { RefCell::new(None) };
+    static RECEIVER_CANDIDATE: std::cell::Cell<(*mut jsapi::JSObject, bool)> =
+        const { std::cell::Cell::new((ptr::null_mut(), false)) };
+}
+
+/// Promote only repeated receivers so walking a collection never creates a
+/// persistent handle per element. V8 keeps the identity valid across GC.
+pub(crate) fn native_receiver(
+    scope: &v8::PinScope,
+    object: v8::Local<v8::Object>,
+) -> Option<*mut jsapi::JSObject> {
+    if let Some(handle) = HOT_RECEIVER.with_borrow(|cached| {
+        let (root, handle) = cached.as_ref()?;
+        (*root == object).then_some(*handle)
+    }) {
+        return Some(handle);
+    }
+    let handle = crate::bindings_bridge::handle_for_object(scope, object)?;
+    let receiver = resolve_window_proxy(handle);
+    // A single write/read pair is common even on a cold object.
+    let (previous, repeated) = RECEIVER_CANDIDATE.get();
+    RECEIVER_CANDIDATE.set((handle, previous == handle));
+    if previous == handle && repeated && receiver == handle {
+        HOT_RECEIVER.set(Some((v8::Global::new(scope, object), handle)));
+    }
+    Some(receiver)
 }
 
 fn register_identity(scope: &v8::PinScope, obj: v8::Local<v8::Object>, handle: *mut jsapi::JSObject) {
@@ -995,8 +1027,8 @@ pub(crate) fn host_window_page(
             .borrow()
             .iter()
             .find(|(_, (scope_object, window))| {
-                v8::Local::new(scope, scope_object.clone()) == object
-                    || v8::Local::new(scope, window.clone()) == object
+                v8::Local::new(scope, scope_object) == object
+                    || v8::Local::new(scope, window) == object
             })
             .map(|(page, _)| *page)
     })
@@ -1033,6 +1065,7 @@ pub fn set_window_proxy(window: *mut jsapi::JSObject, proxy: *mut jsapi::JSObjec
     if window.is_null() || proxy.is_null() {
         return false;
     }
+    HOT_RECEIVER.set(None);
     WINDOW_TO_PROXY.with(|windows| {
         windows.borrow_mut().insert(window as usize, proxy as usize);
     });
