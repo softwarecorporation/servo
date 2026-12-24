@@ -25,7 +25,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::idbobjectstore::KeyPath;
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
 use crate::dom::indexeddb::idbrequest::{IDBRequest, IdbResult};
-use crate::indexeddb::{ExtractionResult, convert_value_to_key_range, extract_key};
+use crate::indexeddb::{ExtractionResult, convert_value_to_key_range, extract_key, extract_single_key};
 
 #[dom_struct]
 pub(crate) struct IDBIndex {
@@ -131,7 +131,7 @@ impl IDBIndex {
                             continue;
                         }
                         let ExtractionResult::Key(key) =
-                            extract_key(cx, value, &KeyPath::String(path.clone()), None)?
+                            extract_single_key(cx, value, path, false)?
                         else {
                             return Ok(Vec::new());
                         };
@@ -142,7 +142,7 @@ impl IDBIndex {
                 _ => {}
             }
         }
-        match extract_key(cx, value, &self.key_path, Some(self.multi_entry))? {
+        match extract_key(cx, value, &self.key_path, self.multi_entry)? {
             ExtractionResult::Key(IndexedDBKeyType::Array(keys)) if self.multi_entry => {
                 Ok(keys.into_iter().map(IndexKey::Key).collect())
             }

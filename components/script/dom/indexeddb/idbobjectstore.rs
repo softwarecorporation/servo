@@ -419,7 +419,7 @@ impl IDBObjectStore {
         if let Some(key_path) = self.key_path.as_ref() {
             // Step 11.1. Let kpk be the result of extracting a key from a value using a key
             // path with clone and store’s key path. Rethrow any exceptions.
-            match extract_key(cx, value, key_path, None)? {
+            match extract_key(cx, value, key_path, false)? {
                 // Step 11.2. If kpk is invalid, throw a "DataError" DOMException.
                 ExtractionResult::Invalid => return Err(Error::Data(None)),
                 // Step 11.3. If kpk is not failure, let key be kpk.

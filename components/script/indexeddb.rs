@@ -291,177 +291,140 @@ pub(crate) enum EvaluationResult {
 
 /// <https://www.w3.org/TR/IndexedDB-3/#evaluate-a-key-path-on-a-value>
 #[expect(unsafe_code)]
-pub(crate) fn evaluate_key_path_on_value(
+fn evaluate_key_path_on_value(
     cx: &mut JSContext,
     value: HandleValue,
-    key_path: &KeyPath,
+    key_path: &DOMString,
     mut return_val: MutableHandleValue,
 ) -> Result<EvaluationResult, Error> {
-    match key_path {
-        // Step 1. If keyPath is a list of strings, then:
-        KeyPath::StringSequence(key_path) => {
-            let mut result = Vec::with_capacity(key_path.len());
-            for item in key_path {
-                // Step 1.3.1. Let key be the result of recursively running the steps to evaluate a key
-                // path on a value using item as keyPath and value as value.
-                // Step 1.3.2. Assert: key is not an abrupt completion.
-                // Step 1.3.3. If key is failure, abort the overall algorithm and return failure.
-                rooted!(&in(cx) let mut key = UndefinedValue());
-                if let EvaluationResult::Failure = evaluate_key_path_on_value(
-                    cx,
-                    value,
-                    &KeyPath::String(item.clone()),
-                    key.handle_mut(),
-                )? {
-                    return Ok(EvaluationResult::Failure);
-                };
-
-                result.push(key.get());
-            }
-            return_val.set(js::v8_glue::sequence_to_jsval(result));
-        },
-        KeyPath::String(key_path) => {
-            // Step 2. If keyPath is the empty string, return value and skip the remaining steps.
-            if key_path.is_empty() {
-                return_val.set(*value);
-                return Ok(EvaluationResult::Success);
-            }
-
-            // NOTE: Use current_value, instead of value described in spec, in the following steps.
-            rooted!(&in(cx) let mut current_value = *value);
-
-            // Step 3. Let identifiers be the result of strictly splitting keyPath on U+002E
-            // FULL STOP characters (.).
-            // Step 4. For each identifier of identifiers, jump to the appropriate step below:
-            for identifier in key_path.str().split('.') {
-                // If Type(value) is String, and identifier is "length"
-                if identifier == "length" && current_value.is_string() {
-                    // Let value be a Number equal to the number of elements in value.
-                    rooted!(&in(cx) let string_value = current_value.to_string());
-                    unsafe {
-                        let string_length = JS_GetStringLength(*string_value) as u64;
-                        string_length.safe_to_jsval(cx, current_value.handle_mut());
-                    }
-                    continue;
-                }
-
-                // If value is an Array and identifier is "length"
-                if identifier == "length" {
-                    let mut is_array = false;
-                    if unsafe { !IsArrayObject(cx, current_value.handle(), &mut is_array) } {
-                        return Err(Error::JSFailed);
-                    }
-                    if is_array {
-                        // Let value be ! ToLength(! Get(value, "length")).
-                        rooted!(&in(cx) let object = current_value.to_object());
-                        get_property_jsval(
-                            cx,
-                            object.handle(),
-                            c"length",
-                            current_value.handle_mut(),
-                        )?;
-
-                        continue;
-                    }
-                }
-
-                // If value is a Blob and identifier is "size"
-                if identifier == "size" &&
-                    let Ok(blob) =
-                        root_from_handlevalue::<Blob>(current_value.handle(), cx.into())
-                {
-                    // Let value be a Number equal to value’s size.
-                    blob.Size().safe_to_jsval(cx, current_value.handle_mut());
-
-                    continue;
-                }
-
-                // If value is a Blob and identifier is "type"
-                if identifier == "type" &&
-                    let Ok(blob) =
-                        root_from_handlevalue::<Blob>(current_value.handle(), cx.into())
-                {
-                    // Let value be a String equal to value’s type.
-                    blob.Type().safe_to_jsval(cx, current_value.handle_mut());
-
-                    continue;
-                }
-
-                // If value is a File and identifier is "name"
-                if identifier == "name" &&
-                    let Ok(file) =
-                        root_from_handlevalue::<File>(current_value.handle(), cx.into())
-                {
-                    // Let value be a String equal to value’s name.
-                    file.name().safe_to_jsval(cx, current_value.handle_mut());
-
-                    continue;
-                }
-
-                // If value is a File and identifier is "lastModified"
-                if identifier == "lastModified" &&
-                    let Ok(file) =
-                        root_from_handlevalue::<File>(current_value.handle(), cx.into())
-                {
-                    // Let value be a Number equal to value’s lastModified.
-                    file.LastModified()
-                        .safe_to_jsval(cx, current_value.handle_mut());
-
-                    continue;
-                }
-
-                // If value is a File and identifier is "lastModifiedDate"
-                if identifier == "lastModifiedDate" &&
-                    let Ok(file) =
-                        root_from_handlevalue::<File>(current_value.handle(), cx.into())
-                {
-                    // Let value be a new Date object with [[DateValue]] internal slot equal to value’s lastModified.
-                    js::v8_glue::new_date_object(file.LastModified() as f64)
-                        .safe_to_jsval(cx, current_value.handle_mut());
-
-                    continue;
-                }
-
-                // Otherwise
-                // If Type(value) is not Object, return failure.
-                if !current_value.is_object() {
-                    return Ok(EvaluationResult::Failure);
-                }
-
-                rooted!(&in(cx) let object = current_value.to_object());
-                let identifier_name =
-                    CString::new(identifier).expect("Failed to convert str to CString");
-
-                // Let hop be ! HasOwnProperty(value, identifier).
-                let hop = has_own_property(cx, object.handle(), identifier_name.as_c_str())
-                    .map_err(|_| Error::JSFailed)?;
-
-                // If hop is false, return failure.
-                if !hop {
-                    return Ok(EvaluationResult::Failure);
-                }
-
-                // Let value be ! Get(value, identifier).
-                get_property_jsval(
-                    cx,
-                    object.handle(),
-                    identifier_name.as_c_str(),
-                    current_value.handle_mut(),
-                )?;
-
-                // If value is undefined, return failure.
-                if current_value.get().is_undefined() {
-                    return Ok(EvaluationResult::Failure);
-                }
-            }
-
-            // Step 5. Assert: value is not an abrupt completion.
-            // Done within Step 4.
-
-            // Step 6. Return value.
-            return_val.set(*current_value);
-        },
+    // Step 2. If keyPath is the empty string, return value and skip the remaining steps.
+    if key_path.is_empty() {
+        return_val.set(*value);
+        return Ok(EvaluationResult::Success);
     }
+
+    // NOTE: Use current_value, instead of value described in spec, in the following steps.
+    rooted!(&in(cx) let mut current_value = *value);
+
+    // Step 3. Let identifiers be the result of strictly splitting keyPath on U+002E
+    // FULL STOP characters (.).
+    // Step 4. For each identifier of identifiers, jump to the appropriate step below:
+    for identifier in key_path.str().split('.') {
+        // If Type(value) is String, and identifier is "length"
+        if identifier == "length" && current_value.is_string() {
+            // Let value be a Number equal to the number of elements in value.
+            rooted!(&in(cx) let string_value = current_value.to_string());
+            unsafe {
+                let string_length = JS_GetStringLength(*string_value) as u64;
+                string_length.safe_to_jsval(cx, current_value.handle_mut());
+            }
+            continue;
+        }
+
+        // If value is an Array and identifier is "length"
+        if identifier == "length" {
+            let mut is_array = false;
+            if unsafe { !IsArrayObject(cx, current_value.handle(), &mut is_array) } {
+                return Err(Error::JSFailed);
+            }
+            if is_array {
+                // Let value be ! ToLength(! Get(value, "length")).
+                rooted!(&in(cx) let object = current_value.to_object());
+                get_property_jsval(cx, object.handle(), c"length", current_value.handle_mut())?;
+
+                continue;
+            }
+        }
+
+        // If value is a Blob and identifier is "size"
+        if identifier == "size"
+            && let Ok(blob) = root_from_handlevalue::<Blob>(current_value.handle(), cx.into())
+        {
+            // Let value be a Number equal to value’s size.
+            blob.Size().safe_to_jsval(cx, current_value.handle_mut());
+
+            continue;
+        }
+
+        // If value is a Blob and identifier is "type"
+        if identifier == "type"
+            && let Ok(blob) = root_from_handlevalue::<Blob>(current_value.handle(), cx.into())
+        {
+            // Let value be a String equal to value’s type.
+            blob.Type().safe_to_jsval(cx, current_value.handle_mut());
+
+            continue;
+        }
+
+        // If value is a File and identifier is "name"
+        if identifier == "name"
+            && let Ok(file) = root_from_handlevalue::<File>(current_value.handle(), cx.into())
+        {
+            // Let value be a String equal to value’s name.
+            file.name().safe_to_jsval(cx, current_value.handle_mut());
+
+            continue;
+        }
+
+        // If value is a File and identifier is "lastModified"
+        if identifier == "lastModified"
+            && let Ok(file) = root_from_handlevalue::<File>(current_value.handle(), cx.into())
+        {
+            // Let value be a Number equal to value’s lastModified.
+            file.LastModified()
+                .safe_to_jsval(cx, current_value.handle_mut());
+
+            continue;
+        }
+
+        // If value is a File and identifier is "lastModifiedDate"
+        if identifier == "lastModifiedDate"
+            && let Ok(file) = root_from_handlevalue::<File>(current_value.handle(), cx.into())
+        {
+            // Let value be a new Date object with [[DateValue]] internal slot equal to value’s lastModified.
+            js::v8_glue::new_date_object(file.LastModified() as f64)
+                .safe_to_jsval(cx, current_value.handle_mut());
+
+            continue;
+        }
+
+        // Otherwise
+        // If Type(value) is not Object, return failure.
+        if !current_value.is_object() {
+            return Ok(EvaluationResult::Failure);
+        }
+
+        rooted!(&in(cx) let object = current_value.to_object());
+        let identifier_name = CString::new(identifier).expect("Failed to convert str to CString");
+
+        // Let hop be ! HasOwnProperty(value, identifier).
+        let hop = has_own_property(cx, object.handle(), identifier_name.as_c_str())
+            .map_err(|_| Error::JSFailed)?;
+
+        // If hop is false, return failure.
+        if !hop {
+            return Ok(EvaluationResult::Failure);
+        }
+
+        // Let value be ! Get(value, identifier).
+        get_property_jsval(
+            cx,
+            object.handle(),
+            identifier_name.as_c_str(),
+            current_value.handle_mut(),
+        )?;
+
+        // If value is undefined, return failure.
+        if current_value.get().is_undefined() {
+            return Ok(EvaluationResult::Failure);
+        }
+    }
+
+    // Step 5. Assert: value is not an abrupt completion.
+    // Done within Step 4.
+
+    // Step 6. Return value.
+    return_val.set(*current_value);
     Ok(EvaluationResult::Success)
 }
 
@@ -532,7 +495,30 @@ pub(crate) fn extract_key(
     cx: &mut JSContext,
     value: HandleValue,
     key_path: &KeyPath,
-    multi_entry: Option<bool>,
+    multi_entry: bool,
+) -> Result<ExtractionResult, Error> {
+    match key_path {
+        KeyPath::String(path) => extract_single_key(cx, value, path, multi_entry),
+        KeyPath::StringSequence(paths) => {
+            // The source is already cloned. No script can observe the intermediate
+            // array, and compound paths never expand multi-entry keys.
+            let mut keys = Vec::with_capacity(paths.len());
+            for path in paths {
+                match extract_single_key(cx, value, path, false)? {
+                    ExtractionResult::Key(key) => keys.push(key),
+                    other => return Ok(other),
+                }
+            }
+            Ok(ExtractionResult::Key(IndexedDBKeyType::Array(keys)))
+        },
+    }
+}
+
+pub(crate) fn extract_single_key(
+    cx: &mut JSContext,
+    value: HandleValue,
+    key_path: &DOMString,
+    multi_entry: bool,
 ) -> Result<ExtractionResult, Error> {
     // Step 1. Let r be the result of running the steps to evaluate a key path on a value with
     // value and keyPath. Rethrow any exceptions.
@@ -547,7 +533,7 @@ pub(crate) fn extract_key(
     // Step 3. Let key be the result of running the steps to convert a value to a key with r if the
     // multiEntry flag is unset, and the result of running the steps to convert a value to a
     // multiEntry key with r otherwise. Rethrow any exceptions.
-    if multi_entry == Some(true)
+    if multi_entry
         && r.is_object()
         && let Some(len) = js::v8_glue::native_array_length(r.to_object())
     {
