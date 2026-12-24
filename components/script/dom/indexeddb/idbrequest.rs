@@ -8,7 +8,7 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::conversions::ToJSValConvertible;
 use js::jsapi::Heap;
-use js::jsval::{DoubleValue, JSVal, ObjectValue, UndefinedValue};
+use js::jsval::{DoubleValue, JSVal, NullValue, ObjectValue, UndefinedValue};
 use js::rust::HandleValue;
 use profile_traits::generic_callback::GenericCallback;
 use script_bindings::reflector::{DomObject, reflect_dom_object_with_cx};
@@ -34,7 +34,7 @@ use crate::dom::domexception::DOMException;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::indexeddb::idbcursor::{IterationParam, iterate_cursor};
+use crate::dom::indexeddb::idbcursor::{IDBCursor, iterate_cursor};
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
@@ -44,7 +44,7 @@ use crate::realms::enter_auto_realm;
 #[derive(Clone)]
 struct RequestListener {
     request: Trusted<IDBRequest>,
-    iteration_param: Option<IterationParam>,
+    iteration_param: Option<Trusted<IDBCursor>>,
     request_id: u64,
 }
 
@@ -54,7 +54,7 @@ pub enum IdbResult {
     Value(Vec<u8>),
     Values(Vec<Vec<u8>>),
     Count(u64),
-    Iterate(Vec<IndexedDBRecord>),
+    Iterate(Option<IndexedDBRecord>),
     Error(Error),
     None,
 }
@@ -87,13 +87,15 @@ impl From<PutItemResult> for IdbResult {
     fn from(value: PutItemResult) -> Self {
         match value {
             PutItemResult::Key(key) => Self::Key(key),
-            PutItemResult::CannotOverwrite => Self::Error(Error::Constraint(None)),
+            PutItemResult::CannotOverwrite | PutItemResult::KeyGeneratorExhausted => {
+                Self::Error(Error::Constraint(None))
+            },
         }
     }
 }
 
-impl From<Vec<IndexedDBRecord>> for IdbResult {
-    fn from(value: Vec<IndexedDBRecord>) -> Self {
+impl From<Option<IndexedDBRecord>> for IdbResult {
+    fn from(value: Option<IndexedDBRecord>) -> Self {
         Self::Iterate(value)
     }
 }
@@ -211,11 +213,11 @@ impl RequestListener {
                 IdbResult::Count(count) => {
                     answer.handle_mut().set(DoubleValue(count as f64));
                 },
-                IdbResult::Iterate(records) => {
+                IdbResult::Iterate(record) => {
                     let param = self.iteration_param.as_ref().expect(
                         "iteration_param must be provided by IDBRequest::execute_async for Iterate",
                     );
-                    let cursor = match iterate_cursor(&global, cx, param, records) {
+                    let cursor = match iterate_cursor(&global, cx, param, record) {
                         Ok(cursor) => cursor,
                         Err(e) => {
                             warn!("Error reading structuredclone data");
@@ -242,6 +244,8 @@ impl RequestListener {
                                     .set(ObjectValue(*cursor.reflector().get_jsobject()));
                             },
                         }
+                    } else {
+                        answer.handle_mut().set(NullValue());
                     }
                 },
                 IdbResult::None => {
@@ -462,7 +466,7 @@ impl IDBRequest {
         source: &IDBObjectStore,
         operation_fn: F,
         request: Option<DomRoot<IDBRequest>>,
-        iteration_param: Option<IterationParam>,
+        iteration_param: Option<Trusted<IDBCursor>>,
     ) -> Fallible<DomRoot<IDBRequest>>
     where
         T: Into<IdbResult> + for<'a> Deserialize<'a> + Serialize + Send + Sync + 'static,
@@ -485,6 +489,9 @@ impl IDBRequest {
             new_request.set_transaction(&transaction);
             new_request
         });
+
+        // Cursor iteration reuses the request that just fired success.
+        request.ready_state.set(IDBRequestReadyState::Pending);
 
         // Step 4: Add request to the end of transaction’s request list.
         transaction.add_request(&request);

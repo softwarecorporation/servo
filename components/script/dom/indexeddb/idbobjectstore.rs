@@ -37,7 +37,7 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::structuredclone;
 use crate::dom::domstringlist::DOMStringList;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::indexeddb::idbcursor::{IDBCursor, IterationParam, ObjectStoreOrIndex};
+use crate::dom::indexeddb::idbcursor::{IDBCursor, ObjectStoreOrIndex};
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
 use crate::dom::indexeddb::idbindex::IDBIndex;
 use crate::dom::indexeddb::idbrequest::IDBRequest;
@@ -270,23 +270,13 @@ impl IDBObjectStore {
     }
 
     /// <https://w3c.github.io/IndexedDB/#generate-a-key>
-    fn generate_key_for_put(&self) -> Fallible<(IndexedDBKeyType, i64)> {
-        // Step 1. Let generator be store's key generator.
-        let Some(current_number) = self.key_generator_current_number.get() else {
-            return Err(Error::Data(None));
-        };
-        // Step 2. Let key be generator's current number.
-        let key = current_number as f64;
-        // Step 3. If key is greater than 2^53 (9007199254740992), then return failure.
-        if key > 9_007_199_254_740_992.0 {
-            return Err(Error::Constraint(None));
+    fn generate_key_for_put(&self) -> Option<(IndexedDBKeyType, i64)> {
+        let current = self.key_generator_current_number.get()?;
+        // Check before conversion: 2^53 + 1 rounds back to 2^53 as an f64.
+        if current > indexeddb::MAX_GENERATED_KEY {
+            return None;
         }
-        // Step 4. Increase generator's current number by 1.
-        let next_current_number = current_number
-            .checked_add(1)
-            .ok_or(Error::Constraint(None))?;
-        // Step 5. Return key.
-        Ok((IndexedDBKeyType::Number(key), next_current_number))
+        Some((IndexedDBKeyType::Number(current as f64), current + 1))
     }
 
     /// <https://w3c.github.io/IndexedDB/#possibly-update-the-key-generator>
@@ -296,25 +286,11 @@ impl IDBObjectStore {
             return None;
         };
 
-        // Step 2. Let value be the value of key.
-        let mut value = *number;
-        // Step 3. Set value to the minimum of value and 2^53 (9007199254740992).
-        value = value.min(9_007_199_254_740_992.0);
-        // Step 4. Set value to the largest integer not greater than value.
-        value = value.floor();
-        // Step 5. Let generator be store's key generator.
+        // Clamp only the generator, not the explicit key. Increment in integer
+        // space so even +Infinity advances the counter to exactly 2^53 + 1.
+        let value = number.min(indexeddb::MAX_GENERATED_KEY as f64).floor() as i64;
         let current_number = self.key_generator_current_number.get()?;
-        // Step 6. If value is greater than or equal to generator's current number,
-        // then set generator's current number to value + 1.
-        if value < current_number as f64 {
-            return None;
-        }
-
-        let next = value + 1.0;
-        if next > i64::MAX as f64 {
-            return Some(i64::MAX);
-        }
-        Some(next as i64)
+        (value >= current_number).then_some(value + 1)
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#object-store-in-line-keys>
@@ -322,7 +298,7 @@ impl IDBObjectStore {
         self.key_path.is_some()
     }
 
-    fn verify_not_deleted(&self) -> ErrorResult {
+    pub(super) fn verify_not_deleted(&self) -> ErrorResult {
         let db = self.transaction.Db();
         if !db.object_store_exists(&self.name.borrow()) {
             return Err(Error::InvalidState(None));
@@ -331,7 +307,7 @@ impl IDBObjectStore {
     }
 
     /// Checks if the transaction is active, throwing a "TransactionInactiveError" DOMException if not.
-    fn check_transaction_active(&self) -> Fallible<()> {
+    pub(super) fn check_transaction_active(&self) -> Fallible<()> {
         // Let transaction be this object store handle's transaction.
         let transaction = &self.transaction;
 
@@ -443,19 +419,22 @@ impl IDBObjectStore {
                             return Err(Error::Data(None));
                         }
 
-                        // Prepares the generated key and injected clone here so Step 12 can
-                        // pass the final key/value pair to the storage backend.
-                        let (generated_key, next_current_number) = self.generate_key_for_put()?;
-                        if !inject_key_into_value(
-                            cx,
-                            cloned_js_value.handle(),
-                            &generated_key,
-                            key_path,
-                        )? {
-                            return Err(Error::Data(None));
+                        // On exhaustion queue the request without an inline key.
+                        // Storage must report ConstraintError asynchronously, in order.
+                        if let Some((generated_key, next_current_number)) =
+                            self.generate_key_for_put()
+                        {
+                            if !inject_key_into_value(
+                                cx,
+                                cloned_js_value.handle(),
+                                &generated_key,
+                                key_path,
+                            )? {
+                                return Err(Error::Data(None));
+                            }
+                            serialized_key = Some(generated_key);
+                            key_generator_current_number_for_put = Some(next_current_number);
                         }
-                        serialized_key = Some(generated_key);
-                        key_generator_current_number_for_put = Some(next_current_number);
                     },
                 }
 
@@ -552,13 +531,6 @@ impl IDBObjectStore {
         // created by these steps. The steps are run with this object store handle as source and
         // the steps to iterate a cursor as operation, using the current Realm as targetRealm, and
         // cursor.
-        let iteration_param = IterationParam {
-            cursor: Trusted::new(&cursor),
-            key: None,
-            primary_key: None,
-            count: None,
-        };
-
         IDBRequest::execute_async(
             cx,
             self,
@@ -566,10 +538,13 @@ impl IDBObjectStore {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
                     key_range: range,
+                    reverse: cursor.reverse(),
+                    key_only,
+                    offset: 0,
                 })
             },
             None,
-            Some(iteration_param),
+            Some(Trusted::new(&cursor)),
         )
         .inspect(|request| cursor.set_request(request))
     }

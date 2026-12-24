@@ -13,7 +13,7 @@ use servo_base::threadpool::ThreadPool;
 use storage_traits::indexeddb::{
     AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, BackendError,
     CreateObjectResult, IndexedDBIndex, IndexedDBKeyRange, IndexedDBKeyType, IndexedDBRecord,
-    IndexedDBTxnMode, KeyPath, PutItemResult,
+    IndexedDBTxnMode, KeyPath, MAX_GENERATED_KEY, PutItemResult,
 };
 
 use crate::indexeddb::IndexedDBDescription;
@@ -190,7 +190,8 @@ impl SqliteEngine {
                 object_data_model::Column::Key,
                 object_data_model::Column::Data,
             ])
-            .and_where(query.and(Expr::col(object_data_model::Column::ObjectStoreId).is(store.id)));
+            .and_where(query.and(Expr::col(object_data_model::Column::ObjectStoreId).is(store.id)))
+            .order_by(object_data_model::Column::Key, sea_query::Order::Asc);
         if let Some(count) = count {
             sql_query.limit(count as u64);
         }
@@ -224,14 +225,42 @@ impl SqliteEngine {
             .map(|models| models.into_iter().map(|m| m.data).collect())
     }
 
-    #[expect(clippy::type_complexity)]
-    fn get_all_records(
+    fn cursor_record(
         connection: &Connection,
         store: object_store_model::Model,
         key_range: IndexedDBKeyRange,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
-        Self::get_all(connection, store, key_range, None)
-            .map(|models| models.into_iter().map(|m| (m.key, m.data)).collect())
+        reverse: bool,
+        key_only: bool,
+        offset: u32,
+    ) -> Result<Option<IndexedDBRecord>, Error> {
+        use object_data_model::Column;
+        use sea_query::Order;
+
+        // Seek on the (object_store_id, key) primary key. Reissue the query at
+        // each step so writes earlier in the transaction remain visible.
+        let mut query = sea_query::Query::select();
+        query.from(Column::Table).column(Column::Key);
+        if !key_only {
+            query.column(Column::Data);
+        }
+        let (sql, values) = query
+            .and_where(range_to_query(key_range).and(Expr::col(Column::ObjectStoreId).is(store.id)))
+            .order_by(Column::Key, if reverse { Order::Desc } else { Order::Asc })
+            .limit(1)
+            .offset(u64::from(offset))
+            .build_rusqlite(SqliteQueryBuilder);
+        connection
+            .prepare_cached(&sql)?
+            .query_row(&*values.as_params(), |row| {
+                let key =
+                    encoding::deserialize(row.get_ref(0)?.as_blob()?).ok_or(Error::InvalidQuery)?;
+                Ok(IndexedDBRecord {
+                    primary_key: key.clone(),
+                    key,
+                    value: if key_only { Vec::new() } else { row.get(1)? },
+                })
+            })
+            .optional()
     }
 
     fn put_item(
@@ -450,21 +479,19 @@ impl KvsEngine for SqliteEngine {
                                     }
                                     continue;
                                 }
-                                let Some(next_key_generator_current_number) =
-                                    object_store.auto_increment.checked_add(1)
-                                else {
-                                    if let Err(error) = callback.send(Err(BackendError::DbErr(
-                                        "Key generator overflow".to_string(),
-                                    ))) {
-                                        warn!(
-                                            "Failed to send PutItem key generator overflow error: {error:?}"
-                                        );
-                                    }
+                                // Script injects all successful inline keys. A missing
+                                // inline key signals exhaustion; never store that clone.
+                                // Out-of-line keys are generated here, before conversion
+                                // to f64 can round the exhausted counter down to 2^53.
+                                if object_store.key_path.is_some() ||
+                                    object_store.auto_increment > MAX_GENERATED_KEY
+                                {
+                                    let _ = callback.send(Ok(PutItemResult::KeyGeneratorExhausted));
                                     continue;
-                                };
+                                }
                                 (
                                     IndexedDBKeyType::Number(object_store.auto_increment as f64),
-                                    Some(next_key_generator_current_number),
+                                    Some(object_store.auto_increment + 1),
                                 )
                             },
                         };
@@ -536,19 +563,12 @@ impl KvsEngine for SqliteEngine {
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                         callback,
                         key_range,
+                        reverse,
+                        key_only,
+                        offset,
                     }) => {
                         let _ = callback.send(
-                            Self::get_all_records(&connection, object_store, key_range)
-                                .map(|records| {
-                                    records
-                                        .into_iter()
-                                        .map(|(key, data)| IndexedDBRecord {
-                                            key: encoding::deserialize(&key).unwrap(),
-                                            primary_key: encoding::deserialize(&key).unwrap(),
-                                            value: data,
-                                        })
-                                        .collect()
-                                })
+                            Self::cursor_record(&connection, object_store, key_range, reverse, key_only, offset)
                                 .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
                         );
                     },

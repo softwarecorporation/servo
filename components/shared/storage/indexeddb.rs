@@ -276,10 +276,15 @@ pub struct IndexedDBObjectStore {
     pub indexes: Vec<IndexedDBIndex>,
 }
 
+/// The last generated key is valid; the next counter value must stay an integer.
+/// <https://w3c.github.io/IndexedDB/#generate-a-key>
+pub const MAX_GENERATED_KEY: i64 = 1 << 53;
+
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
 pub enum PutItemResult {
     Key(IndexedDBKeyType),
     CannotOverwrite,
+    KeyGeneratorExhausted,
 }
 
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -310,8 +315,11 @@ pub enum AsyncReadOnlyOperation {
         key_range: IndexedDBKeyRange,
     },
     Iterate {
-        callback: GenericCallback<BackendResult<Vec<IndexedDBRecord>>>,
+        callback: GenericCallback<BackendResult<Option<IndexedDBRecord>>>,
         key_range: IndexedDBKeyRange,
+        reverse: bool,
+        key_only: bool,
+        offset: u32,
     },
 }
 
