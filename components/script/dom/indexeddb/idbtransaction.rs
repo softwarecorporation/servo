@@ -209,8 +209,9 @@ impl IDBTransaction {
         self.abort_initiated.get()
     }
 
-    pub(crate) fn is_finished(&self) -> bool {
-        self.finished.get()
+    pub(crate) fn can_lookup_handles(&self) -> bool {
+        // Abort closes handle lookup synchronously, before the abort event runs.
+        !self.finished.get() && !self.abort_initiated.get()
     }
 
     pub(crate) fn set_cleanup_event_loop(&self) {
@@ -676,7 +677,7 @@ impl IDBTransactionMethods<crate::DomTypeHolder> for IDBTransaction {
         name: DOMString,
     ) -> Fallible<DomRoot<IDBObjectStore>> {
         // Step 1: If transaction has finished, throw an "InvalidStateError" DOMException.
-        if self.finished.get() || self.abort_initiated.get() {
+        if !self.can_lookup_handles() {
             return Err(Error::InvalidState(None));
         }
 
