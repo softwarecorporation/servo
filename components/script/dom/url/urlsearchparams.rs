@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
+
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::rust::HandleObject;
@@ -27,6 +29,8 @@ pub(crate) struct URLSearchParams {
     list: DomRefCell<Vec<(String, String)>>,
     /// <https://url.spec.whatwg.org/#concept-urlsearchparams-url-object>
     url: MutableWeakRef<URL>,
+    // A query parsed from href or search can still contain %20 instead of +.
+    query_is_form_encoded: Cell<bool>,
 }
 
 impl URLSearchParams {
@@ -35,6 +39,7 @@ impl URLSearchParams {
             reflector_: Reflector::new(),
             list: DomRefCell::new(url.map_or(Vec::new(), |url| url.query_pairs())),
             url: MutableWeakRef::new(url),
+            query_is_form_encoded: Cell::new(false),
         }
     }
 
@@ -62,6 +67,7 @@ impl URLSearchParams {
 
     pub(crate) fn set_list(&self, list: Vec<(String, String)>) {
         *self.list.borrow_mut() = list;
+        self.query_is_form_encoded.set(false);
     }
 }
 
@@ -120,10 +126,14 @@ impl URLSearchParamsMethods<crate::DomTypeHolder> for URLSearchParams {
 
     /// <https://url.spec.whatwg.org/#dom-urlsearchparams-append>
     fn Append(&self, name: USVString, value: USVString) {
-        // Step 1.
         self.list.borrow_mut().push((name.0, value.0));
-        // Step 2.
-        self.update_steps();
+        if !self.query_is_form_encoded.get() {
+            self.update_steps();
+        } else if let Some(url) = self.url.root() {
+            let list = self.list.borrow();
+            let (name, value) = list.last().expect("just appended a query pair");
+            url.append_query_pair(name, value);
+        }
     }
 
     /// <https://url.spec.whatwg.org/#dom-urlsearchparams-delete>
@@ -225,7 +235,8 @@ impl URLSearchParams {
     /// <https://url.spec.whatwg.org/#concept-urlsearchparams-update>
     fn update_steps(&self) {
         if let Some(url) = self.url.root() {
-            url.set_query_pairs(&self.list.borrow())
+            url.set_query_pairs(&self.list.borrow());
+            self.query_is_form_encoded.set(true);
         }
     }
 }

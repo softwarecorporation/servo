@@ -70,6 +70,14 @@ impl URL {
         self.url.borrow().origin()
     }
 
+    pub(crate) fn append_query_pair(&self, name: &str, value: &str) {
+        self.url
+            .borrow_mut()
+            .as_mut_url()
+            .query_pairs_mut()
+            .append_pair(name, value);
+    }
+
     pub(crate) fn set_query_pairs(&self, pairs: &[(String, String)]) {
         let mut url = self.url.borrow_mut();
 
