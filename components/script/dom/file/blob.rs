@@ -91,6 +91,33 @@ impl Blob {
     pub(crate) fn get_stream(&self, cx: &mut JSContext) -> Fallible<DomRoot<ReadableStream>> {
         self.global().get_blob_stream(cx, &self.blob_id)
     }
+
+    fn read_all_bytes(
+        &self,
+        cx: &mut CurrentRealm,
+        resolve: fn(&mut JSContext, &Promise, Vec<u8>),
+    ) -> Rc<Promise> {
+        let promise = Promise::new_in_realm(cx);
+        let reader = match self
+            .get_stream(cx)
+            .and_then(|s| s.acquire_default_reader(cx))
+        {
+            Ok(reader) => reader,
+            Err(error) => {
+                promise.reject_error(cx, error);
+                return promise;
+            },
+        };
+
+        let success_promise = promise.clone();
+        let failure_promise = promise.clone();
+        reader.read_all_bytes(
+            cx,
+            Rc::new(move |cx, bytes| resolve(cx, &success_promise, bytes)),
+            Rc::new(move |cx, value| failure_promise.reject(cx, value)),
+        );
+        promise
+    }
 }
 
 impl Serializable for Blob {
@@ -314,9 +341,11 @@ impl BlobMethods<crate::DomTypeHolder> for Blob {
         // to keep the blob ancestry chain short.
         let (parent, range) = match *global.get_blob_data(&self.blob_id) {
             BlobData::Sliced(grandparent, parent_range) => {
+                let parent = parent_range.to_abs_range(global.get_blob_size(&grandparent) as usize);
+                let child = RelativePos::from_opts(start, end).to_abs_range(parent.len());
                 let range = RelativePos {
-                    start: parent_range.start + start.unwrap_or_default(),
-                    end: end.map(|end| end + parent_range.start).or(parent_range.end),
+                    start: (parent.start + child.start) as i64,
+                    end: Some((parent.start + child.end) as i64),
                 };
                 (grandparent, range)
             },
@@ -329,89 +358,24 @@ impl BlobMethods<crate::DomTypeHolder> for Blob {
 
     /// <https://w3c.github.io/FileAPI/#text-method-algo>
     fn Text(&self, cx: &mut CurrentRealm) -> Rc<Promise> {
-        let global = self.global();
-        let p = Promise::new_in_realm(cx);
-        let id = self.get_blob_url_id();
-        global.read_file_async(
-            id,
-            p.clone(),
-            Box::new(|cx, promise, bytes| match bytes {
-                Ok(b) => {
-                    let (text, _) = UTF_8.decode_with_bom_removal(&b);
-                    let text = DOMString::from(text);
-                    promise.resolve_native(cx, &text);
-                },
-                Err(e) => {
-                    promise.reject_error(cx, e);
-                },
-            }),
-        );
-        p
+        self.read_all_bytes(cx, |cx, promise, bytes| {
+            let (text, _) = UTF_8.decode_with_bom_removal(&bytes);
+            promise.resolve_native(cx, &DOMString::from(text));
+        })
     }
 
     /// <https://w3c.github.io/FileAPI/#arraybuffer-method-algo>
     fn ArrayBuffer(&self, cx: &mut CurrentRealm) -> Rc<Promise> {
-        let promise = Promise::new_in_realm(cx);
-
-        // 1. Let stream be the result of calling get stream on this.
-        let stream = self.get_stream(cx);
-
-        // 2. Let reader be the result of getting a reader from stream.
-        //    If that threw an exception, return a new promise rejected with that exception.
-        let reader = match stream.and_then(|s| s.acquire_default_reader(cx)) {
-            Ok(reader) => reader,
-            Err(error) => {
-                promise.reject_error(cx, error);
-                return promise;
-            },
-        };
-
-        // 3. Let promise be the result of reading all bytes from stream with reader.
-        let success_promise = promise.clone();
-        let failure_promise = promise.clone();
-        reader.read_all_bytes(
-            cx,
-            Rc::new(move |cx, bytes| {
-                success_promise.resolve_bytes(cx, bytes, BinaryResult::ArrayBuffer);
-            }),
-            Rc::new(move |cx, value| {
-                failure_promise.reject(cx, value);
-            }),
-        );
-
-        promise
+        self.read_all_bytes(cx, |cx, promise, bytes| {
+            promise.resolve_bytes(cx, bytes, BinaryResult::ArrayBuffer);
+        })
     }
 
     /// <https://w3c.github.io/FileAPI/#dom-blob-bytes>
     fn Bytes(&self, cx: &mut CurrentRealm) -> Rc<Promise> {
-        let p = Promise::new_in_realm(cx);
-
-        // 1. Let stream be the result of calling get stream on this.
-        let stream = self.get_stream(cx);
-
-        // 2. Let reader be the result of getting a reader from stream.
-        //    If that threw an exception, return a new promise rejected with that exception.
-        let reader = match stream.and_then(|s| s.acquire_default_reader(cx)) {
-            Ok(r) => r,
-            Err(e) => {
-                p.reject_error(cx, e);
-                return p;
-            },
-        };
-
-        // 3. Let promise be the result of reading all bytes from stream with reader.
-        let p_success = p.clone();
-        let p_failure = p.clone();
-        reader.read_all_bytes(
-            cx,
-            Rc::new(move |cx, bytes| {
-                p_success.resolve_bytes(cx, bytes, BinaryResult::Uint8Array);
-            }),
-            Rc::new(move |cx, v| {
-                p_failure.reject(cx, v);
-            }),
-        );
-        p
+        self.read_all_bytes(cx, |cx, promise, bytes| {
+            promise.resolve_bytes(cx, bytes, BinaryResult::Uint8Array);
+        })
     }
 }
 

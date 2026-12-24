@@ -134,11 +134,17 @@ impl StreamResolver {
         })
     }
 
-    /// A pipe may inspect a settled write after the binding has returned.
-    pub fn retained_promise(&self) -> *mut JSObject {
+    pub fn mark_handled(&self) {
         with_scope(|scope| {
             let resolver = v8::Local::new(scope, &self.0);
-            store_object(scope, resolver.get_promise(scope).into())
+            resolver.get_promise(scope).mark_as_handled();
+        });
+    }
+
+    pub fn is_pending(&self) -> bool {
+        with_scope(|scope| {
+            let resolver = v8::Local::new(scope, &self.0);
+            resolver.get_promise(scope).state() == v8::PromiseState::Pending
         })
     }
 
@@ -272,9 +278,17 @@ fn react<H: Reaction, const REJECT: bool>(
     leave_realm(previous);
 }
 
-pub fn observe<H: Reaction>(object: *mut JSObject, holder: *mut JSObject) -> bool {
+pub enum PromiseSource<'a> {
+    Object(*mut JSObject),
+    Write(&'a StreamResolver),
+}
+
+pub fn observe<H: Reaction>(source: PromiseSource, holder: *mut JSObject) -> bool {
     enqueue(|scope| {
-        let promise = promise(scope, object)?;
+        let promise = match source {
+            PromiseSource::Object(object) => promise(scope, object)?,
+            PromiseSource::Write(write) => v8::Local::new(scope, &write.0).get_promise(scope),
+        };
         let data = object_value(scope, holder)?;
         let resolve = v8::Function::builder(react::<H, false>)
             .data(data)

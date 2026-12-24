@@ -8,7 +8,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CStr;
 use std::mem;
-use std::ops::{Deref, Index};
+use std::ops::{Deref, Range};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,8 +98,7 @@ use crate::dom::bindings::error::{
 };
 use crate::dom::bindings::frozenarray::CachedFrozenArray;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
-use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::settings_stack::{entry_global, incumbent_global};
 use crate::dom::bindings::str::DOMString;
@@ -122,7 +121,6 @@ use crate::dom::messageport::MessagePort;
 use crate::dom::paintworkletglobalscope::PaintWorkletGlobalScope;
 use crate::dom::performance::performance::Performance;
 use crate::dom::performance::performanceentry::EntryType;
-use crate::dom::promise::Promise;
 use crate::dom::readablestream::{CrossRealmTransformReadable, ReadableStream};
 use crate::dom::serviceworker::ServiceWorker;
 use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
@@ -406,26 +404,11 @@ struct BroadcastListener {
     context: Trusted<GlobalScope>,
 }
 
-type FileListenerCallback =
-    Box<dyn Fn(&mut js::context::JSContext, Rc<Promise>, Fallible<Vec<u8>>) + Send>;
-
 /// A wrapper for the handling of file data received by the ipc router
 struct FileListener {
-    /// State should progress as either of:
-    /// - Some(Empty) => Some(Receiving) => None
-    /// - Some(Empty) => None
-    state: Option<FileListenerState>,
+    stream: Trusted<ReadableStream>,
+    remaining: Range<usize>,
     task_source: SendableTaskSource,
-}
-
-enum FileListenerTarget {
-    Promise(TrustedPromise, FileListenerCallback),
-    Stream(Trusted<ReadableStream>),
-}
-
-enum FileListenerState {
-    Empty(FileListenerTarget),
-    Receiving(Vec<u8>, FileListenerTarget),
 }
 
 #[derive(JSTraceable, MallocSizeOf)]
@@ -455,7 +438,7 @@ pub(crate) struct BlobInfo {
 /// or the file-id.
 enum BlobResult {
     Bytes(Vec<u8>),
-    File(Uuid, usize),
+    File(Uuid, Range<usize>),
 }
 
 /// Data representing a message-port managed by this global.
@@ -605,119 +588,39 @@ impl MessageListener {
     }
 }
 
-/// Callback used to enqueue file chunks to streams as part of FileListener.
-fn stream_handle_incoming(
-    cx: &mut js::context::JSContext,
-    stream: &ReadableStream,
-    bytes: Fallible<Vec<u8>>,
-) {
-    match bytes {
-        Ok(b) => {
-            stream.enqueue_native(cx, b);
-        },
-        Err(e) => {
-            stream.error_native(cx, e);
-        },
-    }
-}
-
-/// Callback used to close streams as part of FileListener.
-fn stream_handle_eof(cx: &mut js::context::JSContext, stream: &ReadableStream) {
-    stream.controller_close_native(cx);
-}
-
 impl FileListener {
+    fn enqueue(&mut self, mut bytes: Vec<u8>) {
+        let remaining = &mut self.remaining;
+        let len = bytes.len();
+        bytes.truncate(remaining.end);
+        bytes.drain(..remaining.start.min(bytes.len()));
+        remaining.start = remaining.start.saturating_sub(len);
+        remaining.end = remaining.end.saturating_sub(len);
+        if bytes.is_empty() {
+            return;
+        }
+        let trusted = self.stream.clone();
+        self.task_source
+            .queue(task!(enqueue_stream_chunk: move |cx| {
+                trusted.root().enqueue_native(cx, bytes);
+            }));
+    }
+
     fn handle(&mut self, msg: FileManagerResult<ReadFileProgress>) {
         match msg {
-            Ok(ReadFileProgress::Meta(blob_buf)) => match self.state.take() {
-                Some(FileListenerState::Empty(target)) => {
-                    let bytes = if let FileListenerTarget::Stream(ref trusted_stream) = target {
-                        let trusted = trusted_stream.clone();
-
-                        let task = task!(enqueue_stream_chunk: move |cx| {
-                            let stream = trusted.root();
-                            stream_handle_incoming(cx, &stream, Ok(blob_buf.bytes));
-                        });
-                        self.task_source.queue(task);
-
-                        Vec::with_capacity(0)
-                    } else {
-                        blob_buf.bytes
-                    };
-
-                    self.state = Some(FileListenerState::Receiving(bytes, target));
-                },
-                _ => panic!(
-                    "Unexpected FileListenerState when receiving ReadFileProgress::Meta msg."
-                ),
+            Ok(ReadFileProgress::Meta(blob_buf)) => self.enqueue(blob_buf.bytes),
+            Ok(ReadFileProgress::Partial(bytes)) => self.enqueue(bytes),
+            Ok(ReadFileProgress::EOF) => {
+                let trusted = self.stream.clone();
+                self.task_source.queue(task!(close_stream: move |cx| {
+                    trusted.root().controller_close_native(cx);
+                }));
             },
-            Ok(ReadFileProgress::Partial(mut bytes_in)) => match self.state.take() {
-                Some(FileListenerState::Receiving(mut bytes, target)) => {
-                    if let FileListenerTarget::Stream(ref trusted_stream) = target {
-                        let trusted = trusted_stream.clone();
-
-                        let task = task!(enqueue_stream_chunk: move |cx| {
-                            let stream = trusted.root();
-                            stream_handle_incoming(cx, &stream, Ok(bytes_in));
-                        });
-
-                        self.task_source.queue(task);
-                    } else {
-                        bytes.append(&mut bytes_in);
-                    };
-
-                    self.state = Some(FileListenerState::Receiving(bytes, target));
-                },
-                _ => panic!(
-                    "Unexpected FileListenerState when receiving ReadFileProgress::Partial msg."
-                ),
-            },
-            Ok(ReadFileProgress::EOF) => match self.state.take() {
-                Some(FileListenerState::Receiving(bytes, target)) => match target {
-                    FileListenerTarget::Promise(trusted_promise, callback) => {
-                        let task = task!(resolve_promise: move |cx| {
-                            let promise = trusted_promise.root();
-                            let mut realm = enter_auto_realm(cx, &*promise.global());
-                            callback(&mut realm, promise, Ok(bytes));
-                        });
-
-                        self.task_source.queue(task);
-                    },
-                    FileListenerTarget::Stream(trusted_stream) => {
-                        let task = task!(enqueue_stream_chunk: move |cx| {
-                            let stream = trusted_stream.root();
-                            stream_handle_eof(cx, &stream);
-                        });
-
-                        self.task_source.queue(task);
-                    },
-                },
-                _ => {
-                    panic!("Unexpected FileListenerState when receiving ReadFileProgress::EOF msg.")
-                },
-            },
-            Err(_) => match self.state.take() {
-                Some(FileListenerState::Receiving(_, target)) |
-                Some(FileListenerState::Empty(target)) => {
-                    let error = Err(Error::Network(None));
-
-                    match target {
-                        FileListenerTarget::Promise(trusted_promise, callback) => {
-                            self.task_source.queue(task!(reject_promise: move |cx| {
-                                let promise = trusted_promise.root();
-                                let mut realm = enter_auto_realm(cx, &*promise.global());
-                                callback(&mut realm, promise, error);
-                            }));
-                        },
-                        FileListenerTarget::Stream(trusted_stream) => {
-                            self.task_source.queue(task!(error_stream: move |cx| {
-                                let stream = trusted_stream.root();
-                                stream_handle_incoming(cx, &stream, error);
-                            }));
-                        },
-                    }
-                },
-                _ => panic!("Unexpected FileListenerState when receiving Err msg."),
+            Err(_) => {
+                let trusted = self.stream.clone();
+                self.task_source.queue(task!(error_stream: move |cx| {
+                    trusted.root().error_native(cx, Error::Network(None));
+                }));
             },
         }
     }
@@ -1904,22 +1807,11 @@ impl GlobalScope {
         let _ = rx.recv();
     }
 
-    /// Get a slice to the inner data of a Blob,
-    /// In the case of a File-backed blob, this might incur synchronous read and caching.
-    pub(crate) fn get_blob_bytes(&self, blob_id: &BlobId) -> Result<Vec<u8>, ()> {
-        let parent = {
-            match *self.get_blob_data(blob_id) {
-                BlobData::Sliced(parent, rel_pos) => Some((parent, rel_pos)),
-                _ => None,
-            }
-        };
-
-        match parent {
-            Some((parent_id, rel_pos)) => self.get_blob_bytes_non_sliced(&parent_id).map(|v| {
-                let range = rel_pos.to_abs_range(v.len());
-                v.index(range).to_vec()
-            }),
-            None => self.get_blob_bytes_non_sliced(blob_id),
+    fn blob_source(&self, blob_id: &BlobId) -> (Ref<'_, BlobData>, RelativePos) {
+        let data = self.get_blob_data(blob_id);
+        match *data {
+            BlobData::Sliced(parent, position) => (self.get_blob_data(&parent), position),
+            _ => (data, RelativePos::full_range()),
         }
     }
 
@@ -1937,71 +1829,37 @@ impl GlobalScope {
         })
     }
 
-    /// Get bytes from a non-sliced blob
-    fn get_blob_bytes_non_sliced(&self, blob_id: &BlobId) -> Result<Vec<u8>, ()> {
-        match *self.get_blob_data(blob_id) {
-            BlobData::File(ref f) => {
-                let (buffer, is_new_buffer) = match f.get_cache() {
-                    Some(bytes) => (bytes, false),
-                    None => {
-                        let bytes = self.read_file(f.get_id())?;
-                        (bytes, true)
-                    },
-                };
-
-                // Cache
-                if is_new_buffer {
-                    f.cache_bytes(buffer.clone());
+    pub(crate) fn get_blob_bytes(&self, blob_id: &BlobId) -> Result<Vec<u8>, ()> {
+        let (data, position) = self.blob_source(blob_id);
+        match &*data {
+            BlobData::Memory(bytes) => Ok(bytes[position.to_abs_range(bytes.len())].to_vec()),
+            BlobData::File(file) => {
+                if let Some(bytes) = file.get_cache(position) {
+                    return Ok(bytes);
                 }
-
-                Ok(buffer)
+                let bytes = self.read_file(file.get_id())?;
+                let result = bytes[position.to_abs_range(bytes.len())].to_vec();
+                file.cache_bytes(bytes);
+                Ok(result)
             },
-            BlobData::Memory(ref s) => Ok(s.clone()),
-            BlobData::Sliced(_, _) => panic!("This blob doesn't have a parent."),
+            BlobData::Sliced(..) => unreachable!("Blob slices reference a root blob"),
         }
     }
 
-    /// Get a slice to the inner data of a Blob,
-    /// if it's a memory blob, or it's file-id and file-size otherwise.
-    ///
-    /// Note: this is almost a duplicate of `get_blob_bytes`,
-    /// tweaked for integration with streams.
-    /// TODO: merge with `get_blob_bytes` by way of broader integration with blob streams.
     fn get_blob_bytes_or_file_id(&self, blob_id: &BlobId) -> BlobResult {
-        let parent = {
-            match *self.get_blob_data(blob_id) {
-                BlobData::Sliced(parent, rel_pos) => Some((parent, rel_pos)),
-                _ => None,
-            }
-        };
-
-        match parent {
-            Some((parent_id, rel_pos)) => {
-                match self.get_blob_bytes_non_sliced_or_file_id(&parent_id) {
-                    BlobResult::Bytes(bytes) => {
-                        let range = rel_pos.to_abs_range(bytes.len());
-                        BlobResult::Bytes(bytes.index(range).to_vec())
-                    },
-                    res => res,
-                }
+        let (data, position) = self.blob_source(blob_id);
+        match &*data {
+            BlobData::Memory(bytes) => {
+                BlobResult::Bytes(bytes[position.to_abs_range(bytes.len())].to_vec())
             },
-            None => self.get_blob_bytes_non_sliced_or_file_id(blob_id),
-        }
-    }
-
-    /// Get bytes from a non-sliced blob if in memory, or it's file-id and file-size.
-    ///
-    /// Note: this is almost a duplicate of `get_blob_bytes_non_sliced`,
-    /// tweaked for integration with streams.
-    /// TODO: merge with `get_blob_bytes` by way of broader integration with blob streams.
-    fn get_blob_bytes_non_sliced_or_file_id(&self, blob_id: &BlobId) -> BlobResult {
-        match *self.get_blob_data(blob_id) {
-            BlobData::File(ref f) => match f.get_cache() {
+            BlobData::File(file) => match file.get_cache(position) {
                 Some(bytes) => BlobResult::Bytes(bytes),
-                None => BlobResult::File(f.get_id(), f.get_size() as usize),
+                None => BlobResult::File(
+                    file.get_id(),
+                    position.to_abs_range(file.get_size() as usize),
+                ),
             },
-            BlobData::Memory(ref s) => BlobResult::Bytes(s.clone()),
-            BlobData::Sliced(_, _) => panic!("This blob doesn't have a parent."),
+            BlobData::Sliced(..) => unreachable!("Blob slices reference a root blob"),
         }
     }
 
@@ -2067,7 +1925,6 @@ impl GlobalScope {
                     BlobData::Memory(v) => v.len() as u64,
                     BlobData::Sliced(_, _) => panic!("Blob ancestry should be only one level."),
                 };
-                let parent_size = rel_pos.to_abs_range(parent_size as usize).len() as u64;
                 let blob_info = blob_state
                     .get_mut(blob_id)
                     .expect("Blob whose url is requested is unknown.");
@@ -2152,7 +2009,7 @@ impl GlobalScope {
                 if set_valid {
                     // File blobs with cached byte data (converted from Memory)
                     // need a unique UUID per URL.createObjectURL call.
-                    if let Some(cached_bytes) = f.get_cache() {
+                    if let Some(cached_bytes) = f.get_cache(RelativePos::full_range()) {
                         return self.promote_memory_entry(blob_info, &cached_bytes, true);
                     }
 
@@ -2177,12 +2034,9 @@ impl GlobalScope {
 
         let id = self.promote_memory_entry(blob_info, &bytes, set_valid);
 
-        *blob_info.blob_impl.blob_data_mut() = BlobData::File(FileBlob::new(
-            id,
-            None,
-            Some(bytes.to_vec()),
-            bytes.len() as u64,
-        ));
+        let size = bytes.len() as u64;
+        *blob_info.blob_impl.blob_data_mut() =
+            BlobData::File(FileBlob::new(id, None, Some(bytes), size));
 
         id
     }
@@ -2203,27 +2057,25 @@ impl GlobalScope {
         cx: &mut js::context::JSContext,
         blob_id: &BlobId,
     ) -> Fallible<DomRoot<ReadableStream>> {
-        let (file_id, size) = match self.get_blob_bytes_or_file_id(blob_id) {
+        let (file_id, range) = match self.get_blob_bytes_or_file_id(blob_id) {
             BlobResult::Bytes(bytes) => {
                 // If we have all the bytes in memory, queue them and close the stream.
                 return ReadableStream::new_from_bytes_with_byte_reading_support(cx, self, bytes);
             },
-            BlobResult::File(id, size) => (id, size),
+            BlobResult::File(id, range) => (id, range),
         };
 
         let stream = ReadableStream::new_with_external_underlying_byte_source(
             cx,
             self,
-            UnderlyingSourceType::Blob(size),
+            UnderlyingSourceType::Blob(range.len()),
         )?;
 
         let recv = self.send_msg(file_id);
 
-        let trusted_stream = Trusted::new(&*stream);
         let mut file_listener = FileListener {
-            state: Some(FileListenerState::Empty(FileListenerTarget::Stream(
-                trusted_stream,
-            ))),
+            stream: Trusted::new(&*stream),
+            remaining: range,
             task_source: self.task_manager().file_reading_task_source().into(),
         };
 
@@ -2235,31 +2087,6 @@ impl GlobalScope {
         );
 
         Ok(stream)
-    }
-
-    pub(crate) fn read_file_async(
-        &self,
-        id: Uuid,
-        promise: Rc<Promise>,
-        callback: FileListenerCallback,
-    ) {
-        let recv = self.send_msg(id);
-
-        let trusted_promise = TrustedPromise::new(promise);
-        let mut file_listener = FileListener {
-            state: Some(FileListenerState::Empty(FileListenerTarget::Promise(
-                trusted_promise,
-                callback,
-            ))),
-            task_source: self.task_manager().file_reading_task_source().into(),
-        };
-
-        ROUTER.add_typed_route(
-            recv.to_ipc_receiver(),
-            Box::new(move |msg| {
-                file_listener.handle(msg.expect("Deserialization of file listener msg failed."));
-            }),
-        );
     }
 
     fn send_msg(&self, id: Uuid) -> profile_ipc::IpcReceiver<FileManagerResult<ReadFileProgress>> {

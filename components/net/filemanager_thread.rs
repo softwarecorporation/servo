@@ -867,13 +867,14 @@ impl FileManagerStore {
 
 async fn read_file_in_chunks(
     sender: &IpcSender<FileManagerResult<ReadFileProgress>>,
-    mut file: tokio::fs::File,
+    file: tokio::fs::File,
     size: usize,
     opt_filename: Option<String>,
     type_string: String,
 ) {
+    let mut file = file.take(size as u64);
     // First chunk
-    let mut buf = vec![0; FILE_CHUNK_SIZE];
+    let mut buf = vec![0; FILE_CHUNK_SIZE.min(size)];
     match file.read(&mut buf).await {
         Ok(n) => {
             buf.truncate(n);

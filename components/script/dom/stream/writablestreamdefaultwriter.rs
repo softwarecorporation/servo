@@ -10,6 +10,7 @@ use js::context::JSContext;
 use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject as SafeHandleObject, HandleValue as SafeHandleValue};
+use js::v8_glue::promises::StreamResolver;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx};
 
 use crate::dom::bindings::codegen::Bindings::WritableStreamDefaultWriterBinding::WritableStreamDefaultWriterMethods;
@@ -19,11 +20,6 @@ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
 use crate::dom::stream::writablestream::WritableStream;
-
-pub(crate) enum WriteOrigin {
-    Script,
-    Pipe,
-}
 
 /// <https://streams.spec.whatwg.org/#writablestreamdefaultwriter>
 #[dom_struct]
@@ -265,8 +261,7 @@ impl WritableStreamDefaultWriter {
         cx: &mut JSContext,
         global: &GlobalScope,
         chunk: SafeHandleValue,
-        origin: WriteOrigin,
-    ) -> Rc<Promise> {
+    ) -> Result<Rc<StreamResolver>, Rc<Promise>> {
         // Let stream be writer.[[stream]].
         let Some(stream) = self.stream.get() else {
             // Assert: stream is not undefined.
@@ -294,7 +289,7 @@ impl WritableStreamDefaultWriter {
                 cx,
                 Error::Type(c"Stream is not equal to writer stream".to_owned()),
             );
-            return promise;
+            return Err(promise);
         }
 
         // Let state be stream.[[state]].
@@ -305,7 +300,7 @@ impl WritableStreamDefaultWriter {
             stream.get_stored_error(error.handle_mut());
             let promise = Promise::new(cx, global);
             promise.reject_native(cx, &error.handle());
-            return promise;
+            return Err(promise);
         }
 
         // If ! WritableStreamCloseQueuedOrInFlight(stream) is true
@@ -318,7 +313,7 @@ impl WritableStreamDefaultWriter {
                 cx,
                 Error::Type(c"Stream has been closed, or has close queued or in-flight".to_owned()),
             );
-            return promise;
+            return Err(promise);
         }
 
         // If state is "erroring",
@@ -328,7 +323,7 @@ impl WritableStreamDefaultWriter {
             stream.get_stored_error(error.handle_mut());
             let promise = Promise::new(cx, global);
             promise.reject_native(cx, &error.handle());
-            return promise;
+            return Err(promise);
         }
 
         // Assert: state is "writable".
@@ -339,13 +334,7 @@ impl WritableStreamDefaultWriter {
 
         // Perform ! WritableStreamDefaultControllerWrite(controller, chunk, chunkSize).
         controller.write(cx, global, chunk, chunk_size);
-
-        // The sink may synchronously reenter script. Claim the return slot only afterwards.
-        rooted!(&in(cx) let promise = match origin {
-            WriteOrigin::Script => resolver.return_promise(),
-            WriteOrigin::Pipe => resolver.retained_promise(),
-        });
-        Promise::new_with_js_promise(cx, promise.handle())
+        Ok(resolver)
     }
 
     /// <https://streams.spec.whatwg.org/#writable-stream-default-writer-release>
@@ -521,7 +510,13 @@ impl WritableStreamDefaultWriterMethods<crate::DomTypeHolder> for WritableStream
         }
 
         // Return ! WritableStreamDefaultWriterWrite(this, chunk).
-        self.write(cx, &global, chunk, WriteOrigin::Script)
+        let resolver = match self.write(cx, &global, chunk) {
+            Ok(resolver) => resolver,
+            Err(rejection) => return rejection,
+        };
+        // The sink may synchronously reenter script. Claim the return slot only afterwards.
+        rooted!(&in(cx) let promise = resolver.return_promise());
+        Promise::new_with_js_promise(cx, promise.handle())
     }
 
     /// <https://streams.spec.whatwg.org/#default-writer-constructor>

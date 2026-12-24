@@ -21,6 +21,7 @@ use js::rust::{
     MutableHandleValue as SafeMutableHandleValue,
 };
 use js::typedarray::{ArrayBufferViewU8, Uint8};
+use js::v8_glue::promises::{PromiseSource, StreamResolver};
 use rustc_hash::FxHashMap;
 
 use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategy;
@@ -62,7 +63,7 @@ use crate::dom::stream::readablestreamdefaultreader::{ReadRequest, ReadableStrea
 use crate::dom::stream::defaultteeunderlyingsource::DefaultTeeCancelAlgorithm;
 use crate::dom::types::DefaultTeeUnderlyingSource;
 use crate::dom::stream::underlyingsourcecontainer::UnderlyingSourceType;
-use crate::dom::stream::writablestreamdefaultwriter::{WritableStreamDefaultWriter, WriteOrigin};
+use crate::dom::stream::writablestreamdefaultwriter::WritableStreamDefaultWriter;
 use script_bindings::codegen::GenericBindings::MessagePortBinding::MessagePortMethods;
 use crate::dom::messageport::MessagePort;
 use crate::realms::{enter_auto_realm};
@@ -129,8 +130,9 @@ pub(crate) struct PipeTo {
 
     /// Pending writes are needed when shutting down(with an action),
     /// because we can only finalize when all writes are finished.
-    #[ignore_malloc_size_of = "nested Rc"]
-    pending_writes: Rc<RefCell<VecDeque<Rc<Promise>>>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "V8 persistent handles"]
+    pending_writes: Rc<RefCell<VecDeque<Rc<StreamResolver>>>>,
 
     /// The state machine.
     #[conditional_malloc_size_of]
@@ -252,18 +254,13 @@ impl PipeTo {
     fn advance(&self, cx: &mut CurrentRealm, result: SafeHandleValue, step: PipeStep) {
         let global = self.reader.global();
 
-        // Note: we only care about the result of writes when they are rejected,
-        // and the error is accessed not through handlers,
-        // but directly using `dest.get_stored_error`.
-        // So we must mark rejected promises as handled
-        // to prevent unhandled rejection errors.
-        self.pending_writes.borrow_mut().retain(|p| {
-            let pending = p.is_pending();
-            if !pending {
-                p.set_promise_is_handled(cx);
+        // A writable stream processes its queue in order, one write at a time.
+        {
+            let mut writes = self.pending_writes.borrow_mut();
+            while writes.front().is_some_and(|write| !write.is_pending()) {
+                writes.pop_front();
             }
-            pending
-        });
+        }
 
         // Note: cloning to prevent re-borrow in methods called below.
         let state_before_checks = self.state.borrow().clone();
@@ -336,7 +333,8 @@ impl PipeTo {
             PipeToState::ShuttingDownWithPendingWrites(action) => {
                 // Wait until every chunk that has been read has been written
                 // (i.e. the corresponding promises have settled).
-                if let Some(write) = self.pending_writes.borrow_mut().front().cloned() {
+                let write = self.pending_writes.borrow().front().cloned();
+                if write.is_some() {
                     self.wait_on_pending_write(cx, &global, write);
                     return;
                 }
@@ -434,8 +432,16 @@ impl PipeTo {
         global: &GlobalScope,
         chunk: SafeHandleValue,
     ) {
-        let write_promise = self.writer.write(cx, global, chunk, WriteOrigin::Pipe);
-        self.pending_writes.borrow_mut().push_back(write_promise);
+        // The destination reports errors through its stored error, not the private write.
+        match self.writer.write(cx, global, chunk) {
+            Ok(write) => {
+                write.mark_handled();
+                self.pending_writes.borrow_mut().push_back(write);
+            },
+            Err(rejection) => {
+                rejection.set_promise_is_handled(cx);
+            },
+        }
     }
 
     /// Only as part of shutting-down do we wait on pending writes
@@ -445,7 +451,7 @@ impl PipeTo {
         &self,
         cx: &mut CurrentRealm,
         global: &GlobalScope,
-        promise: Rc<Promise>,
+        write: Option<Rc<StreamResolver>>,
     ) {
         let handler = PromiseNativeHandler::new(
             cx,
@@ -453,7 +459,11 @@ impl PipeTo {
             Some(Box::new(self.clone())),
             Some(Box::new(self.clone())),
         );
-        promise.append_native_handler(cx, &handler);
+        if let Some(write) = write {
+            handler.observe(cx, PromiseSource::Write(&write));
+        } else {
+            Promise::new_resolved(cx, global, ()).append_native_handler(cx, &handler);
+        }
     }
 
     /// Errors must be propagated forward part of
@@ -610,12 +620,7 @@ impl PipeTo {
                 // (i.e. the corresponding promises have settled).
                 // Even without writes, continue asynchronously so the destination's
                 // queued start reaction runs before abort and cancel are invoked.
-                let write = self
-                    .pending_writes
-                    .borrow()
-                    .front()
-                    .cloned()
-                    .unwrap_or_else(|| Promise::new_resolved(cx, global, ()));
+                let write = self.pending_writes.borrow().front().cloned();
                 *self.state.borrow_mut() = PipeToState::ShuttingDownWithPendingWrites(action);
                 self.wait_on_pending_write(cx, global, write);
                 return;

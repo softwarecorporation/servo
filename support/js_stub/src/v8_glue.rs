@@ -3624,6 +3624,44 @@ mod tests {
     }
 
     #[test]
+    fn pipe_reactions_release_fulfilled_and_rejected_writes() {
+        struct Observer;
+        thread_local! {
+            static RESULTS: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+        }
+        impl promises::Reaction for Observer {
+            fn run(_: *mut jsapi::JSObject, result: Result<jsapi::JSVal, jsapi::JSVal>) {
+                RESULTS.with_borrow_mut(|seen| seen.push(result.is_ok()));
+            }
+        }
+
+        let page = create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        for result in [Ok(()), Err(jsapi::JSVal::undefined())] {
+            let write = promises::StreamResolver::pending();
+            let mut slot = jsapi::JSVal::undefined();
+            let weak = with_return_slot(&mut slot, || {
+                let handle = write.return_promise();
+                with_scope(|scope| {
+                    let promise = object_local(scope, handle).unwrap();
+                    v8::Weak::new(scope, promise)
+                })
+            });
+            write.mark_handled();
+            assert!(write.is_pending());
+            assert!(promises::observe::<Observer>(promises::PromiseSource::Write(&write), page));
+            collect_garbage();
+            assert!(!weak.is_empty());
+            assert!(write.settle_write(result));
+            assert!(!write.is_pending());
+            drop(write);
+            promises::checkpoint();
+            collect_garbage();
+            assert!(weak.is_empty());
+        }
+        RESULTS.with_borrow(|seen| assert_eq!(seen, &[true, false]));
+    }
+
+    #[test]
     fn native_promises_adopt_thenables_once_and_preserve_rejection_identity() {
         let page = create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
         let pending = promises::pending();

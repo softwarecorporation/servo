@@ -178,11 +178,7 @@ impl Promise {
         cx: &mut CurrentRealm,
         handler: &PromiseNativeHandler,
     ) {
-        run_a_script::<DomTypeHolder, _, _>(cx, &GlobalScope::from_current_realm(cx), |_| {
-            assert!(promises::observe::<PromiseNativeHandler>(
-                self.promise_obj().get(), handler.reflector().get_jsobject().get(),
-            ));
-        })
+        handler.observe(cx, promises::PromiseSource::Object(self.promise_obj().get()));
     }
 
     pub(crate) fn get_promise_is_handled(&self) -> bool {
@@ -191,6 +187,16 @@ impl Promise {
 
     pub(crate) fn set_promise_is_handled(&self, _cx: &mut JSContext) -> bool {
         promises::mark_handled(self.promise_obj().get())
+    }
+}
+
+impl PromiseNativeHandler {
+    pub(crate) fn observe(&self, cx: &mut CurrentRealm, source: promises::PromiseSource) {
+        run_a_script::<DomTypeHolder, _, _>(cx, &GlobalScope::from_current_realm(cx), |_| {
+            assert!(promises::observe::<PromiseNativeHandler>(
+                source, self.reflector().get_jsobject().get(),
+            ));
+        })
     }
 }
 

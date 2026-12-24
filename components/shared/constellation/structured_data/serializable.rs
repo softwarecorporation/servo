@@ -222,9 +222,12 @@ impl FileBlob {
         self.size
     }
 
-    /// Get the cached file data, if any.
-    pub fn get_cache(&self) -> Option<Vec<u8>> {
-        self.cache.borrow().clone()
+    /// Copy only the requested bytes from a cached file.
+    pub fn get_cache(&self, position: RelativePos) -> Option<Vec<u8>> {
+        self.cache
+            .borrow()
+            .as_ref()
+            .map(|bytes| bytes[position.to_abs_range(bytes.len())].to_vec())
     }
 
     /// Cache data.
