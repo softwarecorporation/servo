@@ -354,7 +354,6 @@ impl InlineFormattingContextBuilder {
         let white_space_collapse = info.style.clone_white_space_collapse();
         let trim = self.last_inline_box_ended_with_collapsible_white_space;
         let boundary = self.on_word_boundary;
-        let start = self.current_character_offset;
         let collapsed = WhitespaceCollapse::new(text.chars(), white_space_collapse, trim);
 
         // TODO: Not all text transforms are about case, this logic should stop ignoring
@@ -466,7 +465,12 @@ impl InlineFormattingContextBuilder {
                 }
             }
 
-            box_slot.set(LayoutBox::Text(text_run.clone(), start, trim, boundary));
+            box_slot.set(LayoutBox::Text(
+                text_run.clone(),
+                new_character_range,
+                trim,
+                boundary,
+            ));
             return;
         }
 
@@ -475,7 +479,7 @@ impl InlineFormattingContextBuilder {
             info.into(),
             current_inline_styles,
             new_range,
-            new_character_range,
+            new_character_range.clone(),
             box_slot
                 .as_ref()
                 .and_then(|box_slot| box_slot.take_layout_box_as_text_run()),
@@ -484,7 +488,7 @@ impl InlineFormattingContextBuilder {
             .push(InlineItem::TextRun(text_run.clone()));
 
         if let Some(box_slot) = box_slot {
-            box_slot.set(LayoutBox::Text(text_run, start, trim, boundary));
+            box_slot.set(LayoutBox::Text(text_run, new_character_range, trim, boundary));
         }
     }
 

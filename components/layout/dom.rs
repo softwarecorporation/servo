@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::marker::PhantomData;
+use std::ops::Range;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use layout_api::{
@@ -124,9 +125,9 @@ pub(super) enum LayoutBox {
     FlexLevel(ArcRefCell<FlexLevelBox>),
     TableLevelBox(TableLevelBox),
     TaffyItemBox(ArcRefCell<TaffyItemBox>),
-    /// Adjacent nodes can share a run. Keep each node's IFC scalar start and
+    /// Adjacent nodes can share a run. Keep each node's IFC scalar range and
     /// initial whitespace and capitalization state inline in its existing slot.
-    Text(ArcRefCell<TextRun>, usize, bool, bool),
+    Text(ArcRefCell<TextRun>, Range<usize>, bool, bool),
 }
 
 impl LayoutBox {
@@ -232,8 +233,8 @@ impl LayoutBox {
             Self::TaffyItemBox(taffy_item_box) => {
                 WeakLayoutBox::TaffyItemBox(taffy_item_box.downgrade())
             },
-            Self::Text(run, start, trim, boundary) => {
-                WeakLayoutBox::Text(run.downgrade(), *start, *trim, *boundary)
+            Self::Text(run, range, trim, boundary) => {
+                WeakLayoutBox::Text(run.downgrade(), range.clone(), *trim, *boundary)
             },
         }
     }
@@ -247,7 +248,7 @@ pub(super) enum WeakLayoutBox {
     FlexLevel(WeakRefCell<FlexLevelBox>),
     TableLevelBox(WeakTableLevelBox),
     TaffyItemBox(WeakRefCell<TaffyItemBox>),
-    Text(WeakRefCell<TextRun>, usize, bool, bool),
+    Text(WeakRefCell<TextRun>, Range<usize>, bool, bool),
 }
 
 impl WeakLayoutBox {
@@ -265,8 +266,8 @@ impl WeakLayoutBox {
             Self::TaffyItemBox(taffy_item_box) => {
                 LayoutBox::TaffyItemBox(taffy_item_box.upgrade()?)
             },
-            Self::Text(run, start, trim, boundary) => {
-                LayoutBox::Text(run.upgrade()?, *start, *trim, *boundary)
+            Self::Text(run, range, trim, boundary) => {
+                LayoutBox::Text(run.upgrade()?, range.clone(), *trim, *boundary)
             },
         })
     }

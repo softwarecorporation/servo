@@ -382,17 +382,22 @@ impl Range {
         .take_while(move |node| Some(node) != stop.as_ref())
         .flat_map(move |node| {
             if let Some(text) = node.downcast::<Text>() {
-                let data = text.upcast::<CharacterData>().data();
                 let from = if node == start {
                     self.start_offset()
                 } else {
                     0
                 };
+                if from == 0 && (node != end || self.end_offset() == node.len()) {
+                    return window
+                        .layout()
+                        .query_text_rects(node.to_trusted_node_address(), None);
+                }
                 let to = if node == end {
                     self.end_offset()
                 } else {
                     node.len()
                 };
+                let data = text.upcast::<CharacterData>().data();
                 // A boundary inside a surrogate pair includes the entire character.
                 let mut units = 0;
                 let mut begin = 0;
@@ -410,7 +415,7 @@ impl Range {
                 drop(data);
                 return window
                     .layout()
-                    .query_text_rects(node.to_trusted_node_address(), begin, finish);
+                    .query_text_rects(node.to_trusted_node_address(), Some(begin..finish));
             }
             // Count only the outermost contained element boxes. Text inside
             // them contributes independently, including overflowing lines.

@@ -7,6 +7,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
@@ -470,11 +471,12 @@ impl Layout for LayoutThread {
     fn query_text_rects(
         &self,
         node: TrustedNodeAddress,
-        start: usize,
-        end: usize,
+        range: Option<Range<usize>>,
     ) -> CSSPixelRectVec {
         with_layout_state(|| {
-            if start > end || self.fragment_tree.borrow().is_none() {
+            if range.as_ref().is_some_and(|r| r.start > r.end) ||
+                self.fragment_tree.borrow().is_none()
+            {
                 return Vec::new();
             }
             let tree = self.stacking_context_tree.borrow();
@@ -482,7 +484,7 @@ impl Layout for LayoutThread {
                 return Vec::new();
             };
             let node = unsafe { ServoLayoutNode::new(&node) };
-            crate::query::process_text_rects_request(tree, node, start, end)
+            crate::query::process_text_rects_request(tree, node, range)
         })
     }
 

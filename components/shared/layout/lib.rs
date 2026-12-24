@@ -370,12 +370,11 @@ pub trait Layout {
     ) -> Option<Rect<Au, CSSPixel>>;
     fn query_box_areas(&self, node: TrustedNodeAddress, area: BoxAreaType) -> CSSPixelRectVec;
     /// Viewport rectangles for a half-open range of Unicode scalar offsets in one
-    /// text node. Equal endpoints request a caret, including at the end of the node.
+    /// text node. `None` selects the whole node. Equal endpoints request a caret.
     fn query_text_rects(
         &self,
         node: TrustedNodeAddress,
-        start: usize,
-        end: usize,
+        range: Option<Range<usize>>,
     ) -> CSSPixelRectVec;
     fn query_client_rect(&self, node: TrustedNodeAddress) -> Rect<i32, CSSPixel>;
     fn query_current_css_zoom(&self, node: TrustedNodeAddress) -> f32;

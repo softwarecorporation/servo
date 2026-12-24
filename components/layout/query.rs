@@ -4,6 +4,7 @@
 
 //! Utilities for querying the layout, as needed by layout.
 use std::cell::LazyCell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -155,14 +156,13 @@ pub(crate) fn process_box_areas_request(
 pub(crate) fn process_text_rects_request(
     tree: &StackingContextTree,
     node: ServoLayoutNode<'_>,
-    start: usize,
-    end: usize,
+    range: Option<Range<usize>>,
 ) -> CSSPixelRectVec {
     let Some(data) = node.inner_layout_data() else {
         return Vec::new();
     };
     let slot = data.self_box.borrow();
-    let Some(LayoutBox::Text(run, origin, trim, boundary)) = slot.as_ref() else {
+    let Some(LayoutBox::Text(run, node_range, trim, boundary)) = slot.as_ref() else {
         return Vec::new();
     };
     let run = run.borrow();
@@ -170,26 +170,28 @@ pub(crate) fn process_text_rects_request(
         return Vec::new();
     };
 
-    // Replay only the requested node's prefixes, not the other nodes sharing
-    // this run. WhitespaceCollapse::count counts the *input* iterator.
-    let text = node.text_content();
     let style = run.inline_styles.style.borrow();
     let collapse = style.clone_white_space_collapse();
-    let case = style.clone_text_transform().case();
-    let to_ifc = |offset| {
-        let chars = WhitespaceCollapse::new(text.chars().take(offset), collapse, *trim);
-        let length = if case == TextTransformCase::Capitalize {
-            capitalize_string(&chars.collect::<String>(), *boundary)
-                .chars()
-                .count()
-        } else {
-            TextTransformation::new(chars, case).count()
+    let (start, end) = if let Some(Range { start, end }) = range {
+        // Replay only partial selections. WhitespaceCollapse::count counts the input.
+        let text = node.text_content();
+        let case = style.clone_text_transform().case();
+        let to_ifc = |offset| {
+            let chars = WhitespaceCollapse::new(text.chars().take(offset), collapse, *trim);
+            let length = if case == TextTransformCase::Capitalize {
+                capitalize_string(&chars.collect::<String>(), *boundary)
+                    .chars()
+                    .count()
+            } else {
+                TextTransformation::new(chars, case).count()
+            };
+            (node_range.start + length).min(node_range.end)
         };
-        (*origin + length).min(run.character_range.end)
+        let from = to_ifc(start);
+        (from, if start == end { from } else { to_ifc(end) })
+    } else {
+        (node_range.start, node_range.end)
     };
-    let from = to_ifc(start);
-    let end = if start == end { from } else { to_ifc(end) };
-    let start = from;
     let caret = start == end;
     let breaks: Vec<_> = run.items.iter().filter_map(|item| match item {
         TextRunItem::LineBreak { character_index } if (start..end).contains(character_index) => {
@@ -239,9 +241,9 @@ pub(crate) fn process_text_rects_request(
                 if text.base.tag != run.base_fragment_info.tag || text.is_empty_for_text_cursor {
                     return;
                 }
+                let first = text.character_start;
+                let last = first + text.glyphs.iter().map(|s| s.character_count()).sum::<usize>();
                 if !breaks.is_empty() || collapse == WhiteSpaceCollapseValue::Collapse {
-                    let first = text.character_start;
-                    let last = first + text.glyphs.iter().map(|s| s.character_count()).sum::<usize>();
                     let caret_at = |offset| {
                         let rect = text_range_rect(text, offset, offset)?;
                         transform_au_rectangle(rect.translate(origin.to_vector()), transform)
@@ -261,7 +263,13 @@ pub(crate) fn process_text_rects_request(
                         nearest = Some((distance, rect));
                     }
                 }
-                let Some(rect) = text_range_rect(text, start, end) else {
+                // Layout already included shaping and justification in a complete
+                // fragment's box. Only boundary fragments need glyph positions.
+                let rect = if !caret && start <= first && last <= end && first < last {
+                    text.base.rect()
+                } else if let Some(rect) = text_range_rect(text, start, end) {
+                    rect
+                } else {
                     return;
                 };
                 let rect = rect.translate(origin.to_vector());

@@ -47,4 +47,37 @@ test(() => {
   assert_approx_equals(rects[1].right, before.right, 1);
   assert_approx_equals(rects[0].right, rects[1].left, 1);
 }, 'Splitting a selected text node preserves the bounds and returns both selected portions');
+
+test(t => {
+  const line = document.createElement('div');
+  line.style.cssText = 'font:20px monospace;white-space:nowrap;text-transform:uppercase';
+  const first = document.createTextNode('a');
+  const middle = document.createTextNode('b   ß');
+  const last = document.createTextNode('c');
+  line.append(first, middle, last);
+  document.body.appendChild(line);
+  t.add_cleanup(() => line.remove());
+
+  const range = document.createRange();
+  function bounds(node) {
+    range.selectNodeContents(node);
+    return range.getBoundingClientRect();
+  }
+  const unit = bounds(first).width;
+  assert_greater_than(unit, 0);
+  function check(prefix, width) {
+    const rect = bounds(middle);
+    assert_approx_equals(rect.left, line.getBoundingClientRect().left + prefix * unit, 1);
+    assert_approx_equals(rect.width, width * unit, 1);
+    assert_approx_equals(rect.right, bounds(last).left, 1);
+  }
+  check(1, 4); // B SS
+  first.data = 'aaa';
+  check(3, 4);
+  middle.data = 'ß   bb';
+  check(3, 5); // SS BB
+  range.setStart(middle, 1);
+  range.setEnd(middle, middle.length);
+  assert_approx_equals(range.getBoundingClientRect().width, 3 * unit, 1);
+}, 'Adjacent text ranges track mutations after space collapse and uppercase expansion');
 </script>
