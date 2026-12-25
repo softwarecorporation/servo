@@ -97,6 +97,12 @@ impl CSSKeyframeRuleMethods<crate::DomTypeHolder> for CSSKeyframeRule {
             .parse_entirely(KeyframeSelectors::parse)
             .map_err(|_| Error::Syntax(None))?;
 
+        {
+            let guard = self.css_rule.shared_lock().read();
+            if self.keyframe_rule.borrow().read_with(&guard).selector == selector {
+                return Ok(());
+            }
+        }
         let stylesheet = self.css_rule.parent_stylesheet();
         stylesheet.will_modify(cx);
         {

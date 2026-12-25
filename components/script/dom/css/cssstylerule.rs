@@ -157,7 +157,7 @@ impl CSSStyleRuleMethods<crate::DomTypeHolder> for CSSStyleRule {
     /// <https://drafts.csswg.org/cssom/#dom-cssstylerule-selectortext>
     fn SetSelectorText(&self, cx: &mut JSContext, value: DOMString) {
         let value = value.str();
-        let Ok(mut selector) = ({
+        let mut selector = {
             let guard = self.css_grouping_rule.shared_lock().read();
             let sheet = self
                 .css_grouping_rule
@@ -182,13 +182,17 @@ impl CSSStyleRuleMethods<crate::DomTypeHolder> for CSSStyleRule {
                     CssRuleType::Scope => Some(ParseRelative::ForScope),
                     _ => None,
                 });
-            SelectorList::parse(
+            let Ok(selector) = SelectorList::parse(
                 &parser,
                 &mut css_parser,
                 relative.unwrap_or(ParseRelative::No),
-            )
-        }) else {
-            return;
+            ) else {
+                return;
+            };
+            if self.style_rule.borrow().read_with(&guard).selectors == selector {
+                return;
+            }
+            selector
         };
         self.css_grouping_rule.parent_stylesheet().will_modify(cx);
         // This mirrors what we do in CSSStyleOwner::mutate_associated_block.
