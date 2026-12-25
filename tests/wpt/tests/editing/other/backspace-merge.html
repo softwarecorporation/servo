@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Backspace keeps the caret in the preceding formatted text</title>
+<link rel=help href="https://w3c.github.io/editing/docs/execCommand/#the-delete-command">
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<body>
+<script>
+for (const left of ['<font size=4>foo</font>', '<font size=4>foo<br></font>', '<b><font size=4>foo</font></b>']) {
+  test(t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    host.contentEditable = 'true';
+    host.innerHTML = `<p>${left}</p><p><font size=5>bar</font></p>`;
+    host.focus();
+    const text = host.querySelector('font').firstChild;
+    const selection = getSelection();
+    selection.collapse(host.lastChild.firstChild.firstChild, 0);
+    assert_true(document.execCommand('delete'));
+    assert_equals(host.childElementCount, 1);
+    assert_true(selection.isCollapsed);
+    assert_equals(selection.anchorNode, text);
+    assert_equals(selection.anchorOffset, 3);
+    assert_equals(document.queryCommandValue('fontSize'), '4');
+    assert_true(document.execCommand('insertText', false, '!'));
+    assert_equals(text.data, 'foo!');
+    assert_equals(host.textContent, 'foo!bar');
+  }, `Backspace joins a paragraph ending in ${left}`);
+}
+</script>

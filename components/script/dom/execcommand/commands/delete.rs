@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use html5ever::local_name;
+use icu_properties::sets;
 use icu_segmenter::GraphemeClusterSegmenter;
 use script_bindings::inheritance::Castable;
 
@@ -34,6 +35,25 @@ pub(super) fn deletion_boundary(text: &Text, offset: u32, direction: SelectionDe
             return if backward { adjacent - 1 } else { adjacent + 1 };
         }
         return adjacent;
+    }
+    // Backspace removes individual diacritics and other ordinary scalars.
+    // Only emoji sequences, variation selectors and CRLF need context.
+    if backward && let Some(last) = data.code_unit_at(offset - 1) {
+        let scalar = char::from_u32(u32::from(last)).or_else(|| {
+            let high = data.code_unit_at(offset.checked_sub(2)?)?;
+            char::decode_utf16([high, last]).next()?.ok().filter(|c| c.len_utf16() == 2)
+        });
+        let Some(c) = scalar else {
+            return offset - 1;
+        };
+        if !sets::extended_pictographic().contains(c) &&
+            !sets::emoji_modifier().contains(c) &&
+            !sets::regional_indicator().contains(c) &&
+            !sets::variation_selector().contains(c) &&
+            !matches!(c, '\n' | '\u{20e3}' | '\u{e007f}')
+        {
+            return offset - c.len_utf16() as u32;
+        }
     }
     let units;
     let unpaired = data.unpaired_units();

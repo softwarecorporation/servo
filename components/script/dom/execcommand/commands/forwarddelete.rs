@@ -136,10 +136,12 @@ pub(crate) fn execute_forward_delete_command(
             }
         }
     }
-    // Keep the caret inside its formatted run when joining blocks.
-    if node.is::<Text>() || end == node {
-        selection.collapse_current_range(&node, offset);
-    }
+    // Block merging collapses to a child index. Keep the original text
+    // position so the next insertion inherits the preceding run's style.
+    let caret = range.start_container();
+    let caret_offset = range.start_offset();
+    let joining = end != node && caret.is::<Text>() && caret_offset == caret.len();
+    selection.collapse_current_range(&node, offset);
     selection.extend_current_range(&end, limit);
     selection.delete_the_selection(
         cx,
@@ -148,5 +150,10 @@ pub(crate) fn execute_forward_delete_command(
         Default::default(),
         Default::default(),
     );
+    if joining && caret.len() == caret_offset && caret.same_editing_host(&host) &&
+        selection.active_range().as_ref() == Some(&range) && range.collapsed()
+    {
+        selection.collapse_current_range(&caret, caret_offset);
+    }
     true
 }

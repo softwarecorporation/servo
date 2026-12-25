@@ -4,7 +4,6 @@
 
 use js::context::JSContext;
 use script_bindings::inheritance::Castable;
-use style::attr::parse_legacy_color;
 use style::color::ColorFlags;
 use style::properties::PropertyDeclarationId;
 use style::properties::generated::{LonghandId, ShorthandId};
@@ -19,8 +18,8 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::css::cssstyledeclaration::CSSStyleDeclaration;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
-use crate::dom::execcommand::commands::backcolor::execute_backcolor_command;
 use crate::dom::execcommand::commands::bold::execute_bold_command;
+use crate::dom::execcommand::commands::color::{execute_color_command, parse_command_color};
 use crate::dom::execcommand::commands::createlink::execute_createlink_command;
 use crate::dom::execcommand::commands::defaultparagraphseparator::execute_default_paragraph_separator_command;
 use crate::dom::execcommand::commands::delete::execute_delete_command;
@@ -28,9 +27,7 @@ use crate::dom::execcommand::commands::fontname::execute_fontname_command;
 use crate::dom::execcommand::commands::fontsize::{
     execute_fontsize_command, font_size_loosely_equivalent, value_for_fontsize_command,
 };
-use crate::dom::execcommand::commands::forecolor::execute_forecolor_command;
 use crate::dom::execcommand::commands::forwarddelete::execute_forward_delete_command;
-use crate::dom::execcommand::commands::hilitecolor::execute_hilitecolor_command;
 use crate::dom::execcommand::commands::insertparagraph::execute_insert_paragraph_command;
 use crate::dom::execcommand::commands::inserttext::execute_insert_text_command;
 use crate::dom::execcommand::commands::italic::execute_italic_command;
@@ -173,13 +170,11 @@ impl CssPropertyName {
                     background_color.to_css_string()
                 },
                 CssPropertyName::Color => {
-                    // Detached font elements (e.g. does created with `document.createElement`
-                    // and not yet present in DOM) dont have a computed style for `color`.
-                    // Since we create detached parent elements and compute "effective command
-                    // value" for these elements, we need to special case this. Otherwise, we
-                    // would add both a `color` attribute and `color` style declaration
-                    // to a parent font element.
-                    if let Some(ancestor_font) = element.downcast::<HTMLFontElement>() {
+                    // Only a detached wrapper needs the raw attribute. Connected
+                    // fonts use the cascaded color, even when CSS overrides it.
+                    if !element.upcast::<Node>().is_connected() &&
+                        let Some(ancestor_font) = element.downcast::<HTMLFontElement>()
+                    {
                         let color = ancestor_font.Color();
                         if !color.is_empty() {
                             return Some(color);
@@ -221,10 +216,12 @@ impl CssPropertyName {
                         .inclusive_ancestors(ShadowIncluding::No)
                         .find_map(|ancestor| {
                             if let Some(ancestor_font) = ancestor.downcast::<HTMLFontElement>() {
-                                Some(ancestor_font.Size())
-                            } else {
-                                self.value_set_for_style(ancestor.downcast::<Element>()?)
+                                let size = ancestor_font.Size();
+                                if !size.is_empty() {
+                                    return Some(size);
+                                }
                             }
+                            self.value_set_for_style(ancestor.downcast::<Element>()?)
                         })
                         .or_else(|| {
                             let pixels = style.get_font().font_size.computed_size().px();
@@ -515,16 +512,8 @@ impl CommandName {
                         // https://w3c.github.io/editing/docs/execCommand/#the-hilitecolor-command
                         // > Either both strings are valid CSS colors and have the same red, green, blue, and alpha components,
                         // > or neither string is a valid CSS color.
-                        match (
-                            parse_legacy_color(&first_str.str()),
-                            parse_legacy_color(&second_str.str()),
-                        ) {
-                            (Ok(first_legacy_color), Ok(second_legacy_color)) => {
-                                first_legacy_color == second_legacy_color
-                            },
-                            (Err(_), Err(_)) => true,
-                            _ => false,
-                        }
+                        first_str == second_str ||
+                            parse_command_color(&first_str.str()) == parse_command_color(&second_str.str())
                     },
                     // > or both are strings and they're equal and the command does not define any equivalent values,
                     _ => first_str == second_str,
@@ -696,7 +685,9 @@ impl CommandName {
             vec![]
         };
         let result = match self {
-            CommandName::BackColor => execute_backcolor_command(cx, document, selection, value),
+            CommandName::BackColor | CommandName::ForeColor | CommandName::HiliteColor => {
+                execute_color_command(cx, document, selection, *self, value)
+            },
             CommandName::Bold => execute_bold_command(cx, document, selection),
             CommandName::CreateLink => execute_createlink_command(cx, document, selection, value),
             CommandName::DefaultParagraphSeparator => {
@@ -705,9 +696,7 @@ impl CommandName {
             CommandName::Delete => execute_delete_command(cx, document, selection),
             CommandName::FontName => execute_fontname_command(cx, document, selection, value),
             CommandName::FontSize => execute_fontsize_command(cx, document, selection, value),
-            CommandName::ForeColor => execute_forecolor_command(cx, document, selection, value),
             CommandName::ForwardDelete => execute_forward_delete_command(cx, document, selection),
-            CommandName::HiliteColor => execute_hilitecolor_command(cx, document, selection, value),
             CommandName::InsertParagraph => {
                 execute_insert_paragraph_command(cx, document, selection)
             },

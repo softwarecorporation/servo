@@ -86,6 +86,7 @@ http = { workspace = true }
 httparse = { workspace = true }
 hyper_serde = { workspace = true }
 icu_locid = { workspace = true }
+icu_properties = { workspace = true, features = ["compiled_data"] }
 icu_segmenter = { workspace = true }
 indexmap = { workspace = true }
 ipc-channel = { workspace = true }

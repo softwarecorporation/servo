@@ -5,11 +5,9 @@
 use std::cmp::Ordering;
 use std::ops::Deref;
 
-use cssparser::color::OPAQUE;
 use html5ever::local_name;
 use js::context::{JSContext, NoGC};
 use script_bindings::inheritance::Castable;
-use style::attr::parse_legacy_color;
 use style::values::specified::box_::DisplayOutside;
 
 use crate::dom::Document;
@@ -17,6 +15,7 @@ use crate::dom::abstractrange::bp_position;
 use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterDataMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLAnchorElementBinding::HTMLAnchorElementMethods;
+use crate::dom::bindings::codegen::Bindings::HTMLFontElementBinding::HTMLFontElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::NodeTypeId;
@@ -25,10 +24,11 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::element::Element;
 use crate::dom::execcommand::basecommand::{CommandName, CssPropertyName};
-use crate::dom::execcommand::commands::forecolor::serialize_to_simple_color;
+use crate::dom::execcommand::commands::color::simple_font_color;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::html::htmlelement::HTMLElement;
+use crate::dom::html::htmlfontelement::HTMLFontElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmllielement::HTMLLIElement;
 use crate::dom::iterators::ShadowIncluding;
@@ -1229,18 +1229,15 @@ impl Node {
                 // Step 10.5. If command is "foreColor", and new value is fully opaque with
                 // red, green, and blue components in the range 0 to 255:
                 CommandName::ForeColor => {
-                    if let Ok(legacy_color) = parse_legacy_color(&new_value.str()) &&
-                        legacy_color.alpha() == Some(OPAQUE)
-                    {
+                    if let Some(color) = simple_font_color(&new_value.str()) {
                         // Step 10.5.1. Let new parent be the result of calling createElement("font") on the ownerDocument of node.
                         let new_font_element = document.create_element(cx, "font");
                         // Step 10.5.2. Set the color attribute of new parent to the result of applying the rules for
                         // serializing simple color values to new value (interpreted as a simple color).
-                        new_font_element.set_string_attribute(
-                            cx,
-                            &local_name!("color"),
-                            serialize_to_simple_color(legacy_color),
-                        );
+                        new_font_element
+                            .downcast::<HTMLFontElement>()
+                            .expect("Must always create a font")
+                            .SetColor(cx, color);
                         new_parent = Some(new_font_element);
                     }
                 },
@@ -1249,7 +1246,7 @@ impl Node {
                 // then set the face attribute of new parent to new value.
                 CommandName::FontName => {
                     let new_font_element = document.create_element(cx, "font");
-                    new_font_element.set_string_attribute(
+                    new_font_element.set_atomic_attribute(
                         cx,
                         &local_name!("face"),
                         new_value.clone(),

@@ -2,16 +2,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-pub(crate) mod backcolor;
 pub(crate) mod bold;
+pub(crate) mod color;
 pub(crate) mod createlink;
 pub(crate) mod defaultparagraphseparator;
 pub(crate) mod delete;
 pub(crate) mod fontname;
 pub(crate) mod fontsize;
-pub(crate) mod forecolor;
 pub(crate) mod forwarddelete;
-pub(crate) mod hilitecolor;
 pub(crate) mod insertparagraph;
 pub(crate) mod inserttext;
 pub(crate) mod italic;

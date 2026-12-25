@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Editing uses CSS colors for commands and HTML colors for font attributes</title>
+<link rel=help href="https://w3c.github.io/editing/docs/execCommand/#the-forecolor-command">
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<body>
+<script>
+for (const color of ['brown', 'rgb(165, 42, 42)', '#a52a2a', 'a52a2a']) {
+  test(t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    host.contentEditable = 'true';
+    host.textContent = 'abc';
+    host.focus();
+    getSelection().setBaseAndExtent(host.firstChild, 1, host.firstChild, 2);
+    document.execCommand('styleWithCSS', false, 'false');
+    assert_true(document.execCommand('foreColor', false, color));
+    assert_equals(document.queryCommandValue('foreColor'), 'rgb(165, 42, 42)');
+    const font = host.querySelector('font');
+    assert_equals(font.textContent, 'b');
+    assert_equals(font.color.toLowerCase(), '#a52a2a');
+    assert_equals(font.style.color, '');
+    font.style.color = 'blue';
+    assert_equals(document.queryCommandValue('foreColor'), 'rgb(0, 0, 255)');
+  }, `Apply ${color} without duplicating the font color in inline CSS`);
+}
+</script>

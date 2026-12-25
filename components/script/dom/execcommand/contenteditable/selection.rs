@@ -752,6 +752,20 @@ impl Selection {
         // Step 40. Remove extraneous line breaks at the end of start block.
         start_block.remove_extraneous_line_breaks_at_the_end_of(cx);
 
+        // A backward join leaves a block boundary. Prefer the preceding text
+        // endpoint so typing continues in the surviving inline formatting.
+        if direction == SelectionDeleteDirection::Backward &&
+            self.active_range().as_ref() == Some(&active_range) && active_range.collapsed()
+        {
+            let (node, offset) =
+                (active_range.start_container(), active_range.start_offset()).first_equivalent_point();
+            if node.is::<Text>() && offset > 0 && offset == node.len() &&
+                node.same_editing_host(&start_block)
+            {
+                self.collapse_current_range(&node, offset);
+            }
+        }
+
         // Step 41. Restore states and values from overrides.
         active_range.restore_states_and_values(cx, self, context_object, overrides);
     }
