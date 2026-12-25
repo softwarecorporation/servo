@@ -17,6 +17,7 @@ use servo_base::Epoch;
 use servo_base::id::ScrollTreeNodeId;
 use servo_base::print_tree::PrintTree;
 use servo_geometry::FastLayoutTransform;
+use style::logical_geometry::{PhysicalSide, WritingMode};
 use style::values::specified::Overflow;
 use webrender_api::units::{LayoutPixel, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D};
 use webrender_api::{
@@ -173,6 +174,37 @@ pub struct ReferenceFrameNodeInfo {
     pub kind: ReferenceFrameKind,
 }
 
+/// <https://drafts.csswg.org/cssom-view/#overflow-directions>
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct OverflowDirection {
+    pub rightward: bool,
+    pub downward: bool,
+}
+
+impl OverflowDirection {
+    pub const RIGHT_DOWN: Self = Self { rightward: true, downward: true };
+
+    pub fn from_writing_mode(mode: WritingMode) -> Self {
+        // TODO: Also consider reversed flex containers.
+        let ends = [mode.inline_end_physical_side(), mode.block_end_physical_side()];
+        Self {
+            rightward: ends.contains(&PhysicalSide::Right),
+            downward: ends.contains(&PhysicalSide::Bottom),
+        }
+    }
+
+    pub fn clamp(self, offset: LayoutVector2D, extent: LayoutSize) -> LayoutVector2D {
+        let axis = |value: f32, range: f32, positive: bool| {
+            let range = range.max(0.);
+            if positive { value.clamp(0., range) } else { value.clamp(-range, 0.) }
+        };
+        LayoutVector2D::new(
+            axis(offset.x, extent.width, self.rightward),
+            axis(offset.y, extent.height, self.downward),
+        )
+    }
+}
+
 /// Data stored for nodes in the [ScrollTree] that actually scroll,
 /// as opposed to reference frames and sticky nodes which do not.
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -189,6 +221,8 @@ pub struct ScrollableNodeInfo {
 
     /// Whether this `ScrollableNode` is sensitive to input events.
     pub scroll_sensitivity: AxesScrollSensitivity,
+
+    pub overflow_direction: OverflowDirection,
 
     /// The current offset of this scroll node.
     pub offset: LayoutVector2D,
@@ -212,13 +246,14 @@ impl ScrollableNodeInfo {
 
         let scrollable_size = self.scrollable_size();
         let original_layer_scroll_offset = self.offset;
+        let clamped = self.overflow_direction.clamp(new_offset, scrollable_size);
 
         if scrollable_size.width > 0. && self.scroll_sensitivity.x.contains(context) {
-            self.offset.x = new_offset.x.clamp(0.0, scrollable_size.width);
+            self.offset.x = clamped.x;
         }
 
         if scrollable_size.height > 0. && self.scroll_sensitivity.y.contains(context) {
-            self.offset.y = new_offset.y.clamp(0.0, scrollable_size.height);
+            self.offset.y = clamped.y;
         }
 
         if self.offset != original_layer_scroll_offset {
@@ -243,7 +278,7 @@ impl ScrollableNodeInfo {
         let delta = match scroll_location {
             ScrollLocation::Delta(delta) => delta,
             ScrollLocation::Start => {
-                if self.offset.y.round() <= 0.0 {
+                if self.offset.y.round() == 0.0 {
                     // Nothing to do on this layer.
                     return None;
                 }
@@ -253,13 +288,13 @@ impl ScrollableNodeInfo {
                 return Some(self.offset);
             },
             ScrollLocation::End => {
-                let end_pos = self.scrollable_size().height;
-                if self.offset.y.round() >= end_pos {
+                let extent = self.scrollable_size().height.max(0.);
+                if self.offset.y.round().abs() >= extent {
                     // Nothing to do on this layer.
                     return None;
                 }
 
-                self.offset.y = end_pos;
+                self.offset.y = if self.overflow_direction.downward { extent } else { -extent };
                 self.offset_changed.set(true);
                 return Some(self.offset);
             },
@@ -885,6 +920,7 @@ impl PaintDisplayListInfo {
                     viewport_details.layout_size(),
                 ),
                 scroll_sensitivity: viewport_scroll_sensitivity,
+                overflow_direction: OverflowDirection::RIGHT_DOWN,
                 offset: LayoutVector2D::zero(),
                 offset_changed: Cell::new(false),
             }),

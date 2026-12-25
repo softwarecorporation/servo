@@ -28,6 +28,7 @@ use js::rust::HandleObject;
 use layout_api::{LayoutDamage, QueryMsg, ScrollContainerQueryFlags, StyleData, with_layout_state};
 use net_traits::ReferrerPolicy;
 use net_traits::request::{CorsSettings, CredentialsMode};
+use paint_api::display_list::OverflowDirection;
 use script_bindings::cell::{DomRefCell, Ref, RefMut};
 use script_bindings::reflector::DomObject;
 use selectors::attr::CaseSensitivity;
@@ -684,6 +685,13 @@ impl Element {
         }
     }
 
+    /// Called after the scroll area query has flushed layout.
+    pub(crate) fn scroll_overflow_direction(&self) -> OverflowDirection {
+        self.style_data.borrow().as_ref()
+            .and_then(|data| data.element_data.borrow().styles.primary.as_ref().map(|style| style.writing_mode))
+            .map_or(OverflowDirection::RIGHT_DOWN, OverflowDirection::from_writing_mode)
+    }
+
     // https://drafts.csswg.org/cssom-view/#css-layout-box
     pub(crate) fn has_css_layout_box(&self) -> bool {
         self.style()
@@ -1146,14 +1154,25 @@ impl Element {
             // behavior, `block` as the block flow position, `inline` as the inline base direction
             // position and `scrolling box` as the scrolling box.
             let rect = projected.unwrap_or_else(&get_target_rect);
+            let direction = scrolling_box.node().downcast::<Element>()
+                .map_or(OverflowDirection::RIGHT_DOWN, Element::scroll_overflow_direction);
+            // The geometry helper uses physical left and right edges. In a
+            // horizontal RTL scrollport inline-start is the right edge.
+            let mut physical_inline = inline;
+            if !direction.rightward {
+                physical_inline.position = match inline.position {
+                    ScrollLogicalPosition::Start => ScrollLogicalPosition::End,
+                    ScrollLogicalPosition::End => ScrollLogicalPosition::Start,
+                    other => other,
+                };
+            }
             let mut position =
-                scrolling_box.determine_scroll_into_view_position(block, inline, rect);
+                scrolling_box.determine_scroll_into_view_position(block, physical_inline, rect);
             let current = scrolling_box.scroll_position();
             if batch.is_some() {
                 // Outer boxes must align the target where it will be after the inner move.
                 let extent = scrolling_box.content_size() - scrolling_box.size();
-                position.x = position.x.clamp(0., extent.width.max(0.));
-                position.y = position.y.clamp(0., extent.height.max(0.));
+                position = direction.clamp(position, extent);
                 projected =
                     Some(rect.translate((current - position).map(Au::from_f32_px).cast_unit()));
             }
@@ -3695,7 +3714,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         }
 
         // Step 9
-        win.scroll_offset_query(node).map_or(0., |point| point.y.abs() as f64)
+        win.scroll_offset_query(node).map_or(0., |point| point.y as f64)
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-element-scrolltop
@@ -3791,7 +3810,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         }
 
         // Step 9
-        win.scroll_offset_query(node).map_or(0., |point| point.x.abs() as f64)
+        win.scroll_offset_query(node).map_or(0., |point| point.x as f64)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollleft>
