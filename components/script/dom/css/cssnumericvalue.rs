@@ -7,6 +7,7 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use script_bindings::inheritance::Castable;
 
+use super::cssmathnegate::CSSMathNegate;
 use super::cssstylevalue::CSSStyleValue;
 use super::cssunitvalue::CSSUnitValue;
 use crate::dom::bindings::codegen::Bindings::CSSNumericValueBinding::{
@@ -16,7 +17,7 @@ use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
-use crate::dom::bindings::str::USVString;
+use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::window::Window;
 
 #[dom_struct]
@@ -31,9 +32,47 @@ impl CSSNumericValue {
         }
     }
 
+    // Walk live operands without recursing on script-controlled nesting depth.
+    fn unit_and_negations(&self) -> Option<(&CSSUnitValue, usize)> {
+        let mut operand = self;
+        let mut depth = 0;
+        while let Some(negate) = operand.downcast::<CSSMathNegate>() {
+            operand = negate.operand();
+            depth += 1;
+        }
+        Some((operand.downcast::<CSSUnitValue>()?, depth))
+    }
+
+    fn evaluate(
+        &self,
+        convert: impl FnOnce(&CSSUnitValue) -> Option<Finite<f64>>,
+    ) -> Option<Finite<f64>> {
+        let (unit, depth) = self.unit_and_negations()?;
+        let number = convert(unit)?;
+        if depth % 2 == 0 {
+            Some(number)
+        } else {
+            Finite::new(-*number)
+        }
+    }
+
+    pub(super) fn serialize(&self) -> DOMString {
+        let Some((unit, depth)) = self.unit_and_negations() else {
+            return DOMString::new();
+        };
+        if depth == 0 {
+            return unit.serialize();
+        }
+        DOMString::from(format!(
+            "calc{}{}{}",
+            "(-".repeat(depth),
+            unit.serialize(),
+            ")".repeat(depth)
+        ))
+    }
+
     pub(crate) fn milliseconds(&self) -> Fallible<Finite<f64>> {
-        self.downcast::<CSSUnitValue>()
-            .and_then(CSSUnitValue::milliseconds)
+        self.evaluate(CSSUnitValue::milliseconds)
             .ok_or_else(|| Error::Type(c"Expected a number or time in ms or s".to_owned()))
     }
 }
@@ -41,14 +80,14 @@ impl CSSNumericValue {
 impl CSSNumericValueMethods<crate::DomTypeHolder> for CSSNumericValue {
     /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssnumericvalue-type>
     fn Type(&self) -> CSSNumericType {
-        self.downcast::<CSSUnitValue>().unwrap().numeric_type()
+        self.unit_and_negations()
+            .map_or_else(CSSNumericType::empty, |(unit, _)| unit.numeric_type())
     }
 
     /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssnumericvalue-to>
     fn To(&self, cx: &mut JSContext, unit: USVString) -> Fallible<DomRoot<CSSUnitValue>> {
-        let value = self.downcast::<CSSUnitValue>().unwrap();
         let target = CSSUnitValue::parse_unit(&unit.0).ok_or(Error::Syntax(None))?;
-        let number = value.convert(&target)
+        let number = self.evaluate(|value| value.convert(&target))
             .ok_or_else(|| Error::Type(c"Incompatible CSS units".to_owned()))?;
         Ok(CSSUnitValue::from_valid_unit(cx, self.global().as_window(), None, number, target))
     }

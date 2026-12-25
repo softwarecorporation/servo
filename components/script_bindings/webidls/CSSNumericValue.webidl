@@ -20,7 +20,6 @@ dictionary CSSNumericType {
     CSSNumericBaseType percentHint;
 };
 
-// Simple unit values for Web Animations. CSS math objects are not implemented.
 [Exposed=Window, Pref="dom_web_animations_enabled"]
 interface CSSNumericValue : CSSStyleValue {
     [Throws] static CSSNumericValue parse(USVString cssText);

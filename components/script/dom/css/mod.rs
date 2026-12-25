@@ -13,6 +13,8 @@ pub(crate) mod csskeyframerule;
 pub(crate) mod csskeyframesrule;
 pub(crate) mod csslayerblockrule;
 pub(crate) mod csslayerstatementrule;
+pub(crate) mod cssmathnegate;
+pub(crate) mod cssmathvalue;
 pub(crate) mod cssmediarule;
 pub(crate) mod cssnamespacerule;
 pub(crate) mod cssnesteddeclarations;
