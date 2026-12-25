@@ -861,14 +861,14 @@ impl OffsetParentFragments {
             .and_then(|grandparent| grandparent.retrieve_box_fragment())
     }
 }
-/// <https://www.w3.org/TR/2016/WD-cssom-view-1-20160317/#dom-htmlelement-offsetparent>
+
+/// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetparent>
 #[expect(unsafe_code)]
 fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFragments> {
     // 1. If any of the following holds true return null and terminate this algorithm:
     //  * The element does not have an associated CSS layout box.
     //  * The element is the root element.
     //  * The element is the HTML body element.
-    //  * The element’s computed value of the position property is fixed.
     let fragment = node.fragments_for_pseudo(None).first().cloned()?;
     let flags = fragment.base()?.flags;
     if flags.intersects(
@@ -877,49 +877,53 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
         return None;
     }
 
-    if fragment
+    let mut needs_fixed_container = fragment
         .retrieve_box_fragment()
-        .is_some_and(|fragment| fragment.style().get_box().position == Position::Fixed)
-    {
-        return None;
-    }
+        .is_some_and(|fragment| fragment.style().get_box().position == Position::Fixed);
 
-    // 2.  Return the nearest ancestor element of the element for which at least one of
-    //     the following is true and terminate this algorithm if such an ancestor is found:
-    //  * The computed value of the position property is not static.
-    //  * It is the HTML body element.
-    //  * The computed value of the position property of the element is static and the
-    //    ancestor is one of the following HTML elements: td, th, or table.
-    let mut maybe_parent_node = unsafe { node.dangerous_dom_parent() };
-    while let Some(parent_node) = maybe_parent_node {
-        maybe_parent_node = unsafe { parent_node.dangerous_dom_parent() };
-
-        if let Some(parent_fragment) = parent_node.fragments_for_pseudo(None).first() {
-            let Some(parent_fragment) = parent_fragment.retrieve_box_fragment() else {
-                continue;
-            };
-
-            let grandparent_fragment =
-                maybe_parent_node.and_then(|node| node.fragments_for_pseudo(None).first().cloned());
-
-            if parent_fragment.style().get_box().position != Position::Static {
-                return Some(OffsetParentFragments {
-                    parent: parent_fragment.clone(),
-                    grandparent: grandparent_fragment,
-                });
-            }
-
-            let flags = parent_fragment.base.flags;
-            if flags.intersects(
-                FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT |
-                    FragmentFlags::IS_TABLE_TH_OR_TD_ELEMENT,
-            ) {
-                return Some(OffsetParentFragments {
-                    parent: parent_fragment.clone(),
-                    grandparent: grandparent_fragment,
-                });
-            }
+    // Walk the flat tree for positioning, but only expose shadow-including ancestors.
+    // At a slot, wait for the DOM parent (the host). At a shadow root, the flat
+    // parent already is the host. Advance both cursors even for boxless elements.
+    let mut current = node;
+    let mut dom_parent = unsafe { node.dangerous_dom_parent() };
+    while let Some(parent) = unsafe { current.dangerous_flat_tree_parent() } {
+        current = parent;
+        let visible = dom_parent.is_some_and(|dom| dom == parent || !dom.is_element());
+        if visible {
+            dom_parent = unsafe { parent.dangerous_dom_parent() };
         }
+
+        let fragments = parent.fragments_for_pseudo(None);
+        let Some(parent_fragment) = fragments.first().and_then(|f| f.retrieve_box_fragment()) else {
+            continue;
+        };
+        let style = parent_fragment.style();
+        let flags = parent_fragment.base.flags;
+        let qualifies = if needs_fixed_container {
+            style.establishes_containing_block_for_all_descendants(flags)
+        } else {
+            style.establishes_containing_block_for_absolute_descendants(flags) ||
+                flags.intersects(
+                    FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT |
+                        FragmentFlags::IS_TABLE_TH_OR_TD_ELEMENT,
+                )
+        };
+        if !qualifies {
+            continue;
+        }
+
+        if visible {
+            return Some(OffsetParentFragments {
+                parent: parent_fragment.clone(),
+                grandparent: dom_parent
+                    .filter(|node| node.is_element())
+                    .and_then(|node| node.fragments_for_pseudo(None).first().cloned()),
+            });
+        }
+
+        // Continue from the skipped box. If it is fixed to the viewport, no
+        // ordinary positioned ancestor above the host can be the offset parent.
+        needs_fixed_container = style.get_box().position == Position::Fixed;
     }
 
     None
