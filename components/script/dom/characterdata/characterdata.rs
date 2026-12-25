@@ -372,9 +372,12 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
     /// <https://dom.spec.whatwg.org/#dom-characterdata-appenddata>
     fn AppendData(&self, cx: &mut JSContext, data: DOMString) {
         self.queue_mutation_record();
+        let length = self.utf16_length.get().and_then(|old| {
+            old.checked_add(u32::try_from(data.len_utf16().0).ok()?)
+        });
         self.data.borrow_mut().append(&data.into());
         self.finish_append();
-        self.content_changed(cx, None);
+        self.content_changed(cx, length);
     }
 
     /// <https://dom.spec.whatwg.org/#dom-characterdata-insertdata>
