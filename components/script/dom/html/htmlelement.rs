@@ -14,6 +14,7 @@ use layout_api::{QueryMsg, ScrollContainerQueryFlags, ScrollContainerResponse};
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::ElementBinding::ScrollLogicalPosition;
 use script_bindings::codegen::GenericBindings::WindowBinding::ScrollBehavior;
+use smallvec::SmallVec;
 use style::attr::AttrValue;
 use stylo_dom::ElementState;
 
@@ -932,10 +933,22 @@ impl HTMLElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-lfe-labels>
     fn associated_labels(&self) -> impl Iterator<Item = DomRoot<HTMLLabelElement>> + '_ {
-        self.upcast::<Node>()
-            .GetRootNode(&GetRootNodeOptions::empty())
-            .traverse_preorder(ShadowIncluding::No)
-            .filter_map(DomRoot::downcast::<HTMLLabelElement>)
+        let node = self.upcast::<Node>();
+        let mut ancestors = SmallVec::<[DomRoot<HTMLLabelElement>; 1]>::new();
+        let mut tree = None;
+        if self.as_element().get_id().is_some_and(|id| !id.is_empty()) {
+            let root = node.GetRootNode(&GetRootNodeOptions::empty());
+            tree = Some(root.traverse_preorder(ShadowIncluding::No));
+        } else {
+            // Only wrapping labels can associate without an ID. Nested labels
+            // created through the DOM must still be returned outermost first.
+            ancestors.extend(node.ancestors().filter_map(DomRoot::downcast::<HTMLLabelElement>));
+        }
+        let explicit = tree.into_iter().flatten().filter_map(DomRoot::downcast::<HTMLLabelElement>);
+        ancestors
+            .into_iter()
+            .rev()
+            .chain(explicit)
             .filter(move |label| label.GetControl().as_deref() == Some(self))
     }
 

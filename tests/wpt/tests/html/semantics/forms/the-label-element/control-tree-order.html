@@ -27,4 +27,24 @@ for (const shadow of [false, true]) {
     assert_array_equals(labels, [label]);
   }, `A foreign element can mask a control in the ${shadow ? 'shadow' : 'document'} tree`);
 }
+
+test(t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  const external = host.appendChild(document.createElement('label'));
+  external.htmlFor = 'control';
+  const outer = host.appendChild(document.createElement('label'));
+  const inner = outer.appendChild(document.createElement('label'));
+  const input = inner.appendChild(document.createElement('input'));
+  const labels = input.labels;
+  assert_array_equals(labels, [outer, inner]);
+  input.id = 'control';
+  assert_array_equals(labels, [external, outer, inner]);
+  input.id = '';
+  assert_array_equals(labels, [outer, inner]);
+  outer.prepend(document.createElement('button'));
+  assert_array_equals(labels, [inner]);
+  host.append(input);
+  assert_array_equals(labels, []);
+}, 'Nested labels stay in tree order as explicit associations appear and disappear');
 </script>
