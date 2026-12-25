@@ -718,6 +718,8 @@ pub fn process_resolved_style_request(
     let longhand_id = match *property {
         PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
             Ok(longhand_id) => longhand_id,
+            // This legacy shorthand only changes parsing, not the resolved value.
+            Err(ShorthandId::WebkitTransform) => LonghandId::Transform,
             Err(shorthand_id) => return shorthand_to_css_string(shorthand_id, style),
         },
         PropertyId::Custom(ref name) => {
@@ -743,17 +745,15 @@ pub fn process_resolved_style_request(
         // > 2. Post-multiply all <transform-function>s in <transform-list> to transform.
         let length_rect = box_fragment
             .map(|box_fragment| au_rect_to_length_rect(&box_fragment.border_rect()).to_untyped());
-        let (transform, is_3d) = transform_list.to_transform_3d_matrix(length_rect.as_ref())?;
+        let (transform, _) = transform_list.to_transform_3d_matrix(length_rect.as_ref())?;
 
         // > 3. Chose between <matrix()> or <matrix3d()> serialization:
         // >   ↪ If transform is a 2D matrix: Serialize transform to a <matrix()> function.
-        // >   ↪ Otherwise: Serialize transform to a <matrix3d()> function. Chose between
-        // >     <matrix()> or <matrix3d()> serialization:
+        // >   ↪ Otherwise: Serialize transform to a <matrix3d()> function.
         let matrix = Matrix3D::from(transform);
-        if !is_3d {
-            Ok(matrix.into_2d()?.to_css_string())
-        } else {
-            Ok(matrix.to_css_string())
+        match matrix.into_2d() {
+            Ok(planar) => Ok(planar.to_css_string()),
+            Err(()) => Ok(matrix.to_css_string()),
         }
     };
 
