@@ -764,7 +764,7 @@ fn layout_block_level_children(
             &mut placement_state,
             ignore_block_margins_for_stretch,
         ),
-        None => layout_block_level_children_in_parallel(
+        None => layout_independent_block_level_children(
             layout_context,
             positioning_context,
             child_boxes,
@@ -793,7 +793,7 @@ fn layout_block_level_children(
     }
 }
 
-fn layout_block_level_children_in_parallel(
+fn layout_independent_block_level_children(
     layout_context: &LayoutContext,
     positioning_context: &mut PositioningContext,
     child_boxes: &[ArcRefCell<BlockLevelBox>],
@@ -803,22 +803,31 @@ fn layout_block_level_children_in_parallel(
     let mut layout_results: Vec<(Fragment, PositioningContext)> =
         Vec::with_capacity(child_boxes.len());
 
-    child_boxes
-        .par_iter()
-        .map(|child_box| {
-            let mut child_positioning_context = PositioningContext::default();
-            let fragment = child_box.borrow().layout(
-                layout_context,
-                &mut child_positioning_context,
-                placement_state.containing_block,
-                /* sequential_layout_state = */ None,
-                /* collapsible_with_parent_start_margin = */ None,
-                ignore_block_margins_for_stretch,
-                false, /* has_inline_parent */
-            );
-            (fragment, child_positioning_context)
-        })
-        .collect_into_vec(&mut layout_results);
+    let layout_child = |child_box: &ArcRefCell<BlockLevelBox>| {
+        let mut child_positioning_context = PositioningContext::default();
+        let fragment = child_box.borrow().layout(
+            layout_context,
+            &mut child_positioning_context,
+            placement_state.containing_block,
+            /* sequential_layout_state = */ None,
+            /* collapsible_with_parent_start_margin = */ None,
+            ignore_block_margins_for_stretch,
+            false, /* has_inline_parent */
+        );
+        (fragment, child_positioning_context)
+    };
+
+    // Avoid nesting Rayon jobs down narrow trees. The children still have
+    // independent positioning contexts and must be placed in document order.
+    if layout_context.should_parallelize(child_boxes.len()) &&
+        layout_context.should_parallelize_layout(child_boxes.iter().map(|b| b.borrow().subtree_size()))
+    {
+        child_boxes.par_iter().map(layout_child).collect_into_vec(&mut layout_results);
+    } else {
+        for child in child_boxes {
+            layout_results.push(layout_child(child));
+        }
+    }
 
     layout_results
         .into_iter()
