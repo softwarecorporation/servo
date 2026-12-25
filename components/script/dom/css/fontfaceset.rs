@@ -44,7 +44,7 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
-use crate::dom::fontface::FontFace;
+use crate::dom::fontface::{FontFace, FontText};
 use crate::dom::fontfacesetloadevent::FontFaceSetLoadEvent;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::{Promise, wait_for_all_promise};
@@ -627,9 +627,10 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
     fn Load(&self, cx: &mut JSContext, font: DOMString, text: DOMString) -> Rc<Promise> {
         let global = self.global();
         let faces = self.with_matching_variants(&font, |positions| {
-            if text.is_empty() {
+            if positions.is_empty() || text.is_empty() {
                 return Vec::new();
             }
+            let text = FontText::new(&text);
             let entries = self.set_entries.borrow();
             positions
                 .iter()
@@ -656,10 +657,14 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-check>
     fn Check(&self, font: DOMString, text: DOMString) -> Fallible<bool> {
         self.with_matching_variants(&font, |positions| {
+            if positions.is_empty() || text.is_empty() {
+                return true;
+            }
+            let text = FontText::new(&text);
             let entries = self.set_entries.borrow();
-            text.is_empty() || positions.iter().all(|&position| {
+            positions.iter().all(|&position| {
                 let face = &entries[position];
-                face.Status() == FontFaceLoadStatus::Loaded || !face.covers_text(&text)
+                !face.covers_text(&text) || face.Status() == FontFaceLoadStatus::Loaded
             })
         })
     }

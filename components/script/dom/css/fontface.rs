@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;
 
 use cssparser::{Parser, ParserInput};
@@ -14,6 +14,7 @@ use fonts::{
 use js::context::JSContext;
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
+use script_bindings::domstring::StringView;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use style::font_face::{DescriptorId, SourceList};
 use style::properties::font_face::Descriptors;
@@ -39,6 +40,21 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
 use crate::dom::window::Window;
 use crate::script_runtime::CanGc;
+
+/// Borrow the query text once for all matching variants. Keep lone surrogates intact.
+pub(super) enum FontText<'a> {
+    Wide(Ref<'a, [u16]>),
+    Utf8(StringView<'a>),
+}
+
+impl<'a> FontText<'a> {
+    pub(super) fn new(text: &'a DOMString) -> Self {
+        match text.wide_units() {
+            Some(units) => Self::Wide(units),
+            None => Self::Utf8(text.str()),
+        }
+    }
+}
 
 /// <https://drafts.csswg.org/css-font-loading/#fontface-interface>
 #[dom_struct]
@@ -498,21 +514,20 @@ impl FontFace {
         descriptor
     }
 
-    pub(super) fn covers_text(&self, text: &DOMString) -> bool {
+    pub(super) fn covers_text(&self, text: &FontText<'_>) -> bool {
         let parsed = self.parsed.borrow();
         let Some(ranges) = parsed.as_ref().and_then(|face| face.unicode_range.as_ref()) else {
             return true;
         };
         let covers = |codepoint| ranges.iter().any(|range| range.contains(&codepoint));
-        if let Some(units) = text.wide_units() {
-            char::decode_utf16(units.iter().copied()).any(|ch| {
+        match text {
+            FontText::Wide(units) => char::decode_utf16(units.iter().copied()).any(|ch| {
                 covers(
                     ch.map(u32::from)
                         .unwrap_or_else(|err| u32::from(err.unpaired_surrogate())),
                 )
-            })
-        } else {
-            text.str().chars().map(u32::from).any(covers)
+            }),
+            FontText::Utf8(text) => text.chars().map(u32::from).any(covers),
         }
     }
 }
