@@ -1,0 +1,43 @@
+<!doctype html>
+<title>Changes at unchanged animation progress</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  target.style.opacity = '0.125';
+  const a = target.animate({opacity: [0, 1]}, {duration: 1000, easing: 'steps(4)'});
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  const style = getComputedStyle(target);
+  for (const time of [250, 251, 499, 500, 499]) {
+    a.currentTime = time;
+    assert_equals(a.currentTime, time);
+    assert_equals(+style.opacity, time === 500 ? 0.5 : 0.25);
+  }
+  a.effect.setKeyframes({opacity: [1, 0]});
+  assert_equals(+style.opacity, 0.75);
+  a.effect.composite = 'add';
+  assert_equals(+style.opacity, 0.875);
+  target.style.opacity = '0.25';
+  assert_equals(+style.opacity, 1);
+  a.cancel();
+  assert_equals(+style.opacity, 0.25);
+}, 'The clock advances within a step and replacement keyframes and lower styles remain live');
+
+test(t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  const a = target.animate({marginLeft: ['0px', '20px']},
+    {duration: 1000, iterations: 3, iterationComposite: 'accumulate', easing: 'steps(2)'});
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  const style = getComputedStyle(target);
+  for (const [time, px] of [[750, 10], [1750, 30], [2750, 50], [750, 10]]) {
+    a.currentTime = time;
+    assert_equals(style.marginLeft, px + 'px');
+  }
+}, 'Identical eased progress can still have different accumulation counts');
+</script>

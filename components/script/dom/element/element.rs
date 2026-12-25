@@ -505,7 +505,17 @@ impl Element {
         let affects_pseudo = effect.as_ref().is_some_and(|s| s.pseudo.is_some()) ||
             slot.is_ok_and(|i| data.samples[i].pseudo.is_some());
         match (slot, effect) {
-            (Ok(i), Some(sample)) => data.samples[i] = sample,
+            (Ok(i), Some(sample)) => {
+                // Stepped easing can advance the clock without changing the style.
+                let old = &data.samples[i];
+                if old.progress == sample.progress && old.accumulate == sample.accumulate &&
+                    old.replace == sample.replace && old.pseudo == sample.pseudo &&
+                    std::sync::Arc::ptr_eq(&old.frames, &sample.frames)
+                {
+                    return;
+                }
+                data.samples[i] = sample;
+            },
             (Err(i), Some(sample)) => data.samples.insert(i, sample),
             (Ok(i), None) => { data.samples.remove(i); },
             (Err(_), None) => return,
