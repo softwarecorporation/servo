@@ -427,6 +427,9 @@ pub struct ScrollTree {
     /// of WebRender spatial nodes, used by `Paint` to scroll the
     /// contents of the display list.
     pub nodes: Vec<ScrollTreeNode>,
+    /// A hint for repeated reads. Always read the live offset from the node.
+    #[serde(skip)]
+    last_scroll_index: Cell<usize>,
 }
 
 impl ScrollTree {
@@ -502,15 +505,13 @@ impl ScrollTree {
         &self,
         external_id: ExternalScrollId,
     ) -> Option<ScrollTreeNodeId> {
-        self.nodes
-            .iter()
-            .enumerate()
-            .find_map(|(index, node)| match &node.info {
-                SpatialTreeNodeInfo::Scroll(info) if info.external_id == external_id => {
-                    Some(ScrollTreeNodeId { index })
-                },
-                _ => None,
-            })
+        let index = self.last_scroll_index.get();
+        if self.nodes.get(index).and_then(ScrollTreeNode::external_id) == Some(external_id) {
+            return Some(ScrollTreeNodeId { index });
+        }
+        let index = self.nodes.iter().position(|node| node.external_id() == Some(external_id))?;
+        self.last_scroll_index.set(index);
+        Some(ScrollTreeNodeId { index })
     }
 
     /// Scroll the scroll node with the given [`ExternalScrollId`] on this scroll tree. If
@@ -597,10 +598,8 @@ impl ScrollTree {
     /// Get the scroll offset for the given [`ExternalScrollId`] or `None` if that node cannot
     /// be found in the tree.
     pub fn scroll_offset(&self, id: ExternalScrollId) -> Option<LayoutVector2D> {
-        self.nodes.iter().find_map(|node| match node.info {
-            SpatialTreeNodeInfo::Scroll(ref info) if info.external_id == id => Some(info.offset),
-            _ => None,
-        })
+        let node = self.node_with_external_scroll_node_id(id)?;
+        self.get_node(node).offset()
     }
 
     /// Find a transformation that can convert a point in the node coordinate system to a
