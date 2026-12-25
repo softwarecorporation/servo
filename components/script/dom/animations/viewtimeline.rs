@@ -166,12 +166,52 @@ pub(super) struct CoverRange {
     start: f64,
     end: f64,
     position: f64,
-    subject_size: f64,
+    entry_end: f64,
+    exit_start: f64,
     scroll_end: f64,
     attachment: (f64, f64),
 }
 
 impl CoverRange {
+    // Each border edge crosses a scrollport edge either before or after the
+    // sticky interval. Use the full available travel, not today's paint offset.
+    fn apply_sticky(&mut self, frame: &paint_api::display_list::StickyNodeInfo,
+                    vertical: bool, reverse: bool, extent: f64, leading: f64, size: f64) {
+        let rect = frame.frame_rect;
+        let (min, max, near, far, bounds) = if vertical {
+            (rect.min.y, rect.max.y, frame.margins.top, frame.margins.bottom, &frame.vertical_offset_bounds)
+        } else {
+            (rect.min.x, rect.max.x, frame.margins.left, frame.margins.right, &frame.horizontal_offset_bounds)
+        };
+        let (min, max, near, far, before, after) = if reverse {
+            (extent - f64::from(max), extent - f64::from(min), far, near, -bounds.max, -bounds.min)
+        } else {
+            (f64::from(min), f64::from(max), near, far, bounds.min, bounds.max)
+        };
+        let mut adjust = |pinned: f64, travel: f32, at_start: bool| {
+            // A partially visible pinned subject lengthens entry or exit rather
+            // than containment. Preserve the subject's offset inside its ancestor.
+            let shift = |edge: f64, boundary: f64| {
+                if (at_start && edge >= boundary) || (!at_start && edge <= boundary) {
+                    f64::from(travel)
+                } else {
+                    0.
+                }
+            };
+            self.start += shift(pinned, extent);
+            self.entry_end += shift(pinned + size, extent);
+            self.exit_start += shift(pinned, 0.);
+            self.end += shift(pinned + size, 0.);
+        };
+        if let Some(inset) = near {
+            adjust(f64::from(inset) + leading - min, after, true);
+        }
+        if let Some(inset) = far {
+            adjust(extent - f64::from(inset) + leading - max, before, false);
+        }
+        self.attachment = (self.start, self.end);
+    }
+
     pub(super) fn progress(&self) -> Option<f64> {
         let span = self.end - self.start;
         (span > 0.)
@@ -200,8 +240,8 @@ impl CoverRange {
     fn bounds(&self, name: TimelineRangeName) -> (f64, f64) {
         use TimelineRangeName::*;
         // The two edge crossings swap order when the subject exceeds the port.
-        let trailing = self.start + self.subject_size;
-        let leading = self.end - self.subject_size;
+        let trailing = self.entry_end;
+        let leading = self.exit_start;
         match name {
             Cover | None | Normal => (self.start, self.end),
             Contain => (trailing.min(leading), trailing.max(leading)),
@@ -332,10 +372,14 @@ impl ViewTimeline {
             start,
             end,
             position,
-            subject_size: size,
+            entry_end: start + size,
+            exit_start: end - size,
             scroll_end,
             attachment: (start, end),
         };
+        if let Some(frame) = layout.query_sticky_frame(node.to_trusted_node_address()) {
+            cover.apply_sticky(&frame, vertical, reverse, f64::from(extent), leading, size);
+        }
         if let Some(attachment) = attachment {
             let boundary = |value: &style::values::specified::animation::AnimationRangeValue| {
                 let (a, b) = cover.bounds(value.name);

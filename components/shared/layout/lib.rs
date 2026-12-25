@@ -388,6 +388,8 @@ pub trait Layout {
     fn query_offset_size(&self, node: TrustedNodeAddress) -> Size2D<Au, CSSPixel>;
     /// Union all fragments in layout coordinates, before scrolling or transforms.
     fn query_layout_box(&self, node: TrustedNodeAddress, area: BoxAreaType) -> Option<Rect<Au, CSSPixel>>;
+    /// Sticky constraints in the enclosing scrollport's unscrolled coordinates.
+    fn query_sticky_frame(&self, node: TrustedNodeAddress) -> Option<paint_api::display_list::StickyNodeInfo>;
     /// Query the scroll container for the given node. If node is `None`, the scroll container for
     /// the viewport is returned.
     fn query_scroll_container(

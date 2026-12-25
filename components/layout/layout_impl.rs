@@ -31,7 +31,9 @@ use log::{debug, warn};
 use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
 use net_traits::image_cache::ImageCache;
 use paint_api::CrossProcessPaintApi;
-use paint_api::display_list::{AxesScrollSensitivity, PaintDisplayListInfo, ScrollType};
+use paint_api::display_list::{
+    AxesScrollSensitivity, PaintDisplayListInfo, ScrollType, SpatialTreeNodeInfo, StickyNodeInfo,
+};
 use parking_lot::{Mutex, RwLock};
 use profile_traits::mem::{Report, ReportKind};
 use profile_traits::time::{
@@ -527,6 +529,33 @@ impl Layout for LayoutThread {
                     .filter_map(|fragment| fragment.cumulative_box_area_rect(area, self.into()))
                     .reduce(|a, b| a.union(&b))
             })
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_sticky_frame(&self, node: TrustedNodeAddress) -> Option<StickyNodeInfo> {
+        with_layout_state(|| {
+            if self.need_new_stacking_context_tree.get() {
+                return None;
+            }
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            let id = node.query_fragments(None, |fragments| {
+                fragments.first()?.retrieve_box_fragment()?.spatial_tree_node()
+            })?;
+            let tree = self.stacking_context_tree.borrow();
+            let scroll_tree = &tree.as_ref()?.paint_info.scroll_tree;
+            // Descendants share the sticky spatial node. Do not cross another
+            // scrollport or mix coordinates from different reference frames.
+            let spatial = scroll_tree.get_node(id);
+            let SpatialTreeNodeInfo::Sticky(sticky) = &spatial.info else {
+                return None;
+            };
+            let SpatialTreeNodeInfo::Scroll(port) = &scroll_tree.get_node(spatial.parent?).info else {
+                return None;
+            };
+            let mut frame = sticky.clone();
+            frame.frame_rect = frame.frame_rect.translate(-port.clip_rect.min.to_vector());
+            Some(frame)
         })
     }
 
