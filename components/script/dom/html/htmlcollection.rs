@@ -90,12 +90,12 @@ pub(crate) struct HTMLCollection {
     root: Dom<Node>,
     #[ignore_malloc_size_of = "Trait objects cannot be sized"]
     kind: CollectionKind,
-    // We cache the version of the root node and all its decendents,
-    // the length of the collection, and a cursor into the collection.
-    // FIXME: make the cached cursor element a weak pointer
+    // Two positions let interleaved scans advance independently without
+    // retaining an index of every match in the subtree.
     cached_version: Cell<u64>,
-    cached_cursor_element: MutNullableDom<Element>,
-    cached_cursor_index: Cell<OptionU32>,
+    cursor_elements: [MutNullableDom<Element>; 2],
+    cursor_indices: [Cell<OptionU32>; 2],
+    next_cursor: Cell<bool>,
     cached_length: Cell<OptionU32>,
     searched_names: Cell<bool>,
     names: DomRefCell<Option<Box<NamedPrefix>>>,
@@ -109,8 +109,9 @@ impl HTMLCollection {
             kind,
             // Default values for the cache
             cached_version: Cell::new(root.inclusive_descendants_version()),
-            cached_cursor_element: MutNullableDom::new(None),
-            cached_cursor_index: Cell::new(OptionU32::none()),
+            cursor_elements: Default::default(),
+            cursor_indices: std::array::from_fn(|_| Cell::new(OptionU32::none())),
+            next_cursor: Cell::new(false),
             cached_length: Cell::new(OptionU32::none()),
             searched_names: Cell::new(false),
             names: Default::default(),
@@ -215,9 +216,11 @@ impl HTMLCollection {
         if curr_version != cached_version {
             // Default values for the cache
             self.cached_version.set(curr_version);
-            self.cached_cursor_element.set(None);
+            for (element, index) in self.cursor_elements.iter().zip(&self.cursor_indices) {
+                element.set(None);
+                index.set(OptionU32::none());
+            }
             self.cached_length.set(OptionU32::none());
-            self.cached_cursor_index.set(OptionU32::none());
             self.searched_names.set(false);
             self.names.borrow_mut().take();
         }
@@ -229,8 +232,11 @@ impl HTMLCollection {
         element: Option<DomRoot<Element>>,
     ) -> Option<DomRoot<Element>> {
         if let Some(element) = element {
-            self.cached_cursor_index.set(OptionU32::some(index));
-            self.cached_cursor_element.set(Some(&element));
+            let slot = self.next_cursor.get() as usize;
+            self.cursor_indices[slot].set(OptionU32::some(index));
+            self.cursor_elements[slot].set(Some(&element));
+            self.next_cursor
+                .set(slot == 0 && matches!(self.kind, CollectionKind::Filter(_)));
             Some(element)
         } else {
             None
@@ -453,39 +459,33 @@ impl HTMLCollectionMethods<crate::DomTypeHolder> for HTMLCollection {
     fn Item(&self, cx: &JSContext, index: u32) -> Option<DomRoot<Element>> {
         self.validate_cache();
 
-        if let Some(element) = self.cached_cursor_element.get() {
-            // Cache hit, the cursor element is set
-            if let Some(cached_index) = self.cached_cursor_index.get().to_option() {
-                if cached_index == index {
-                    // The cursor is the element we're looking for.
-                    return Some(element);
-                }
-
-                // Cursor-relative traversal is only possible for filter-based
-                // collections, where elements follow tree order.
-                if let CollectionKind::Filter(ref filter) = self.kind {
-                    let node: DomRoot<Node> = DomRoot::upcast(element);
-                    return if cached_index < index {
-                        // Iterate forwards from the cursor.
-                        let offset = index - (cached_index + 1);
-                        self.set_cached_cursor(
-                            index,
-                            self.filter_iter_after(cx.no_gc(), &node, filter.as_ref())
-                                .nth(offset as usize)
-                                .map(|node| node.as_rooted()),
-                        )
-                    } else {
-                        // Iterate backwards from the cursor.
-                        let offset = cached_index - (index + 1);
-                        self.set_cached_cursor(
-                            index,
-                            self.filter_iter_before(cx.no_gc(), &node, filter.as_ref())
-                                .nth(offset as usize)
-                                .map(|node| node.as_rooted()),
-                        )
-                    };
-                }
+        let mut nearest = None;
+        let mut distance = index;
+        for (slot, position) in self.cursor_indices.iter().enumerate() {
+            let Some(position) = position.get().to_option() else {
+                continue;
+            };
+            if position == index {
+                return self.cursor_elements[slot].get();
             }
+            if position.abs_diff(index) <= distance {
+                distance = position.abs_diff(index);
+                nearest = Some((slot, position));
+            }
+        }
+
+        if let (Some((slot, position)), CollectionKind::Filter(filter)) = (nearest, &self.kind) {
+            let element = self.cursor_elements[slot].get().unwrap();
+            let node = element.upcast::<Node>();
+            let offset = (distance - 1) as usize;
+            let found = if position < index {
+                self.filter_iter_after(cx.no_gc(), node, filter.as_ref())
+                    .nth(offset)
+            } else {
+                self.filter_iter_before(cx.no_gc(), node, filter.as_ref())
+                    .nth(offset)
+            };
+            return self.set_cached_cursor(index, found.map(|node| node.as_rooted()));
         }
 
         // Cache miss or source-based collection: iterate from the beginning.
