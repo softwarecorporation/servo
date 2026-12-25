@@ -28,11 +28,15 @@ use crate::dom::bindings::codegen::Bindings::FontFaceSetBinding::{
 };
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::fontface::FontFace;
+use crate::dom::fontfacesetloadevent::FontFaceSetLoadEvent;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::{Promise, wait_for_all_promise};
 use crate::dom::window::Window;
@@ -48,6 +52,7 @@ pub(crate) struct FontFaceSet {
     promise: RefCell<Rc<Promise>>,
 
     status: Cell<FontFaceSetLoadStatus>,
+    loading_batch: DomRefCell<Vec<Dom<FontFace>>>,
     set_entries: DomRefCell<Vec<Dom<FontFace>>>,
 }
 
@@ -57,6 +62,7 @@ impl FontFaceSet {
             target: EventTarget::new_inherited(),
             promise: Promise::new(cx, global).into(),
             status: Cell::new(FontFaceSetLoadStatus::Loaded),
+            loading_batch: Default::default(),
             set_entries: Default::default(),
         }
     }
@@ -77,6 +83,9 @@ impl FontFaceSet {
     pub(super) fn handle_font_face_status_changed(&self, cx: &mut JSContext, font_face: &FontFace) {
         match font_face.Status() {
             FontFaceLoadStatus::Loading => {
+                self.loading_batch
+                    .borrow_mut()
+                    .push(Dom::from_ref(font_face));
                 self.switch_to_loading(cx);
             },
             FontFaceLoadStatus::Loaded => {
@@ -100,16 +109,41 @@ impl FontFaceSet {
     pub(crate) fn fulfill_ready_promise_if_needed(&self, cx: &mut JSContext) -> bool {
         let promise = self.promise.borrow().clone();
         if promise.is_fulfilled() ||
-            self.set_entries
+            self.loading_batch
                 .borrow()
                 .iter()
                 .any(|face| face.Status() == FontFaceLoadStatus::Loading)
         {
             return false;
         }
-        self.status.set(FontFaceSetLoadStatus::Loaded);
+        if self.status.replace(FontFaceSetLoadStatus::Loaded) == FontFaceSetLoadStatus::Loading {
+            let (loaded, failed): (Vec<_>, Vec<_>) = self
+                .loading_batch
+                .borrow_mut()
+                .drain(..)
+                .map(|face| face.as_rooted())
+                .partition(|face| face.Status() == FontFaceLoadStatus::Loaded);
+            self.queue_event("loadingdone", &loaded);
+            if !failed.is_empty() {
+                self.queue_event("loadingerror", &failed);
+            }
+        }
         promise.resolve_native(cx, self);
         true
+    }
+
+    fn queue_event(&self, name: &'static str, faces: &[DomRoot<FontFace>]) {
+        let set = Trusted::new(self);
+        let faces: Vec<_> = faces.iter().map(|face| Trusted::new(&**face)).collect();
+        self.global()
+            .task_manager()
+            .font_loading_task_source()
+            .queue(task!(font_face_set_event: move |cx| {
+                let set = set.root();
+                let faces: Vec<_> = faces.iter().map(Trusted::root).collect();
+                let event = FontFaceSetLoadEvent::new(cx, &set.global(), name.into(), &faces);
+                event.upcast::<Event>().fire(cx, set.upcast());
+            }));
     }
 
     pub(crate) fn waiting_to_fullfill_promise(&self) -> bool {
@@ -207,6 +241,9 @@ impl FontFaceSet {
             return false;
         };
         set_entries.remove(index);
+        self.loading_batch
+            .borrow_mut()
+            .retain(|face| &**face != target);
         let global = self.global();
         let window = global.as_window();
         if target.detach(window.font_context()) {
@@ -221,7 +258,9 @@ impl FontFaceSet {
         // Note: This is self.
 
         // Step 2. Set the status attribute of font face set to "loading".
-        self.status.set(FontFaceSetLoadStatus::Loading);
+        if self.status.replace(FontFaceSetLoadStatus::Loading) == FontFaceSetLoadStatus::Loading {
+            return;
+        }
 
         // Step 3. If font face set’s [[ReadyPromise]] slot currently holds a fulfilled
         // promise, replace it with a fresh pending promise.
@@ -230,11 +269,15 @@ impl FontFaceSet {
         }
 
         // Step 4. Queue a task to fire a font load event named loading at font face set.
-        // TODO: Implement support for font loading events.
+        self.queue_event("loading", &[]);
     }
 }
 
 impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
+    event_handler!(loading, GetOnloading, SetOnloading);
+    event_handler!(loadingdone, GetOnloadingdone, SetOnloadingdone);
+    event_handler!(loadingerror, GetOnloadingerror, SetOnloadingerror);
+
     fn Status(&self) -> FontFaceSetLoadStatus {
         self.status.get()
     }
@@ -287,6 +330,7 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
         let global = self.global();
         let window = global.as_window();
         let mut changed = false;
+        self.loading_batch.borrow_mut().clear();
         for face in self.set_entries.borrow_mut().drain(..) {
             changed |= face.detach(window.font_context());
         }
