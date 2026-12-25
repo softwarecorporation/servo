@@ -255,6 +255,11 @@ impl TreeOrderedIndexMap {
         self.map.borrow().get(key).map_or(0, |entry| entry.count)
     }
 
+    pub(crate) fn needs_ordering(&self, key: &Atom) -> bool {
+        self.might_need_rebuild_for_layout.get() &&
+            self.map.borrow().get(key).is_some_and(TreeOrderedIndexMapEntry::needs_resolution)
+    }
+
     /// NodeList getters have no NoGC token. Resolve duplicate names with rooted nodes
     /// only when an in-range item is requested, sharing the order with named access.
     pub(crate) fn nth_rooted(
@@ -367,6 +372,9 @@ impl TreeOrderedIndexMap {
             .iter_mut()
             .filter(|(_, entry)| entry.needs_resolution())
             .collect();
+        if entries_needing_rebuild.is_empty() {
+            return;
+        }
 
         for node in scope.traverse_preorder_non_rooting(no_gc, ShadowIncluding::No) {
             let Some(element) = node.downcast::<Element>() else {
