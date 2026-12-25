@@ -84,6 +84,7 @@ impl<'dom> ServoDangerousStyleElement<'dom> {
         &self,
         context: &SharedStyleContext,
         effect: &crate::dom::animations::sample::SampledEffect,
+        reference: Option<&euclid::default::Rect<style::values::computed::Length>>,
     ) -> Vec<style::properties::PropertyDeclaration> {
         use style::properties::PropertyDeclarationId;
         let parent = self.inheritance_parent();
@@ -99,7 +100,7 @@ impl<'dom> ServoDangerousStyleElement<'dom> {
             .take_while(|s| s.order < effect.order).filter(|s| s.pseudo.is_none())
             .chain(std::iter::once(effect))
         {
-            sample.apply(context, inherited, &mut values, &|| &base);
+            sample.apply(context, inherited, &mut values, &|| &base, reference);
         }
         effect.frames.ids().filter_map(|id| {
             let property = match id {

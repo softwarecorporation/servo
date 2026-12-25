@@ -20,7 +20,7 @@ use style::shared_lock::{Locked, SharedRwLock};
 use style::stylesheets::container_rule::ContainerSizeQuery;
 use style::values::animated::{Animate, Procedure};
 use style::values::computed::Context;
-use style::values::computed::transform::TransformOperation;
+use style::values::computed::transform::{Matrix3D, TransformOperation};
 use style::values::generics::easing::BeforeFlag;
 use style::values::specified::calc::{CalcNode, Leaf};
 use style::values::specified::{
@@ -66,6 +66,7 @@ impl Keyframes {
                 needs_target_style |= match declaration {
                     PropertyDeclaration::LineHeight(_) | PropertyDeclaration::WithVariables(_) |
                     PropertyDeclaration::Translate(_) => true,
+                    PropertyDeclaration::Transform(list) => list.to_transform_3d_matrix(None).is_err(),
                     PropertyDeclaration::Width(Size::LengthPercentage(value)) |
                     PropertyDeclaration::Height(Size::LengthPercentage(value)) => !independent(&value.0),
                     PropertyDeclaration::BoxShadow(list) => list.0.iter().any(|shadow| {
@@ -127,6 +128,7 @@ impl SampledEffect {
         parent: &ComputedValues,
         values: &mut AnimationValueMap,
         base_style: &dyn Fn() -> &'a ComputedValues,
+        reference: Option<&euclid::default::Rect<style::values::computed::Length>>,
     ) {
         if !self.progress.is_finite() {
             return;
@@ -160,7 +162,7 @@ impl SampledEffect {
             let underlying = || values.get(&physical.to_owned()).cloned()
                 .or_else(|| AnimationValue::from_computed_values(physical, base_style()));
             let track = self.frames.sparse_tracks.get(slot).map(Vec::as_slice).unwrap_or_default();
-            if let Some(value) = self.sample(id, split, track, &mut context, parent, initial, underlying) {
+            if let Some(value) = self.sample(id, split, track, &mut context, parent, initial, underlying, reference) {
                 values.insert(physical.to_owned(), value);
             }
         }
@@ -175,6 +177,7 @@ impl SampledEffect {
         parent: &ComputedValues,
         initial: &ComputedValues,
         underlying: impl Fn() -> Option<AnimationValue>,
+        reference: Option<&euclid::default::Rect<style::values::computed::Length>>,
     ) -> Option<AnimationValue> {
         // Find neighbors in this property's track, not the union of offsets.
         // At a repeated offset the last declaration starts the outgoing interval.
@@ -289,12 +292,7 @@ impl SampledEffect {
                         return None;
                     }
                 },
-                // Stylo's specified matrix conversion rejects lengths requiring
-                // a target or reference box. Keep the original transform list
-                // for interpolation; the matrix is only a dependency check.
-                PropertyDeclaration::Transform(list) => {
-                    list.to_transform_3d_matrix(None).ok()?;
-                },
+                PropertyDeclaration::Transform(_) => {},
                 // In particular, don't resolve var() or revert against a parent
                 // masquerading as the target's underlying style.
                 _ => return None,
@@ -372,7 +370,32 @@ impl SampledEffect {
             return Some(end);
         }
         match start.animate(&end, Procedure::Interpolate { progress }) {
-            Ok(value) => renderable(value),
+            Ok(mut value) => {
+                // Only the mismatched suffix needs matrix interpolation. Preserve
+                // matching functions and their relative units in the inline list.
+                if let (Some(rect), AnimationValue::Transform(list)) = (reference, &mut value) {
+                    for op in list.0.iter_mut() {
+                        if let TransformOperation::InterpolateMatrix { from_list, to_list, progress } = op {
+                            let from = Matrix3D::from(from_list.to_transform_3d_matrix(Some(rect)).ok()?.0);
+                            let to = Matrix3D::from(to_list.to_transform_3d_matrix(Some(rect)).ok()?.0);
+                            let procedure = Procedure::Interpolate { progress: progress.0.into() };
+                            let matrix = if from.is_3d() || to.is_3d() {
+                                from.animate(&to, procedure).ok()?
+                            } else {
+                                use style::values::animated::transform::MatrixDecomposed2D;
+                                let mut parts = MatrixDecomposed2D::from(from)
+                                    .animate(&MatrixDecomposed2D::from(to), procedure).ok()?;
+                                // Stylo promotes zero degrees to a full turn for shortest-path
+                                // interpolation. Reduce it before taking the sine in f32.
+                                parts.angle %= 360.0;
+                                Matrix3D::from(parts)
+                            };
+                            *op = TransformOperation::Matrix3D(matrix);
+                        }
+                    }
+                }
+                renderable(value)
+            },
             Err(()) if list || matches!(start, AnimationValue::Custom(_) | AnimationValue::LineHeight(_) | AnimationValue::Width(_) | AnimationValue::Height(_)) => Some(if progress < 0.5 { start } else { end }),
             Err(()) => None,
         }
@@ -436,7 +459,7 @@ pub(crate) fn animation_rule<'a>(
 ) -> Option<ServoArc<Locked<PropertyDeclarationBlock>>> {
     let base_style = std::cell::LazyCell::new(base_style);
     for effect in effects {
-        effect.apply(shared, parent, &mut values, &|| &base_style);
+        effect.apply(shared, parent, &mut values, &|| &base_style, None);
     }
     if values.is_empty() {
         return None;

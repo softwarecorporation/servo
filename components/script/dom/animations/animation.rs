@@ -530,6 +530,12 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         let document = node.owner_doc();
         let mut declarations = Vec::new();
         let traced = Dom::from_ref(&*target);
+        // Resolve percentage translations before borrowing layout for sampling.
+        let reference = sample.frames.properties.contains(style::properties::LonghandId::Transform).then(|| {
+            let size = target.owner_window().offset_size_query(node);
+            let zero = style::values::computed::Length::new(0.0);
+            euclid::default::Rect::new(euclid::point2(zero, zero), euclid::size2(size.width.into(), size.height.into()))
+        });
         target.owner_window().layout().with_animation_context(
             node.to_trusted_node_address(),
             document.animations().sets.clone(),
@@ -538,7 +544,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
                 // SAFETY: target is rooted throughout the synchronous layout query.
                 #[expect(unsafe_code)]
                 let element: crate::dom::bindings::root::LayoutDom<'_, crate::dom::types::Element> = unsafe { traced.to_layout() };
-                declarations = ServoDangerousStyleElement::from(element).commit_declarations(context, &sample);
+                declarations = ServoDangerousStyleElement::from(element).commit_declarations(context, &sample, reference.as_ref());
             },
         );
         target.commit_declarations(cx, declarations);

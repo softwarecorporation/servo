@@ -1,0 +1,34 @@
+<!doctype html>
+<title>Relative transform sampling and commitment</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const el = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => el.remove());
+  el.style.cssText = 'width:100px;height:60px;padding:10px;font-size:20px';
+  const a = el.animate({transform:['translate(50%, 25%)','translate(2em, 1em)']}, 1000);
+  t.add_cleanup(() => a.cancel());
+  a.pause(); a.currentTime = 500;
+  const style = getComputedStyle(el);
+  assert_equals(style.transform, 'matrix(1, 0, 0, 1, 50, 20)');
+  el.style.width = '180px'; el.style.fontSize = '10px';
+  assert_equals(style.transform, 'matrix(1, 0, 0, 1, 60, 15)');
+  a.commitStyles(); a.cancel();
+  el.style.width = '220px'; el.style.fontSize = '30px';
+  assert_equals(style.transform, 'matrix(1, 0, 0, 1, 70, 15)');
+}, 'Compatible translates preserve percentages and freeze em lengths at commit');
+
+test(t => {
+  const el = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => el.remove());
+  el.style.cssText = 'width:100px;height:60px;padding:10px;transform:scale(2)';
+  const a = el.animate({transform:['translateX(10px) translate(50%, 25%)', 'translateX(20px) scale(3)']}, 1000);
+  t.add_cleanup(() => a.cancel());
+  a.pause(); a.currentTime = 500;
+  el.style.width = '180px';
+  a.commitStyles(); a.cancel();
+  assert_equals(getComputedStyle(el).transform, 'matrix(2, 0, 0, 2, 65, 10)');
+}, 'A mismatched suffix resolves against the resized, untransformed border box');
+</script>
