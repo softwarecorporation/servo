@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Supplementary code points in element local names</title>
+<link rel=help href="https://dom.spec.whatwg.org/#valid-element-local-name">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+for (const doc of [document, document.implementation.createDocument(null, 'root')]) {
+  test(() => {
+    for (const cp of [0x10fff, 0x11000, 0x1f600, 0x10ffff]) {
+      const ch = String.fromCodePoint(cp);
+      for (const name of [ch + 'A', '_' + ch, 'a' + ch]) {
+        assert_equals(doc.createElement(name).localName,
+                      doc === document ? name.replace('A', 'a') : name);
+        assert_equals(doc.createElementNS(null, name).localName, name);
+      }
+      for (const invalid of [ch + ' ', ch + '/', '_' + ch + '>']) {
+        assert_throws_dom('InvalidCharacterError', () => doc.createElement(invalid));
+      }
+    }
+  }, `Supplementary characters are valid at the start and after an underscore in ${doc.contentType}`);
+}
+</script>
