@@ -425,6 +425,8 @@ pub(crate) struct Document {
     parsed_selectors: DomRefCell<VecDeque<(String, SelectorList<SelectorImpl>)>>,
     name_map: TreeOrderedIndexMap,
     label_candidates: DomRefCell<Option<Vec<Dom<HTMLLabelElement>>>>,
+    /// None means unsearched; Some(None) caches the absence of an HTML title.
+    first_html_title_element: DomRefCell<Option<Option<Dom<HTMLTitleElement>>>>,
     tag_map: DomRefCell<HashMapTracedValues<LocalName, Dom<HTMLCollection>, FxBuildHasher>>,
     tagns_map: DomRefCell<HashMapTracedValues<QualName, Dom<HTMLCollection>, FxBuildHasher>>,
     classes_map: DomRefCell<HashMapTracedValues<Vec<Atom>, Dom<HTMLCollection>>>,
@@ -1426,11 +1428,15 @@ impl Document {
         }
     }
 
+    pub(crate) fn invalidate_first_html_title_element(&self) {
+        self.first_html_title_element.borrow_mut().take();
+    }
+
     /// Determine the title of the [`Document`] according to the specification at:
     /// <https://html.spec.whatwg.org/multipage/#document.title>. The difference
     /// here is that when the title isn't specified `None` is returned.
     fn title(&self) -> Option<DOMString> {
-        let title = self.GetDocumentElement().and_then(|root| {
+        let value = self.GetDocumentElement().and_then(|root| {
             if root.namespace() == &ns!(svg) && root.local_name() == &local_name!("svg") {
                 // Step 1.
                 root.upcast::<Node>()
@@ -1438,18 +1444,25 @@ impl Document {
                     .find(|node| {
                         node.namespace() == &ns!(svg) && node.local_name() == &local_name!("title")
                     })
-                    .map(DomRoot::upcast::<Node>)
+                    .map(|title| title.upcast::<Node>().child_text_content())
             } else {
                 // Step 2.
-                root.upcast::<Node>()
-                    .traverse_preorder(ShadowIncluding::No)
-                    .find(|node| node.is::<HTMLTitleElement>())
+                let mut cache = self.first_html_title_element.borrow_mut();
+                let title = cache.get_or_insert_with(|| {
+                    root.upcast::<Node>()
+                        .traverse_preorder(ShadowIncluding::No)
+                        .find_map(DomRoot::downcast::<HTMLTitleElement>)
+                        .map(|title| Dom::from_ref(&*title))
+                });
+                // Cache only the element; character data and child text stay live.
+                title
+                    .as_ref()
+                    .map(|title| title.upcast::<Node>().child_text_content())
             }
         });
 
-        title.map(|title| {
+        value.map(|value| {
             // Steps 3-4.
-            let value = title.child_text_content();
             DOMString::from(str_join(value.str().split_html_space_characters(), " "))
         })
     }
@@ -3915,6 +3928,7 @@ impl Document {
             parsed_selectors: Default::default(),
             name_map: TreeOrderedIndexMap::name(),
             label_candidates: Default::default(),
+            first_html_title_element: Default::default(),
             // https://dom.spec.whatwg.org/#concept-document-encoding
             encoding: Cell::new(encoding),
             is_html_document: is_html_document == IsHTMLDocument::HTMLDocument,

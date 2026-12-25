@@ -16,7 +16,7 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{BindContext, ChildrenMutation, Node};
+use crate::dom::node::{BindContext, ChildrenMutation, Node, UnbindContext};
 
 #[dom_struct]
 pub(crate) struct HTMLTitleElement {
@@ -92,12 +92,29 @@ impl VirtualMethods for HTMLTitleElement {
     }
 
     fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
+        // Atomic moves into a connected shadow tree skip unbind_from_tree.
+        if context.tree_connected || context.tree_is_in_a_document_tree {
+            self.upcast::<Node>()
+                .owner_doc()
+                .invalidate_first_html_title_element();
+        }
         if let Some(s) = self.super_type() {
             s.bind_to_tree(cx, context);
         }
         let node = self.upcast::<Node>();
         if context.tree_is_in_a_document_tree {
             node.owner_doc().title_changed();
+        }
+    }
+
+    fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
+        if context.tree_is_in_a_document_tree {
+            self.upcast::<Node>()
+                .owner_doc()
+                .invalidate_first_html_title_element();
+        }
+        if let Some(s) = self.super_type() {
+            s.unbind_from_tree(cx, context);
         }
     }
 
