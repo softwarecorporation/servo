@@ -1123,14 +1123,23 @@ fn advance_dom_parent<'a>(
     false
 }
 
+// Position queries only need the first box, even for an inline spanning many lines.
+fn first_fragment(node: ServoLayoutNode<'_>) -> Option<Fragment> {
+    let mut first = None;
+    node.with_layout_box_base(|base| first = base.fragments().first().cloned());
+    first
+}
+
 /// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetparent>
 #[expect(unsafe_code)]
-fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFragments> {
+fn offset_parent_fragments(
+    node: ServoLayoutNode<'_>,
+    fragment: &Fragment,
+) -> Option<OffsetParentFragments> {
     // 1. If any of the following holds true return null and terminate this algorithm:
     //  * The element does not have an associated CSS layout box.
     //  * The element is the root element.
     //  * The element is the HTML body element.
-    let fragment = node.fragments_for_pseudo(None).first().cloned()?;
     let flags = fragment.base()?.flags;
     if flags.intersects(
         FragmentFlags::IS_ROOT_ELEMENT | FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT,
@@ -1148,8 +1157,8 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
         current = parent;
         let visible = advance_dom_parent(&mut dom_parent, parent);
 
-        let fragments = parent.fragments_for_pseudo(None);
-        let Some(parent_fragment) = fragments.first().and_then(|f| f.retrieve_box_fragment()) else {
+        let first = first_fragment(parent);
+        let Some(parent_fragment) = first.as_ref().and_then(|f| f.retrieve_box_fragment()) else {
             continue;
         };
         let style = parent_fragment.style();
@@ -1172,7 +1181,7 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
                 parent: parent_fragment.clone(),
                 grandparent: dom_parent
                     .filter(|node| node.is_element())
-                    .and_then(|node| node.fragments_for_pseudo(None).first().cloned()),
+                    .and_then(first_fragment),
             });
         }
 
@@ -1206,7 +1215,7 @@ pub fn process_offset_parent_query(
     // [1]: https://github.com/w3c/csswg-drafts/issues/4541
     // > 1. If the element is the HTML body element or does not have any associated CSS
     //      layout box return zero and terminate this algorithm.
-    let fragment = node.fragments_for_pseudo(None).first().cloned()?;
+    let fragment = first_fragment(node)?;
     let mut border_box =
         fragment.cumulative_box_area_rect(BoxAreaType::Border, layout_thread.into())?;
     let cumulative_sticky_offsets = fragment
@@ -1224,7 +1233,7 @@ pub fn process_offset_parent_query(
     //     border edge of the first CSS layout box associated with the element, relative to
     //     the initial containing block origin, ignoring any transforms that apply to the
     //     element and its ancestors, and terminate this algorithm.
-    let Some(offset_parent_fragment) = offset_parent_fragments(node) else {
+    let Some(offset_parent_fragment) = offset_parent_fragments(node, &fragment) else {
         return Some(OffsetParentResponse {
             node_address: None,
             rect: border_box,
