@@ -62,21 +62,22 @@ impl Selection {
         // If we are setting to literally the same Range object
         // (not just the same positions), then there's nothing changing
         // and no task to queue.
-        if let Some(existing) = self.range.get() &&
-            &*existing == range
-        {
-            return;
+        if let Some(existing) = self.range.get() {
+            if &*existing == range {
+                return;
+            }
+            existing.disassociate_selection();
         }
         self.range.set(Some(range));
         range.associate_selection(self);
         self.queue_selectionchange_task();
     }
 
-    fn clear_range(&self) {
+    pub(crate) fn clear_range(&self) {
         // If we already don't have a a Range object, then there's
         // nothing changing and no task to queue.
         if let Some(range) = self.range.get() {
-            range.disassociate_selection(self);
+            range.disassociate_selection();
             self.range.set(None);
             self.queue_selectionchange_task();
         }
@@ -120,7 +121,7 @@ impl Selection {
             );
     }
 
-    fn is_same_root(&self, node: &Node) -> bool {
+    pub(crate) fn is_same_root(&self, node: &Node) -> bool {
         &*node.GetRootNode(&GetRootNodeOptions::empty()) == self.document.upcast::<Node>()
     }
 

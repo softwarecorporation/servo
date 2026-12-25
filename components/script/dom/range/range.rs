@@ -13,7 +13,6 @@ use js::context::JSContext;
 use js::jsapi::JSTracer;
 use js::rust::HandleObject;
 use layout_api::{BoxAreaType, QueryMsg};
-use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
 use style_traits::CSSPixel;
 
@@ -28,7 +27,7 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::TrustedHTMLOrString;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::{Castable, CharacterDataTypeId, NodeTypeId};
-use crate::dom::bindings::root::{Dom, DomRoot};
+use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::JSTraceable;
 use crate::dom::bindings::weakref::{WeakRef, WeakRefVec};
@@ -49,16 +48,8 @@ use crate::dom::window::Window;
 #[dom_struct]
 pub(crate) struct Range {
     abstract_range: AbstractRange,
-    // A range that belongs to a Selection needs to know about it
-    // so selectionchange can fire when the range changes.
-    // A range shouldn't belong to more than one Selection at a time,
-    // but from the spec as of Feb 1 2020 I can't rule out a corner case like:
-    // * Select a range R in document A, from node X to Y
-    // * Insert everything from X to Y into document B
-    // * Set B's selection's range to R
-    // which leaves R technically, and observably, associated with A even though
-    // it will fail the same-root-node check on many of A's selection's methods.
-    associated_selections: DomRefCell<Vec<Dom<Selection>>>,
+    // Each document has one selection. Moving the range to a different root detaches it.
+    associated_selection: MutNullableDom<Selection>,
 }
 
 pub(crate) struct ContainedChildren {
@@ -83,7 +74,7 @@ impl Range {
                 end_container,
                 end_offset,
             ),
-            associated_selections: DomRefCell::new(vec![]),
+            associated_selection: MutNullableDom::new(None),
         }
     }
 
@@ -218,6 +209,11 @@ impl Range {
             self.report_change();
         }
         if self.start().node() != node {
+            // The start container determines the range's root, including when
+            // setting an end in a different tree collapses both endpoints there.
+            if let Some(selection) = self.associated_selection.get() && !selection.is_same_root(node) {
+                selection.clear_range();
+            }
             if self.start().node() == self.end().node() {
                 node.ranges().push(WeakRef::new(self));
             } else if self.end().node() == node {
@@ -287,23 +283,17 @@ impl Range {
     }
 
     pub(crate) fn associate_selection(&self, selection: &Selection) {
-        let mut selections = self.associated_selections.borrow_mut();
-        if !selections.iter().any(|s| &**s == selection) {
-            selections.push(Dom::from_ref(selection));
-        }
+        self.associated_selection.set(Some(selection));
     }
 
-    pub(crate) fn disassociate_selection(&self, selection: &Selection) {
-        self.associated_selections
-            .borrow_mut()
-            .retain(|s| &**s != selection);
+    pub(crate) fn disassociate_selection(&self) {
+        self.associated_selection.set(None);
     }
 
     fn report_change(&self) {
-        self.associated_selections
-            .borrow()
-            .iter()
-            .for_each(|s| s.queue_selectionchange_task());
+        if let Some(selection) = self.associated_selection.get() {
+            selection.queue_selectionchange_task();
+        }
     }
 
     fn abstract_range(&self) -> &AbstractRange {
