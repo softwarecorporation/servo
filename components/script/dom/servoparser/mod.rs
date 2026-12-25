@@ -1743,6 +1743,9 @@ pub(crate) struct Sink {
     svg_script_probe: html::SvgScriptProbe<Dom<Node>>,
     // XML already calls TreeSink::pop for foreign elements.
     pending_svg_styles: Option<DomRefCell<Vec<Dom<Node>>>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "Transient xml5ever attributes"]
+    xml_declarations: RefCell<Vec<Attribute>>,
     parsing_algorithm: ParsingAlgorithm,
     registry_state: ParserRegistry,
     #[conditional_malloc_size_of]
@@ -1817,10 +1820,14 @@ impl TreeSink for Sink {
         // TODO: https://github.com/servo/servo/issues/42839
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;
-        let attrs = attrs
-            .into_iter()
-            .map(|attr| ElementAttribute::new(attr.name, DOMString::from(String::from(attr.value))))
-            .collect();
+        let convert = |attr: Attribute| {
+            ElementAttribute::new(attr.name, DOMString::from(String::from(attr.value)))
+        };
+        let attrs = if self.xml_declarations.borrow().is_empty() {
+            attrs.into_iter().map(convert).collect()
+        } else {
+            self.xml_declarations.borrow_mut().drain(..).chain(attrs).map(convert).collect()
+        };
         let parsing_algorithm = if flags.template {
             ParsingAlgorithm::Fragment
         } else {

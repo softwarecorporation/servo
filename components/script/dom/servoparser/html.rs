@@ -190,6 +190,7 @@ impl Tokenizer {
             script: Default::default(),
             svg_script_probe: SvgScriptProbe::new(),
             pending_svg_styles: Some(Default::default()),
+            xml_declarations: Default::default(),
             parsing_algorithm,
             registry_state: Default::default(),
             custom_element_reaction_stack,
