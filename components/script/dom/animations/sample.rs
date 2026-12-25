@@ -35,19 +35,31 @@ pub(crate) struct Keyframes {
     pub(super) entries: Vec<Keyframe>,
     #[ignore_malloc_size_of = "Inline bitset"]
     pub(super) properties: LonghandIdSet,
+    needs_target_style: bool,
 }
 
 impl Keyframes {
     pub(super) fn new(entries: Vec<Keyframe>) -> Self {
         let mut properties = LonghandIdSet::new();
+        let mut needs_target_style = false;
         for frame in &entries {
             for declaration in frame.declarations.declarations() {
                 if let PropertyDeclarationId::Longhand(id) = declaration.id() {
                     properties.insert(id);
                 }
+                needs_target_style |= match declaration {
+                    PropertyDeclaration::LineHeight(_) => true,
+                    PropertyDeclaration::BoxShadow(list) => list.0.iter().any(|shadow| {
+                        !independent_shadow(&shadow.base) || shadow.spread.as_ref().is_some_and(|v| !absolute(v))
+                    }),
+                    PropertyDeclaration::Filter(list) => list.0.iter().any(|item| {
+                        matches!(item, Filter::DropShadow(shadow) if !independent_shadow(shadow))
+                    }),
+                    _ => false,
+                };
             }
         }
-        Self { entries, properties }
+        Self { entries, properties, needs_target_style }
     }
 }
 
@@ -83,7 +95,7 @@ impl SampledEffect {
         let device = shared.stylist.device();
         let initial = device.default_computed_values();
         // Only font-dependent tracks need the target's own unanimated font.
-        let base = if self.frames.properties.contains(LonghandId::LineHeight) {
+        let base = if self.frames.needs_target_style {
             base_style()
         } else {
             parent
@@ -180,12 +192,10 @@ impl SampledEffect {
                     }
                 },
                 PropertyDeclaration::Filter(list) if list.0.iter().all(|item| match item {
-                    Filter::DropShadow(shadow) => independent_shadow(shadow),
+                    Filter::DropShadow(_) => true,
                     _ => item.to_computed_value_without_context().is_ok(),
                 }) => {},
-                PropertyDeclaration::BoxShadow(list) if list.0.iter().all(|shadow| {
-                    independent_shadow(&shadow.base) && shadow.spread.as_ref().is_none_or(absolute)
-                }) => {},
+                PropertyDeclaration::BoxShadow(_) => {},
                 PropertyDeclaration::Color(ColorPropertyValue(Color::Absolute(_))) |
                 PropertyDeclaration::BackgroundColor(Color::Absolute(_)) => {},
                 PropertyDeclaration::LineHeight(_) |

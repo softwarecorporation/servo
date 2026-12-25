@@ -1,0 +1,25 @@
+<!doctype html>
+<title>Shadow animations resolve lengths against the live target font</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  target.style.fontSize = '10px';
+  const a = target.animate({
+    boxShadow: ['0 0 red', '2em 4px 1em calc(max(2em, 16px) / 2) red'],
+    filter: ['drop-shadow(0 0 blue)', 'drop-shadow(1em 2em 4px blue)']
+  }, 1000);
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  a.currentTime = 500;
+  const style = getComputedStyle(target);
+  assert_equals(style.boxShadow, 'rgb(255, 0, 0) 10px 2px 5px 5px');
+  assert_equals(style.filter, 'drop-shadow(rgb(0, 0, 255) 5px 10px 2px)');
+  target.style.fontSize = '24px';
+  assert_equals(style.boxShadow, 'rgb(255, 0, 0) 24px 2px 12px 12px');
+  assert_equals(style.filter, 'drop-shadow(rgb(0, 0, 255) 12px 24px 2px)');
+}, 'Changing the target font resamples offsets, blur and spread at a fixed time');
+</script>
