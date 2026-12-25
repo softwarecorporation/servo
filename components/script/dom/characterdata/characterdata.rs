@@ -114,13 +114,30 @@ impl TextData {
         match String::from_utf16(&units) {
             Ok(text) => Self::Utf8(text),
             Err(_) => {
-                let mut lone_surrogates = 0;
-                let text = char::decode_utf16(units.iter().copied())
-                    .map(|unit| unit.unwrap_or_else(|_| {
-                        lone_surrogates += 1;
-                        char::REPLACEMENT_CHARACTER
-                    }))
-                    .collect();
+                use encoding_rs::mem::{convert_utf16_to_str, utf16_valid_up_to};
+
+                // The failed decode guarantees a first error. Stop checking at the second
+                // so dense errors never require a validation call per surrogate.
+                let single_error = (256..=isize::MAX as usize / 3).contains(&units.len()) && {
+                    let tail = &units[utf16_valid_up_to(&units) + 1..];
+                    utf16_valid_up_to(tail) == tail.len()
+                };
+                let (text, lone_surrogates) = if single_error {
+                    let mut text = "\0".repeat(units.len() * 3);
+                    let written = convert_utf16_to_str(&units, &mut text);
+                    text.truncate(written);
+                    text.shrink_to_fit();
+                    (text, 1)
+                } else {
+                    let mut count = 0;
+                    let text = char::decode_utf16(units.iter().copied())
+                        .map(|unit| unit.unwrap_or_else(|_| {
+                            count += 1;
+                            char::REPLACEMENT_CHARACTER
+                        }))
+                        .collect();
+                    (text, count)
+                };
                 Self::Unpaired(Box::new(UnpairedText {
                     text,
                     units: units.into_owned(),
