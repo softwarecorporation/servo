@@ -2046,10 +2046,6 @@ impl Element {
         ns!()
     }
 
-    pub(crate) fn name_attribute(&self) -> Option<Atom> {
-        self.rare_data().as_ref()?.name_attribute.clone()
-    }
-
     pub(crate) fn style_attribute(
         &self,
     ) -> &DomRefCell<Option<ServoArc<Locked<PropertyDeclarationBlock>>>> {
@@ -2998,7 +2994,8 @@ impl Element {
     }
 
     pub(crate) fn get_name(&self) -> Option<Atom> {
-        self.rare_data().as_ref()?.name_attribute.clone()
+        self.with_attribute(&ns!(), &local_name!("name"), |attr| attr.value().as_atom().clone())
+            .filter(|name| !name.is_empty())
     }
 
     pub(crate) fn get_element_internals(&self) -> Option<DomRoot<ElementInternals>> {
@@ -3123,7 +3120,7 @@ impl Element {
             if let Some(ref id) = *self.id_attribute.borrow() {
                 document.register_element_id(cx, self, id);
             }
-            if self.namespace() == &ns!(html) && let Some(ref name) = self.name_attribute() {
+            if self.namespace() == &ns!(html) && let Some(ref name) = self.get_name() {
                 document.register_element_name(self, name);
             }
         }
@@ -3145,7 +3142,7 @@ impl Element {
             if let Some(ref id) = *self.id_attribute.borrow() {
                 document.unregister_element_id(cx, id);
             }
-            if self.namespace() == &ns!(html) && let Some(ref name) = self.name_attribute() {
+            if self.namespace() == &ns!(html) && let Some(ref name) = self.get_name() {
                 document.unregister_element_name(name);
             }
         }
@@ -5020,16 +5017,6 @@ impl VirtualMethods for Element {
                 }
             },
             local_name!("name") => {
-                // Keep the name in rare data for fast access
-                self.ensure_rare_data().name_attribute =
-                    mutation.new_value(attr).and_then(|value| {
-                        let value = value.as_atom();
-                        if value != &atom!("") {
-                            Some(value.clone())
-                        } else {
-                            None
-                        }
-                    });
                 // Only HTML elements in the document tree participate in name lookups.
                 if self.namespace() == &ns!(html) && node.is_in_a_document_tree() {
                     let value = attr.value().as_atom().clone();

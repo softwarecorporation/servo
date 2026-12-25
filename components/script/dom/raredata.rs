@@ -8,7 +8,6 @@ use std::rc::Rc;
 use euclid::Rect;
 use style::selector_parser::PseudoElement;
 use style_traits::CSSPixel;
-use stylo_atoms::Atom;
 
 use crate::dom::UniqueId;
 use crate::dom::bindings::root::{Dom, MutNullableDom};
@@ -101,10 +100,6 @@ pub(crate) struct ElementRareData {
     /// <https://dom.spec.whatwg.org/#dom-element-customelementregistry>
     /// No override follows the document's global registry. Some(None) means null.
     pub(crate) custom_element_registry: Option<Option<Dom<CustomElementRegistry>>>,
-    /// The "name" content attribute; not used as frequently as id, but used
-    /// in named getter loops so it's worth looking up quickly when present
-    #[no_trace]
-    pub(crate) name_attribute: Option<Atom>,
     /// The client rect reported by layout.
     #[no_trace]
     pub(crate) client_rect: Option<LayoutValue<Rect<i32, CSSPixel>>>,

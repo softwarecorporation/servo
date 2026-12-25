@@ -38,4 +38,31 @@ test(() => {
   input.removeAttribute('name');
   assert_equals(list.item(0), null);
 }, 'An explicit empty name differs from an absent name');
+
+test(t => {
+  const list = document.getElementsByName('testName');
+  const form = document.body.appendChild(document.createElement('form'));
+  t.add_cleanup(() => form.remove());
+  form.setAttributeNS('urn:other', 'other:name', 'testName');
+  assert_equals(list.length, 0);
+  const attr = document.createAttribute('name');
+  attr.value = 'testName';
+  form.setAttributeNode(attr);
+  assert_equals(document.testName, form);
+  assert_equals(list.item(0), form);
+  attr.value = 'nextName';
+  assert_equals(document.testName, undefined);
+  assert_equals(document.nextName, form);
+  assert_equals(list.length, 0);
+  form.removeAttributeNode(attr);
+  attr.value = 'testName';
+  assert_equals(document.nextName, undefined);
+  assert_equals(list.length, 0);
+  const copy = form.cloneNode();
+  t.add_cleanup(() => copy.remove());
+  copy.setAttributeNode(attr);
+  document.body.append(copy);
+  assert_equals(list.item(0), copy);
+  assert_equals(document.testName, copy);
+}, 'Materialized name attributes follow their current owner and ignore namespaced names');
 </script>
