@@ -409,7 +409,14 @@ impl BoundModule {
             let mut graph = Graph::new();
             let mut pending = vec![self.clone()];
             while let Some(record) = pending.pop() {
+                // Only modules with unresolved imports can be referrers in resolve().
+                if record.requests.is_empty() {
+                    continue;
+                }
                 let local = v8::Local::new(scope, &record.module);
+                if local.get_status() != v8::ModuleStatus::Uninstantiated {
+                    continue;
+                }
                 if let Some(id) = local.script_id() {
                     if graph.insert(id, record.clone()).is_none() {
                         pending.extend(
