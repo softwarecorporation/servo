@@ -101,10 +101,6 @@ pub struct FontContext {
     /// this [`FontContext`] controls.
     webrender_font_instance_keys: RwLock<HashMap<FontParameters, FontInstanceKey>>,
 
-    /// The data for each web font [`FontIdentifier`]. This data might be used by more than one
-    /// [`FontTemplate`] as each identifier refers to a URL.
-    font_data: RwLock<HashMap<FontIdentifier, FontData>>,
-
     have_removed_web_fonts: AtomicBool,
 
     /// Maps from a URL to all the `@font-face` rules that are currently waiting for the load to
@@ -169,22 +165,12 @@ impl FontContext {
             webrender_font_keys: RwLock::default(),
             webrender_font_instance_keys: RwLock::default(),
             have_removed_web_fonts: AtomicBool::new(false),
-            font_data: RwLock::default(),
             currently_downloading_fonts: Default::default(),
         }
     }
 
     pub fn web_fonts_still_loading(&self) -> usize {
         self.currently_downloading_fonts.lock().len()
-    }
-
-    fn get_font_data(&self, identifier: &FontIdentifier) -> Option<FontData> {
-        match identifier {
-            FontIdentifier::Web(_) | FontIdentifier::ArrayBuffer(_) => {
-                self.font_data.read().get(identifier).cloned()
-            },
-            FontIdentifier::Local(_) => None,
-        }
     }
 
     /// Returns a `FontGroup` representing fonts which can be used for layout, given the `style`.
@@ -263,6 +249,7 @@ impl FontContext {
 
         let cache_key = FontCacheKey {
             font_identifier: font_template.identifier(),
+            script_face_id: font_template.borrow().script_face_id,
             font_descriptor: font_descriptor.clone(),
         };
 
@@ -346,7 +333,7 @@ impl FontContext {
         Ok(FontRef(Arc::new(Font::new(
             font_template.clone(),
             font_descriptor,
-            self.get_font_data(&font_template.identifier()),
+            font_template.borrow().web_font_data.clone(),
             synthesized_small_caps,
         )?)))
     }
@@ -384,8 +371,10 @@ impl FontContext {
         painter_id: PainterId,
     ) -> FontInstanceKey {
         let identifier = font_template.identifier();
-        let font_data = self
-            .get_font_data(&identifier)
+        let font_data = font_template
+            .borrow()
+            .web_font_data
+            .clone()
             .expect("Web font should have associated font data");
         let font_key = *self
             .webrender_font_keys
@@ -472,6 +461,7 @@ impl FontContext {
         &self,
         family_name: &LowercaseFontFamilyName,
         source: &Source,
+        rule: &FontFaceRuleDescriptors,
     ) -> bool {
         match source {
             Source::Url(url) => !url
@@ -480,33 +470,29 @@ impl FontContext {
                 .cloned()
                 .map(ServoUrl::from)
                 .map(FontIdentifier::Web)
-                .filter(|font_identifier| self.font_data.read().contains_key(font_identifier))
                 .is_some_and(|font_identifier| {
                     self.web_fonts
                         .read()
                         .families
                         .get(family_name)
                         .is_some_and(|templates| {
-                            templates
-                                .templates
-                                .iter()
-                                .any(|template| template.borrow().identifier == font_identifier)
+                            templates.templates.iter().any(|template| {
+                                let template = template.borrow();
+                                template.identifier == font_identifier &&
+                                    template.is_defined_by_font_face_rule(rule)
+                            })
                         })
                 }),
             Source::Local(_) => true,
         }
     }
 
-    pub(crate) fn handle_web_font_request_started(
-        &self,
-        url: ServoUrl,
-        state: WebFontDownloadState,
-    ) {
-        self.currently_downloading_fonts
-            .lock()
-            .entry(url)
-            .or_default()
-            .push(state);
+    /// Only the first subscriber starts a fetch. Each subscriber gets its own template.
+    fn handle_web_font_request_started(&self, url: ServoUrl, state: WebFontDownloadState) -> bool {
+        let mut downloads = self.currently_downloading_fonts.lock();
+        let subscribers = downloads.entry(url).or_default();
+        subscribers.push(state);
+        subscribers.len() == 1
     }
 
     /// Handle a web font load finishing, adding the new font to the [`FontStore`]. If the web font
@@ -532,10 +518,15 @@ impl FontContext {
         let Ok(handle) =
             PlatformFont::new_from_data(identifier.clone(), &font_data, None, &[], false)
         else {
+            for state in download_states {
+                state
+                    .font_context
+                    .clone()
+                    .process_next_web_font_source(state);
+            }
             return false;
         };
 
-        self.font_data.write().insert(identifier.clone(), font_data);
         let descriptor = handle.descriptor();
         for download_state in download_states {
             let mut descriptor = descriptor.clone();
@@ -543,11 +534,12 @@ impl FontContext {
                 &download_state.css_font_face_descriptors,
             );
 
-            let new_template = FontTemplate::new(
+            let mut new_template = FontTemplate::new(
                 identifier.clone(),
                 descriptor,
                 download_state.initiator.font_face_rule().cloned(),
             );
+            new_template.web_font_data = Some(font_data.clone());
 
             download_state.handle_web_font_load_success(new_template);
         }
@@ -610,6 +602,8 @@ impl WebFontDownloadState {
                 (initiator.callback)(true);
             },
             WebFontLoadInitiator::Script(callback) => {
+                let mut new_template = new_template;
+                new_template.script_face_id = Some(Uuid::new_v4());
                 callback(family_name, Some(new_template));
             },
         }
@@ -763,7 +757,6 @@ impl FontContext {
 
         // Lock everything to prevent adding new fonts while we are cleaning up the old ones.
         let web_fonts = self.web_fonts.write();
-        let mut font_data = self.font_data.write();
         let _fonts = self.fonts.write();
         let _font_groups = self.resolved_font_groups.write();
         let mut webrender_font_keys = self.webrender_font_keys.write();
@@ -776,8 +769,6 @@ impl FontContext {
                 unused_identifiers.remove(identifier);
             });
         }
-
-        font_data.retain(|font_identifier, _| !unused_identifiers.contains(font_identifier));
 
         self.have_removed_web_fonts.store(false, Ordering::Relaxed);
 
@@ -832,8 +823,13 @@ impl FontContext {
         let Some(known_family) = font_store.families.get_mut(&lowercase_family_name) else {
             return false;
         };
-        if !known_family.remove_template_for_font_face_rule(font_face_rule) {
+        if !known_family
+            .remove_templates(|template| template.is_defined_by_font_face_rule(font_face_rule))
+        {
             return false;
+        }
+        if known_family.templates.is_empty() {
+            font_store.families.remove(&lowercase_family_name);
         }
         self.fonts.write().retain(|_, font| match font {
             Some(font) => !font
@@ -894,6 +890,33 @@ impl FontContext {
         self.invalidate_font_groups_after_web_font_load();
     }
 
+    /// Unregister only this script face, not aliases or CSS rules using the same bytes.
+    pub fn remove_template_from_font_context(
+        &self,
+        family_name: &LowercaseFontFamilyName,
+        template: &FontTemplate,
+    ) -> bool {
+        let Some(id) = template.script_face_id else {
+            return false;
+        };
+        let mut store = self.web_fonts.write();
+        let Some(family) = store.families.get_mut(family_name) else {
+            return false;
+        };
+        if !family.remove_templates(|candidate| candidate.script_face_id == Some(id)) {
+            return false;
+        }
+        if family.templates.is_empty() {
+            store.families.remove(family_name);
+        }
+        self.fonts
+            .write()
+            .retain(|key, _| key.script_face_id != Some(id));
+        self.resolved_font_groups.write().clear();
+        self.have_removed_web_fonts.store(true, Ordering::Relaxed);
+        true
+    }
+
     pub fn construct_web_font_from_data(
         &self,
         data: &[u8],
@@ -909,13 +932,16 @@ impl FontContext {
             .ok()?;
         let font_data = FontData::from_bytes(&bytes);
 
-        let identifier = FontIdentifier::ArrayBuffer(Uuid::new_v4());
+        let id = Uuid::new_v4();
+        let identifier = FontIdentifier::ArrayBuffer(id);
         let handle =
             PlatformFont::new_from_data(identifier.clone(), &font_data, None, &[], false).ok()?;
 
-        let new_template = FontTemplate::new(identifier.clone(), handle.descriptor(), None);
-
-        self.font_data.write().insert(identifier, font_data);
+        let mut descriptor = handle.descriptor();
+        descriptor.override_values_with_css_font_template_descriptors(&descriptors);
+        let mut new_template = FontTemplate::new(identifier, descriptor, None);
+        new_template.script_face_id = Some(id);
+        new_template.web_font_data = Some(font_data);
 
         Some((descriptors.family_name, new_template))
     }
@@ -934,7 +960,13 @@ impl FontContext {
             .rev()
             .filter(Self::is_supported_web_font_source)
             .filter(|source| {
-                self.is_local_or_unknown_url_font(&css_font_face_descriptors.family_name, source)
+                completion_handler.font_face_rule().is_none_or(|rule| {
+                    self.is_local_or_unknown_url_font(
+                        &css_font_face_descriptors.family_name,
+                        source,
+                        rule,
+                    )
+                })
             })
             .cloned()
             .collect();
@@ -1067,7 +1099,7 @@ impl RemoteWebFontDownloader {
         // https://drafts.csswg.org/css-fonts/#font-fetching-requirements
         let url = match url_source.url.url() {
             Some(url) => url.clone(),
-            None => return,
+            None => return font_context.process_next_web_font_source(state),
         };
 
         let document_context = &state.document_context;
@@ -1098,7 +1130,9 @@ impl RemoteWebFontDownloader {
             font_context: font_context.clone(),
         };
 
-        font_context.handle_web_font_request_started(url.into(), state);
+        if !font_context.handle_web_font_request_started(url.into(), state) {
+            return;
+        }
         fetch_async(
             &core_resource_thread_clone,
             request,
@@ -1205,6 +1239,7 @@ impl RemoteWebFontDownloader {
 #[derive(Debug, Eq, Hash, MallocSizeOf, PartialEq)]
 struct FontCacheKey {
     font_identifier: FontIdentifier,
+    script_face_id: Option<Uuid>,
     font_descriptor: FontDescriptor,
 }
 

@@ -7,7 +7,10 @@ use std::rc::Rc;
 
 use cssparser::{Parser, ParserInput};
 use dom_struct::dom_struct;
-use fonts::{FontContext, FontContextWebFontMethods, FontTemplate, LowercaseFontFamilyName};
+use fonts::{
+    CSSFontFaceDescriptors, FontContext, FontContextWebFontMethods, FontTemplate,
+    FontTemplateDescriptor, LowercaseFontFamilyName,
+};
 use js::context::JSContext;
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
@@ -44,6 +47,8 @@ pub struct FontFace {
     status: Cell<FontFaceLoadStatus>,
     family_name: DomRefCell<DOMString>,
     descriptors: DomRefCell<FontFaceDescriptors>,
+    #[no_trace = "Parsed font descriptors contain no managed objects"]
+    parsed: RefCell<Option<CSSFontFaceDescriptors>>,
 
     /// A reference to the [`FontFaceSet`] that this `FontFace` is a member of, if it has been
     /// added to one. `None` otherwise. The spec suggests that a `FontFace` can be a member of
@@ -146,7 +151,9 @@ fn parse_font_face_descriptors(
         }
     }
 
-    if error_reporter.not_encountered_error.get() {
+    if error_reporter.not_encountered_error.get() &&
+        parsed_font_face_rule.descriptors.font_family.is_some()
+    {
         Ok(parsed_font_face_rule)
     } else {
         Err(Error::Syntax(None))
@@ -199,6 +206,7 @@ impl FontFace {
             font_face_set: MutNullableDom::default(),
             font_status_promise,
             family_name: DomRefCell::default(),
+            parsed: RefCell::default(),
             urls: Default::default(),
             descriptors: DomRefCell::new(FontFaceDescriptors {
                 ascentOverride: DOMString::new(),
@@ -261,6 +269,7 @@ impl FontFace {
 
             font_face_set: MutNullableDom::default(),
             family_name: DomRefCell::new(family_name),
+            parsed: RefCell::new(Some(parsed_font_face_rule.into())),
             urls: DomRefCell::new(sources),
             template: RefCell::default(),
             font_status_promise,
@@ -358,15 +367,12 @@ impl FontFace {
         // Asynchronously, attempt to parse the data in it as a font. When this is completed,
         // successfully or not, queue a task to run the following steps synchronously:
         // FIXME: This is not asynchronous.
-        let parsed_font_face_rule = self.font_face_rule(global);
-        let result = parsed_font_face_rule
-            .ok()
-            .and_then(|parsed_font_face_rule| {
-                global
-                    .as_window()
-                    .font_context()
-                    .construct_web_font_from_data(&data, (&parsed_font_face_rule).into())
-            });
+        let result = self.parsed.borrow().as_ref().and_then(|descriptors| {
+            global
+                .as_window()
+                .font_context()
+                .construct_web_font_from_data(&data, descriptors.clone())
+        });
 
         if let Some(template) = result {
             // Step 1. If the load was successful, font face now represents the parsed font; fulfill font face’s
@@ -409,6 +415,16 @@ impl FontFace {
         self.template.borrow().clone()
     }
 
+    pub(super) fn detach(&self, context: &FontContext) -> bool {
+        self.font_face_set.set(None);
+        self.template
+            .borrow()
+            .as_ref()
+            .is_some_and(|(family, template)| {
+                context.remove_template_from_font_context(family, template)
+            })
+    }
+
     /// Implements the body of the setter for the descriptor attributes of the [`FontFace`] interface.
     ///
     /// <https://drafts.csswg.org/css-font-loading/#fontface-interface>:
@@ -426,18 +442,40 @@ impl FontFace {
 
         *self.descriptors.borrow_mut() =
             serialize_parsed_descriptors(&parsed_font_face_rule.descriptors);
+        self.parsed.replace(Some((&parsed_font_face_rule).into()));
         Ok(())
     }
 
-    fn font_face_rule(&self, global: &GlobalScope) -> Fallible<FontFaceRule> {
-        // TODO: We should not have to parse the descriptors over and over again here.
-        // We can probably store them on the `FontFace` instead.
-        parse_font_face_descriptors(
-            global,
-            &self.family_name.borrow(),
-            None,
-            &self.descriptors.borrow(),
-        )
+    pub(super) fn matching_descriptor(
+        &self,
+        family: &LowercaseFontFamilyName,
+    ) -> Option<FontTemplateDescriptor> {
+        let parsed = self.parsed.borrow();
+        let face = parsed.as_ref()?;
+        if &face.family_name != family {
+            return None;
+        }
+        let mut descriptor = FontTemplateDescriptor::default();
+        descriptor.override_matching_descriptors(face);
+        Some(descriptor)
+    }
+
+    pub(super) fn covers_text(&self, text: &DOMString) -> bool {
+        let parsed = self.parsed.borrow();
+        let Some(ranges) = parsed.as_ref().and_then(|face| face.unicode_range.as_ref()) else {
+            return true;
+        };
+        let covers = |codepoint| ranges.iter().any(|range| range.contains(&codepoint));
+        if let Some(units) = text.wide_units() {
+            char::decode_utf16(units.iter().copied()).any(|ch| {
+                covers(
+                    ch.map(u32::from)
+                        .unwrap_or_else(|err| u32::from(err.unpaired_surrogate())),
+                )
+            })
+        } else {
+            text.str().chars().map(u32::from).any(covers)
+        }
     }
 }
 
@@ -451,7 +489,8 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
     fn SetFamily(&self, family_name: DOMString) -> ErrorResult {
         let descriptors = self.descriptors.borrow();
         let global = self.global();
-        let _ = parse_font_face_descriptors(&global, &family_name, None, &descriptors)?;
+        let rule = parse_font_face_descriptors(&global, &family_name, None, &descriptors)?;
+        self.parsed.replace(Some((&rule).into()));
         *self.family_name.borrow_mut() = family_name;
         Ok(())
     }
@@ -645,12 +684,6 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
             },
         );
 
-        // We parse the descriptors again because they are stored as `DOMString`s in this `FontFace`
-        // but the `load_web_font_for_script` API needs parsed values.
-        let parsed_font_face_rule = self
-            .font_face_rule(&global)
-            .expect("Parsing shouldn't fail as descriptors are valid by construction");
-
         // Construct a WebFontDocumentContext object for the current document.
         let document_context = global.as_window().web_font_context();
 
@@ -661,7 +694,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
         global.as_window().font_context().load_web_font_for_script(
             global.webview_id(),
             sources,
-            (&parsed_font_face_rule).into(),
+            self.parsed
+                .borrow()
+                .clone()
+                .expect("URL sources require a parsed face"),
             finished_callback,
             &document_context,
         );

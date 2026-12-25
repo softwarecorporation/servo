@@ -19,9 +19,10 @@ use style::font_face::{
 };
 use style::properties::generated::font_face::Descriptors as FontFaceRuleDescriptors;
 use style::values::computed::font::FontWeight;
+use uuid::Uuid;
 use webrender_api::FontVariation;
 
-use crate::{CSSFontFaceDescriptors, FontDescriptor, FontIdentifier};
+use crate::{CSSFontFaceDescriptors, FontData, FontDescriptor, FontIdentifier};
 
 /// A reference to a [`FontTemplate`] with shared ownership and mutability.
 #[derive(Clone, Debug, MallocSizeOf)]
@@ -128,6 +129,17 @@ impl FontTemplateDescriptor {
         &mut self,
         css_font_template_descriptors: &CSSFontFaceDescriptors,
     ) {
+        self.override_matching_descriptors(css_font_template_descriptors);
+        if let Some(ref unicode_range) = css_font_template_descriptors.unicode_range {
+            self.unicode_range = Some(unicode_range.clone());
+        }
+    }
+
+    /// Apply only the descriptors used to score a face, without copying its Unicode ranges.
+    pub fn override_matching_descriptors(
+        &mut self,
+        css_font_template_descriptors: &CSSFontFaceDescriptors,
+    ) {
         if let Some(ref weight) = css_font_template_descriptors.weight {
             self.weight = weight.clone();
         }
@@ -141,9 +153,6 @@ impl FontTemplateDescriptor {
         };
         if let Some(ref stretch) = css_font_template_descriptors.stretch {
             self.stretch = stretch.clone();
-        }
-        if let Some(ref unicode_range) = css_font_template_descriptors.unicode_range {
-            self.unicode_range = Some(unicode_range.clone());
         }
     }
 }
@@ -160,6 +169,14 @@ pub struct FontTemplate {
     /// created it.
     #[serde(skip)]
     pub font_face_rule: Option<FontFaceRuleDescriptors>,
+
+    /// A script face retains its identity across clones, removal and re-registration.
+    #[serde(skip)]
+    pub script_face_id: Option<Uuid>,
+
+    /// Shared backing bytes live as long as the loaded template, even outside a FontFaceSet.
+    #[serde(skip)]
+    pub web_font_data: Option<FontData>,
 }
 
 impl Debug for FontTemplate {
@@ -182,6 +199,8 @@ impl FontTemplate {
             identifier,
             descriptor,
             font_face_rule,
+            script_face_id: None,
+            web_font_data: None,
         }
     }
 
@@ -336,7 +355,7 @@ impl FontTemplateRefMethods for FontTemplateRef {
 ///
 /// This implementation is ported from Gecko at:
 /// <https://searchfox.org/mozilla-central/rev/0529464f0d2981347ef581f7521ace8b7af7f7ac/gfx/thebes/gfxFontUtils.h#1217>.
-trait FontMatchDistanceMethod<T>: Sized {
+pub trait FontMatchDistanceMethod<T>: Sized {
     fn match_distance(&self, range: &T) -> f32;
     fn to_float(&self) -> f32;
 }

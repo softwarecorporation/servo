@@ -2,14 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use cssparser::{Parser, ParserInput};
 use dom_struct::dom_struct;
+use fonts::{FontMatchDistanceMethod, LowercaseFontFamilyName};
 use js::context::JSContext;
-use js::gc::Handle;
-use js::jsapi::Value;
-use js::realm::CurrentRealm;
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::FontFaceBinding::{
@@ -17,19 +16,25 @@ use script_bindings::codegen::GenericBindings::FontFaceBinding::{
 };
 use script_bindings::like::Setlike;
 use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
+use style::properties::shorthands::font;
+use style::stylesheets::{CssRuleType, UrlExtraData};
+use style::values::computed::font::{FontStyle, FontWeight, SingleFontFamily};
+use style::values::specified::font::{self as specified, FontFamily, SpecifiedFontStyle};
+use style_traits::ParsingMode;
 
-use crate::dom::bindings::codegen::Bindings::FontFaceSetBinding::FontFaceSetMethods;
+use crate::css::parser_context_for_anonymous_content;
+use crate::dom::bindings::codegen::Bindings::FontFaceSetBinding::{
+    FontFaceSetLoadStatus, FontFaceSetMethods,
+};
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
-use crate::dom::bindings::refcounted::TrustedPromise;
+use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::fontface::FontFace;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::promise::Promise;
-use crate::dom::promisenativehandler::Callback;
-use crate::dom::types::PromiseNativeHandler;
+use crate::dom::promise::{Promise, wait_for_all_promise};
 use crate::dom::window::Window;
 use crate::realms::enter_auto_realm;
 
@@ -42,6 +47,7 @@ pub(crate) struct FontFaceSet {
     #[conditional_malloc_size_of]
     promise: RefCell<Rc<Promise>>,
 
+    status: Cell<FontFaceSetLoadStatus>,
     set_entries: DomRefCell<Vec<Dom<FontFace>>>,
 }
 
@@ -50,6 +56,7 @@ impl FontFaceSet {
         FontFaceSet {
             target: EventTarget::new_inherited(),
             promise: Promise::new(cx, global).into(),
+            status: Cell::new(FontFaceSetLoadStatus::Loaded),
             set_entries: Default::default(),
         }
     }
@@ -92,9 +99,15 @@ impl FontFaceSet {
     /// Fulfill the font ready promise, returning true if it was not already fulfilled beforehand.
     pub(crate) fn fulfill_ready_promise_if_needed(&self, cx: &mut JSContext) -> bool {
         let promise = self.promise.borrow().clone();
-        if promise.is_fulfilled() {
+        if promise.is_fulfilled() ||
+            self.set_entries
+                .borrow()
+                .iter()
+                .any(|face| face.Status() == FontFaceLoadStatus::Loading)
+        {
             return false;
         }
+        self.status.set(FontFaceSetLoadStatus::Loaded);
         promise.resolve_native(cx, self);
         true
     }
@@ -110,6 +123,83 @@ impl FontFaceSet {
             .any(|face| &**face == target)
     }
 
+    /// Matches script-added faces. CSS-connected faces are not in set_entries yet.
+    fn matching_faces(
+        &self,
+        font: &DOMString,
+        text: &DOMString,
+    ) -> Fallible<Vec<DomRoot<FontFace>>> {
+        let global = self.global();
+        let url_data = UrlExtraData(global.api_base_url().get_arc());
+        let context = parser_context_for_anonymous_content(
+            CssRuleType::Style,
+            ParsingMode::DEFAULT,
+            &url_data,
+        );
+        let font = font.str();
+        let mut input = ParserInput::new(&font);
+        let parsed = Parser::new(&mut input)
+            .parse_entirely(|input| font::parse_value(&context, input))
+            .map_err(|_| Error::Syntax(None))?;
+        let FontFamily::Values(families) = parsed.font_family;
+
+        let specified::FontStretch::Keyword(stretch) = parsed.font_stretch else {
+            return Err(Error::Syntax(None));
+        };
+        let stretch = stretch.compute();
+        let style = match parsed.font_style {
+            specified::FontStyle::Specified(SpecifiedFontStyle::Italic) => FontStyle::ITALIC,
+            specified::FontStyle::Specified(SpecifiedFontStyle::Oblique(angle)) => {
+                FontStyle::oblique(
+                    SpecifiedFontStyle::compute_angle_degrees(&angle).ok_or(Error::Syntax(None))?,
+                )
+            },
+            specified::FontStyle::System(_) => return Err(Error::Syntax(None)),
+        };
+        let weight = match parsed.font_weight {
+            specified::FontWeight::Absolute(value) => value.compute().ok_or(Error::Syntax(None))?,
+            specified::FontWeight::Bolder => FontWeight::normal().bolder(),
+            specified::FontWeight::Lighter => FontWeight::normal().lighter(),
+            specified::FontWeight::System(_) => return Err(Error::Syntax(None)),
+        };
+        let entries = self.set_entries.borrow();
+        let mut matches: Vec<DomRoot<FontFace>> = Vec::new();
+        if entries.is_empty() || text.is_empty() {
+            return Ok(matches);
+        }
+        for family in families.iter() {
+            let SingleFontFamily::FamilyName(requested) = family else {
+                // Generic families cannot match a script-added FontFace.
+                continue;
+            };
+            let requested = LowercaseFontFamilyName::from(requested.name.clone());
+            let start = matches.len();
+            let mut best = (f32::INFINITY, f32::INFINITY, f32::INFINITY);
+            for face in entries.iter() {
+                let Some(descriptor) = face.matching_descriptor(&requested) else {
+                    continue;
+                };
+                // Select the family variant before filtering its unicode ranges.
+                let distance = (
+                    stretch.match_distance(&descriptor.stretch),
+                    style.match_distance(&descriptor.style),
+                    weight.match_distance(&descriptor.weight),
+                );
+                if distance < best {
+                    matches.truncate(start);
+                    best = distance;
+                }
+                if distance == best &&
+                    face.covers_text(text) &&
+                    !matches[..start].iter().any(|matched| &**matched == &**face)
+                {
+                    matches.push(face.as_rooted());
+                }
+            }
+        }
+        Ok(matches)
+    }
+
     /// Removes a face from the set's set entries.
     fn delete_face(&self, target: &FontFace) -> bool {
         let mut set_entries = self.set_entries.borrow_mut();
@@ -117,6 +207,11 @@ impl FontFaceSet {
             return false;
         };
         set_entries.remove(index);
+        let global = self.global();
+        let window = global.as_window();
+        if target.detach(window.font_context()) {
+            window.Document().dirty_all_nodes();
+        }
         true
     }
 
@@ -126,7 +221,7 @@ impl FontFaceSet {
         // Note: This is self.
 
         // Step 2. Set the status attribute of font face set to "loading".
-        // TODO: Implement the FontFaceSet status attribute.
+        self.status.set(FontFaceSetLoadStatus::Loading);
 
         // Step 3. If font face set’s [[ReadyPromise]] slot currently holds a fulfilled
         // promise, replace it with a fresh pending promise.
@@ -140,6 +235,10 @@ impl FontFaceSet {
 }
 
 impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
+    fn Status(&self) -> FontFaceSetLoadStatus {
+        self.status.get()
+    }
+
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-ready>
     fn Ready(&self) -> Rc<Promise> {
         self.promise.borrow().clone()
@@ -185,74 +284,44 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
     fn Clear(&self) {
         // Step 1. Remove all non-CSS-connected items from the FontFaceSet’s set entries,
         // its [[LoadedFonts]] list, and its [[FailedFonts]] list.
-        self.set_entries.borrow_mut().clear();
+        let global = self.global();
+        let window = global.as_window();
+        let mut changed = false;
+        for face in self.set_entries.borrow_mut().drain(..) {
+            changed |= face.detach(window.font_context());
+        }
+        if changed {
+            window.Document().dirty_all_nodes();
+        }
 
         // TODO Step 2. If the FontFaceSet’s [[LoadingFonts]] list is non-empty, remove all items from it,
         // then switch the FontFaceSet to loaded.
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-load>
-    fn Load(&self, cx: &mut JSContext, _font: DOMString, _text: DOMString) -> Rc<Promise> {
-        // Step 1. Let font face set be the FontFaceSet object this method was called on. Let
-        // promise be a newly-created promise object.
-        let load_promise = Promise::new(cx, &self.global());
+    fn Load(&self, cx: &mut JSContext, font: DOMString, text: DOMString) -> Rc<Promise> {
+        let global = self.global();
+        let faces = match self.matching_faces(&font, &text) {
+            Ok(faces) => faces,
+            Err(error) => {
+                let load_promise = Promise::new(cx, &global);
+                load_promise.reject_error(cx, error);
+                return load_promise;
+            },
+        };
+        // Browsers expose the loading state before returning. Later set changes
+        // must not replace the promises selected by this call.
+        let promises = faces.iter().map(|face| face.Load(cx)).collect();
+        let mut realm = enter_auto_realm(cx, &*global);
+        wait_for_all_promise(&mut realm.current_realm(), &global, promises)
+    }
 
-        // Step 3. Find the matching font faces from font face set using the font and text
-        // arguments passed to the function, and let font face list be the return value (ignoring
-        // the found faces flag). If a syntax error was returned, reject promise with a SyntaxError
-        // exception and terminate these steps.
-        //
-        // TODO: Implement this.
-
-        #[derive(MallocSizeOf, JSTraceable)]
-        struct LoadPromiseFulfillmentHandler {
-            #[conditional_malloc_size_of]
-            load_promise: Rc<Promise>,
-        }
-        impl Callback for LoadPromiseFulfillmentHandler {
-            fn callback(&self, cx: &mut CurrentRealm, _: Handle<Value>) {
-                self.load_promise
-                    .resolve_native(cx, &Vec::<&FontFace>::new());
-            }
-        }
-
-        // Step 4. Queue a task to run the following steps synchronously:
-        let trusted_ready_promise = TrustedPromise::new(self.promise.borrow().clone());
-        let trusted_load_promise = TrustedPromise::new(load_promise.clone());
-        self.global()
-            .task_manager()
-            .font_loading_task_source()
-            .queue(task!(resolve_font_face_set_load_task: move |cx| {
-                let ready_promise = trusted_ready_promise.root();
-                let load_promise = trusted_load_promise.root();
-
-                // Step 4.1. For all of the font faces in the font face list, call their load()
-                // method.
-                // Step 4.2. Resolve promise with the result of waiting for all of the
-                // [[FontStatusPromise]]s of each font face in the font face list, in order.
-                //
-                // TODO: These steps are not implemented. Instead we wait until all fonts
-                // are loaded by resolving the returned promise when
-                // `document.fonts.ready` is resolved. The return list of fonts will not
-                // be correct, but any code that waits on the promise will have
-                // conservatively consistent behavior. This is important for preventing
-                // intermittent results in WPT tests.
-                let global = ready_promise.global();
-                let handler = PromiseNativeHandler::new(
-                    cx,
-                    &global,
-                    Some(Box::new(LoadPromiseFulfillmentHandler {
-                        load_promise,
-                    })),
-                    None,
-                );
-
-                let mut realm = enter_auto_realm(cx, &*global);
-                ready_promise.append_native_handler(&mut realm.current_realm(), &handler);
-            }));
-
-        // Step 2. Return promise. Complete the rest of these steps asynchronously.
-        load_promise
+    /// <https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-check>
+    fn Check(&self, font: DOMString, text: DOMString) -> Fallible<bool> {
+        Ok(self
+            .matching_faces(&font, &text)?
+            .iter()
+            .all(|face| face.Status() == FontFaceLoadStatus::Loaded))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#customstateset>
@@ -289,7 +358,7 @@ impl Setlike for FontFaceSet {
 
     #[inline(always)]
     fn clear(&self) {
-        self.set_entries.borrow_mut().clear();
+        self.Clear();
     }
 
     #[inline(always)]
