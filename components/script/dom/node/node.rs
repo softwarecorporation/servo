@@ -1741,15 +1741,29 @@ impl Node {
     ) -> Fallible<Option<DomRoot<Element>>> {
         // > The querySelector(selectors) method steps are to return the first result of running scope-match
         // > a selectors string selectors against this, if the result is not an empty list; otherwise null.
-        let selectors = self.owner_document().parse_dom_selectors(&selectors.str())?;
+        let document = self.owner_document();
+        let selectors = document.parse_dom_selectors(&selectors.str())?;
 
-        // Only a bare, case-sensitive document #id can use the first match directly.
         if let [selector] = selectors.slice() &&
             let [Component::ID(id)] = selector.iter_raw_match_order().as_slice() &&
-            let Some(document) = self.downcast::<Document>() &&
             document.quirks_mode() != QuirksMode::Quirks
         {
-            return Ok(document.id_map().first_for_query(no_gc, self, &id.0));
+            let ids = document.id_map();
+            if self.is::<Document>() {
+                return Ok(ids.first_for_query(no_gc, self, &id.0));
+            }
+            // With duplicates the first document match may be outside the scope.
+            if self.is_in_a_document_tree() {
+                match ids.count(&id.0) {
+                    0 => return Ok(None),
+                    1 => {
+                        return Ok(ids
+                            .first_for_query(no_gc, document.upcast(), &id.0)
+                            .filter(|element| self.is_ancestor_of(element.upcast())));
+                    },
+                    _ => {},
+                }
+            }
         }
 
         self.prepare_query_ids(no_gc, &selectors);
