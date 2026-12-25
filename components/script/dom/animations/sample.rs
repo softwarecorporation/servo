@@ -11,7 +11,7 @@ use style::context::SharedStyleContext;
 use style::dom::AttributeTracker;
 use style::properties::animated_properties::{AnimationValue, AnimationValueMap};
 use style::properties::{
-    ComputedValues, LonghandId, LonghandIdSet, PropertyDeclaration, PropertyDeclarationBlock,
+    CSSWideKeyword, ComputedValues, LonghandId, LonghandIdSet, PropertyDeclaration, PropertyDeclarationBlock,
     PropertyDeclarationId, StyleBuilder,
 };
 use style::rule_cache::RuleCacheConditions;
@@ -70,20 +70,26 @@ const _: fn() = || {
 };
 
 impl SampledEffect {
-    fn apply(
+    fn apply<'a>(
         &self,
         shared: &SharedStyleContext,
         parent: &ComputedValues,
         values: &mut AnimationValueMap,
-        base_opacity: &dyn Fn() -> f32,
+        base_style: &dyn Fn() -> &'a ComputedValues,
     ) {
         if !self.progress.is_finite() {
             return;
         }
         let device = shared.stylist.device();
         let initial = device.default_computed_values();
+        // Only font-dependent tracks need the target's own unanimated font.
+        let base = if self.frames.properties.contains(LonghandId::LineHeight) {
+            base_style()
+        } else {
+            parent
+        };
         let builder =
-            StyleBuilder::for_derived_style(device, Some(shared.stylist), parent, Some(parent));
+            StyleBuilder::for_derived_style(device, Some(shared.stylist), base, Some(parent));
         let mut conditions = RuleCacheConditions::default();
         // Unlike a normal cascade, this keeps out-of-range opacity endpoints
         // unclamped until after interpolation. No DOM or element lookup is needed.
@@ -97,10 +103,8 @@ impl SampledEffect {
         for property in self.frames.properties.iter() {
             let id = PropertyDeclarationId::Longhand(property);
             // Both endpoints see the same lower stack, never the previous tick.
-            let underlying = || match values.get(&id.to_owned()) {
-                Some(AnimationValue::Opacity(value)) => *value,
-                _ => base_opacity(),
-            };
+            let underlying = || values.get(&id.to_owned()).cloned()
+                .or_else(|| AnimationValue::from_computed_values(id, base_style()));
             if let Some(value) = self.sample(id, split, &mut context, parent, initial, underlying) {
                 values.insert(id.to_owned(), value);
             }
@@ -114,7 +118,7 @@ impl SampledEffect {
         context: &mut Context,
         parent: &ComputedValues,
         initial: &ComputedValues,
-        underlying: impl Fn() -> f32,
+        underlying: impl Fn() -> Option<AnimationValue>,
     ) -> Option<AnimationValue> {
         // Find neighbors in this property's track, not the union of offsets.
         // At a repeated offset the last declaration starts the outgoing interval.
@@ -123,6 +127,7 @@ impl SampledEffect {
         let mut right = frames[split..].iter().filter(|f| f.declarations.contains(id));
         // A missing boundary is a neutral additive keyframe with linear easing.
         let opacity = id == PropertyDeclarationId::Longhand(LonghandId::Opacity);
+        let list = matches!(id, PropertyDeclarationId::Longhand(LonghandId::Filter | LonghandId::BoxShadow));
         let (from, to) = if self.progress >= 1.0 {
             let last = left.next()?;
             if last.computed_offset != 1.0 {
@@ -130,7 +135,7 @@ impl SampledEffect {
             } else {
                 let prior = match left.next() {
                     Some(frame) if frame.computed_offset == 1.0 => Some(last),
-                    None if !opacity => Some(last),
+                    None if !opacity && !list => Some(last),
                     frame => frame,
                 };
                 (prior, Some(last))
@@ -145,12 +150,12 @@ impl SampledEffect {
         } else {
             (left.next(), right.next())
         };
-        if !opacity && (from.is_none() || to.is_none()) {
+        if !opacity && !list && (from.is_none() || to.is_none()) {
             return None;
         }
         let mut endpoint = |frame: Option<&Keyframe>| {
             let Some(frame) = frame else {
-                return opacity.then(|| AnimationValue::Opacity(underlying()));
+                return underlying();
             };
             let (declaration, _) = frame.declarations.get(id)?;
             let replace = match frame.composite {
@@ -162,6 +167,8 @@ impl SampledEffect {
                 return None;
             }
             match declaration {
+                PropertyDeclaration::CSSWideKeyword(keyword) if list && matches!(keyword.keyword,
+                    CSSWideKeyword::Initial | CSSWideKeyword::Inherit | CSSWideKeyword::Unset) => {},
                 PropertyDeclaration::Opacity(_) | PropertyDeclaration::FlexGrow(_) |
                 PropertyDeclaration::AlignContent(_) => {},
                 PropertyDeclaration::Clip(clip) => {
@@ -181,6 +188,9 @@ impl SampledEffect {
                 }) => {},
                 PropertyDeclaration::Color(ColorPropertyValue(Color::Absolute(_))) |
                 PropertyDeclaration::BackgroundColor(Color::Absolute(_)) => {},
+                PropertyDeclaration::LineHeight(_) |
+                PropertyDeclaration::Width(Size::MinContent | Size::MaxContent | Size::FitContent | Size::Auto) |
+                PropertyDeclaration::Height(Size::MinContent | Size::MaxContent | Size::FitContent | Size::Auto) => {},
                 PropertyDeclaration::Width(Size::LengthPercentage(value)) |
                 PropertyDeclaration::Height(Size::LengthPercentage(value)) if independent(&value.0) => {},
                 PropertyDeclaration::Top(inset)
@@ -223,7 +233,10 @@ impl SampledEffect {
                 &mut AttributeTracker::new_dummy(),
             )?;
             if let AnimationValue::Opacity(number) = value {
-                let number = if replace { number } else { underlying() + number };
+                let number = if replace { number } else {
+                    let AnimationValue::Opacity(base) = underlying()? else { return None };
+                    base + number
+                };
                 return number.is_finite().then_some(AnimationValue::Opacity(number));
             }
             // Stylo requires matching variants when calling Animate::animate.
@@ -231,7 +244,7 @@ impl SampledEffect {
         };
         // Accumulate the track's final value onto each endpoint before easing.
         let accumulated = if self.accumulate > 0 {
-            let last = if opacity {
+            let last = if opacity || list {
                 frames.iter().rev().take_while(|f| f.computed_offset == 1.0)
                     .find(|f| f.declarations.contains(id))
             } else {
@@ -271,7 +284,6 @@ impl SampledEffect {
             return if progress == 1.0 { endpoint(to) } else { None };
         };
         // Lists interpolate even at endpoints to pad missing items with identities.
-        let list = matches!(start, AnimationValue::Filter(_) | AnimationValue::BoxShadow(_));
         if !list && progress == 0.0 {
             return Some(start);
         }
@@ -283,7 +295,7 @@ impl SampledEffect {
         }
         match start.animate(&end, Procedure::Interpolate { progress }) {
             Ok(value) => renderable(value),
-            Err(()) if list => Some(if progress < 0.5 { start } else { end }),
+            Err(()) if list || matches!(start, AnimationValue::LineHeight(_) | AnimationValue::Width(_) | AnimationValue::Height(_)) => Some(if progress < 0.5 { start } else { end }),
             Err(()) => None,
         }
     }
@@ -342,11 +354,11 @@ pub(crate) fn animation_rule<'a>(
     author: &SharedRwLock,
     mut values: AnimationValueMap,
     effects: impl Iterator<Item = &'a SampledEffect>,
-    base_opacity: impl FnOnce() -> f32,
+    base_style: impl FnOnce() -> ServoArc<ComputedValues>,
 ) -> Option<ServoArc<Locked<PropertyDeclarationBlock>>> {
-    let base_opacity = std::cell::LazyCell::new(base_opacity);
+    let base_style = std::cell::LazyCell::new(base_style);
     for effect in effects {
-        effect.apply(shared, parent, &mut values, &|| *base_opacity);
+        effect.apply(shared, parent, &mut values, &|| &base_style);
     }
     if values.is_empty() {
         return None;

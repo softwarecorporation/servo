@@ -1,0 +1,66 @@
+<!doctype html>
+<title>Keyframe sampling uses the live target font and intrinsic dimensions</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const parent = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => parent.remove());
+  parent.style.fontSize = '12px';
+  const target = parent.appendChild(document.createElement('div'));
+  target.style.cssText = 'font-size:20px;line-height:7px';
+  const a = target.animate({lineHeight: ['1', '150%']}, 1000);
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  const style = getComputedStyle(target);
+  a.currentTime = 499;
+  assert_equals(style.lineHeight, '20px');
+  a.currentTime = 500;
+  assert_equals(style.lineHeight, '30px');
+  target.style.fontSize = '28px';
+  assert_equals(style.lineHeight, '42px');
+  a.currentTime = 250;
+  assert_equals(style.lineHeight, '28px');
+  a.cancel();
+  assert_equals(style.lineHeight, '7px');
+}, 'Mixed line-height units switch discretely and follow target font changes');
+
+test(t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  target.textContent = 'three small words';
+  target.style.width = 'min-content';
+  const narrow = target.offsetWidth;
+  target.style.width = 'max-content';
+  const wide = target.offsetWidth;
+  assert_greater_than(wide, narrow);
+  const a = target.animate({width: ['min-content', 'max-content']}, 1000);
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  a.currentTime = 500;
+  assert_equals(target.offsetWidth, wide);
+  a.currentTime = 499;
+  assert_equals(target.offsetWidth, narrow);
+  a.cancel();
+  assert_equals(target.offsetWidth, wide);
+}, 'Intrinsic sizes switch at the midpoint when seeking backward');
+
+test(t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  target.style.filter = 'blur(2px)';
+  const a = target.animate({filter: 'blur(10px)'}, 1000);
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  a.currentTime = 500;
+  const style = getComputedStyle(target);
+  assert_equals(style.filter, 'blur(6px)');
+  target.style.filter = 'blur(6px)';
+  assert_equals(style.filter, 'blur(8px)');
+  a.effect.setKeyframes({filter: ['initial', 'blur(10px)']});
+  assert_equals(style.filter, 'blur(5px)');
+  a.cancel();
+  assert_equals(style.filter, 'blur(6px)');
+}, 'A neutral filter endpoint tracks inline changes while initial uses the identity');
+</script>

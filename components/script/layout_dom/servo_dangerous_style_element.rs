@@ -84,7 +84,7 @@ impl<'dom> ServoDangerousStyleElement<'dom> {
         context: &SharedStyleContext,
         parent: &ComputedValues,
         pseudo: Option<PseudoElement>,
-        base_opacity: impl FnOnce() -> f32,
+        base_style: impl FnOnce() -> Arc<ComputedValues>,
     ) -> Option<Arc<StyleLocked<PropertyDeclarationBlock>>> {
         let mut samples = self.element.animation_samples().iter()
             .filter(|sample| sample.pseudo == pseudo).peekable();
@@ -96,18 +96,18 @@ impl<'dom> ServoDangerousStyleElement<'dom> {
             .unwrap_or_default();
         crate::dom::animations::sample::animation_rule(
             context, parent, &node.owner_doc().shared_style_locks().author, values, samples,
-            base_opacity,
+            base_style,
         )
     }
 
     // Stylo asks for the animation rule *before* matching the current rules.
     // Rematch without animation or transition declarations only when the stack
     // needs the target's base. Its stored style can be stale or already animated.
-    fn underlying_opacity(
+    fn underlying_style(
         &self,
         context: &SharedStyleContext,
         parent: Option<&ComputedValues>,
-    ) -> f32 {
+    ) -> Arc<ComputedValues> {
         let mut caches = Default::default();
         let mut matching = MatchingContext::<SelectorImpl>::new(
             MatchingMode::Normal,
@@ -135,7 +135,7 @@ impl<'dom> ServoDangerousStyleElement<'dom> {
             flags: matching.extra_data.cascade_input_flags,
             ..Default::default()
         };
-        self.cascade_sample(context, parent, None, &inputs).get_effects().opacity
+        self.cascade_sample(context, parent, None, &inputs)
     }
 
     fn cascade_sample(
@@ -196,7 +196,7 @@ impl<'dom> ServoDangerousStyleElement<'dom> {
         let rule = self.sampled_rule(context, origin, Some(pseudo), || {
             let mut underlying = inputs.clone();
             underlying.rules = Some(tree.remove_animation_rules(path));
-            cascade(&underlying).get_effects().opacity
+            cascade(&underlying)
         })?;
         let mut important_changed = false;
         inputs.rules = Some(tree.update_rule_at_level(
@@ -353,7 +353,7 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
                 context,
                 style.unwrap_or_else(|| context.stylist.device().default_computed_values()),
                 None,
-                || self.underlying_opacity(context, style),
+                || self.underlying_style(context, style),
             );
         }
         context.animations.get_animation_declarations(

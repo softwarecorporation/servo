@@ -4961,10 +4961,15 @@ impl VirtualMethods for Element {
             .attribute_mutated(cx, attr, mutation);
         let node = self.upcast::<Node>();
         let doc = node.owner_doc();
-        if self.rare_data().as_ref().and_then(|d| d.animation_data.as_ref())
-            .is_some_and(|state| state.logical_overlap.get())
-        {
-            doc.animations().check_replacement(doc.window(), self);
+        if let Some(state) = self.rare_data().as_ref().and_then(|d| d.animation_data.as_ref()) {
+            if state.logical_overlap.get() {
+                doc.animations().check_replacement(doc.window(), self);
+            }
+            // Replacing just the inline rule leaves the old sampled rule in
+            // place, even when its underlying value or font has changed.
+            if *attr.local_name() == local_name!("style") && !state.samples.is_empty() {
+                doc.ensure_pending_restyle(self).hint.insert(RestyleHint::RESTYLE_SELF);
+            }
         }
         match *attr.local_name() {
             // https://html.spec.whatwg.org/multipage/#event-handler-attributes:event-handler-content-attributes-3
