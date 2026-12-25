@@ -368,6 +368,44 @@ impl Range {
         Self::bounding_rect(cx, &window, rects.into_iter())
     }
 
+    fn after_boundary(root: &Node, node: &Node, offset: u32) -> Option<DomRoot<Node>> {
+        let count = node.children_count();
+        if offset >= count {
+            node.following_nodes(root, ShadowIncluding::No).next_skipping_children()
+        } else if offset < count / 2 {
+            node.children().nth(offset as usize)
+        } else {
+            node.rev_children().nth((count - offset - 1) as usize)
+        }
+    }
+
+    /// Yield the outermost fully contained nodes matching the predicate.
+    /// Descend through partial wrappers. Collect before mutating the tree.
+    pub(crate) fn contained_subtrees(
+        &self,
+        eligible: impl Fn(&Node) -> bool,
+    ) -> impl Iterator<Item = DomRoot<Node>> {
+        let root = self.CommonAncestorContainer();
+        let end = self.end_container();
+        let mut next = Self::after_boundary(&root, &self.start_container(), self.start_offset());
+        let stop = Self::after_boundary(&root, &end, self.end_offset());
+        iter::from_fn(move || {
+            while let Some(node) = next.take() {
+                if stop.as_ref() == Some(&node) {
+                    break;
+                }
+                let mut following = node.following_nodes(&root, ShadowIncluding::No);
+                // Only the end boundary's ancestors can still be partially selected.
+                if eligible(&node) && !node.is_inclusive_ancestor_of(&end) {
+                    next = following.next_skipping_children();
+                    return Some(node);
+                }
+                next = following.next();
+            }
+            None
+        })
+    }
+
     fn client_rects(&self) -> impl Iterator<Item = Rect<Au, CSSPixel>> {
         let start = self.start_container();
         let end = self.end_container();
@@ -376,12 +414,6 @@ impl Range {
         } else {
             self.CommonAncestorContainer()
         };
-        let boundary = |node: &DomRoot<Node>, offset: u32| {
-            node.children().nth(offset as usize).or_else(|| {
-                node.following_nodes(&root, ShadowIncluding::No)
-                    .next_skipping_children()
-            })
-        };
         let first = if !start.is_connected_with_browsing_context()
             || (self.collapsed() && !start.is::<Text>())
         {
@@ -389,12 +421,12 @@ impl Range {
         } else if start.is::<Text>() {
             Some(start.clone())
         } else {
-            boundary(&start, self.start_offset())
+            Self::after_boundary(&root, &start, self.start_offset())
         };
         let stop = if first.is_none() || end.is::<Text>() {
             None
         } else {
-            boundary(&end, self.end_offset())
+            Self::after_boundary(&root, &end, self.end_offset())
         };
         // All nodes share a document and the synchronous walk runs no author script.
         let window = start.owner_window();
@@ -1084,18 +1116,8 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         // Step 4. Let nodesToRemove be a list of all the nodes that are contained in this,
         // in tree order, omitting any node whose parent is also contained in this.
         rooted_vec!(let mut contained_children);
-        let ancestor = self.CommonAncestorContainer();
-
-        let mut iter = start_node.following_nodes(&ancestor, ShadowIncluding::No);
-
-        let mut next = iter.next();
-        while let Some(child) = next {
-            if self.contains(&child) {
-                contained_children.push(Dom::from_ref(&*child));
-                next = iter.next_skipping_children();
-            } else {
-                next = iter.next();
-            }
+        for child in self.contained_subtrees(|_| true) {
+            contained_children.push(Dom::from_ref(&*child));
         }
 
         // Step 5. Let newNode and newOffset be null.
@@ -1226,15 +1248,8 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
 
         // Step 4. Append the concatenation of the data of all Text nodes that are contained in this,
         // in tree order, to string.
-        let ancestor = self.CommonAncestorContainer();
-        let iter = start_node
-            .following_nodes(&ancestor, ShadowIncluding::No)
-            .filter_map(DomRoot::downcast::<Text>);
-
-        for child in iter {
-            if self.contains(child.upcast()) {
-                child.upcast::<CharacterData>().append_to(&mut s);
-            }
+        for child in self.contained_subtrees(|node| node.is::<Text>()) {
+            child.downcast::<CharacterData>().unwrap().append_to(&mut s);
         }
 
         // Step 5. If this’s end node is a Text node, then append the substring of

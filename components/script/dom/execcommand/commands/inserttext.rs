@@ -13,6 +13,7 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::document::Document;
 use crate::dom::execcommand::commands::insertparagraph::execute_insert_paragraph_command;
+use crate::dom::execcommand::contenteditable::selection::SelectionDeletionStripWrappers;
 use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::selection::Selection;
 use crate::dom::text::Text;
@@ -45,7 +46,7 @@ pub(crate) fn execute_insert_text_command(
             cx,
             document,
             Default::default(),
-            Default::default(),
+            SelectionDeletionStripWrappers::Keep,
             Default::default(),
         );
     }

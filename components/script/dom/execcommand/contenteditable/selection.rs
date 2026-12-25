@@ -40,6 +40,7 @@ pub(crate) enum SelectionDeletionBlockMerging {
 pub(crate) enum SelectionDeletionStripWrappers {
     #[default]
     Strip,
+    Keep,
 }
 
 #[derive(Default, PartialEq)]
@@ -365,29 +366,13 @@ impl Selection {
         // Step 24. For each node contained in the active range, append node to node list if the
         // last member of node list (if any) is not an ancestor of node; node is editable;
         // and node is not a thead, tbody, tfoot, tr, th, or td.
-        let Ok(contained_children) = active_range.contained_children() else {
-            unreachable!("Must always have contained children");
-        };
-        for node in contained_children.contained_children {
-            // This type is only used to tell the compiler how to handle the type of `node_list.last()`.
-            // It is not allowed to add a `& DomRoot<Node>` annotation, as test-tidy disallows that.
-            // However, if we omit the type, the compiler doesn't know what it is, since we also
-            // aren't allowed to add a type annotation to `node_list` itself, as that is handled
-            // by the `rooted_vec` macro. Lastly, we also can't make it `&Node`, since then the compiler
-            // thinks that the contents of the `RootedVec` is `Node`, whereas it is should be
-            // `RootedVec<DomRoot<Node>>`. The type alias here doesn't upset test-tidy,
-            // while also providing the necessary information to the compiler to work.
-            type DomRootNode = DomRoot<Node>;
-            if node.is_editable() &&
+        for node in active_range.contained_subtrees(|node| {
+            node.is_editable() &&
                 !(node.is::<HTMLTableSectionElement>() ||
                     node.is::<HTMLTableRowElement>() ||
-                    node.is::<HTMLTableCellElement>()) &&
-                node_list
-                    .last()
-                    .is_none_or(|last: &DomRootNode| !last.is_ancestor_of(&node))
-            {
-                node_list.push(node);
-            }
+                    node.is::<HTMLTableCellElement>())
+        }) {
+            node_list.push(node);
         }
 
         // Step 25. For each node in node list:
