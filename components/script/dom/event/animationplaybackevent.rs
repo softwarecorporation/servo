@@ -7,6 +7,8 @@ use js::context::JSContext;
 use js::rust::HandleObject;
 use script_bindings::num::Finite;
 use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
+use servo_base::cross_process_instant::CrossProcessInstant;
+use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::AnimationPlaybackEventBinding::{
     AnimationPlaybackEventInit, AnimationPlaybackEventMethods,
@@ -24,6 +26,32 @@ pub(crate) struct AnimationPlaybackEvent {
     timeline_time: Option<Finite<f64>>,
 }
 
+impl AnimationPlaybackEvent {
+    pub(crate) fn new_at(
+        cx: &mut JSContext,
+        window: &Window,
+        proto: Option<HandleObject>,
+        type_: Atom,
+        init: &AnimationPlaybackEventInit,
+        timestamp: CrossProcessInstant,
+    ) -> DomRoot<Self> {
+        let ev = reflect_dom_object_with_proto_and_cx(
+            Box::new(Self {
+                event: Event::new_inherited_at(timestamp),
+                current_time: init.currentTime,
+                timeline_time: init.timelineTime,
+            }),
+            window,
+            proto,
+            cx,
+        );
+        ev.event
+            .init_event(type_, init.parent.bubbles, init.parent.cancelable);
+        ev.event.set_composed(init.parent.composed);
+        ev
+    }
+}
+
 impl AnimationPlaybackEventMethods<crate::DomTypeHolder> for AnimationPlaybackEvent {
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationplaybackevent-animationplaybackevent>
     fn Constructor(
@@ -33,20 +61,14 @@ impl AnimationPlaybackEventMethods<crate::DomTypeHolder> for AnimationPlaybackEv
         type_: DOMString,
         init: &AnimationPlaybackEventInit,
     ) -> DomRoot<Self> {
-        let ev = reflect_dom_object_with_proto_and_cx(
-            Box::new(Self {
-                event: Event::new_inherited(),
-                current_time: init.currentTime,
-                timeline_time: init.timelineTime,
-            }),
+        Self::new_at(
+            cx,
             window,
             proto,
-            cx,
-        );
-        ev.event
-            .init_event(type_.into(), init.parent.bubbles, init.parent.cancelable);
-        ev.event.set_composed(init.parent.composed);
-        ev
+            type_.into(),
+            init,
+            CrossProcessInstant::now(),
+        )
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationplaybackevent-currenttime>

@@ -377,6 +377,10 @@ impl ShadowRoot {
 }
 
 impl ShadowRootMethods<crate::DomTypeHolder> for ShadowRoot {
+    fn GetAnimations(&self) -> Vec<DomRoot<crate::dom::types::Animation>> {
+        Element::animations_in_tree(self.upcast(), true, None)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-document-activeelement>
     fn GetActiveElement(&self) -> Option<DomRoot<Element>> {
         self.document_or_shadow_root.active_element(self.upcast())

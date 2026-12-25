@@ -60,6 +60,11 @@ impl AnimationTimeline {
 }
 
 impl AnimationTimelineMethods<crate::DomTypeHolder> for AnimationTimeline {
+    fn GetDuration(&self) -> Option<Finite<f64>> {
+        // Document timelines have no fixed end.
+        None
+    }
+
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationtimeline-currenttime>
     fn GetCurrentTime(&self) -> Option<Finite<f64>> {
         Finite::new(self.current_time_in_milliseconds())

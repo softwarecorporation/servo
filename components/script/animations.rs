@@ -8,10 +8,12 @@ use std::cell::Cell;
 
 use cssparser::ToCss;
 use embedder_traits::{AnimationState as AnimationsPresentState, UntrustedNodeAddress};
+use indexmap::IndexSet;
 use libc::c_void;
 use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::cell::DomRefCell;
 use serde::{Deserialize, Serialize};
+use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::PipelineId;
 use servo_constellation_traits::ScriptToConstellationMessage;
 use style::animation::{
@@ -20,9 +22,13 @@ use style::animation::{
 };
 use style::dom::OpaqueNode;
 use style::selector_parser::PseudoElement;
+use stylo_atoms::Atom;
 
+use crate::dom::animation::Animation as WebAnimation;
 use crate::dom::animationevent::AnimationEvent;
+use crate::dom::animationplaybackevent::AnimationPlaybackEvent;
 use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::AnimationEventInit;
+use crate::dom::bindings::codegen::Bindings::AnimationPlaybackEventBinding::AnimationPlaybackEventInit;
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventInit;
 use crate::dom::bindings::codegen::Bindings::TransitionEventBinding::TransitionEventInit;
 use crate::dom::bindings::inheritance::Castable;
@@ -35,6 +41,17 @@ use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address
 use crate::dom::transitionevent::TransitionEvent;
 use crate::dom::window::Window;
 
+#[derive(JSTraceable, MallocSizeOf)]
+struct PendingPlaybackEvent {
+    target: Dom<WebAnimation>,
+    #[no_trace]
+    name: Atom,
+    current_time: Option<Finite<f64>>,
+    timeline_time: Option<Finite<f64>>,
+    #[no_trace]
+    timestamp: CrossProcessInstant,
+}
+
 /// The set of animations for a document.
 #[derive(Default, JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
@@ -42,6 +59,7 @@ pub(crate) struct Animations {
     /// The map of nodes to their animation states.
     #[no_trace]
     pub(crate) sets: DocumentAnimationSet,
+    playback: DomRefCell<IndexSet<Dom<WebAnimation>>>,
 
     /// Whether or not we have animations that are running.
     has_running_animations: Cell<bool>,
@@ -51,6 +69,7 @@ pub(crate) struct Animations {
 
     /// A list of pending animation-related events.
     pending_events: DomRefCell<Vec<TransitionOrAnimationEvent>>,
+    playback_events: DomRefCell<Vec<PendingPlaybackEvent>>,
 
     /// The timeline value at the last time all animations were marked dirty.
     /// This is used to prevent marking animations dirty when the timeline
@@ -62,17 +81,73 @@ impl Animations {
     pub(crate) fn new() -> Self {
         Animations {
             sets: Default::default(),
+            playback: Default::default(),
             has_running_animations: Cell::new(false),
             rooted_nodes: Default::default(),
             pending_events: Default::default(),
+            playback_events: Default::default(),
             timeline_value_at_last_dirty: Cell::new(0.0),
         }
     }
 
     pub(crate) fn clear(&self) {
         self.sets.sets.write().clear();
+        self.playback.borrow_mut().clear();
         self.rooted_nodes.borrow_mut().clear();
         self.pending_events.borrow_mut().clear();
+        self.playback_events.borrow_mut().clear();
+    }
+
+    pub(crate) fn has_pending_playback_events(&self) -> bool {
+        !self.playback_events.borrow().is_empty()
+    }
+
+    pub(crate) fn queue_playback_event(
+        &self,
+        window: &Window,
+        target: &WebAnimation,
+        name: Atom,
+        current_time: Option<Finite<f64>>,
+        timeline_time: Option<Finite<f64>>,
+    ) {
+        let first = !self.has_pending_playback_events();
+        self.playback_events
+            .borrow_mut()
+            .push(PendingPlaybackEvent {
+                target: Dom::from_ref(target),
+                name,
+                current_time,
+                timeline_time,
+                timestamp: CrossProcessInstant::now(),
+            });
+        if first && !self.has_running_animations.get() {
+            self.handle_animation_presence_or_pending_events_change(window);
+        }
+    }
+
+    pub(crate) fn schedule(&self, window: &Window, animation: &WebAnimation) {
+        self.playback.borrow_mut().insert(Dom::from_ref(animation));
+        self.update_running_animations_presence(window, true);
+    }
+
+    pub(crate) fn tick_playback(&self, window: &Window, cx: &mut js::context::JSContext) {
+        if self.playback.borrow().is_empty() {
+            return;
+        }
+        // Resolving promises can GC while the set is outside the document.
+        let _roots: Vec<_> = self.playback.borrow().iter().map(Dom::as_rooted).collect();
+        let mut active = self.playback.take();
+        active.retain(|animation| animation.tick(cx));
+        active.extend(self.playback.take());
+        let running = !active.is_empty()
+            || self
+                .sets
+                .sets
+                .read()
+                .values()
+                .any(|s| s.needs_animation_ticks());
+        *self.playback.borrow_mut() = active;
+        self.update_running_animations_presence(window, running);
     }
 
     // Mark all animations dirty, if they haven't been marked dirty since the
@@ -173,7 +248,8 @@ impl Animations {
         // up space as soon as we are no longer tracking any animations for
         // a node.
         sets.retain(|_, state| !state.is_empty());
-        let have_running_animations = sets.values().any(|state| state.needs_animation_ticks());
+        let have_running_animations = !self.playback.borrow().is_empty()
+            || sets.values().any(|state| state.needs_animation_ticks());
 
         self.update_running_animations_presence(window, have_running_animations);
     }
@@ -190,7 +266,8 @@ impl Animations {
 
     fn handle_animation_presence_or_pending_events_change(&self, window: &Window) {
         let has_running_animations = self.has_running_animations.get();
-        let has_pending_events = !self.pending_events.borrow().is_empty();
+        let has_pending_events =
+            !self.pending_events.borrow().is_empty() || self.has_pending_playback_events();
 
         // Do not send the NoAnimationCallbacksPresent state until all pending
         // animation events are delivered.
@@ -204,12 +281,14 @@ impl Animations {
     }
 
     pub(crate) fn running_animation_count(&self) -> usize {
-        self.sets
-            .sets
-            .read()
-            .values()
-            .map(|state| state.running_animation_and_transition_count())
-            .sum()
+        self.playback.borrow().len()
+            + self
+                .sets
+                .sets
+                .read()
+                .values()
+                .map(|state| state.running_animation_and_transition_count())
+                .sum::<usize>()
     }
 
     /// Walk through the list of pending animations and start all of the ones that
@@ -360,8 +439,8 @@ impl Animations {
                 continue;
             }
 
-            if set.animations.iter().any(|animation| animation.is_new) ||
-                set.transitions.iter().any(|transition| transition.is_new)
+            if set.animations.iter().any(|animation| animation.is_new)
+                || set.transitions.iter().any(|transition| transition.is_new)
             {
                 let address = UntrustedNodeAddress(opaque_node.0 as *const c_void);
                 unsafe {
@@ -394,8 +473,8 @@ impl Animations {
         // Calculate the `elapsed-time` property of the event and take the absolute
         // value to prevent -0 values.
         let elapsed_time = match event_type {
-            TransitionOrAnimationEventType::TransitionRun |
-            TransitionOrAnimationEventType::TransitionStart => transition
+            TransitionOrAnimationEventType::TransitionRun
+            | TransitionOrAnimationEventType::TransitionStart => transition
                 .property_animation
                 .duration
                 .min((-transition.delay).max(0.)),
@@ -432,8 +511,8 @@ impl Animations {
         pipeline_id: PipelineId,
     ) {
         let iteration_index = match animation.iteration_state {
-            KeyframesIterationState::Finite(current, _) |
-            KeyframesIterationState::Infinite(current) => current,
+            KeyframesIterationState::Finite(current, _)
+            | KeyframesIterationState::Infinite(current) => current,
         };
 
         let active_duration = match animation.iteration_state {
@@ -481,7 +560,15 @@ impl Animations {
         // Take all of the events here, in case sending one of these events
         // triggers adding new events by forcing a layout.
         let events = std::mem::take(&mut *self.pending_events.borrow_mut());
-        if events.is_empty() {
+        // Root the whole batch before calling listeners. Handlers may drop other
+        // animations or enqueue more events for the next rendering opportunity.
+        let playback_events: Vec<_> = self
+            .playback_events
+            .take()
+            .into_iter()
+            .map(|item| (item.target.as_rooted(), item))
+            .collect();
+        if events.is_empty() && playback_events.is_empty() {
             return;
         }
 
@@ -497,6 +584,28 @@ impl Animations {
 
         // 7. Dispatch each of the events in events to dispatch at their corresponding
         // target using the order established in the previous step.
+        for (target, item) in playback_events {
+            // A finished promise or an earlier handler can install a listener.
+            let target = target.upcast::<crate::dom::eventtarget::EventTarget>();
+            if !target.has_listeners_for(&item.name) {
+                continue;
+            }
+            let mut realm = crate::realms::enter_auto_realm(cx, target);
+            let init = AnimationPlaybackEventInit {
+                currentTime: item.current_time,
+                timelineTime: item.timeline_time,
+                ..AnimationPlaybackEventInit::empty()
+            };
+            let event = AnimationPlaybackEvent::new_at(
+                &mut realm,
+                window,
+                None,
+                item.name,
+                &init,
+                item.timestamp,
+            );
+            event.upcast::<Event>().fire(&mut realm, target);
+        }
         for event in events.into_iter() {
             // We root the node here to ensure that sending this event doesn't
             // unroot it as a side-effect.
@@ -595,14 +704,14 @@ impl TransitionOrAnimationEventType {
     /// Whether or not this event is a transition-related event.
     pub(crate) fn is_transition_event(&self) -> bool {
         match *self {
-            Self::TransitionRun |
-            Self::TransitionEnd |
-            Self::TransitionCancel |
-            Self::TransitionStart => true,
-            Self::AnimationEnd |
-            Self::AnimationIteration |
-            Self::AnimationStart |
-            Self::AnimationCancel => false,
+            Self::TransitionRun
+            | Self::TransitionEnd
+            | Self::TransitionCancel
+            | Self::TransitionStart => true,
+            Self::AnimationEnd
+            | Self::AnimationIteration
+            | Self::AnimationStart
+            | Self::AnimationCancel => false,
         }
     }
 }

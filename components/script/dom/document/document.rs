@@ -5233,6 +5233,7 @@ impl Document {
         let current_timeline_value = self.current_animation_timeline_value();
         self.animations
             .update_for_new_timeline_value(&self.window, current_timeline_value);
+        self.animations.tick_playback(&self.window, cx);
         self.maybe_mark_animating_nodes_as_dirty();
 
         // > 3. Perform a microtask checkpoint.
@@ -5764,6 +5765,10 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     /// <https://dom.spec.whatwg.org/#dom-document-url>
     fn URL(&self) -> USVString {
         USVString(String::from(self.url().as_str()))
+    }
+
+    fn GetAnimations(&self) -> Vec<DomRoot<crate::dom::types::Animation>> {
+        Element::animations_in_tree(self.upcast(), true, None)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-activeelement>

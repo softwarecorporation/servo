@@ -9,6 +9,8 @@
  */
 
 interface mixin DocumentOrShadowRoot {
+  [Pref="dom_web_animations_enabled"]
+  sequence<Animation> getAnimations();
   // Selection? getSelection();
   Element? elementFromPoint (double x, double y);
   sequence<Element> elementsFromPoint (double x, double y);

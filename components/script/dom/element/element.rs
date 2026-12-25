@@ -69,6 +69,7 @@ use crate::dom::activation::Activatable;
 use crate::dom::animation::Animation;
 use crate::dom::animations::keyframeeffect::KeyframeEffect;
 use crate::dom::attr::{Attr, is_relevant_attribute};
+use crate::dom::bindings::codegen::Bindings::AnimatableBinding::GetAnimationsOptions;
 use crate::dom::bindings::codegen::Bindings::AnimationBinding::AnimationMethods;
 use crate::dom::bindings::codegen::Bindings::AttrBinding::AttrMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
@@ -384,6 +385,70 @@ impl Element {
         self.rare_data.borrow_mut()
     }
 
+    pub(crate) fn set_animation_relevance(&self, animation: &Animation, relevant: bool) {
+        if !relevant && self.rare_data().is_none() {
+            return;
+        }
+        let mut data = self.ensure_rare_data();
+        let list = &mut data.animations;
+        match (list.binary_search_by_key(&animation.order(), |a| a.order()), relevant) {
+            (Err(i), true) => list.insert(i, Dom::from_ref(animation)),
+            (Ok(i), false) => { list.remove(i); },
+            _ => {},
+        }
+    }
+
+    pub(crate) fn animations_in_tree(
+        root: &Node,
+        subtree: bool,
+        pseudo: Option<style::selector_parser::PseudoElement>,
+    ) -> Vec<DomRoot<Animation>> {
+        root.owner_window().layout_reflow(QueryMsg::StyleQuery);
+        let mut animations = Vec::new();
+        for node in root.traverse_preorder(ShadowIncluding::No).take(if subtree { usize::MAX } else { 1 }) {
+            let Some(element) = node.downcast::<Element>() else { continue };
+            let data = element.rare_data();
+            let Some(data) = data.as_ref() else { continue };
+            for animation in &data.animations {
+                if !subtree || pseudo.is_some() {
+                    let Some(effect) = animation.GetEffect() else { continue };
+                    let Some(frames) = effect.downcast::<KeyframeEffect>() else { continue };
+                    if frames.pseudo() != pseudo { continue; }
+                }
+                animations.push(animation.as_rooted());
+            }
+        }
+        if subtree {
+            animations.sort_unstable_by_key(|a| a.order());
+        }
+        animations
+    }
+
+    pub(crate) fn publish_sample(&self, order: u64, effect: Option<crate::dom::animations::sample::SampledEffect>) {
+        if effect.is_none() && self.rare_data().is_none() { return; }
+        let mut data = self.ensure_rare_data();
+        let slot = data.samples.binary_search_by_key(&order, |s| s.order);
+        let affects_pseudo = effect.as_ref().is_some_and(|s| s.pseudo.is_some()) ||
+            slot.is_ok_and(|i| data.samples[i].pseudo.is_some());
+        match (slot, effect) {
+            (Ok(i), Some(sample)) => data.samples[i] = sample,
+            (Err(i), Some(sample)) => data.samples.insert(i, sample),
+            (Ok(i), None) => { data.samples.remove(i); },
+            (Err(_), None) => return,
+        }
+        if affects_pseudo {
+            *data.animated_pseudos.borrow_mut() = Default::default();
+        }
+        drop(data);
+        // Stylo compares underlying styles, so it cannot see the layout overlay change
+        // (including the removal of the last sample from an old target).
+        self.node.dirty(if affects_pseudo {
+            NodeDamage::Other
+        } else {
+            NodeDamage::Style
+        });
+    }
+
     pub(crate) fn ensure_rare_data(&self) -> RefMut<'_, Box<ElementRareData>> {
         let mut rare_data = self.rare_data.borrow_mut();
         if rare_data.is_none() {
@@ -394,6 +459,9 @@ impl Element {
 
     pub(crate) fn clean_up_style_data(&self) {
         self.style_data.borrow_mut().take();
+        if let Some(data) = self.rare_data().as_ref() {
+            *data.animated_pseudos.borrow_mut() = Default::default();
+        }
     }
 
     pub(crate) fn restyle(&self, damage: NodeDamage) {
@@ -1619,6 +1687,18 @@ impl<'dom> LayoutDom<'dom, Element> {
     #[expect(unsafe_code)]
     pub(crate) fn id_attribute(self) -> *const Option<Atom> {
         unsafe { (self.unsafe_get()).id_attribute.borrow_for_layout() }
+    }
+
+    #[expect(unsafe_code)]
+    pub(crate) fn animation_samples(self) -> &'dom [crate::dom::animations::sample::SampledEffect] {
+        let data = unsafe { self.unsafe_get().rare_data.borrow_for_layout() };
+        data.as_ref().map_or(&[], |d| d.samples.as_slice())
+    }
+
+    #[expect(unsafe_code)]
+    pub(crate) fn animated_pseudos(self) -> Option<&'dom atomic_refcell::AtomicRefCell<style::data::EagerPseudoStyles>> {
+        let data = unsafe { self.unsafe_get().rare_data.borrow_for_layout() };
+        data.as_ref().map(|d| &d.animated_pseudos)
     }
 
     #[expect(unsafe_code)]
@@ -4707,13 +4787,21 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             .or_init(|| DOMTokenList::new(cx, self, &local_name!("part"), None))
     }
 
+    fn GetAnimations(&self, options: &GetAnimationsOptions) -> Fallible<Vec<DomRoot<Animation>>> {
+        let pseudo = options.pseudoElement.as_ref().map(|name| {
+            crate::dom::window::computed_style_pseudo(&name.str(), self.owner_window().get_url())
+                .ok_or(Error::Syntax(None))
+        }).transpose()?;
+        Ok(Self::animations_in_tree(self.upcast(), options.subtree, pseudo))
+    }
+
     /// <https://drafts.csswg.org/web-animations-1/#dom-animatable-animate>
     fn Animate(
         &self,
         cx: &mut JSContext,
         keyframes: *mut JSObject,
         options: UnrestrictedDoubleOrKeyframeAnimationOptions,
-    ) -> DomRoot<Animation> {
+    ) -> Fallible<DomRoot<Animation>> {
         let window = self.owner_window();
 
         // Step 1. Let target be the object on which this method was called.
@@ -4739,7 +4827,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             ),
         };
         let effect =
-            KeyframeEffect::Constructor(cx, &window, None, Some(target), keyframes, parent_options);
+            KeyframeEffect::Constructor(cx, &window, None, Some(target), keyframes, parent_options)?;
 
         // Step 3. Only a missing timeline defaults to the target's node document timeline.
         let timeline =
@@ -4761,10 +4849,10 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             animation.SetId(id);
         }
 
-        // TODO: Step 6. Run the procedure to play an animation for animation with the auto-rewind flag set to true.
+        animation.Play()?;
 
         // Step 7. Return animation.
-        animation
+        Ok(animation)
     }
 }
 

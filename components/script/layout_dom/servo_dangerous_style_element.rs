@@ -26,15 +26,17 @@ use style::animation::AnimationSetKey;
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::attr::AttrValue;
 use style::bloom::each_relevant_element_hash;
-use style::context::SharedStyleContext;
-use style::data::{ElementDataMut, ElementDataRef};
+use style::context::{CascadeInputs, SharedStyleContext};
+use style::data::{EagerPseudoStyles, ElementDataMut, ElementDataRef};
 use style::dom::{LayoutIterator, TDocument, TElement, TNode, TShadowRoot};
-use style::properties::{ComputedValues, PropertyDeclarationBlock};
+use style::properties::{ComputedValues, FirstLineReparenting, PropertyDeclarationBlock};
+use style::rule_tree::{CascadeLevel, CascadeOrigin};
 use style::selector_parser::{
     AttrValue as SelectorAttrValue, Lang, NonTSPseudoClass, PseudoElement, RestyleDamage,
     SelectorImpl, extended_filtering,
 };
 use style::shared_lock::Locked as StyleLocked;
+use style::stylesheets::layer_rule::LayerOrder;
 use style::stylesheets::scope_rule::ImplicitScopeRoot;
 use style::values::computed::{Display, Image};
 use style::values::generics::counters::{Content, ContentItem, GenericContentItems};
@@ -72,6 +74,77 @@ impl<'dom> ServoDangerousStyleElement<'dom> {
     pub(crate) fn rooted(self) -> DomRoot<Element> {
         DomRoot::from_ref(unsafe { self.element.as_ref() })
     }
+
+    fn sampled_rule(
+        &self,
+        context: &SharedStyleContext,
+        parent: &ComputedValues,
+        pseudo: Option<PseudoElement>,
+    ) -> Option<Arc<StyleLocked<PropertyDeclarationBlock>>> {
+        let mut samples = self.element.animation_samples().iter()
+            .filter(|sample| sample.pseudo == pseudo).peekable();
+        samples.peek()?;
+        let node = self.as_node();
+        let values = context.animations.sets.read()
+            .get(&AnimationSetKey::new(node.opaque(), pseudo))
+            .and_then(|set| set.get_value_map_for_active_animations(context.current_time_for_animations))
+            .unwrap_or_default();
+        crate::dom::animations::sample::animation_rule(
+            context, parent, &node.owner_doc().shared_style_locks().author, values, samples,
+        )
+    }
+
+    /// Recascade only the animation level, preserving transitions and important rules.
+    /// CSSOM can request a pseudo without any matched rules or generated box.
+    pub fn animated_pseudo_style(
+        &self,
+        context: &SharedStyleContext,
+        origin: &ComputedValues,
+        pseudo: PseudoElement,
+        base: Option<&ComputedValues>,
+    ) -> Option<Arc<ComputedValues>> {
+        let rule = self.sampled_rule(context, origin, Some(pseudo))?;
+        let tree = context.stylist.rule_tree();
+        let mut inputs = base.map(CascadeInputs::new_from_style).unwrap_or_default();
+        let path = inputs.rules.as_ref().unwrap_or_else(|| tree.root());
+        let mut important_changed = false;
+        inputs.rules = Some(tree.update_rule_at_level(
+            CascadeLevel::new(CascadeOrigin::Animations),
+            LayerOrder::root(),
+            Some(rule.borrow_arc()),
+            path,
+            &context.guards,
+            &mut important_changed,
+        )?);
+
+        // A display:contents origin still supplies inherited values but is not
+        // the layout parent for flex/grid display fixups.
+        let mut ancestor = *self;
+        let mut layout_parent = None;
+        if origin.is_display_contents() {
+            while let Some(parent) = ancestor.inheritance_parent() {
+                let Some(data) = parent.borrow_data() else { break };
+                let Some(style) = data.styles.get_primary() else { break };
+                if !style.is_display_contents() {
+                    layout_parent = Some(style.clone());
+                    break;
+                }
+                ancestor = parent;
+            }
+        }
+        Some(context.stylist.cascade_style_and_visited(
+            Some(*self),
+            Some(&pseudo),
+            &inputs,
+            &context.guards,
+            Some(origin),
+            Some(layout_parent.as_deref().unwrap_or(origin)),
+            FirstLineReparenting::No,
+            &Default::default(),
+            None,
+            &mut Default::default(),
+        ))
+    }
 }
 
 impl<'dom> From<LayoutDom<'dom, Element>> for ServoDangerousStyleElement<'dom> {
@@ -85,6 +158,26 @@ impl<'dom> DangerousStyleElement<'dom> for ServoDangerousStyleElement<'dom> {
 
     fn layout_element(&self) -> ServoLayoutElement<'dom> {
         self.element.into()
+    }
+
+    fn update_animated_pseudos(&self, context: &SharedStyleContext) {
+        if !self.element.animation_samples().iter().any(|sample| sample.pseudo.is_some()) {
+            return;
+        }
+        let Some(cache) = self.element.animated_pseudos() else { return };
+        let mut overlay = EagerPseudoStyles::default();
+        if let Some(data) = self.borrow_data() {
+            for pseudo in [PseudoElement::Before, PseudoElement::After] {
+                if let Some(base) = data.styles.pseudos.get(&pseudo) &&
+                    let Some(animated) = self.animated_pseudo_style(
+                        context, data.styles.primary(), pseudo, Some(base),
+                    )
+                {
+                    overlay.set(&pseudo, animated);
+                }
+            }
+        }
+        *cache.borrow_mut() = overlay;
     }
 }
 
@@ -188,6 +281,13 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     ) -> Option<Arc<StyleLocked<PropertyDeclarationBlock>>> {
         let node = self.as_node();
         let document = node.owner_doc();
+        if self.element.animation_samples().iter().any(|sample| sample.pseudo.is_none()) {
+            let parent = self.inheritance_parent();
+            let data = parent.as_ref().and_then(|p| p.borrow_data());
+            let style = data.as_ref().and_then(|d| d.styles.primary.as_deref())
+                .unwrap_or_else(|| context.stylist.device().default_computed_values());
+            return self.sampled_rule(context, style, None);
+        }
         context.animations.get_animation_declarations(
             &AnimationSetKey::new_for_non_pseudo(node.opaque()),
             context.current_time_for_animations,
@@ -370,8 +470,8 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     }
 
     fn has_animations(&self, context: &SharedStyleContext) -> bool {
-        // This is not used for pseudo elements currently so we can pass None.
-        self.has_css_animations(context, /* pseudo_element = */ None)
+        // Script effects on any target must disqualify the origin from style sharing.
+        !self.element.animation_samples().is_empty() || self.has_css_animations(context, /* pseudo_element = */ None)
             || self.has_css_transitions(context, /* pseudo_element = */ None)
     }
 

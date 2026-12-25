@@ -1324,6 +1324,7 @@ impl ScriptThread {
             document.is_fully_active() &&
                 !document.window().throttled() &&
                 (document.animations().running_animation_count() != 0 ||
+                    document.animations().has_pending_playback_events() ||
                     document.has_active_request_animation_frame_callbacks())
         });
 

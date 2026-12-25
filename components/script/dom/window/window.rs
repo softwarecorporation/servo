@@ -1104,7 +1104,7 @@ pub(crate) fn base64_atob(input: DOMString) -> Fallible<DOMString> {
     Ok(data.iter().map(|&b| b as char).collect::<String>().into())
 }
 
-fn computed_style_pseudo(input: &str, url: ServoUrl) -> Option<PseudoElement> {
+pub(crate) fn computed_style_pseudo(input: &str, url: ServoUrl) -> Option<PseudoElement> {
     let mut input = ParserInput::new(input);
     let mut tokens = Parser::new(&mut input);
     tokens.expect_colon().ok()?;

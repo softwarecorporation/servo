@@ -5,9 +5,20 @@
 // https://drafts.csswg.org/web-animations-1/#animationeffect
 [Exposed=Window, Pref="dom_web_animations_enabled"]
 interface AnimationEffect {
-//     EffectTiming         getTiming();
-//     ComputedEffectTiming getComputedTiming();
-//     undefined            updateTiming(optional OptionalEffectTiming timing = {});
+    [Pref="dom_web_animations_enabled"]
+    EffectTiming getTiming();
+    [Pref="dom_web_animations_enabled"]
+    ComputedEffectTiming getComputedTiming();
+    [Throws, Pref="dom_web_animations_enabled"]
+    undefined updateTiming(optional OptionalEffectTiming timing = {});
+};
+
+dictionary ComputedEffectTiming : EffectTiming {
+  unrestricted double endTime = 0;
+  unrestricted double activeDuration = 0;
+  double? localTime = null;
+  double? progress = null;
+  unrestricted double? currentIteration = null;
 };
 
 // https://drafts.csswg.org/web-animations-1/#the-effecttiming-dictionaries

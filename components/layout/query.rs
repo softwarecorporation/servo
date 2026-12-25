@@ -1031,6 +1031,15 @@ pub(crate) fn computed_style(
     let Some(pseudo) = pseudo else {
         return Some(styles.primary().clone());
     };
+    // Forced resolution skips normal traversal, including the script animation overlay.
+    if let Some(animated) = style_element.animated_pseudo_style(
+        context.shared,
+        styles.primary(),
+        pseudo,
+        styles.pseudos.get(&pseudo).map(|style| &**style),
+    ) {
+        return Some(animated);
+    }
     if let Some(style) = styles.pseudos.get(&pseudo) {
         return Some(style.clone());
     }

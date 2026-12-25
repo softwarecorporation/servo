@@ -114,6 +114,10 @@ pub(crate) struct EventPathSegment {
 
 impl Event {
     pub(crate) fn new_inherited() -> Event {
+        Self::new_inherited_at(CrossProcessInstant::now())
+    }
+
+    pub(crate) fn new_inherited_at(time_stamp: CrossProcessInstant) -> Event {
         Event {
             reflector_: Reflector::new(),
             current_target: Default::default(),
@@ -124,7 +128,7 @@ impl Event {
             cancelable: Cell::new(false),
             bubbles: Cell::new(false),
             is_trusted: Cell::new(false),
-            time_stamp: CrossProcessInstant::now(),
+            time_stamp,
             path: DomRefCell::default(),
             related_target: Default::default(),
         }

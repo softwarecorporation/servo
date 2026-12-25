@@ -147,4 +147,7 @@ pub trait DangerousStyleElement<'dom>:
     type ConcreteTypeBundle: LayoutDomTypeBundle<'dom>;
     /// Get a handle to the original "safe" version of this element, a [`LayoutElement`].
     fn layout_element(&self) -> LayoutElementOf<'dom, Self::ConcreteTypeBundle>;
+
+    /// Sample script effects against the freshly cascaded eager pseudo styles.
+    fn update_animated_pseudos(&self, context: &SharedStyleContext);
 }

@@ -68,6 +68,8 @@ where
             &mut element_data,
             note_child,
         );
+        drop(element_data);
+        dangerous_style_element.update_animated_pseudos(context.shared);
     }
 
     #[inline]

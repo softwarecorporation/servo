@@ -71,6 +71,14 @@ pub(crate) struct NodeRareData {
 pub(crate) struct ElementRareData {
     /// A retained scroll tree may still have an offset for this element.
     pub(crate) was_scrolled: bool,
+    #[no_trace]
+    pub(crate) samples: Vec<crate::dom::animations::sample::SampledEffect>,
+    /// Relevant effects can outlive playback or have no sampled properties.
+    pub(crate) animations: Vec<Dom<crate::dom::types::Animation>>,
+    /// Layout-only overlay; keep Stylo's underlying pseudo styles free of script samples.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Shared computed styles"]
+    pub(crate) animated_pseudos: atomic_refcell::AtomicRefCell<style::data::EagerPseudoStyles>,
     pub(crate) tag_collections: Vec<(DOMString, Dom<HTMLCollection>)>,
     /// <https://dom.spec.whatwg.org/#dom-element-shadowroot>
     /// The ShadowRoot this element is host of.

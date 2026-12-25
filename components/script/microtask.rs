@@ -45,6 +45,7 @@ pub(crate) struct MicrotaskQueue {
 
 #[derive(JSTraceable, MallocSizeOf)]
 pub(crate) enum Microtask {
+    AnimationFinish(crate::dom::bindings::root::Dom<crate::dom::animation::Animation>),
     Module(#[no_trace] PipelineId, crate::script_module::ModuleHandler),
     User(UserMicrotask),
     MediaElement(MediaElementMicrotask),
@@ -91,6 +92,7 @@ impl js::v8_glue::promises::HostMicrotask for Microtask {
                     task.run(&mut realm);
                 }
             },
+            Some(Microtask::AnimationFinish(animation)) => animation.notify_finish(cx),
             Some(Microtask::ContinueRead(task)) => task.run(cx),
             Some(Microtask::PipeRead(task)) => task.run(cx),
             Some(Microtask::ImageElement(task)) => {
@@ -127,6 +129,7 @@ impl MicrotaskQueue {
         if matches!(
             job,
             Microtask::Module(..) |
+                Microtask::AnimationFinish(_) |
                 Microtask::ImageElement(_) |
                 Microtask::ContinueRead(_) |
                 Microtask::PipeRead(_) |
@@ -211,6 +214,7 @@ impl MicrotaskQueue {
                         let cx = &mut realm;
                         task.handler(cx);
                     },
+                    Microtask::AnimationFinish(ref animation) => animation.notify_finish(cx),
                     Microtask::ContinueRead(ref task) => task.run(cx),
                     Microtask::PipeRead(ref task) => task.run(cx),
                     Microtask::ImageElement(ref task) => {
