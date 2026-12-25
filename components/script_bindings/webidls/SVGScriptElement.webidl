@@ -6,5 +6,7 @@
 [Exposed=Window]
 interface SVGScriptElement : SVGElement {
   [SameObject] readonly attribute SVGAnimatedString href;
+  attribute boolean async;
+  attribute boolean defer;
   attribute DOMString type;
 };

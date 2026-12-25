@@ -465,7 +465,7 @@ pub(crate) struct Document {
     #[no_trace]
     current_the_end_loading_phase: Cell<TheEndLoadingPhase>,
     /// <https://html.spec.whatwg.org/multipage/#pending-parsing-blocking-script>
-    pending_parsing_blocking_script: DomRefCell<Option<PendingScript<Element>>>,
+    pending_parsing_blocking_script: DomRefCell<Option<PendingScript>>,
     /// <https://html.spec.whatwg.org/multipage/#script-blocking-style-sheet-set>
     /// > A Document has a script-blocking style sheet set, which is an ordered set, initially empty.
     script_blocking_stylesheet_set: DomRefCell<IndexSet<StylesheetContextId>>,
@@ -2531,7 +2531,7 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/#list-of-scripts-that-will-execute-in-order-as-soon-as-possible
-    pub(crate) fn push_asap_in_order_script(&self, script: &HTMLScriptElement) {
+    pub(crate) fn push_asap_in_order_script(&self, script: &Element) {
         self.asap_in_order_scripts_list.push(script);
     }
 
@@ -2540,22 +2540,24 @@ impl Document {
     pub(crate) fn asap_in_order_script_loaded(
         &self,
         cx: &mut JSContext,
-        element: &HTMLScriptElement,
+        element: &Element,
         result: ScriptResult,
     ) {
-        self.asap_in_order_scripts_list.loaded(element, result);
+        if !self.asap_in_order_scripts_list.loaded(element, result) {
+            return;
+        }
         while let Some((element, result)) = self
             .asap_in_order_scripts_list
             .take_next_ready_to_be_executed()
         {
-            element.execute(cx, result);
+            element.execute_script(cx, result);
         }
 
         self.wait_until_asap_scripts_have_executed();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing>
-    pub(crate) fn add_deferred_script(&self, script: &HTMLScriptElement) {
+    pub(crate) fn add_deferred_script(&self, script: &Element) {
         self.deferred_scripts.push(script);
     }
 
@@ -2564,11 +2566,12 @@ impl Document {
     pub(crate) fn deferred_script_loaded(
         &self,
         cx: &mut JSContext,
-        element: &HTMLScriptElement,
+        element: &Element,
         result: ScriptResult,
     ) {
-        self.deferred_scripts.loaded(element, result);
-        self.process_deferred_scripts(cx);
+        if self.deferred_scripts.loaded(element, result) {
+            self.process_deferred_scripts(cx);
+        }
     }
 
     /// Step 5 of <https://html.spec.whatwg.org/multipage/#the-end>
@@ -2588,7 +2591,7 @@ impl Document {
             if let Some((element, result)) = self.deferred_scripts.take_next_ready_to_be_executed()
             {
                 // Step 5.2. Execute the script element given by the first script in the list of scripts that will execute when the document has finished parsing.
-                element.execute(cx, result);
+                element.execute_script(cx, result);
             } else {
                 return;
             }
@@ -7262,7 +7265,7 @@ impl AnimationFrameCallback {
 #[derive(Default, JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct PendingInOrderScriptVec {
-    scripts: DomRefCell<VecDeque<PendingScript<HTMLScriptElement>>>,
+    scripts: DomRefCell<VecDeque<PendingScript>>,
 }
 
 impl PendingInOrderScriptVec {
@@ -7270,22 +7273,23 @@ impl PendingInOrderScriptVec {
         self.scripts.borrow().is_empty()
     }
 
-    fn push(&self, element: &HTMLScriptElement) {
+    fn push(&self, element: &Element) {
         self.scripts
             .borrow_mut()
             .push_back(PendingScript::new(element));
     }
 
-    fn loaded(&self, element: &HTMLScriptElement, result: ScriptResult) {
+    fn loaded(&self, element: &Element, result: ScriptResult) -> bool {
         let mut scripts = self.scripts.borrow_mut();
-        let entry = scripts
-            .iter_mut()
-            .find(|entry| &*entry.element == element)
-            .unwrap();
+        // Document replacement clears both queues while fetches can still finish.
+        let Some(entry) = scripts.iter_mut().find(|entry| &*entry.element == element) else {
+            return false;
+        };
         entry.loaded(result);
+        true
     }
 
-    fn take_next_ready_to_be_executed(&self) -> Option<(DomRoot<HTMLScriptElement>, ScriptResult)> {
+    fn take_next_ready_to_be_executed(&self) -> Option<(DomRoot<Element>, ScriptResult)> {
         let mut scripts = self.scripts.borrow_mut();
         let pair = scripts.front_mut()?.take_result()?;
         scripts.pop_front();
@@ -7299,18 +7303,18 @@ impl PendingInOrderScriptVec {
 
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
-struct PendingScript<T: Castable> {
-    element: Dom<T>,
+struct PendingScript {
+    element: Dom<Element>,
     // TODO(sagudev): could this be all no_trace?
     load: Option<ScriptResult>,
 }
 
-impl<T: Castable> PendingScript<T> {
-    fn new(element: &T) -> Self {
+impl PendingScript {
+    fn new(element: &Element) -> Self {
         Self::new_with_load(element, None)
     }
 
-    fn new_with_load(element: &T, load: Option<ScriptResult>) -> Self {
+    fn new_with_load(element: &Element, load: Option<ScriptResult>) -> Self {
         Self {
             element: Dom::from_ref(element),
             load,
@@ -7322,7 +7326,7 @@ impl<T: Castable> PendingScript<T> {
         self.load = Some(result);
     }
 
-    fn take_result(&mut self) -> Option<(DomRoot<T>, ScriptResult)> {
+    fn take_result(&mut self) -> Option<(DomRoot<Element>, ScriptResult)> {
         self.load
             .take()
             .map(|result| (DomRoot::from_ref(&*self.element), result))

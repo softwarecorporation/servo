@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
@@ -26,22 +27,26 @@ use crate::dom::element::{
     AttributeMutation, Element, ElementCreator, cors_setting_for_element,
     cors_settings_attribute_credential_mode, referrer_policy_for_element,
 };
-use crate::dom::event::eventtarget::EventTarget;
 use crate::dom::globalscope::script_execution::ErrorReporting;
 use crate::dom::html::htmlscriptelement::{
-    ExternalScriptKind, SCRIPT_JS_MIMES, Script, ScriptResult, fetch_a_classic_script,
+    ExternalScriptKind, SCRIPT_JS_MIMES, Script, ScriptResult, ScriptType, fetch_a_classic_script,
 };
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{ChildrenMutation, CloneChildrenFlag, Node, NodeTraits};
 use crate::dom::svg::svganimatedstring::SVGAnimatedString;
 use crate::dom::svg::svgelement::SVGElement;
-use crate::script_module::ScriptFetchOptions;
+use crate::script_module::{
+    ModuleTree, ScriptFetchOptions, fetch_an_external_module_script, fetch_inline_module_script,
+};
 use crate::script_runtime::IntroductionType;
 
 #[dom_struct]
 pub(crate) struct SVGScriptElement {
     svgelement: SVGElement,
     script_document: MutNullableDom<Document>,
+    force_async: Cell<bool>,
+    #[conditional_malloc_size_of]
+    inline_module: DomRefCell<Option<Rc<ModuleTree>>>,
     href: MutNullableDom<SVGAnimatedString>,
     load_blocker: DomRefCell<Option<LoadBlocker>>,
     external: Cell<bool>,
@@ -65,6 +70,8 @@ impl SVGScriptElement {
                 href: Default::default(),
                 load_blocker: Default::default(),
                 external: Cell::new(false),
+                force_async: Cell::new(!creator.is_parser_created()),
+                inline_module: Default::default(),
                 script_document: MutNullableDom::new(
                     creator.is_parser_created().then_some(document),
                 ),
@@ -83,10 +90,15 @@ impl SVGScriptElement {
         }
         // An empty script or an unsupported type can be retried by a later DOM mutation.
         self.script_document.set(None);
-        self.prepare_classic(cx, Some(parser_document));
+        self.force_async.set(
+            !self
+                .upcast::<Element>()
+                .has_attribute(&local_name!("async")),
+        );
+        self.prepare_script(cx, Some(parser_document));
     }
 
-    fn prepare_classic(&self, cx: &mut JSContext, parser_document: Option<&Document>) {
+    fn prepare_script(&self, cx: &mut JSContext, parser_document: Option<&Document>) {
         if self.already_started.get() || !self.upcast::<Node>().is_connected() {
             return;
         }
@@ -100,21 +112,23 @@ impl SVGScriptElement {
         }
 
         let type_attribute = element.get_string_attribute(&local_name!("type"));
-        if !type_attribute.is_empty()
-            && !SCRIPT_JS_MIMES.contains(
-                &type_attribute
-                    .to_ascii_lowercase()
-                    .trim_matches(HTML_SPACE_CHARACTERS),
-            )
-        {
-            return;
-        }
+        let normalized = type_attribute.to_ascii_lowercase();
+        let script_type = match normalized.trim_matches(HTML_SPACE_CHARACTERS) {
+            "module" => ScriptType::Module,
+            mime if type_attribute.is_empty() || SCRIPT_JS_MIMES.contains(&mime) => {
+                ScriptType::Classic
+            },
+            _ => return,
+        };
 
         let doc = self.owner_document();
         if parser_document.is_some_and(|parser| parser != &*doc) || !doc.scripting_enabled() {
             return;
         }
         self.already_started.set(true);
+        if parser_document.is_some() {
+            self.force_async.set(false);
+        }
         self.script_document.set(Some(&doc));
         let global = doc.global();
 
@@ -124,7 +138,7 @@ impl SVGScriptElement {
             } else {
                 String::new()
             };
-        let options = ScriptFetchOptions {
+        let mut options = ScriptFetchOptions {
             cryptographic_nonce,
             integrity_metadata: element
                 .get_attribute_string_value(&local_name!("integrity"))
@@ -138,6 +152,12 @@ impl SVGScriptElement {
             credentials_mode: cors_settings_attribute_credential_mode(element),
             render_blocking: false,
         };
+        let kind = ExternalScriptKind::for_script(
+            element,
+            parser_document.is_some(),
+            self.Async(),
+            script_type,
+        );
         if let Some(href) = href {
             let Some(url) = (!href.is_empty())
                 .then(|| doc.base_url().join(&href).ok())
@@ -152,13 +172,19 @@ impl SVGScriptElement {
             self.external.set(true);
             *self.load_blocker.borrow_mut() =
                 Some(LoadBlocker::new(&doc, LoadType::Script(url.clone())));
-            let kind = if parser_document.is_some() {
-                doc.set_pending_parsing_blocking_script(element, None);
-                ExternalScriptKind::ParsingBlocking
-            } else {
-                doc.add_asap_script(element);
-                ExternalScriptKind::Asap
-            };
+            kind.enqueue(&doc, element);
+            if script_type == ScriptType::Module {
+                if !element.has_attribute(&local_name!("integrity")) {
+                    options.integrity_metadata = global
+                        .import_map()
+                        .resolve_a_module_integrity_metadata(&url);
+                }
+                let script = DomRoot::from_ref(element);
+                fetch_an_external_module_script(cx, url, &global, options, move |cx, tree| {
+                    script.finish_script_fetch(cx, kind, tree.map(Script::Module).ok_or(()));
+                });
+                return;
+            }
             fetch_a_classic_script(
                 element,
                 kind,
@@ -182,6 +208,25 @@ impl SVGScriptElement {
                 self.line_number as u32,
             )
         {
+            return;
+        }
+        if script_type == ScriptType::Module {
+            drop(source);
+            let base_url = doc.base_url();
+            *self.load_blocker.borrow_mut() =
+                Some(LoadBlocker::new(&doc, LoadType::Script(base_url.clone())));
+            kind.enqueue(&doc, element);
+            let script = DomRoot::from_ref(element);
+            fetch_inline_module_script(
+                cx,
+                &global,
+                Rc::new(text),
+                base_url,
+                options,
+                self.line_number as u32,
+                Some(IntroductionType::INLINE_SCRIPT),
+                move |_, tree| script.queue_inline_module(kind, tree),
+            );
             return;
         }
         let script = global.create_a_classic_script(
@@ -208,6 +253,10 @@ impl SVGScriptElement {
         }
     }
 
+    pub(crate) fn inline_module(&self) -> &DomRefCell<Option<Rc<ModuleTree>>> {
+        &self.inline_module
+    }
+
     pub(crate) fn finish_fetch(
         &self,
         cx: &mut JSContext,
@@ -215,13 +264,7 @@ impl SVGScriptElement {
         result: ScriptResult,
     ) {
         if let Some(doc) = self.script_document.get() {
-            match kind {
-                ExternalScriptKind::ParsingBlocking => {
-                    doc.pending_parsing_blocking_script_loaded(self.upcast(), result, cx)
-                },
-                ExternalScriptKind::Asap => doc.asap_script_loaded(cx, self.upcast(), result),
-                _ => unreachable!(),
-            }
+            kind.finish(cx, &doc, self.upcast(), result);
         }
         LoadBlocker::terminate(&self.load_blocker, cx);
     }
@@ -236,23 +279,8 @@ impl SVGScriptElement {
             return;
         }
 
-        match result {
-            Ok(Script::Classic(classic_script)) => {
-                let external = self.external.get();
-                if external {
-                    doc.incr_ignore_destructive_writes_counter();
-                }
-                doc.run_classic_script_for_element(cx, self.upcast::<Element>(), classic_script);
-                if external {
-                    doc.decr_ignore_destructive_writes_counter();
-                    self.upcast::<EventTarget>().fire_event(cx, atom!("load"));
-                }
-            },
-            Err(()) => {
-                self.upcast::<EventTarget>().fire_event(cx, atom!("error"));
-            },
-            Ok(Script::Module(_) | Script::ImportMap(_)) => {},
-        }
+        self.upcast::<Element>()
+            .run_prepared_script(cx, &doc, self.external.get(), result);
     }
 }
 
@@ -266,7 +294,7 @@ impl VirtualMethods for SVGScriptElement {
             let script = DomRoot::from_ref(self);
             self.owner_document().add_delayed_task(
                 task!(SvgScriptPrepare: |cx, script: DomRoot<SVGScriptElement>| {
-                    script.prepare_classic(cx, None);
+                    script.prepare_script(cx, None);
                 }),
             );
         }
@@ -275,7 +303,7 @@ impl VirtualMethods for SVGScriptElement {
     fn post_connection_steps(&self, cx: &mut JSContext) {
         self.super_type().unwrap().post_connection_steps(cx);
         if self.script_document.get().is_none() {
-            self.prepare_classic(cx, None);
+            self.prepare_script(cx, None);
         }
     }
 
@@ -288,12 +316,17 @@ impl VirtualMethods for SVGScriptElement {
         self.super_type()
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
-        if self.script_document.get().is_none()
+        if attr.local_name() == &local_name!("async")
+            && attr.namespace() == &ns!()
+            && matches!(mutation, AttributeMutation::Set(..))
+        {
+            self.force_async.set(false);
+        } else if self.script_document.get().is_none()
             && attr.local_name() == &local_name!("href")
             && matches!(attr.namespace(), &ns!() | &ns!(xlink))
             && matches!(mutation, AttributeMutation::Set(..))
         {
-            self.prepare_classic(cx, None);
+            self.prepare_script(cx, None);
         }
     }
 
@@ -319,6 +352,22 @@ impl VirtualMethods for SVGScriptElement {
 }
 
 impl SVGScriptElementMethods<crate::DomTypeHolder> for SVGScriptElement {
+    fn Async(&self) -> bool {
+        self.force_async.get()
+            || self
+                .upcast::<Element>()
+                .has_attribute(&local_name!("async"))
+    }
+
+    fn SetAsync(&self, cx: &mut JSContext, value: bool) {
+        self.force_async.set(false);
+        self.upcast::<Element>()
+            .set_bool_attribute(cx, &local_name!("async"), value);
+    }
+
+    make_bool_getter!(Defer, "defer");
+    make_bool_setter!(SetDefer, "defer");
+
     fn Href(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedString> {
         self.href
             .or_init(|| SVGAnimatedString::new(cx, self.upcast()))
