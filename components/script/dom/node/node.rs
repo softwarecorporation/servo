@@ -2222,21 +2222,32 @@ impl Node {
         if !self.owner_doc().has_shadow_roots() {
             return true;
         }
-        for node in self.inclusive_ancestors_in_flat_tree() {
-            if node.assigned_slot().is_some() {
+        // Borrow ordinary parent links. Only crossing a slot or shadow boundary needs a root.
+        let mut node = self;
+        let mut boundary: DomRoot<Node>;
+        loop {
+            if let Some(slot) = node.assigned_slot() {
+                boundary = DomRoot::upcast(slot);
+                node = &boundary;
                 continue;
             }
-            let Some(parent) = node.GetParentElement() else {
-                continue;
+            let Some(parent) = node.parent_node.if_is_some(|p| p) else {
+                return true;
             };
+            if let Some(shadow) = parent.downcast::<ShadowRoot>() {
+                boundary = DomRoot::upcast(shadow.Host());
+                node = &boundary;
+                continue;
+            }
             // A host replaces its unassigned children. A populated slot replaces its fallback.
-            if parent.is_shadow_host() ||
-                parent.downcast::<HTMLSlotElement>().is_some_and(|slot| slot.has_assigned_nodes())
+            if let Some(element) = parent.downcast::<Element>() &&
+                (element.is_shadow_host() ||
+                    element.downcast::<HTMLSlotElement>().is_some_and(|slot| slot.has_assigned_nodes()))
             {
                 return false;
             }
+            node = parent;
         }
-        true
     }
 
     /// Gets the parent of this node from the perspective of layout and style.
