@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use euclid::Rect;
@@ -52,6 +53,7 @@ pub(crate) struct NodeRareData {
     pub(crate) ranges: WeakRangeVec,
 
     pub(crate) node_iterators: Option<Box<DOMTracker<NodeIterator>>>,
+    pub(crate) tag_and_class_version: Cell<u64>,
 
     /// The live list of children return by .childNodes.
     pub(crate) child_list: MutNullableDom<NodeList>,

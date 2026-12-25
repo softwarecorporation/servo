@@ -236,6 +236,7 @@ bitflags! {
 
         /// A document can skip the ancestor walk until it has hosted an iterator root.
         const HAS_NODE_ITERATORS = 1 << 14;
+        const TRACKS_TAG_AND_CLASS = 1 << 15;
     }
 }
 
@@ -866,6 +867,31 @@ impl Node {
     }
 
     pub(crate) fn rev_version(&self) {
+        self.rev_version_for_change(true);
+    }
+
+    pub(crate) fn tag_and_class_version(&self) -> u64 {
+        if !self.get_flag(NodeFlags::TRACKS_TAG_AND_CLASS) {
+            self.set_flag(NodeFlags::TRACKS_TAG_AND_CLASS, true);
+            return self.ensure_rare_data().tag_and_class_version.get();
+        }
+        self.rare_data
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .tag_and_class_version
+            .get()
+    }
+
+    fn invalidate_tag_and_class(&self) {
+        if self.get_flag(NodeFlags::TRACKS_TAG_AND_CLASS) {
+            let data = self.rare_data.borrow();
+            let version = &data.as_ref().unwrap().tag_and_class_version;
+            version.set(version.get() + 1);
+        }
+    }
+
+    pub(crate) fn rev_version_for_change(&self, affects_tag_or_class: bool) {
         // The new version counter is 1 plus the max of the node's current version counter,
         // its descendants version, and the document's version. Normally, this will just be
         // the document's version, but we do have to deal with the case where the node has moved
@@ -876,12 +902,15 @@ impl Node {
             doc.inclusive_descendants_version(),
         ) + 1;
 
-        // This `while` loop is equivalent to iterating over the non-shadow-inclusive ancestors
-        // without creating intermediate rooted DOM objects.
         let mut node = self;
-        node.inclusive_descendants_version.set(version);
-        while let Some(parent) = node.parent_node.if_is_some(|p| p) {
-            parent.inclusive_descendants_version.set(version);
+        loop {
+            node.inclusive_descendants_version.set(version);
+            if affects_tag_or_class {
+                node.invalidate_tag_and_class();
+            }
+            let Some(parent) = node.parent_node.if_is_some(|p| p) else {
+                break;
+            };
             node = parent;
         }
         if let Some(fragment) = node.downcast::<DocumentFragment>() {
@@ -1725,6 +1754,8 @@ impl Node {
 
     pub(crate) fn set_owner_doc(&self, document: &Document) {
         self.owner_doc.set(Some(document));
+        // Class matching follows the new document's quirks mode.
+        self.invalidate_tag_and_class();
         if self.rare_data.borrow().as_ref().is_some_and(|data| data.node_iterators.is_some()) {
             document.upcast::<Node>().set_flag(NodeFlags::HAS_NODE_ITERATORS, true);
         }

@@ -96,6 +96,7 @@ pub(crate) struct HTMLCollection {
     cursor_elements: [MutNullableDom<Element>; 2],
     cursor_indices: [Cell<OptionU32>; 2],
     next_cursor: Cell<bool>,
+    tag_or_class: bool,
     cached_length: Cell<OptionU32>,
     searched_names: Cell<bool>,
     names: DomRefCell<Option<Box<NamedPrefix>>>,
@@ -112,6 +113,7 @@ impl HTMLCollection {
             cursor_elements: Default::default(),
             cursor_indices: std::array::from_fn(|_| Cell::new(OptionU32::none())),
             next_cursor: Cell::new(false),
+            tag_or_class: false,
             cached_length: Cell::new(OptionU32::none()),
             searched_names: Cell::new(false),
             names: Default::default(),
@@ -195,6 +197,18 @@ impl HTMLCollection {
         Self::new(cx, window, root, filter)
     }
 
+    fn for_tag_or_class(
+        cx: &mut JSContext,
+        window: &Window,
+        root: &Node,
+        filter: Box<dyn CollectionFilter>,
+    ) -> DomRoot<Self> {
+        let mut collection = Self::new_inherited(root, filter);
+        collection.tag_or_class = true;
+        collection.cached_version.set(root.tag_and_class_version());
+        reflect_dom_object_with_cx(Box::new(collection), window, cx)
+    }
+
     /// Create a new [`HTMLCollection`] backed by a custom element source.
     pub(crate) fn new_with_source(
         cx: &mut js::context::JSContext,
@@ -212,7 +226,11 @@ impl HTMLCollection {
     fn validate_cache(&self) {
         // Clear the cache if the root version is different from our cached version
         let cached_version = self.cached_version.get();
-        let curr_version = self.root.inclusive_descendants_version();
+        let curr_version = if self.tag_or_class {
+            self.root.tag_and_class_version()
+        } else {
+            self.root.inclusive_descendants_version()
+        };
         if curr_version != cached_version {
             // Default values for the cache
             self.cached_version.set(curr_version);
@@ -259,7 +277,7 @@ impl HTMLCollection {
                     true
                 }
             }
-            return HTMLCollection::create(cx, window, root, Box::new(AllFilter));
+            return Self::for_tag_or_class(cx, window, root, Box::new(AllFilter));
         }
 
         #[derive(JSTraceable, MallocSizeOf)]
@@ -290,7 +308,7 @@ impl HTMLCollection {
             },
             qualified_name,
         };
-        HTMLCollection::create(cx, window, root, Box::new(filter))
+        Self::for_tag_or_class(cx, window, root, Box::new(filter))
     }
 
     fn match_element(elem: &Element, qualified_name: &LocalName) -> bool {
@@ -334,7 +352,7 @@ impl HTMLCollection {
             }
         }
         let filter = TagNameNSFilter { qname };
-        HTMLCollection::create(cx, window, root, Box::new(filter))
+        Self::for_tag_or_class(cx, window, root, Box::new(filter))
     }
 
     pub(crate) fn by_class_name(
@@ -378,7 +396,7 @@ impl HTMLCollection {
         }
 
         let filter = ClassNameFilter { classes };
-        HTMLCollection::create(cx, window, root, Box::new(filter))
+        Self::for_tag_or_class(cx, window, root, Box::new(filter))
     }
 
     pub(crate) fn children(
