@@ -18,7 +18,8 @@ use crate::dom::animationeffect::AnimationEffect;
 use crate::dom::bindings::codegen::Bindings::AnimationBinding::{
     AnimationMethods, AnimationPlayState, AnimationReplaceState,
 };
-use crate::dom::bindings::error::{Error, ErrorResult};
+use crate::dom::bindings::codegen::UnionTypes::DoubleOrCSSNumericValue as CSSNumberish;
+use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::MutNullableDom;
@@ -98,6 +99,13 @@ impl Animation {
         self.timeline
             .get()
             .map(|t| t.current_time_in_milliseconds())
+    }
+
+    fn milliseconds(value: CSSNumberish) -> Fallible<Finite<f64>> {
+        match value {
+            CSSNumberish::Double(time) => Ok(time),
+            CSSNumberish::CSSNumericValue(value) => value.milliseconds(),
+        }
     }
 
     pub(crate) fn local_time(&self) -> Option<f64> {
@@ -214,7 +222,7 @@ impl Animation {
             window,
             self,
             name,
-            self.GetCurrentTime(),
+            self.local_time().and_then(Finite::new),
             self.now().and_then(Finite::new),
         );
     }
@@ -358,11 +366,12 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         self.schedule();
     }
 
-    fn GetStartTime(&self) -> Option<Finite<f64>> {
-        self.start.get().and_then(Finite::new)
+    fn GetStartTime(&self) -> Option<CSSNumberish> {
+        self.start.get().and_then(Finite::new).map(CSSNumberish::Double)
     }
 
-    fn SetStartTime(&self, cx: &mut JSContext, value: Option<Finite<f64>>) {
+    fn SetStartTime(&self, cx: &mut JSContext, value: Option<CSSNumberish>) -> ErrorResult {
+        let value = value.map(Self::milliseconds).transpose()?;
         let previous = self.local_time();
         self.apply_pending_rate();
         self.start.set(value.map(|t| *t));
@@ -376,10 +385,11 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
             self.hold.set(self.local_time());
         }
         self.schedule();
+        Ok(())
     }
 
-    fn GetCurrentTime(&self) -> Option<Finite<f64>> {
-        self.local_time().and_then(Finite::new)
+    fn GetCurrentTime(&self) -> Option<CSSNumberish> {
+        self.local_time().and_then(Finite::new).map(CSSNumberish::Double)
     }
 
     fn GetOverallProgress(&self) -> Option<Finite<f64>> {
@@ -394,8 +404,8 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         })
     }
 
-    fn SetCurrentTime(&self, cx: &mut JSContext, value: Option<Finite<f64>>) -> ErrorResult {
-        let Some(time) = value else {
+    fn SetCurrentTime(&self, cx: &mut JSContext, value: Option<CSSNumberish>) -> ErrorResult {
+        let Some(time) = value.map(Self::milliseconds).transpose()? else {
             return if self.local_time().is_some() {
                 Err(Error::Type(c"Cannot clear a resolved time".to_owned()))
             } else {

@@ -5,6 +5,7 @@
 use cssparser::{Parser, ParserInput};
 use dom_struct::dom_struct;
 use js::context::JSContext;
+use script_bindings::inheritance::Castable;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 use servo_url::ServoUrl;
 
@@ -20,7 +21,7 @@ pub(crate) struct CSSStyleValue {
 }
 
 impl CSSStyleValue {
-    fn new_inherited(value: String) -> CSSStyleValue {
+    pub(super) fn new_inherited(value: String) -> CSSStyleValue {
         CSSStyleValue {
             reflector: Reflector::new(),
             value,
@@ -39,6 +40,9 @@ impl CSSStyleValue {
 impl CSSStyleValueMethods<crate::DomTypeHolder> for CSSStyleValue {
     /// <https://drafts.css-houdini.org/css-typed-om-1/#CSSStyleValue-stringification-behavior>
     fn Stringifier(&self) -> DOMString {
+        if let Some(value) = self.downcast::<super::cssunitvalue::CSSUnitValue>() {
+            return value.serialize();
+        }
         DOMString::from(&*self.value)
     }
 }
