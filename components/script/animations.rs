@@ -146,7 +146,7 @@ impl Animations {
             return;
         }
         // Resolving promises can GC while the set is outside the document.
-        let _roots: Vec<_> = self.playback.borrow().iter().map(Dom::as_rooted).collect();
+        let roots: Vec<_> = self.playback.borrow().iter().map(Dom::as_rooted).collect();
         let mut active = self.playback.take();
         active.retain(|animation| animation.tick(cx));
         active.extend(self.playback.take());
@@ -167,6 +167,8 @@ impl Animations {
                 .values()
                 .any(|s| s.needs_animation_ticks());
         *self.playback.borrow_mut() = active;
+        // RootCollection searches from the top of the stack for each drop.
+        roots.into_iter().rev().for_each(drop);
         self.update_running_animations_presence(window, running);
     }
 
@@ -582,10 +584,13 @@ impl Animations {
         let events = std::mem::take(&mut *self.pending_events.borrow_mut());
         // Root the whole batch before calling listeners. Handlers may drop other
         // animations or enqueue more events for the next rendering opportunity.
-        let playback_events: Vec<_> = self
+        // Root in reverse so dispatch releases roots in stack order without
+        // changing the order observed by event handlers.
+        let mut playback_events: Vec<_> = self
             .playback_events
             .take()
             .into_iter()
+            .rev()
             .map(|item| (item.target.as_rooted(), item))
             .collect();
         if events.is_empty() && playback_events.is_empty() {
@@ -604,7 +609,7 @@ impl Animations {
 
         // 7. Dispatch each of the events in events to dispatch at their corresponding
         // target using the order established in the previous step.
-        for (target, item) in playback_events {
+        while let Some((target, item)) = playback_events.pop() {
             // A finished promise or an earlier handler can install a listener.
             let target = target.upcast::<crate::dom::eventtarget::EventTarget>();
             if !target.has_listeners_for(&item.name) {
