@@ -5325,7 +5325,19 @@ impl Element {
     }
 
     pub(crate) fn set_disabled_state(&self, value: bool) {
-        self.set_state(ElementState::DISABLED, value)
+        if self.disabled_state() == value {
+            return;
+        }
+        self.set_state(ElementState::DISABLED, value);
+        self.update_control_read_write_state();
+    }
+
+    pub(crate) fn update_control_read_write_state(&self) {
+        if let Some(input) = self.downcast::<HTMLInputElement>() {
+            self.set_read_write_state(!input.is_nontypeable() && input.is_mutable());
+        } else if let Some(textarea) = self.downcast::<HTMLTextAreaElement>() {
+            self.set_read_write_state(textarea.is_mutable());
+        }
     }
 
     pub(crate) fn read_write_state(&self) -> bool {

@@ -2205,11 +2205,6 @@ impl VirtualMethods for HTMLInputElement {
                 el.set_disabled_state(disabled_state);
                 el.set_enabled_state(!disabled_state);
                 el.check_ancestors_disabled_state_for_form_control();
-
-                if self.input_type().is_textual() {
-                    let read_write = !(self.ReadOnly() || el.disabled_state());
-                    el.set_read_write_state(read_write);
-                }
             },
             local_name!("checked") if !self.checked_changed.get() => {
                 let checked_state = match mutation {
@@ -2249,13 +2244,7 @@ impl VirtualMethods for HTMLInputElement {
                         self.is_textual_or_password
                             .set(self.input_type().is_textual_or_password());
 
-                        let element = self.upcast::<Element>();
-                        if self.input_type().is_textual() {
-                            let read_write = !(self.ReadOnly() || element.disabled_state());
-                            element.set_read_write_state(read_write);
-                        } else {
-                            element.set_read_write_state(false);
-                        }
+                        self.upcast::<Element>().update_control_read_write_state();
 
                         let new_value_mode = self.value_mode();
                         match (&old_value_mode, old_idl_value.is_empty(), &new_value_mode) {
@@ -2333,9 +2322,7 @@ impl VirtualMethods for HTMLInputElement {
                         self.is_textual_or_password
                             .set(self.input_type().is_textual_or_password());
 
-                        let element = self.upcast::<Element>();
-                        let read_write = !(self.ReadOnly() || element.disabled_state());
-                        element.set_read_write_state(read_write);
+                        self.upcast::<Element>().update_control_read_write_state();
                     },
                 }
 
@@ -2409,17 +2396,7 @@ impl VirtualMethods for HTMLInputElement {
                     .update_placeholder_contents(cx, self);
             },
             local_name!("readonly") => {
-                if self.input_type().is_textual() {
-                    let el = self.upcast::<Element>();
-                    match mutation {
-                        AttributeMutation::Set(..) => {
-                            el.set_read_write_state(false);
-                        },
-                        AttributeMutation::Removed => {
-                            el.set_read_write_state(!el.disabled_state());
-                        },
-                    }
-                }
+                self.upcast::<Element>().update_control_read_write_state();
             },
             local_name!("form") => {
                 self.form_attribute_mutated(cx, mutation);
