@@ -37,7 +37,7 @@ use script_bindings::codegen::GenericBindings::EventBinding::EventMethods;
 use script_bindings::codegen::GenericBindings::ProcessingInstructionBinding::ProcessingInstructionMethods;
 use script_bindings::codegen::InheritTypes::{DocumentFragmentTypeId, TextTypeId};
 use script_bindings::reflector::{DomObject, DomObjectWrap, reflect_dom_object_with_proto_and_cx};
-use selectors::parser::Component;
+use selectors::parser::{Component, SelectorList};
 use servo_arc::Arc as ServoArc;
 use servo_base::id::PipelineId;
 use servo_config::pref;
@@ -46,7 +46,7 @@ use style::Atom;
 use style::context::QuirksMode;
 use style::dom::OpaqueNode;
 use style::dom_apis::{QueryAll, QueryFirst};
-use style::selector_parser::PseudoElement;
+use style::selector_parser::{PseudoElement, SelectorImpl};
 use style::stylesheets::Stylesheet;
 use style_traits::CSSPixel;
 use uuid::Uuid;
@@ -1702,6 +1702,19 @@ impl Node {
         Ok(())
     }
 
+    fn prepare_query_ids(&self, no_gc: &NoGC, selectors: &SelectorList<SelectorImpl>) {
+        // Stylo matches a bare class by walking descendants, never the ID map.
+        // Leave duplicate IDs dirty until a query or layout needs their order.
+        if let [selector] = selectors.slice() &&
+            let [Component::Class(_)] = selector.iter_raw_match_order().as_slice()
+        {
+            return;
+        }
+        self.owner_document()
+            .id_map()
+            .resolve_all(no_gc, self.owner_doc().upcast());
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-parentnode-queryselector>
     #[allow(unsafe_code)]
     #[cfg_attr(crown, allow(crown::unrooted_must_root))]
@@ -1723,11 +1736,7 @@ impl Node {
             return Ok(document.id_map().first_for_query(no_gc, self, &id.0));
         }
 
-        // If there are any duplicate ids, their targets may need to be updated in the id map before
-        // layout runs, so that the map can gather their elements in DOM order.
-        self.owner_document()
-            .id_map()
-            .resolve_all(no_gc, self.owner_doc().upcast());
+        self.prepare_query_ids(no_gc, &selectors);
 
         // SAFETY: traced_node is unrooted, but we have a reference to "self" so it won't be freed.
         let traced_node = Dom::from_ref(self);
@@ -1753,11 +1762,7 @@ impl Node {
         // > a selectors string selectors against this.
         let selectors = self.owner_document().parse_dom_selectors(&selectors.str())?;
 
-        // If there are any duplicate ids, their targets may need to be updated in the id map before
-        // layout runs, so that the map can gather their elements in DOM order.
-        self.owner_document()
-            .id_map()
-            .resolve_all(no_gc, self.owner_doc().upcast());
+        self.prepare_query_ids(no_gc, &selectors);
 
         // SAFETY: traced_node is unrooted, but we have a reference to "self" so it won't be freed.
         let traced_node = Dom::from_ref(self);
