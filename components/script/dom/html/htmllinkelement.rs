@@ -1213,7 +1213,6 @@ impl HTMLLinkElementMethods<crate::DomTypeHolder> for HTMLLinkElement {
                     Atom::from("canonical"),
                     Atom::from("dns-prefetch"),
                     Atom::from("icon"),
-                    Atom::from("import"),
                     Atom::from("manifest"),
                     Atom::from("modulepreload"),
                     Atom::from("next"),
