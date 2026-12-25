@@ -1,0 +1,116 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>FontFaceSet.add reconciles CSS connections across documents</title>
+<link rel="help" href="https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-add">
+<link rel="help" href="https://drafts.csswg.org/css-font-loading/#font-face-css-connection">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function fixture(t) {
+  const frames = [document.createElement('iframe'), document.createElement('iframe')];
+  for (const frame of frames) {
+    document.body.appendChild(frame);
+    t.add_cleanup(() => frame.remove());
+  }
+  const source = frames[0].contentDocument;
+  const destination = frames[1].contentDocument;
+  const style = source.createElement('style');
+  style.textContent = '@font-face {font-family: CrossDocumentFace; src: local("MissingCrossDocumentFace")}';
+  source.head.appendChild(style);
+  const own = source.fonts;
+  const other = destination.fonts;
+  const [face] = Array.from(own);
+  assert_true(!!face, 'The stylesheet creates a FontFace');
+  const sheet = style.sheet;
+  return {source, destination, style, sheet, own, other, face};
+}
+
+test(t => {
+  const {own, face} = fixture(t);
+  assert_equals(own.add(face), own, 'Adding an already-present CSS face returns the set');
+  assert_array_equals(Array.from(own), [face], 'Duplicate addition preserves identity');
+  assert_false(own.delete(face), 'A connected face cannot be deleted');
+  assert_equals(own.clear(), undefined);
+  assert_array_equals(Array.from(own), [face], 'Clear retains connected faces');
+}, 'Adding a connected face to its own set is a no-op before the CSS-connection check');
+
+test(t => {
+  const {destination, own, other, face} = fixture(t);
+  assert_throws_dom('InvalidModificationError', destination.defaultView.DOMException,
+    () => other.add(face));
+  assert_array_equals(Array.from(other), [], 'Rejected addition leaves the destination empty');
+  assert_array_equals(Array.from(own), [face], 'Rejected addition leaves the source unchanged');
+  assert_false(other.delete(face));
+  other.clear();
+  assert_array_equals(Array.from(own), [face]);
+}, 'A CSS-connected face cannot enter a second document and throws in the method realm');
+
+test(t => {
+  const {source, destination, own, other, face} = fixture(t);
+  const unrelated = source.createElement('style');
+  unrelated.textContent = 'body { color: green }';
+  source.head.appendChild(unrelated);
+  assert_throws_dom('InvalidModificationError', destination.defaultView.DOMException,
+    () => other.add(face));
+  assert_array_equals(Array.from(own), [face]);
+  assert_equals(other.size, 0);
+}, 'An unrelated source stylesheet mutation does not disconnect the existing face');
+
+for (const removal of ['style', 'rule']) {
+  for (const flush of ['none', 'source-set', 'layout']) {
+    for (const targetName of ['source', 'destination']) {
+      test(t => {
+        const {source, style, sheet, own, other, face} = fixture(t);
+        const target = targetName === 'source' ? own : other;
+        if (removal === 'style') style.remove();
+        else sheet.deleteRule(0);
+        if (flush === 'source-set') void own.size;
+        if (flush === 'layout') void source.body.offsetWidth;
+        assert_equals(target.add(face), target);
+        assert_array_equals(Array.from(target), [face], 'The original object is retained');
+        assert_equals(own.has(face), target === own, 'Source membership reflects the removal');
+        assert_true(target.delete(face), 'The disconnected face is deletable');
+        assert_false(target.has(face));
+        assert_equals(target.add(face), target);
+        target.clear();
+        assert_equals(target.size, 0, 'Clear removes the manually-added old face');
+      }, `Removing ${removal}, ${flush} flush, then adding to ${targetName} reconciles the source`);
+    }
+  }
+}
+
+for (const flush of [false, true]) {
+  test(t => {
+    const {source, style, own, other, face} = fixture(t);
+    style.remove();
+    if (flush) void own.size;
+    assert_equals(own.add(face), own);
+    source.head.appendChild(style);
+    const [replacement, old] = Array.from(own);
+    assert_not_equals(replacement, face, 'Reinsertion creates a new CSS-connected face');
+    assert_equals(old, face, 'The old face remains a manually-added suffix entry');
+    assert_equals(other.add(face), other, 'Manual membership in the source is not a CSS connection');
+    assert_array_equals(Array.from(other), [face]);
+    other.clear();
+    assert_array_equals(Array.from(own), [replacement, face]);
+    own.clear();
+    assert_array_equals(Array.from(own), [replacement]);
+  }, `A removed face stays disconnected after stylesheet reinsertion, source flush=${flush}`);
+}
+
+test(t => {
+  const {own, other} = fixture(t);
+  const face = new FontFace('ManualCrossDocumentFace', 'local("MissingCrossDocumentFace")');
+  assert_equals(own.add(face), own);
+  assert_equals(other.add(face), other);
+  assert_true(own.has(face));
+  assert_array_equals(Array.from(other), [face]);
+  assert_true(other.delete(face));
+  assert_true(own.has(face), 'Deleting from another document does not change source membership');
+  assert_equals(other.add(face), other);
+  other.clear();
+  assert_true(own.has(face));
+  assert_true(own.delete(face));
+}, 'A script-created face can belong to two documents with the same identity');
+</script>

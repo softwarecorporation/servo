@@ -320,6 +320,15 @@ impl FontFaceSet {
             .any(|face| &**face == target)
     }
 
+    pub(super) fn contains_css_face(&self, target: &FontFace) -> bool {
+        self.ensure_current();
+        self.set_entries
+            .borrow()
+            .iter()
+            .take(self.rules.borrow().len())
+            .any(|face| &**face == target)
+    }
+
     pub(super) fn invalidate_families(&self) {
         self.families.take();
         self.invalidate_selection();
@@ -548,15 +557,17 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-add>
-    fn Add(&self, cx: &mut JSContext, font_face: &FontFace) -> DomRoot<FontFaceSet> {
+    fn Add(&self, cx: &mut JSContext, font_face: &FontFace) -> Fallible<DomRoot<FontFaceSet>> {
         // Step 1. If font is already in the FontFaceSet’s set entries,
         // skip to the last step of this algorithm immediately.
         if self.contains_face(font_face) {
-            return DomRoot::from_ref(self);
+            return Ok(DomRoot::from_ref(self));
         }
 
-        // TODO: Step 2. If font is CSS-connected, throw an InvalidModificationError
-        // exception and exit this algorithm immediately.
+        // Step 2. Reconcile the source set before testing whether the face is CSS-connected.
+        if font_face.is_css_connected() {
+            return Err(Error::InvalidModification(None));
+        }
 
         // Step 3. Add the font argument to the FontFaceSet’s set entries.
         self.append_face(font_face);
@@ -567,7 +578,7 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
         self.handle_font_face_status_changed(cx, font_face);
 
         // Step 5. Return the FontFaceSet.
-        DomRoot::from_ref(self)
+        Ok(DomRoot::from_ref(self))
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-delete>

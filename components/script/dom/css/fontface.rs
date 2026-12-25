@@ -389,6 +389,17 @@ impl FontFace {
         }
     }
 
+    pub(super) fn is_css_connected(&self) -> bool {
+        // Refreshing a source set can detach this face, so release the membership borrow first.
+        let sets: Vec<_> = self
+            .font_face_sets
+            .borrow()
+            .iter()
+            .map(|set| set.as_rooted())
+            .collect();
+        sets.iter().any(|set| set.contains_css_face(self))
+    }
+
     pub(super) fn attach(&self, set: &FontFaceSet) {
         self.font_face_sets.borrow_mut().push(Dom::from_ref(set));
     }
