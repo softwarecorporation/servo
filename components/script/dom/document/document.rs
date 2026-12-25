@@ -3449,13 +3449,12 @@ impl Document {
         let base_url = self.base_url();
 
         // Step 5. Return the result of applying the URL parser to url, with baseURL and encoding.
-        url::Url::options()
-            .base_url(Some(base_url.as_url()))
-            .encoding_override(Some(&|input| {
-                servo_url::encoding::encode_as_url_query_string(input, encoding)
-            }))
-            .parse(url)
-            .map(ServoUrl::from)
+        crate::dom::url::parse_url(
+            url,
+            Some(base_url.as_url()),
+            Some(&|input| servo_url::encoding::encode_as_url_query_string(input, encoding)),
+        )
+        .map(ServoUrl::from)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#allowed-to-use>

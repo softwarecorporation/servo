@@ -5,7 +5,7 @@
 use std::borrow::ToOwned;
 
 use servo_url::ServoUrl;
-use url::quirks;
+use url::{Position, Url, quirks};
 
 use crate::dom::bindings::str::USVString;
 
@@ -54,19 +54,40 @@ impl UrlHelper {
         quirks::set_hash(url.as_mut_url(), &value.0)
     }
     pub(crate) fn SetHost(url: &mut ServoUrl, value: USVString) {
-        let _ = quirks::set_host(url.as_mut_url(), &value.0);
+        set_authority(url.as_mut_url(), &value.0, quirks::set_host);
     }
     pub(crate) fn SetPort(url: &mut ServoUrl, value: USVString) {
+        // Only an explicitly empty input clears the port. Stripping tabs and
+        // newlines from a nonempty input can leave no digits to parse.
+        if !value.0.is_empty() && value.0.trim_matches(['\t', '\n', '\r']).is_empty() {
+            return;
+        }
         let _ = quirks::set_port(url.as_mut_url(), &value.0);
     }
     pub(crate) fn SetSearch(url: &mut ServoUrl, value: USVString) {
         quirks::set_search(url.as_mut_url(), &value.0)
     }
     pub(crate) fn SetPathname(url: &mut ServoUrl, value: USVString) {
-        quirks::set_pathname(url.as_mut_url(), &value.0)
+        let url = url.as_mut_url();
+        if value.0.is_empty() && url.has_authority() && !url.is_special() {
+            // An empty host still counts as an authority.
+            return url.set_path("");
+        }
+        let hostless = !url.has_authority() && !url.cannot_be_a_base();
+        let guarded = hostless && url.path().starts_with("//");
+        quirks::set_pathname(url, &value.0);
+        // The serializer's `/.` separates a leading `//` from the scheme.
+        // It is outside the path, so set_path cannot add or remove it.
+        if hostless && guarded != url.path().starts_with("//") {
+            let guard = if guarded { "" } else { "/." };
+            let suffix = &url[Position::BeforePath..];
+            if let Ok(parsed) = Url::parse(&format!("{}:{guard}{suffix}", url.scheme())) {
+                *url = parsed;
+            }
+        }
     }
     pub(crate) fn SetHostname(url: &mut ServoUrl, value: USVString) {
-        let _ = quirks::set_hostname(url.as_mut_url(), &value.0);
+        set_authority(url.as_mut_url(), &value.0, quirks::set_hostname);
     }
     pub(crate) fn SetPassword(url: &mut ServoUrl, value: USVString) {
         let _ = quirks::set_password(url.as_mut_url(), &value.0);
@@ -76,5 +97,13 @@ impl UrlHelper {
     }
     pub(crate) fn SetUsername(url: &mut ServoUrl, value: USVString) {
         let _ = quirks::set_username(url.as_mut_url(), &value.0);
+    }
+}
+
+fn set_authority(url: &mut Url, value: &str, setter: fn(&mut Url, &str) -> Result<(), ()>) {
+    let guarded = !url.has_authority() && url.path().starts_with("//");
+    // Once a host exists the previous `/.` is an ordinary dot segment.
+    if setter(url, value).is_ok() && guarded && let Ok(parsed) = Url::parse(url.as_str()) {
+        *url = parsed;
     }
 }

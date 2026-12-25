@@ -331,14 +331,36 @@ fn run_api_url_parser(url: USVString, base: Option<USVString>) -> Result<Url, ur
     let parsed_base = base.map(|base| Url::parse(&base.0)).transpose()?;
 
     // Step 3. Return the result of running the basic URL parser on url with parsedBase.
-    let result = Url::options().base_url(parsed_base.as_ref()).parse(&url.0);
+    parse_url(&url.0, parsed_base.as_ref(), None)
+}
+
+pub(crate) fn parse_url(
+    input: &str,
+    base: Option<&Url>,
+    encoding: url::EncodingOverride<'_>,
+) -> Result<Url, url::ParseError> {
+    let options = Url::options().base_url(base).encoding_override(encoding);
+    // For non-special schemes a backslash is path data. A neutral dot
+    // segment keeps the relative parser from treating it as an authority.
+    if let Some(base) = base && !base.is_special() && !base.cannot_be_a_base() {
+        let path = input.trim_start_matches(|c: char| c <= ' ');
+        if path.starts_with('\\') {
+            return options.parse(&format!("./{path}"));
+        }
+        if let Some(rest) = path.strip_prefix('/') &&
+            rest.trim_start_matches(['\t', '\n', '\r']).starts_with('\\')
+        {
+            return options.parse(&format!("/.{path}"));
+        }
+    }
+    let result = options.parse(input);
     // The relative parser consumes only two leading slashes. For special
     // network schemes the authority parser must skip the entire run.
     let mut parsed = if let Err(url::ParseError::EmptyHost) = result &&
-        let Some(base) = parsed_base && base.is_special() && base.scheme() != "file" &&
-        let Some(rest) = url.0.trim_start_matches(|c: char| c <= ' ').strip_prefix('/')
+        let Some(base) = base && base.is_special() && base.scheme() != "file" &&
+        let Some(rest) = input.trim_start_matches(|c: char| c <= ' ').strip_prefix('/')
     {
-        Url::parse(&format!("{}:/{rest}", base.scheme()))?
+        Url::options().encoding_override(encoding).parse(&format!("{}:/{rest}", base.scheme()))?
     } else {
         result?
     };
