@@ -434,16 +434,13 @@ impl Range {
             window.layout_reflow(QueryMsg::BoxAreas);
         }
         let mut covered: Option<DomRoot<Node>> = None;
-        let last_text = end.is::<Text>().then(|| end.clone());
-        iter::successors(first, move |node| {
-            if Some(node) == last_text.as_ref() {
+        let mut next = first;
+        iter::from_fn(move || {
+            let node = next.take()?;
+            if Some(&node) == stop.as_ref() {
                 return None;
             }
-            node.following_nodes(&root, ShadowIncluding::No).next()
-        })
-        .take_while(move |node| Some(node) != stop.as_ref())
-        .flat_map(move |node| {
-            if let Some(text) = node.downcast::<Text>() {
+            let rects = if let Some(text) = node.downcast::<Text>() {
                 let from = if node == start {
                     self.start_offset()
                 } else {
@@ -454,26 +451,38 @@ impl Range {
                 } else {
                     node.len()
                 };
-                return Self::text_rects(&window, text, from, to);
-            }
-            // Count only the outermost contained element boxes. Text inside
-            // them contributes independently, including overflowing lines.
-            if !node.is::<Element>()
-                || covered
-                    .as_ref()
-                    .is_some_and(|parent| parent.is_ancestor_of(&node))
-                || node.is_inclusive_ancestor_of(&end)
-            {
-                return Default::default();
-            }
-            let rects = window
-                .layout()
-                .query_box_areas(node.to_trusted_node_address(), BoxAreaType::Border);
-            if !rects.is_empty() {
-                covered = Some(node);
-            }
-            rects
+                Self::text_rects(&window, text, from, to)
+            } else if node.is::<Element>() && !node.is_inclusive_ancestor_of(&end) {
+                let rects = window
+                    .layout()
+                    .query_box_areas(node.to_trusted_node_address(), BoxAreaType::Border);
+                if !rects.is_empty() {
+                    covered = Some(node.clone());
+                }
+                rects
+            } else {
+                Vec::new()
+            };
+            // Inside a fully selected box only text contributes independently,
+            // including lines that overflow it. Neither boundary is inside it.
+            next = if let Some(parent) = covered.as_ref() {
+                if let Some(text) = node.next_text_in_subtree(parent) {
+                    Some(text)
+                } else {
+                    let following = parent
+                        .following_nodes(&root, ShadowIncluding::No)
+                        .next_skipping_children();
+                    covered = None;
+                    following
+                }
+            } else if node == end && node.is::<Text>() {
+                None
+            } else {
+                node.following_nodes(&root, ShadowIncluding::No).next()
+            };
+            Some(rects)
         })
+        .flatten()
     }
 
     /// <https://dom.spec.whatwg.org/#concept-range-bp-set>

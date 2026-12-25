@@ -131,4 +131,26 @@ test(t => {
     assert_approx_equals(last.right, full.right, 0.1);
   }
 }, 'Short selections near a line end include complete clusters and share edges');
+
+test(t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  host.innerHTML = '<section style="height:7px"><i></i><!--skip--><div><b>one</b><br><em>second</em></div></section><aside style="height:31px"></aside><footer>excluded</footer>';
+  const [section, aside] = host.children;
+  const range = document.createRange();
+  range.setStart(host, 0);
+  range.setEnd(host, 2);
+  const text = document.createRange();
+  const rects = range.getClientRects();
+  assert_equals(rects.length, 4);
+  assert_equals(rects[0].height, 7);
+  for (const [index, tag] of ['b', 'em'].entries()) {
+    text.selectNodeContents(section.querySelector(tag).firstChild);
+    const expected = text.getBoundingClientRect();
+    assert_greater_than(expected.width, 0);
+    assert_equals(rects[index + 1].top, expected.top);
+    assert_equals(rects[index + 1].width, expected.width);
+  }
+  assert_equals(rects[3].height, aside.getBoundingClientRect().height);
+}, 'A selected box contributes nested text in order before the next selected sibling');
 </script>

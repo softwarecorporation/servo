@@ -1152,6 +1152,31 @@ impl Node {
         )
     }
 
+    /// Find the next Text in light-tree order without rooting intervening nodes.
+    /// The caller keeps the inclusive ancestor `root` alive during the walk.
+    pub(crate) fn next_text_in_subtree(&self, root: &Node) -> Option<DomRoot<Node>> {
+        let mut node = self;
+        loop {
+            if let Some(child) = node.first_child.if_is_some(|child| child) {
+                node = child;
+            } else {
+                loop {
+                    if node == root {
+                        return None;
+                    }
+                    if let Some(sibling) = node.next_sibling.if_is_some(|sibling| sibling) {
+                        node = sibling;
+                        break;
+                    }
+                    node = node.parent_node.if_is_some(|parent| parent)?;
+                }
+            }
+            if node.is::<Text>() {
+                return Some(DomRoot::from_ref(node));
+            }
+        }
+    }
+
     pub(crate) fn following_nodes_unrooted<'a, 'b>(
         &'a self,
         no_gc: &'b NoGC,
