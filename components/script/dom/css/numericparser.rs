@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::collections::HashMap;
+
 use cssparser::{ParseError, Parser, ParserInput, Token};
 use js::context::JSContext;
 
@@ -115,26 +117,53 @@ impl Expr {
         Ok(Self::Unit(value, unit.to_owned()))
     }
 
+    /// <https://drafts.csswg.org/css-values-4/#simplify-a-calculation-tree>
     fn sum<'i>(p: &mut Parser<'i, '_>, depth: usize) -> Parsed<'i> {
-        let mut args = vec![Self::product(p, depth)?];
-        while !p.is_exhausted() {
+        let mut term = Self::product(p, depth)?;
+        if p.is_exhausted() {
+            return Ok(term);
+        }
+        // Keep the first position of each canonical unit, even if its total
+        // reaches zero. A zero coefficient still contributes to the type.
+        let mut positions = HashMap::<String, usize>::new();
+        let mut args = Vec::new();
+        let mut append = |child: Self, subtract: bool| match child {
+            Self::Unit(n, unit) => {
+                let n = if subtract { -n } else { n };
+                if let Some(&index) = positions.get(&unit)
+                    && let Self::Unit(total, _) = &mut args[index]
+                {
+                    *total += n;
+                } else {
+                    positions.insert(unit.clone(), args.len());
+                    args.push(Self::Unit(n, unit));
+                }
+            }
+            Self::Math(Op::Negate, mut children) if subtract => args.push(children.remove(0)),
+            other if subtract => args.push(Self::Math(Op::Negate, vec![other])),
+            other => args.push(other),
+        };
+        let mut subtract = false;
+        loop {
+            match term {
+                Self::Math(Op::Sum, children) => {
+                    for child in children {
+                        append(child, subtract);
+                    }
+                }
+                other => append(other, subtract),
+            }
+            if p.is_exhausted() {
+                break;
+            }
             p.expect_whitespace()?;
-            let subtract = match p.next()? {
+            subtract = match p.next()? {
                 Token::Delim('+') => false,
                 Token::Delim('-') => true,
                 _ => return Err(p.new_custom_error(())),
             };
             p.expect_whitespace()?;
-            let rhs = Self::product(p, depth)?;
-            if let (Some(Self::Unit(a, u)), Self::Unit(b, v)) = (args.last_mut(), &rhs)
-                && u == v
-            {
-                *a += if subtract { -*b } else { *b };
-            } else if subtract {
-                args.push(Self::Math(Op::Negate, vec![rhs]));
-            } else {
-                args.push(rhs);
-            }
+            term = Self::product(p, depth)?;
         }
         Ok(Self::chain(Op::Sum, args))
     }
@@ -215,9 +244,19 @@ impl Expr {
             }
             Self::Math(op, children) => (op, children),
         };
+        // Delay subtraction nodes until enclosing sums have combined signed coefficients.
         let mut args = children
             .into_iter()
-            .map(|child| child.reify(cx, window).map(CSSNumberish::CSSNumericValue))
+            .enumerate()
+            .map(|(index, child)| {
+                let child = match child {
+                    Self::Unit(n, unit) if op == Op::Sum && index > 0 && n < 0. => {
+                        Self::Math(Op::Negate, vec![Self::Unit(-n, unit)])
+                    }
+                    other => other,
+                };
+                child.reify(cx, window).map(CSSNumberish::CSSNumericValue)
+            })
             .collect::<Fallible<Vec<_>>>()?;
         Ok(match op {
             Op::Sum => DomRoot::upcast(CSSMathSum::Constructor(cx, window, None, args)?),
