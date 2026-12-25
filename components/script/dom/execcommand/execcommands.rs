@@ -80,6 +80,11 @@ impl Document {
         command_name: CommandName,
     ) -> Option<DomRoot<Selection>> {
         let selection = self.GetSelection(cx)?;
+        if matches!(command_name, CommandName::StyleWithCss | CommandName::DefaultParagraphSeparator) &&
+            selection.active_range().is_some_and(|range| !range.start_container().is_editable_or_editing_host())
+        {
+            return None;
+        }
         // > Among commands defined in this specification, those listed in Miscellaneous commands are always enabled,
         // > except for the cut command and the paste command.
         //
@@ -126,6 +131,7 @@ impl Document {
             "forecolor" => CommandName::ForeColor,
             "hilitecolor" => CommandName::HiliteColor,
             "insertparagraph" => CommandName::InsertParagraph,
+            "inserttext" => CommandName::InsertText,
             "italic" => CommandName::Italic,
             "removeformat" => CommandName::RemoveFormat,
             "strikethrough" => CommandName::Strikethrough,
@@ -287,6 +293,7 @@ impl DocumentExecCommandSupport for Document {
         };
 
         // Step 5. Take the action for command, passing value to the instructions as an argument.
+        let data = (command == CommandName::InsertText).then(|| value.clone());
         let result = command.execute(cx, self, &selection, value);
         // Step 6. If the previous step returned false, return false.
         if !result {
@@ -305,7 +312,7 @@ impl DocumentExecCommandSupport for Document {
                 false,
                 Some(window),
                 0,
-                None,
+                data,
                 false,
                 mapped_value_of_command(command),
             );

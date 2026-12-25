@@ -121,18 +121,14 @@ pub(crate) fn execute_insert_paragraph_command(
         let new_range = active_range.block_extend(cx, document);
         // Step 11.4. Append to node list the first node in tree order that is contained in new range and is an allowed child of "p", if any.
         let mut node_list = if let Some(eligible_node) = new_range
-            .contained_children()
-            .ok()
-            .and_then(|contained_children| {
-                contained_children
-                    .contained_children
-                    .into_iter()
-                    .find(|node| {
-                        is_allowed_child(
-                            NodeOrString::Node(node.clone()),
-                            NodeOrString::String("p".to_owned()),
-                        )
-                    })
+            .CommonAncestorContainer()
+            .traverse_preorder(ShadowIncluding::No)
+            .find(|candidate| {
+                candidate.is_editable() && candidate.same_editing_host(&node) &&
+                    new_range.contains(candidate) && is_allowed_child(
+                        NodeOrString::Node(candidate.clone()),
+                        NodeOrString::String("p".to_owned()),
+                    )
             }) {
             vec![eligible_node]
         } else {
@@ -181,13 +177,15 @@ pub(crate) fn execute_insert_paragraph_command(
         // Step 11.7. Wrap node list, with sibling criteria returning false
         // and new parent instructions returning the result of calling createElement(tag) on the context object.
         // Set container to the result.
-        container = wrap_node_list(
+        let Some(wrapper) = wrap_node_list(
             cx,
             node_list,
             |_| false,
             |cx| Some(DomRoot::upcast(document.create_element(cx, tag.str()))),
-        )
-        .expect("Must always be able to wrap");
+        ) else {
+            return false;
+        };
+        container = wrapper;
     }
     // Step 12. If container's local name is "address", "listing", or "pre":
     if node_matches_local_name!(

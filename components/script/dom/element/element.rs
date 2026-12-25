@@ -166,7 +166,6 @@ use crate::dom::node::{
 };
 use crate::dom::nodelist::NodeList;
 use crate::dom::promise::Promise;
-use crate::dom::range::Range;
 use crate::dom::raredata::ElementRareData;
 use crate::dom::sanitizer::Sanitizer;
 use crate::dom::scrolling_box::{ScrollAxisState, ScrollingBox};
@@ -1019,16 +1018,6 @@ impl Element {
             None,
             inner_target_rect,
         )
-    }
-
-    pub(crate) fn ensure_contenteditable_selection_range(
-        &self,
-        cx: &mut JSContext,
-        document: &Document,
-    ) -> DomRoot<Range> {
-        self.ensure_rare_data()
-            .contenteditable_selection_range
-            .or_init(|| Range::new_with_doc(cx, document, None))
     }
 
     /// <https://drafts.csswg.org/cssom-view/#scrolling-events>

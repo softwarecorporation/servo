@@ -109,6 +109,7 @@ use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::Permission
 use crate::dom::bindings::codegen::Bindings::SanitizerBinding::{
     SetHTMLOptions, SetHTMLUnsafeOptions,
 };
+use crate::dom::bindings::codegen::Bindings::SelectionBinding::SelectionMethods;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRootMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::{
     FrameRequestCallback, ScrollBehavior, WindowMethods,
@@ -605,6 +606,7 @@ pub(crate) struct Document {
     has_pending_animated_image_update: Cell<bool>,
     /// <https://w3c.github.io/slection-api/#dfn-selection>
     selection: MutNullableDom<Selection>,
+    executing_command: Cell<bool>,
     /// A timeline for animations which is used for synchronizing animations.
     /// <https://drafts.csswg.org/web-animations/#timeline>
     timeline: Dom<DocumentTimeline>,
@@ -4074,6 +4076,7 @@ impl Document {
             dirty_canvases: DomRefCell::new(Default::default()),
             has_pending_animated_image_update: Cell::new(false),
             selection: MutNullableDom::new(None),
+            executing_command: Cell::new(false),
             timeline: Dom::from_ref(timeline),
             animations: Animations::new(),
             image_animation_manager: DomRefCell::new(ImageAnimationManager::default()),
@@ -5677,7 +5680,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         DOMString::from(if self.design_mode_enabled() { "on" } else { "off" })
     }
 
-    fn SetDesignMode(&self, value: DOMString) {
+    fn SetDesignMode(&self, cx: &mut JSContext, value: DOMString) {
         let enabled = value.str().eq_ignore_ascii_case("on");
         if enabled == self.design_mode_enabled() || (!enabled && !value.str().eq_ignore_ascii_case("off")) {
             return;
@@ -5685,6 +5688,13 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         self.node.set_flag(NodeFlags::EDITABLE_SUBTREE, enabled);
         if let Some(root) = self.GetDocumentElement() {
             root.upcast::<Node>().refresh_editability();
+            if enabled && let Some(selection) = self.GetSelection(cx) &&
+                selection.active_range().is_none()
+            {
+                let body = self.GetBody();
+                let target = body.as_deref().map_or(root.upcast::<Node>(), |body| body.upcast());
+                let _ = selection.Collapse(cx, Some(target), 0);
+            }
         }
     }
 
@@ -7136,7 +7146,12 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             }
         };
 
-        Ok(self.exec_command_for_command_id(cx, command_id, value))
+        if self.executing_command.replace(true) {
+            return Ok(false);
+        }
+        let result = self.exec_command_for_command_id(cx, command_id, value);
+        self.executing_command.set(false);
+        Ok(result)
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#querycommandenabled()>

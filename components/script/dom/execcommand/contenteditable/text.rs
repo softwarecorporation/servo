@@ -153,9 +153,9 @@ impl Text {
             });
         let has_space_character = self
             .data()
-            .chars()
+            .encode_utf16()
             .nth(offset as usize)
-            .is_some_and(|c| space_characters.contains(&&c));
+            .is_some_and(|unit| space_characters.iter().any(|&&c| c as u16 == unit));
         has_preserve_space && has_space_character
     }
 }
