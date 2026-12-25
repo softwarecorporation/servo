@@ -157,11 +157,19 @@ impl Element {
         }
     }
 
-    pub(crate) fn get_tokenlist_attribute(&self, local_name: &LocalName) -> Vec<Atom> {
+    pub(crate) fn with_tokenlist_attribute<R: Default>(
+        &self,
+        local_name: &LocalName,
+        read: impl FnOnce(&[Atom]) -> R,
+    ) -> R {
         self.with_attribute(&ns!(), local_name, |attribute| {
-            attribute.value().as_tokens().to_vec()
+            read(attribute.value().as_tokens())
         })
         .unwrap_or_default()
+    }
+
+    pub(crate) fn get_tokenlist_attribute(&self, local_name: &LocalName) -> Vec<Atom> {
+        self.with_tokenlist_attribute(local_name, <[Atom]>::to_vec)
     }
 
     pub(crate) fn set_tokenlist_attribute(
