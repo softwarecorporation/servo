@@ -146,26 +146,21 @@ impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
 
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-toggle>
     fn Toggle(&self, cx: &mut JSContext, token: DOMString, force: Option<bool>) -> Fallible<bool> {
-        let mut atoms = self.element.get_tokenlist_attribute(&self.local_name);
         let token = self.check_token_exceptions(&token)?;
-        match atoms.iter().position(|atom| *atom == token) {
-            Some(index) => match force {
-                Some(true) => Ok(true),
-                _ => {
-                    atoms.remove(index);
-                    self.perform_update_steps(cx, atoms);
-                    Ok(false)
-                },
-            },
-            None => match force {
-                Some(false) => Ok(false),
-                _ => {
-                    atoms.push(token);
-                    self.perform_update_steps(cx, atoms);
-                    Ok(true)
-                },
-            },
+        let position = self.element.with_tokenlist_attribute(&self.local_name, |atoms| {
+            atoms.iter().position(|atom| *atom == token)
+        });
+        if force == Some(position.is_some()) {
+            return Ok(position.is_some());
         }
+        let mut atoms = self.element.get_tokenlist_attribute(&self.local_name);
+        if let Some(index) = position {
+            atoms.remove(index);
+        } else {
+            atoms.push(token);
+        }
+        self.perform_update_steps(cx, atoms);
+        Ok(position.is_none())
     }
 
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-value>
@@ -196,10 +191,12 @@ impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
         }
         // Steps 3-4.
         let token = Atom::from(token);
-        let new_token = Atom::from(new_token);
-        let mut atoms = self.element.get_tokenlist_attribute(&self.local_name);
+        let replacement = self.element.with_tokenlist_attribute(&self.local_name, |atoms| {
+            atoms.iter().position(|atom| *atom == token).map(|pos| (pos, atoms.to_vec()))
+        });
         let mut result = false;
-        if let Some(pos) = atoms.iter().position(|atom| *atom == token) {
+        if let Some((pos, mut atoms)) = replacement {
+            let new_token = Atom::from(new_token);
             match atoms.iter().position(|atom| *atom == new_token) {
                 Some(redundant_pos) if redundant_pos > pos => {
                     // The replacement is already in the list, later,
