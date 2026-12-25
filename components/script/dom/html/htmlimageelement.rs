@@ -15,6 +15,7 @@ use html5ever::{LocalName, Prefix, QualName, local_name, ns};
 use js::context::JSContext;
 use js::realm::AutoRealm;
 use js::rust::HandleObject;
+use layout_api::BoxAreaType;
 use mime::{self, Mime};
 use net_traits::http_status::HttpStatus;
 use net_traits::image_cache::{
@@ -175,6 +176,19 @@ pub(crate) struct HTMLImageElement {
 }
 
 impl HTMLImageElement {
+    // Image coordinates are relative to the initial containing block, before
+    // transforms. A detached image cannot have a layout box.
+    fn border_origin(&self) -> Point2D<i32> {
+        let node = self.upcast::<Node>();
+        if !node.is_connected() {
+            return Point2D::zero();
+        }
+        node.owner_window()
+            .box_area_query(node, BoxAreaType::Border, true)
+            .map(|rect| Point2D::new(rect.origin.x.to_px(), rect.origin.y.to_px()))
+            .unwrap_or_default()
+    }
+
     // A detached image has no layout box. Avoid flushing the owner document
     // just to read a dimension supplied by the constructor or an attribute.
     fn detached_dimension(&self, name: &LocalName) -> Option<u32> {
@@ -1789,6 +1803,16 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
 
     // <https://html.spec.whatwg.org/multipage/#dom-img-height>
     make_dimension_uint_setter!(SetHeight, "height");
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-x>
+    fn X(&self) -> i32 {
+        self.border_origin().x
+    }
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-y>
+    fn Y(&self) -> i32 {
+        self.border_origin().y
+    }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-img-naturalwidth>
     fn NaturalWidth(&self) -> u32 {

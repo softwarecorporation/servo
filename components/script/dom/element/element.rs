@@ -36,6 +36,7 @@ use selectors::sink::Push;
 use servo_arc::Arc as ServoArc;
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::attr::{AttrIdentifier, AttrValue, LengthOrPercentageOrAuto};
+use style::computed_values::visibility::T as Visibility;
 use style::context::QuirksMode;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::longhands::{
@@ -72,7 +73,8 @@ use crate::dom::bindings::codegen::Bindings::AnimationBinding::AnimationMethods;
 use crate::dom::bindings::codegen::Bindings::AttrBinding::AttrMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::{
-    ElementMethods, GetHTMLOptions, ScrollIntoViewContainer, ScrollLogicalPosition, ShadowRootInit,
+    CheckVisibilityOptions, ElementMethods, GetHTMLOptions, ScrollIntoViewContainer,
+    ScrollLogicalPosition, ShadowRootInit,
 };
 use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::EventHandlerNonNull;
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
@@ -3363,6 +3365,37 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     ) -> DomRoot<HTMLCollection> {
         let window = self.owner_window();
         HTMLCollection::by_class_name(cx, &window, self.upcast(), classes)
+    }
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-element-checkvisibility>
+    fn CheckVisibility(&self, options: &CheckVisibilityOptions) -> bool {
+        let node = self.upcast::<Node>();
+        if !node.is_in_flat_tree() || !node.owner_doc().is_fully_active() {
+            return false;
+        }
+        self.owner_window().layout_reflow(QueryMsg::ClientRectQuery);
+        if !node.is_being_rendered(None) {
+            return false;
+        }
+        if (options.checkVisibilityCSS || options.visibilityProperty) &&
+            self.style_data.borrow().as_ref().is_some_and(|data| {
+                data.element_data.borrow().styles.primary().get_inherited_box().visibility != Visibility::Visible
+            })
+        {
+            return false;
+        }
+        if options.checkOpacity || options.opacityProperty {
+            for ancestor in node.inclusive_ancestors_in_flat_tree() {
+                if let Some(element) = ancestor.downcast::<Element>() &&
+                    let Some(data) = element.style_data.borrow().as_ref() &&
+                    data.element_data.borrow().styles.primary().get_effects().opacity == 0.0
+                {
+                    return false;
+                }
+            }
+        }
+        // TODO: Check skipped subtrees once Servo supports content-visibility.
+        true
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-getclientrects>
