@@ -273,7 +273,12 @@ impl AttributeStorage {
 
     /// Push raw attribute data.
     pub(crate) fn push_raw(&self, data: ContentAttributeData) {
-        self.0.borrow_mut().push(AttributeEntry::Raw(data));
+        let mut entries = self.0.borrow_mut();
+        // Avoid reserving four large entries for elements with just one attribute.
+        if entries.capacity() == 0 {
+            entries.reserve_exact(1);
+        }
+        entries.push(AttributeEntry::Raw(data));
     }
 
     /// Push a Dom Attr node.
