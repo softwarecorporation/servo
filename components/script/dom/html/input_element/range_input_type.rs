@@ -8,7 +8,7 @@ use js::context::JSContext;
 use markup5ever::QualName;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::HTMLInputElementBinding::HTMLInputElementMethods;
-use script_bindings::domstring::parse_floating_point_number;
+use script_bindings::domstring::parse_valid_floating_point_number;
 use script_bindings::root::Dom;
 use style::selector_parser::PseudoElement;
 
@@ -107,7 +107,7 @@ impl SpecificInputType for RangeInputType {
 
     /// <https://html.spec.whatwg.org/multipage/#range-state-(type=range):concept-input-value-string-number>
     fn convert_string_to_number(&self, input: &str) -> Option<f64> {
-        parse_floating_point_number(input)
+        parse_valid_floating_point_number(input)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#range-state-(type=range):concept-input-value-string-number>

@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 use js::context::JSContext;
 use script_bindings::cell::DomRefCell;
-use script_bindings::domstring::parse_floating_point_number;
+use script_bindings::domstring::parse_valid_floating_point_number;
 
 use crate::dom::bindings::str::DOMString;
 use crate::dom::htmlinputelement::text_input_widget::TextInputWidget;
@@ -31,7 +31,7 @@ impl SpecificInputType for NumberInputType {
 
     /// <https://html.spec.whatwg.org/multipage/#number-state-(type=number):concept-input-value-string-number>
     fn convert_string_to_number(&self, input: &str) -> Option<f64> {
-        parse_floating_point_number(input)
+        parse_valid_floating_point_number(input)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#number-state-(type=number):concept-input-value-string-number>

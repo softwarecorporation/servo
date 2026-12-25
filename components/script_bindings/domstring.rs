@@ -462,12 +462,7 @@ impl DOMString {
 
     /// <https://html.spec.whatwg.org/multipage/#valid-floating-point-number>
     pub fn is_valid_floating_point_number_string(&self) -> bool {
-        static RE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"^-?(?:\d+\.\d+|\d+|\.\d+)(?:(e|E)(\+|\-)?\d+)?$").unwrap()
-        });
-
-        RE.is_match(self.0.borrow_mut().ensure_rust_string()) &&
-            self.parse_floating_point_number().is_some()
+        parse_valid_floating_point_number(&self.str()).is_some()
     }
 
     pub fn parse<T: FromStr>(&self) -> Result<T, <T as FromStr>::Err> {
@@ -730,18 +725,38 @@ impl DOMString {
     }
 }
 
+/// <https://html.spec.whatwg.org/multipage/#valid-floating-point-number>
+pub fn parse_valid_floating_point_number(input: &str) -> Option<f64> {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$").unwrap()
+    });
+    if !RE.is_match(input) {
+        return None;
+    }
+    input.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
 /// <https://html.spec.whatwg.org/multipage/#rules-for-parsing-floating-point-number-values>
 pub fn parse_floating_point_number(input: &str) -> Option<f64> {
-    // Steps 15-16 are telling us things about IEEE rounding modes
-    // for floating-point significands; this code assumes the Rust
-    // compiler already matches them in any cases where
-    // that actually matters. They are not
-    // related to f64::round(), which is for rounding to integers.
-    input.trim().parse::<f64>().ok().filter(|value| {
-        // A valid number is the same as what rust considers to be valid,
-        // except for +1., NaN, and Infinity.
-        !(value.is_infinite() || value.is_nan() || input.ends_with('.') || input.starts_with('+'))
-    })
+    let input = input.trim_start_matches(HTML_SPACE_CHARACTERS);
+    let mut rest = input.strip_prefix(['+', '-']).unwrap_or(input);
+    let digits = |c: char| c.is_ascii_digit();
+    rest = rest.trim_start_matches(digits);
+    if let Some(fraction) = rest.strip_prefix('.') {
+        rest = fraction.trim_start_matches(digits);
+    }
+    // An incomplete exponent leaves the preceding number intact.
+    if let Some(exponent) = rest.strip_prefix(['e', 'E']) {
+        let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+        let suffix = exponent.trim_start_matches(digits);
+        if suffix.len() < exponent.len() {
+            rest = suffix;
+        }
+    }
+    input[..input.len() - rest.len()]
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
 }
 
 pub struct BytesView<'a>(Ref<'a, DOMStringType>);
