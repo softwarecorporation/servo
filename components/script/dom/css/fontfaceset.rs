@@ -408,34 +408,22 @@ impl FontFaceSet {
         })
     }
 
-    fn matching_faces(
+    fn with_matching_variants<T>(
         &self,
         font: &DOMString,
-        text: &DOMString,
-    ) -> Fallible<Vec<DomRoot<FontFace>>> {
+        consume: impl FnOnce(&[usize]) -> T,
+    ) -> Fallible<T> {
         self.ensure_current();
         let font = font.str();
         let mut cache = self.last_query.borrow_mut();
-        let covered_faces = |positions: &[usize]| {
-            if text.is_empty() {
-                return Vec::new();
-            }
-            let entries = self.set_entries.borrow();
-            positions
-                .iter()
-                .map(|&position| &entries[position])
-                .filter(|face| face.covers_text(text))
-                .map(|face| face.as_rooted())
-                .collect()
-        };
         if let Some((key, positions)) = cache.as_deref() &&
             key == font.as_ref()
         {
-            return Ok(covered_faces(positions));
+            return Ok(consume(positions));
         }
         let parsed = self.parse_query(&font)?;
         let positions = self.match_query(&parsed);
-        let matches = covered_faces(&positions);
+        let matches = consume(&positions);
         // Exclude functions, escapes and preference-dependent keywords (system-ui, revert-rule).
         if font.len() <= 256 && !font.contains(['(', '\\', '-']) {
             if let Some((key, previous)) = cache.as_deref_mut() {
@@ -638,7 +626,19 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-load>
     fn Load(&self, cx: &mut JSContext, font: DOMString, text: DOMString) -> Rc<Promise> {
         let global = self.global();
-        let faces = match self.matching_faces(&font, &text) {
+        let faces = self.with_matching_variants(&font, |positions| {
+            if text.is_empty() {
+                return Vec::new();
+            }
+            let entries = self.set_entries.borrow();
+            positions
+                .iter()
+                .map(|&position| &entries[position])
+                .filter(|face| face.covers_text(&text))
+                .map(|face| face.as_rooted())
+                .collect()
+        });
+        let faces = match faces {
             Ok(faces) => faces,
             Err(error) => {
                 let load_promise = Promise::new(cx, &global);
@@ -655,10 +655,13 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-check>
     fn Check(&self, font: DOMString, text: DOMString) -> Fallible<bool> {
-        Ok(self
-            .matching_faces(&font, &text)?
-            .iter()
-            .all(|face| face.Status() == FontFaceLoadStatus::Loaded))
+        self.with_matching_variants(&font, |positions| {
+            let entries = self.set_entries.borrow();
+            text.is_empty() || positions.iter().all(|&position| {
+                let face = &entries[position];
+                face.Status() == FontFaceLoadStatus::Loaded || !face.covers_text(&text)
+            })
+        })
     }
 
     /// <https://html.spec.whatwg.org/multipage/#customstateset>
