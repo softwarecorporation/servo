@@ -3,11 +3,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::cmp::Ordering;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 
+use crate::dom::abstractrange::bp_position;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
 use crate::dom::bindings::codegen::Bindings::RangeBinding::RangeMethods;
 use crate::dom::bindings::codegen::Bindings::SelectionBinding::SelectionMethods;
@@ -142,7 +144,7 @@ impl Selection {
         assert!(range.collapsed(), "Must only extend after collapsing");
 
         let anchor_node = range.start_container();
-        if (*anchor_node == *node && range.start_offset() < offset) || anchor_node.is_before(node) {
+        if bp_position(&anchor_node, range.start_offset(), node, offset) != Some(Ordering::Greater) {
             range.set_end(node, offset);
             self.direction.set(Direction::Forwards);
         } else {
@@ -366,14 +368,7 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
             } else {
                 let old_anchor_node = &*self.GetAnchorNode().unwrap(); // has range, therefore has anchor node
                 let old_anchor_offset = self.AnchorOffset();
-                let is_old_anchor_before_or_equal = {
-                    if old_anchor_node == node {
-                        old_anchor_offset <= offset
-                    } else {
-                        old_anchor_node.is_before(node)
-                    }
-                };
-                if is_old_anchor_before_or_equal {
+                if bp_position(old_anchor_node, old_anchor_offset, node, offset) != Some(Ordering::Greater) {
                     // Step 6, and its following 8 and 9
                     self.set_range(&Range::new(
                         cx,
@@ -429,14 +424,7 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
         }
 
         // Steps 5-7
-        let is_focus_before_anchor = {
-            if anchor_node == focus_node {
-                focus_offset < anchor_offset
-            } else {
-                focus_node.is_before(anchor_node)
-            }
-        };
-        if is_focus_before_anchor {
+        if bp_position(focus_node, focus_offset, anchor_node, anchor_offset) == Some(Ordering::Less) {
             self.set_range(&Range::new(
                 cx,
                 &self.document,
