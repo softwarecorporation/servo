@@ -6,12 +6,20 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
+use script_bindings::inheritance::Castable;
 use script_bindings::num::Finite;
 use script_bindings::reflector::Reflector;
 use time::Duration;
 
 use crate::dom::bindings::codegen::Bindings::AnimationTimelineBinding::AnimationTimelineMethods;
+use crate::dom::bindings::codegen::Bindings::CSSBinding::CSSMethods;
+use crate::dom::bindings::codegen::UnionTypes::DoubleOrCSSNumericValue as CSSNumberish;
+use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::str::DOMString;
+use crate::dom::css::css::CSS;
 use crate::dom::performance::performance::ToDOMHighResTimeStamp;
+use crate::dom::scrolltimeline::ScrollTimeline;
 
 /// <https://drafts.csswg.org/web-animations-1/#animationtimeline>
 #[dom_struct]
@@ -42,6 +50,22 @@ impl AnimationTimeline {
         }
     }
 
+    pub(crate) fn is_progress(&self) -> bool {
+        self.is::<ScrollTimeline>()
+    }
+
+    pub(crate) fn progress(&self) -> Option<f64> {
+        self.downcast::<ScrollTimeline>()?.scroll_progress(self.frame_time.get())
+    }
+
+    pub(crate) fn percent(&self, cx: &mut JSContext, value: f64) -> CSSNumberish {
+        CSSNumberish::CSSNumericValue(
+            script_bindings::root::DomRoot::upcast(CSS::Percent(
+                cx, self.global().as_window(), Finite::wrap(value),
+            )),
+        )
+    }
+
     pub(crate) fn current_time_in_seconds(&self) -> f64 {
         self.frame_time.get().as_seconds_f64() - self.origin_time_ms / 1000.0
     }
@@ -60,13 +84,22 @@ impl AnimationTimeline {
 }
 
 impl AnimationTimelineMethods<crate::DomTypeHolder> for AnimationTimeline {
-    fn GetDuration(&self) -> Option<Finite<f64>> {
-        // Document timelines have no fixed end.
-        None
+    fn GetDuration(&self, cx: &mut JSContext) -> Option<CSSNumberish> {
+        self.is_progress().then(|| self.percent(cx, 100.))
+    }
+
+    fn CurrentTimeForRange(&self, cx: &mut JSContext, name: DOMString) -> Option<CSSNumberish> {
+        let range = super::viewtimeline::named_range(&name.str())?;
+        let timeline = self.downcast::<ScrollTimeline>()?;
+        let progress = timeline.range_progress(self.frame_time.get(), range)?;
+        Some(self.percent(cx, progress))
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationtimeline-currenttime>
-    fn GetCurrentTime(&self) -> Option<Finite<f64>> {
-        Finite::new(self.current_time_in_milliseconds())
+    fn GetCurrentTime(&self, cx: &mut JSContext) -> Option<CSSNumberish> {
+        if self.is_progress() {
+            return self.progress().map(|value| self.percent(cx, value));
+        }
+        Finite::new(self.current_time_in_milliseconds()).map(CSSNumberish::Double)
     }
 }

@@ -11,6 +11,8 @@ interface Animation : EventTarget {
               attribute DOMString                id;
               attribute AnimationEffect?         effect;
               attribute AnimationTimeline?       timeline;
+  [Throws] attribute any rangeStart;
+  [Throws] attribute any rangeEnd;
   [SetterThrows] attribute CSSNumberish?         startTime;
   [SetterThrows] attribute CSSNumberish?         currentTime;
      readonly attribute double?                  overallProgress;

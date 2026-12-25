@@ -14,16 +14,40 @@ use crate::dom::bindings::codegen::Bindings::AnimationPlaybackEventBinding::{
     AnimationPlaybackEventInit, AnimationPlaybackEventMethods,
 };
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::codegen::UnionTypes::DoubleOrCSSNumericValue as CSSNumberish;
+use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::event::Event;
+use crate::dom::types::CSSNumericValue;
 use crate::dom::window::Window;
+
+#[derive(JSTraceable, MallocSizeOf)]
+enum PlaybackTime {
+    Number(Finite<f64>),
+    Numeric(Dom<CSSNumericValue>),
+}
+
+impl PlaybackTime {
+    fn new(time: &CSSNumberish) -> Self {
+        match time {
+            CSSNumberish::Double(value) => Self::Number(*value),
+            CSSNumberish::CSSNumericValue(value) => Self::Numeric(Dom::from_ref(value)),
+        }
+    }
+
+    fn value(&self) -> CSSNumberish {
+        match self {
+            Self::Number(value) => CSSNumberish::Double(*value),
+            Self::Numeric(value) => CSSNumberish::CSSNumericValue(value.as_rooted()),
+        }
+    }
+}
 
 #[dom_struct]
 pub(crate) struct AnimationPlaybackEvent {
     event: Event,
-    current_time: Option<Finite<f64>>,
-    timeline_time: Option<Finite<f64>>,
+    current_time: Option<PlaybackTime>,
+    timeline_time: Option<PlaybackTime>,
 }
 
 impl AnimationPlaybackEvent {
@@ -38,8 +62,8 @@ impl AnimationPlaybackEvent {
         let ev = reflect_dom_object_with_proto_and_cx(
             Box::new(Self {
                 event: Event::new_inherited_at(timestamp),
-                current_time: init.currentTime,
-                timeline_time: init.timelineTime,
+                current_time: init.currentTime.as_ref().map(PlaybackTime::new),
+                timeline_time: init.timelineTime.as_ref().map(PlaybackTime::new),
             }),
             window,
             proto,
@@ -72,13 +96,13 @@ impl AnimationPlaybackEventMethods<crate::DomTypeHolder> for AnimationPlaybackEv
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationplaybackevent-currenttime>
-    fn GetCurrentTime(&self) -> Option<Finite<f64>> {
-        self.current_time
+    fn GetCurrentTime(&self) -> Option<CSSNumberish> {
+        self.current_time.as_ref().map(PlaybackTime::value)
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationplaybackevent-timelinetime>
-    fn GetTimelineTime(&self) -> Option<Finite<f64>> {
-        self.timeline_time
+    fn GetTimelineTime(&self) -> Option<CSSNumberish> {
+        self.timeline_time.as_ref().map(PlaybackTime::value)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>

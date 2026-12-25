@@ -12,8 +12,17 @@ interface mixin Animatable {
     sequence<Animation> getAnimations(optional GetAnimationsOptions options = {});
 };
 
+enum TimelineRange { "none", "cover", "contain", "entry", "exit", "entry-crossing", "exit-crossing", "scroll" };
+
+dictionary TimelineRangeOffset {
+    TimelineRange rangeName = "none";
+    CSSNumericValue offset;
+};
+
 dictionary KeyframeAnimationOptions : KeyframeEffectOptions {
     DOMString id = "";
+    (DOMString or TimelineRangeOffset or CSSNumericValue) rangeStart;
+    (DOMString or TimelineRangeOffset or CSSNumericValue) rangeEnd;
     AnimationTimeline? timeline;
 };
 

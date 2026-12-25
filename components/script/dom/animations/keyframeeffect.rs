@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::sync::Arc;
 
 use cssparser::ToCss;
 use dom_struct::dom_struct;
@@ -21,6 +22,8 @@ use script_bindings::root::{Dom, DomRoot};
 use style::selector_parser::PseudoElement;
 use style_traits::ToCss as _;
 
+use super::sample::Keyframes;
+use super::viewtimeline::CoverRange;
 use crate::dom::animationeffect::AnimationEffect;
 use crate::dom::bindings::codegen::Bindings::AnimationEffectBinding::EffectTiming;
 use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::{
@@ -54,12 +57,55 @@ pub(crate) struct KeyframeEffect {
 
     #[no_trace]
     #[ignore_malloc_size_of = "Shared with sampled effects"]
-    keyframes: DomRefCell<std::sync::Arc<super::sample::Keyframes>>,
+    keyframes: DomRefCell<Arc<Keyframes>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "Shared with sampled effects"]
+    resolved: DomRefCell<Option<(CoverRange, Arc<Keyframes>)>>,
 }
 
 impl KeyframeEffect {
-    pub(crate) fn frames(&self) -> std::sync::Arc<super::sample::Keyframes> {
+    pub(crate) fn frames(&self) -> Arc<Keyframes> {
         self.keyframes.borrow().clone()
+    }
+
+    pub(super) fn needs_scroll_range(&self) -> bool {
+        self.keyframes.borrow().unreachable.iter().any(|frame| {
+            frame.name == style::values::specified::animation::TimelineRangeName::Scroll
+        })
+    }
+
+    fn sampling_frames(&self) -> Arc<Keyframes> {
+        let frames = self.frames();
+        if frames.unreachable.is_empty() {
+            return frames;
+        }
+        let Some(cover) = self.animationeffect.animation().get().and_then(|a| a.view_snapshot()) else {
+            return frames;
+        };
+        if let Some((geometry, resolved)) = self.resolved.borrow().as_ref() && *geometry == cover {
+            return resolved.clone();
+        }
+        // Restore source order before the stable sort so ties retain their
+        // cascade order. Never reorder the specified frames for getKeyframes.
+        let mut named = frames.unreachable.iter().peekable();
+        let mut ordinary = frames.entries.iter();
+        let count = frames.entries.len() + frames.unreachable.len();
+        let mut entries = Vec::with_capacity(count);
+        for index in 0..count {
+            if let Some(range) = named.next_if(|r| r.index == index) {
+                if let Some(offset) = cover.computed_offset(range.name, *range.percent) {
+                    let mut frame = range.frame.clone();
+                    frame.computed_offset = offset;
+                    entries.push(frame);
+                }
+            } else if let Some(frame) = ordinary.next() {
+                entries.push(frame.clone());
+            }
+        }
+        entries.sort_by(|a, b| a.computed_offset.partial_cmp(&b.computed_offset).unwrap());
+        let resolved = Arc::new(Keyframes::new(entries, Vec::new()));
+        *self.resolved.borrow_mut() = Some((cover, resolved.clone()));
+        resolved
     }
 
     pub(crate) fn pseudo(&self) -> Option<PseudoElement> {
@@ -77,7 +123,7 @@ impl KeyframeEffect {
     }
 
     pub(super) fn sample(&self, order: u64, (iteration, progress): (f64, f64)) -> Option<super::sample::SampledEffect> {
-        let frames = self.keyframes.borrow();
+        let frames = self.sampling_frames();
         if frames.properties.is_empty() && frames.custom.is_empty() {
             return None;
         }
@@ -90,7 +136,7 @@ impl KeyframeEffect {
                 IterationCompositeOperation::Accumulate => iteration as u64,
             },
             replace: self.composite.get() == CompositeOperation::Replace,
-            frames: frames.clone(),
+            frames,
         })
     }
 
@@ -103,6 +149,7 @@ impl KeyframeEffect {
             composite: Cell::new(CompositeOperation::Replace),
             iteration_composite: Cell::new(IterationCompositeOperation::Replace),
             keyframes: Default::default(),
+            resolved: Default::default(),
         }
     }
 
@@ -122,7 +169,7 @@ impl KeyframeEffect {
     fn retarget(&self, update: impl FnOnce()) {
         let owner = self.animationeffect.animation().get();
         if let Some(animation) = &owner {
-            animation.publish(None);
+            animation.unpublish();
         }
         update();
         if let Some(animation) = owner {
@@ -250,6 +297,14 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         use crate::dom::css::css::CSS;
 
         let frames = self.frames();
+        // Resolve all named offsets against one live layout snapshot. The
+        // specified values and the spacing of ordinary frames stay untouched.
+        let geometry = if frames.unreachable.is_empty() {
+            None
+        } else {
+            let needs_scroll = self.needs_scroll_range();
+            self.animationeffect.animation().get().and_then(|a| a.keyframe_range(needs_scroll))
+        };
         let mut named = frames.unreachable.iter().peekable();
         let mut next = 0;
         for index in 0..frames.entries.len() + frames.unreachable.len() {
@@ -269,7 +324,10 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
                 {
                     return Err(Error::JSFailed);
                 }
-                define("computedOffset", NullValue())?;
+                let computed = geometry.as_ref().and_then(|cover| {
+                    cover.computed_offset(range.name, *range.percent)
+                });
+                define("computedOffset", computed.map_or_else(NullValue, DoubleValue))?;
                 &range.frame
             } else {
                 let frame = &frames.entries[next];
@@ -297,7 +355,8 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
     fn SetKeyframes(&self, cx: &mut JSContext, keyframes: *mut JSObject) -> ErrorResult {
         // Getters can re-enter setKeyframes. Borrow only after all conversions succeed.
         let frames = keyframe_input::process(cx, &self.window, keyframes)?;
-        *self.keyframes.borrow_mut() = std::sync::Arc::new(frames);
+        *self.keyframes.borrow_mut() = Arc::new(frames);
+        self.resolved.borrow_mut().take();
         if let Some(animation) = self.animationeffect.animation().get() {
             animation.schedule();
         }

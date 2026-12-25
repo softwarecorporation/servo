@@ -192,9 +192,9 @@ impl SampledEffect {
         let scan = if track.is_empty() { frames.as_slice() } else { &[] };
         let (start, end) = scan.split_at(split.min(scan.len()));
         let mut left = before.iter().rev().map(|&i| &frames[i])
-            .chain(start.iter().rev().filter(|f| f.declarations.contains(id)));
+            .chain(start.iter().rev().filter(|f| f.declarations.contains(id))).peekable();
         let mut right = after.iter().map(|&i| &frames[i])
-            .chain(end.iter().filter(|f| f.declarations.contains(id)));
+            .chain(end.iter().filter(|f| f.declarations.contains(id))).peekable();
         // A missing boundary is a neutral additive keyframe with linear easing.
         let opacity = id == PropertyDeclarationId::Longhand(LonghandId::Opacity);
         // Stylo repeats position layers to a common length even at exact endpoints.
@@ -214,7 +214,9 @@ impl SampledEffect {
             LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
         ));
         let neutral = opacity || list || geometry || matches!(id, PropertyDeclarationId::Custom(_));
-        let (from, to) = if self.progress >= 1.0 {
+        // Named offsets can extend beyond the attachment. Extrapolate only
+        // after exhausting real neighbors on this property's track.
+        let (from, to) = if self.progress >= 1.0 && right.peek().is_none() {
             let last = left.next()?;
             if last.computed_offset != 1.0 {
                 (Some(last), None)
@@ -226,7 +228,7 @@ impl SampledEffect {
                 };
                 (prior, Some(last))
             }
-        } else if self.progress < 0.0 {
+        } else if self.progress < 0.0 && left.peek().is_none() {
             let first = right.next()?;
             if first.computed_offset != 0.0 {
                 (None, Some(first))

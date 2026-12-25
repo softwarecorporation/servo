@@ -3,15 +3,14 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 // https://drafts.csswg.org/web-animations-1/#animationplaybackevent
-// Only the double branch of CSSNumberish is supported without CSS Typed OM.
 [Exposed=Window]
 interface AnimationPlaybackEvent : Event {
   constructor(DOMString type, optional AnimationPlaybackEventInit eventInitDict = {});
-  readonly attribute double? currentTime;
-  readonly attribute double? timelineTime;
+  readonly attribute CSSNumberish? currentTime;
+  readonly attribute CSSNumberish? timelineTime;
 };
 
 dictionary AnimationPlaybackEventInit : EventInit {
-  double? currentTime = null;
-  double? timelineTime = null;
+  CSSNumberish? currentTime = null;
+  CSSNumberish? timelineTime = null;
 };

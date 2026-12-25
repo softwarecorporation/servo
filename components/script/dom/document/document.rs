@@ -609,6 +609,8 @@ pub(crate) struct Document {
     /// A timeline for animations which is used for synchronizing animations.
     /// <https://drafts.csswg.org/web-animations/#timeline>
     timeline: Dom<DocumentTimeline>,
+    /// Standalone scroll timelines sample on rendering updates without requesting ticks.
+    scroll_timelines: DOMTracker<crate::dom::scrolltimeline::ScrollTimeline>,
     /// Animations for this Document
     animations: Animations,
     /// Image Animation Manager for this Document
@@ -4181,6 +4183,7 @@ impl Document {
             selection: MutNullableDom::new(None),
             executing_command: Cell::new(false),
             timeline: Dom::from_ref(timeline),
+            scroll_timelines: DOMTracker::new(),
             animations: Animations::new(),
             image_animation_manager: DomRefCell::new(ImageAnimationManager::default()),
             dirty_root: Default::default(),
@@ -5219,6 +5222,26 @@ impl Document {
             .current_time_in_seconds()
     }
 
+    pub(crate) fn track_scroll_timeline(&self, timeline: &crate::dom::scrolltimeline::ScrollTimeline) {
+        self.scroll_timelines.track(timeline);
+    }
+
+    pub(crate) fn update_stale_scroll_timelines(&self, cx: &mut JSContext) {
+        // Sample every changed range before publishing any new effect. A second
+        // layout change caused by that effect waits until the next frame.
+        let mut timelines = Vec::new();
+        self.scroll_timelines.for_each(|timeline| timelines.push(timeline));
+        let mut changed = FxHashSet::default();
+        for timeline in timelines.into_iter().rev() {
+            if timeline.refresh_changed_range() {
+                changed.insert(DomRoot::upcast::<AnimationTimeline>(timeline));
+            }
+        }
+        if !changed.is_empty() {
+            self.animations.refresh_scroll_effects(cx, &changed);
+        }
+    }
+
     pub(crate) fn animations(&self) -> &Animations {
         &self.animations
     }
@@ -5248,6 +5271,14 @@ impl Document {
 
         // > 1. Update the current time of all timelines associated with doc passing now
         // > as the timestamp.
+        // Release the weak tracker borrow before measuring layout. A timeline
+        // need not have an animation or a prior currentTime read to participate.
+        let mut timelines = Vec::new();
+        self.scroll_timelines.for_each(|timeline| timelines.push(timeline));
+        for timeline in timelines.into_iter().rev() {
+            timeline.snapshot_progress();
+        }
+
         // > 2. Remove replaced animations for doc.
         //
         // We still want to update the animations, because our timeline

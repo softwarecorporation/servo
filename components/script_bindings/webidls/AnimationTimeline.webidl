@@ -5,6 +5,7 @@
 // https://drafts.csswg.org/web-animations-1/#animationtimeline
 [Exposed=Window]
 interface AnimationTimeline {
-  readonly attribute double? currentTime;
-  readonly attribute double? duration;
+  readonly attribute CSSNumberish? currentTime;
+  [BinaryName="currentTimeForRange"] CSSNumberish? getCurrentTime(optional DOMString rangeName = "cover");
+  readonly attribute CSSNumberish? duration;
 };

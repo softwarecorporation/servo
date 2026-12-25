@@ -386,6 +386,8 @@ pub trait Layout {
     fn query_element_inner_outer_text(&self, node: TrustedNodeAddress) -> String;
     fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse;
     fn query_offset_size(&self, node: TrustedNodeAddress) -> Size2D<Au, CSSPixel>;
+    /// Union all fragments in layout coordinates, before scrolling or transforms.
+    fn query_layout_box(&self, node: TrustedNodeAddress, area: BoxAreaType) -> Option<Rect<Au, CSSPixel>>;
     /// Query the scroll container for the given node. If node is `None`, the scroll container for
     /// the viewport is returned.
     fn query_scroll_container(

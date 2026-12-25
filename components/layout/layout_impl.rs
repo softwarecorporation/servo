@@ -518,6 +518,19 @@ impl Layout for LayoutThread {
     }
 
     #[servo_tracing::instrument(skip_all)]
+    fn query_layout_box(&self, node: TrustedNodeAddress, area: BoxAreaType) -> Option<Rect<Au, CSSPixel>> {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            node.query_fragments(None, |fragments| {
+                fragments
+                    .iter()
+                    .filter_map(|fragment| fragment.cumulative_box_area_rect(area, self.into()))
+                    .reduce(|a, b| a.union(&b))
+            })
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
     fn query_offset_size(&self, node: TrustedNodeAddress) -> Size2D<Au, CSSPixel> {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };

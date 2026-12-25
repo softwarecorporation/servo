@@ -121,20 +121,15 @@ impl FromJSValConvertible for Offset {
                     return Ok(ConversionResult::Failure(message));
                 },
             };
-            // Unlike a CSS string, a dictionary uses case-sensitive enum values.
             match &*name.str() {
                 "none" => None,
-                "cover" => Some(TimelineRangeName::Cover),
-                "contain" => Some(TimelineRangeName::Contain),
-                "entry" => Some(TimelineRangeName::Entry),
-                "exit" => Some(TimelineRangeName::Exit),
-                "entry-crossing" => Some(TimelineRangeName::EntryCrossing),
-                "exit-crossing" => Some(TimelineRangeName::ExitCrossing),
-                "scroll" => Some(TimelineRangeName::Scroll),
-                _ => {
-                    return Ok(ConversionResult::Failure(
-                        c"Invalid timeline range name".into(),
-                    ));
+                text => {
+                    let Some(range) = crate::dom::viewtimeline::named_range(text) else {
+                        return Ok(ConversionResult::Failure(
+                            c"Invalid timeline range name".into(),
+                        ));
+                    };
+                    Some(range)
                 },
             }
         };
@@ -375,7 +370,7 @@ pub(super) fn process(
         }
         let mut entries = entries.into_iter().peekable();
         let mut index = 0;
-        while entries.peek().is_some() || (!indexed && index == 0) {
+        while entries.peek().is_some() || (!indexed && index == 0) || index < input.offsets.len() {
             let position = entries.peek().map(|entry| entry.0);
             let mut declarations = PropertyDeclarationBlock::new();
             let mut properties = Vec::new();
@@ -440,6 +435,12 @@ pub(super) fn process(
                     }
                 },
             };
+            // Parse unused indexed offsets for syntax and units, but only
+            // check numeric bounds and spacing for offsets assigned to frames.
+            if indexed && position.is_none() {
+                index += 1;
+                continue;
+            }
             let frame = Keyframe {
                 offset,
                 computed_offset: 0.0,

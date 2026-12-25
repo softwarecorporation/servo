@@ -1266,6 +1266,10 @@ impl ScriptThread {
                 );
             }
 
+            // Resize callbacks may change named ranges. Refresh only once so
+            // changes caused by the refreshed effects wait for the next frame.
+            document.update_stale_scroll_timelines(cx);
+
             // <https://html.spec.whatwg.org/multipage/#focus-fixup-rule>
             // > For each doc of docs, if the focused area of doc is not a focusable area, then run the
             // > focusing steps for doc's viewport, and set doc's relevant global object's navigation API's

@@ -27,15 +27,20 @@ use stylo_atoms::Atom;
 use crate::dom::animation::Animation as WebAnimation;
 use crate::dom::animationevent::AnimationEvent;
 use crate::dom::animationplaybackevent::AnimationPlaybackEvent;
+use crate::dom::animationtimeline::AnimationTimeline;
+use crate::dom::bindings::codegen::Bindings::AnimationBinding::AnimationMethods;
 use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::AnimationEventInit;
 use crate::dom::bindings::codegen::Bindings::AnimationPlaybackEventBinding::AnimationPlaybackEventInit;
+use crate::dom::bindings::codegen::Bindings::CSSBinding::CSSMethods;
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventInit;
 use crate::dom::bindings::codegen::Bindings::TransitionEventBinding::TransitionEventInit;
+use crate::dom::bindings::codegen::UnionTypes::DoubleOrCSSNumericValue as CSSNumberish;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::NoTrace;
+use crate::dom::css::css::CSS;
 use crate::dom::event::Event;
 use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
 use crate::dom::transitionevent::TransitionEvent;
@@ -48,6 +53,8 @@ struct PendingPlaybackEvent {
     name: Atom,
     current_time: Option<Finite<f64>>,
     timeline_time: Option<Finite<f64>>,
+    // The animation may switch timelines before dispatch.
+    percentage: bool,
     #[no_trace]
     timestamp: CrossProcessInstant,
 }
@@ -60,6 +67,8 @@ pub(crate) struct Animations {
     #[no_trace]
     pub(crate) sets: DocumentAnimationSet,
     playback: DomRefCell<IndexSet<Dom<WebAnimation>>>,
+    // Sample these on rendering updates without requesting a wall-clock tick.
+    progress_watch: DomRefCell<IndexSet<Dom<WebAnimation>>>,
     replacement_targets: DomRefCell<IndexSet<Dom<crate::dom::types::Element>>>,
 
     /// Whether or not we have animations that are running.
@@ -83,6 +92,7 @@ impl Animations {
         Animations {
             sets: Default::default(),
             playback: Default::default(),
+            progress_watch: Default::default(),
             replacement_targets: Default::default(),
             has_running_animations: Cell::new(false),
             rooted_nodes: Default::default(),
@@ -95,6 +105,7 @@ impl Animations {
     pub(crate) fn clear(&self) {
         self.sets.sets.write().clear();
         self.playback.borrow_mut().clear();
+        self.progress_watch.borrow_mut().clear();
         self.replacement_targets.borrow_mut().clear();
         self.rooted_nodes.borrow_mut().clear();
         self.pending_events.borrow_mut().clear();
@@ -129,6 +140,7 @@ impl Animations {
                 name,
                 current_time,
                 timeline_time,
+                percentage: target.is_progress(),
                 timestamp: CrossProcessInstant::now(),
             });
         if first && !self.has_running_animations.get() {
@@ -141,14 +153,52 @@ impl Animations {
         self.update_running_animations_presence(window, true);
     }
 
+    pub(crate) fn stop_watching(&self, animation: &WebAnimation) {
+        self.progress_watch.borrow_mut().shift_remove(&Dom::from_ref(animation));
+    }
+
+    pub(crate) fn refresh_scroll_effects(
+        &self,
+        cx: &mut js::context::JSContext,
+        changed: &FxHashSet<DomRoot<AnimationTimeline>>,
+    ) {
+        // A second tick can complete a pause requested in rAF on an unrelated timeline.
+        let roots: Vec<_> = self.progress_watch.borrow().iter()
+            .filter(|animation| animation.GetTimeline().is_some_and(|t| changed.contains(&t)))
+            .map(Dom::as_rooted)
+            .collect();
+        for animation in &roots {
+            animation.snapshot_progress();
+        }
+        for animation in &roots {
+            animation.tick(cx);
+            if !animation.watches_progress() {
+                self.stop_watching(animation);
+            }
+        }
+        roots.into_iter().rev().for_each(drop);
+    }
+
     pub(crate) fn tick_playback(&self, window: &Window, cx: &mut js::context::JSContext) {
-        if self.playback.borrow().is_empty() && self.replacement_targets.borrow().is_empty() {
+        if self.playback.borrow().is_empty() && self.progress_watch.borrow().is_empty()
+            && self.replacement_targets.borrow().is_empty() {
             return;
         }
-        // Resolving promises can GC while the set is outside the document.
-        let roots: Vec<_> = self.playback.borrow().iter().map(Dom::as_rooted).collect();
         let mut active = self.playback.take();
-        active.retain(|animation| animation.tick(cx));
+        active.extend(self.progress_watch.take());
+        // Resolving promises can GC while the set is outside the document.
+        let roots: Vec<_> = active.iter().map(Dom::as_rooted).collect();
+        // Snapshot before publishing any styles or resolving ready promises.
+        for animation in &roots {
+            animation.snapshot_progress();
+        }
+        active.retain(|animation| {
+            let advancing = animation.tick(cx);
+            if animation.watches_progress() {
+                self.progress_watch.borrow_mut().insert(animation.clone());
+            }
+            advancing
+        });
         active.extend(self.playback.take());
         // All timelines must have sampled before a later effect can cover an earlier one.
         let mut removed = Vec::new();
@@ -616,9 +666,16 @@ impl Animations {
                 continue;
             }
             let mut realm = crate::realms::enter_auto_realm(cx, target);
+            let mut event_time = |time| {
+                if item.percentage {
+                    CSSNumberish::CSSNumericValue(DomRoot::upcast(CSS::Percent(&mut realm, window, time)))
+                } else {
+                    CSSNumberish::Double(time)
+                }
+            };
             let init = AnimationPlaybackEventInit {
-                currentTime: item.current_time,
-                timelineTime: item.timeline_time,
+                currentTime: item.current_time.map(&mut event_time),
+                timelineTime: item.timeline_time.map(event_time),
                 ..AnimationPlaybackEventInit::empty()
             };
             let event = AnimationPlaybackEvent::new_at(

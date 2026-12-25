@@ -417,7 +417,8 @@ impl Element {
         let mut covered = rustc_hash::FxHashMap::default();
         let writing_mode = LazyCell::new(|| self.style().map(|style| style.writing_mode));
         for animation in data.animations.iter().rev() {
-            if animation.PlayState() != AnimationPlayState::Finished || animation.GetTimeline().is_none() {
+            if animation.PlayState() != AnimationPlayState::Finished ||
+                animation.GetTimeline().is_none() || animation.is_progress() {
                 continue;
             }
             let Some(effect) = animation.GetEffect() else { continue };
@@ -4926,9 +4927,10 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         //
         // If the above procedure causes an exception to be thrown, propagate the exception and
         // abort this procedure.
-        let (parent_options, id, timeline) = match options {
+        let (parent_options, id, timeline, attachment) = match options {
             UnrestrictedDoubleOrKeyframeAnimationOptions::UnrestrictedDouble(value) => (
                 UnrestrictedDoubleOrKeyframeEffectOptions::UnrestrictedDouble(value),
+                None,
                 None,
                 None,
             ),
@@ -4936,6 +4938,9 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
                 UnrestrictedDoubleOrKeyframeEffectOptions::KeyframeEffectOptions(options.parent),
                 Some(options.id),
                 options.timeline,
+                crate::dom::viewtimeline::AttachmentRange::parse(
+                    &window, options.rangeStart, options.rangeEnd,
+                )?,
             ),
         };
         let effect =
@@ -4955,6 +4960,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             Some(effect.upcast()),
             Some(timeline.as_deref()),
         );
+        animation.set_attachment(attachment);
 
         // Step 5. Assign the id from KeyframeAnimationOptions.
         if let Some(id) = id {

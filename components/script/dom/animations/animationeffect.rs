@@ -143,14 +143,43 @@ impl Timing {
         (*self.delay + self.active_duration() + *self.end_delay).max(0.)
     }
 
-    fn sample(&self, time: f64, backwards: bool) -> Option<(f64, f64)> {
+    // Keep specified timing intact for getTiming() and timeline switches.
+    // On a finite timeline, local time and all sampling boundaries use percent.
+    fn for_timeline(&self, span: Option<f64>) -> std::borrow::Cow<'_, Self> {
+        let Some(span) = span else {
+            return std::borrow::Cow::Borrowed(self);
+        };
+        let mut timing = self.clone();
+        let end = self.end_time();
+        if let Some(duration) = self.duration.filter(|_| end > 0. && end.is_finite()) {
+            timing.delay = Finite::new(*self.delay / end * span).unwrap_or_default();
+            timing.end_delay = Finite::new(*self.end_delay / end * span).unwrap_or_default();
+            timing.duration = Some(duration / end * span);
+        } else {
+            timing.delay = Finite::wrap(0.);
+            timing.end_delay = Finite::wrap(0.);
+            // Infinite duration makes finite delays negligible. Like auto, it
+            // divides the range across iterations; a collapsed interval stays zero.
+            timing.duration = Some(if (self.duration.is_none() || end.is_infinite()) && self.iterations > 0. {
+                span / self.iterations
+            } else {
+                0.
+            });
+        }
+        std::borrow::Cow::Owned(timing)
+    }
+
+    fn sample(&self, time: f64, backwards: bool, owner: Option<&Animation>) -> Option<(f64, f64)> {
         let duration = self.duration.unwrap_or_default();
         let active = self.active_duration();
         let end = self.end_time();
         let start = self.delay.clamp(0., end);
         let finish = (*self.delay + active).clamp(0., end);
-        let before = time < start || (time == start && backwards);
-        let after = time > finish || (time == finish && !backwards);
+        // A local endpoint reached inside the scroll range is still exclusive.
+        let before = time < start || (time == start && backwards &&
+            !(*self.delay <= 0. && owner.is_some_and(|a| a.aligned_boundary(true))));
+        let after = time > finish || (time == finish && !backwards &&
+            !(*self.end_delay <= 0. && owner.is_some_and(|a| a.aligned_boundary(false))));
         if (before && !matches!(self.fill, FillMode::Backwards | FillMode::Both))
             || (after && !matches!(self.fill, FillMode::Forwards | FillMode::Both))
         {
@@ -212,7 +241,13 @@ impl AnimationEffect {
     }
 
     pub(crate) fn end_time(&self) -> f64 {
-        self.timing.borrow().end_time()
+        let timing = self.timing.borrow();
+        let span = self.animation.get().and_then(|a| a.progress_duration());
+        match span {
+            Some(_) if timing.duration.is_some() && timing.end_time() == 0. => 0.,
+            Some(span) => span,
+            None => timing.end_time(),
+        }
     }
 
     pub(crate) fn animation(&self) -> &MutNullableDom<Animation> {
@@ -228,16 +263,19 @@ impl AnimationEffect {
     }
 
     pub(crate) fn progress(&self, time: f64, backwards: bool) -> Option<(f64, f64)> {
-        self.timing.borrow().sample(time, backwards)
+        let owner = self.animation.get();
+        let span = owner.as_ref().and_then(|a| a.progress_duration());
+        self.timing.borrow().for_timeline(span).sample(time, backwards, owner.as_deref())
     }
 
     pub(super) fn commit_progress(&self, time: f64, backwards: bool) -> Option<(f64, f64)> {
-        let mut timing = self.timing.borrow().clone();
+        let span = self.animation.get().and_then(|a| a.progress_duration());
+        let mut timing = self.timing.borrow().for_timeline(span).into_owned();
         // Only the exact active boundaries are inclusive for commitStyles.
         if time == *timing.delay || time == *timing.delay + timing.active_duration() {
             timing.fill = FillMode::Both;
         }
-        timing.sample(time, backwards)
+        timing.sample(time, backwards, self.animation.get().as_deref())
     }
 
     pub(crate) fn set_timing(&self, window: &Window, input: EffectTiming) -> ErrorResult {
@@ -251,22 +289,39 @@ impl AnimationEffect {
 }
 
 impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
-    fn GetComputedTiming(&self) -> ComputedEffectTiming {
-        let timing = self.timing.borrow();
-        let mut parent = timing.to_dictionary();
-        if parent.fill == FillMode::Auto {
-            parent.fill = FillMode::None;
-        }
-        parent.duration =
-            UnrestrictedDoubleOrString::UnrestrictedDouble(timing.duration.unwrap_or_default());
+    fn GetComputedTiming(&self, cx: &mut js::context::JSContext) -> ComputedEffectTiming {
+        use crate::dom::bindings::codegen::Bindings::CSSBinding::CSSMethods;
+        use crate::dom::bindings::codegen::UnionTypes::UnrestrictedDoubleOrCSSNumericValue as DurationValue;
+        use crate::dom::bindings::root::DomRoot;
+        use crate::dom::css::css::CSS;
+
         let owner = self.animation.get();
+        let specified = self.timing.borrow();
+        let span = owner.as_ref().and_then(|a| a.progress_duration());
+        let progress = span.is_some();
+        let timing = specified.for_timeline(span);
         let time = owner.as_ref().and_then(|a| a.local_time());
-        let sample = time.and_then(|t| timing.sample(t, owner.is_some_and(|a| a.effective_rate() < 0.)));
+        let local_time = owner.as_ref().and_then(|a| a.typed_time(cx, time?));
+        let sample = time.and_then(|t| timing.sample(t, owner.as_ref().is_some_and(|a| a.effective_rate() < 0.), owner.as_deref()));
+        let mut duration = |value| {
+            if progress && let Some(number) = Finite::new(value) {
+                DurationValue::CSSNumericValue(DomRoot::upcast(CSS::Percent(cx, self.global().as_window(), number)))
+            } else {
+                DurationValue::UnrestrictedDouble(value)
+            }
+        };
         ComputedEffectTiming {
-            parent,
-            endTime: timing.end_time(),
-            activeDuration: timing.active_duration(),
-            localTime: time.and_then(Finite::new),
+            delay: specified.delay,
+            endDelay: specified.end_delay,
+            fill: if timing.fill == FillMode::Auto { FillMode::None } else { timing.fill },
+            iterationStart: timing.iteration_start,
+            iterations: timing.iterations,
+            direction: timing.direction,
+            easing: timing.easing.to_css_string().into(),
+            duration: duration(timing.duration.unwrap_or_default()),
+            endTime: duration(timing.end_time()),
+            activeDuration: duration(timing.active_duration()),
+            localTime: local_time,
             progress: sample.and_then(|(_, value)| Finite::new(value)),
             currentIteration: sample.map(|(iteration, _)| iteration),
         }
@@ -294,6 +349,9 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
             timing.iterationStart = value;
         }
         if let Some(value) = options.iterations {
+            if value.is_infinite() && self.animation.get().is_some_and(|a| a.is_progress()) {
+                return Err(Error::Type(c"Scroll timelines require finite iterations".to_owned()));
+            }
             timing.iterations = value;
         }
         if let Some(value) = &options.duration {

@@ -13,10 +13,19 @@ interface AnimationEffect {
     undefined updateTiming(optional OptionalEffectTiming timing = {});
 };
 
-dictionary ComputedEffectTiming : EffectTiming {
-  unrestricted double endTime = 0;
-  unrestricted double activeDuration = 0;
-  double? localTime = null;
+// Computed durations are numbers or percentages, never the specified string "auto".
+dictionary ComputedEffectTiming {
+  double delay = 0;
+  double endDelay = 0;
+  FillMode fill = "auto";
+  double iterationStart = 0;
+  unrestricted double iterations = 1;
+  PlaybackDirection direction = "normal";
+  DOMString easing = "linear";
+  required (unrestricted double or CSSNumericValue) duration;
+  required (unrestricted double or CSSNumericValue) endTime;
+  required (unrestricted double or CSSNumericValue) activeDuration;
+  CSSNumberish? localTime = null;
   double? progress = null;
   unrestricted double? currentIteration = null;
 };
