@@ -6696,6 +6696,36 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             }
         });
 
+        // A single comparison is cheaper for sparse documents. Beyond that,
+        // sorting repeatedly walks the same siblings in CompareDocumentPosition.
+        if names_with_first_named_element_map.len() > 2 {
+            let mut pending = names_with_first_named_element_map;
+            let mut names = Vec::with_capacity(pending.len());
+            for node in self
+                .upcast::<Node>()
+                .traverse_preorder_non_rooting(no_gc, ShadowIncluding::No)
+            {
+                let Some(element) = node.downcast::<Element>() else {
+                    continue;
+                };
+                if !is_named_element_with_name_attribute(element) {
+                    continue;
+                }
+                let mut keys = [element.get_name(), element.get_id()];
+                keys.sort_unstable();
+                for key in keys.into_iter().flatten() {
+                    if pending.get(&key).map(|first| &**first) == Some(element) {
+                        pending.remove(&key);
+                        names.push(DOMString::from(&*key));
+                    }
+                }
+                if pending.is_empty() {
+                    break;
+                }
+            }
+            return names;
+        }
+
         let mut names_with_first_named_element_vec: Vec<_> =
             names_with_first_named_element_map.into_iter().collect();
         names_with_first_named_element_vec.sort_unstable_by(|a, b| {
