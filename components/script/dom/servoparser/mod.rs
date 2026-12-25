@@ -255,12 +255,12 @@ impl ServoParser {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#parsing-html-fragments>
-    pub(crate) fn parse_html_fragment<'el>(
+    pub(crate) fn parse_html_fragment(
         cx: &mut JSContext,
-        context: &'el Element,
+        context: &Element,
         input: DOMString,
         allow_declarative_shadow_roots: bool,
-    ) -> impl Iterator<Item = DomRoot<Node>> + use<'el> {
+    ) -> DomRoot<Element> {
         let context_node = context.upcast::<Node>();
         let context_document = context_node.owner_doc();
         let window = context_document.window();
@@ -334,10 +334,7 @@ impl ServoParser {
         parser.parse_complete_string_chunk(cx, String::from(input));
 
         // Step 14.
-        let root_element = document.GetDocumentElement().expect("no document element");
-        FragmentParsingResult {
-            inner: root_element.upcast::<Node>().children(),
-        }
+        document.GetDocumentElement().expect("no document element")
     }
 
     pub(crate) fn parse_html_script_input(document: &Document, url: ServoUrl) {
@@ -813,34 +810,6 @@ impl ServoParser {
                 content_for_devtools,
             ));
         }
-    }
-}
-
-struct FragmentParsingResult<I>
-where
-    I: Iterator<Item = DomRoot<Node>>,
-{
-    inner: I,
-}
-
-impl<I> Iterator for FragmentParsingResult<I>
-where
-    I: Iterator<Item = DomRoot<Node>>,
-{
-    type Item = DomRoot<Node>;
-
-    #[expect(unsafe_code)]
-    fn next(&mut self) -> Option<DomRoot<Node>> {
-        let mut cx = unsafe { script_bindings::script_runtime::temp_cx() };
-        let cx = &mut cx;
-
-        let next = self.inner.next()?;
-        next.remove_self(cx);
-        Some(next)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
     }
 }
 
@@ -1973,9 +1942,11 @@ impl TreeSink for Sink {
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;
 
+        // Unlike html5ever, xml5ever supplies the template itself as parent.
+        let contents = parent.downcast::<HTMLTemplateElement>().map(|t| t.Content(cx));
         insert(
             cx,
-            parent,
+            contents.as_deref().map(|fragment| fragment.upcast::<Node>()).unwrap_or(parent),
             None,
             child,
             self.parsing_algorithm,

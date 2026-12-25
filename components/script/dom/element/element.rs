@@ -2763,8 +2763,11 @@ impl Element {
         allow_declarative_shadow_roots: bool,
     ) -> Fallible<DomRoot<DocumentFragment>> {
         // Steps 1-2.
-        // TODO(#11995): XML case.
-        let new_children = ServoParser::parse_html_fragment(cx, self, markup, allow_declarative_shadow_roots);
+        let root = if self.owner_document().is_html_document() {
+            ServoParser::parse_html_fragment(cx, self, markup, allow_declarative_shadow_roots)
+        } else {
+            crate::dom::domparser::parse_xml_fragment(cx, self, markup)?
+        };
         // Step 3.
         // See https://github.com/w3c/DOM-Parsing/issues/61.
         let context_document = {
@@ -2779,7 +2782,8 @@ impl Element {
         let needs_context = !CustomElementRegistry::is_a_global_element_registry(registry.as_deref()) &&
             !self.is::<HTMLTemplateElement>();
         // Step 4.
-        for child in new_children {
+        for child in root.upcast::<Node>().children() {
+            child.remove_self(cx);
             // The parser uses an inert document. Apply a non-default registry before
             // insertion queues upgrades, without crossing into template contents.
             if needs_context {
@@ -3808,7 +3812,8 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Fast path for when the value is small, doesn't contain any markup and doesn't require
         // extra work to set innerHTML.
-        if !self.node.has_weird_parser_insertion_mode() &&
+        if self.owner_document().is_html_document() &&
+            !self.node.has_weird_parser_insertion_mode() &&
             value.len() < 100 &&
             !value
                 .as_bytes()

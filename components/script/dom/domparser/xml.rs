@@ -13,16 +13,74 @@ use xml::reader::XmlEvent;
 use xml::{Encoding, ParserConfig};
 
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+use crate::dom::bindings::codegen::Bindings::HTMLTemplateElementBinding::HTMLTemplateElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
+use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::documenttype::DocumentType;
 use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
 use crate::dom::html::htmlscriptelement::HTMLScriptElement;
+use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::vtable_for;
+
+/// Parse under a temporary root so the reader accepts text and multiple siblings.
+/// The nearest declaration wins and no nodes leave the inert document on error.
+pub(crate) fn parse_xml_fragment(
+    cx: &mut JSContext,
+    context: &Element,
+    markup: DOMString,
+) -> Fallible<DomRoot<Element>> {
+    let node = context.upcast::<Node>();
+    let mut source = String::with_capacity(markup.len() + 32);
+    source.push_str("<fragment");
+    let mut bound = HashSet::new();
+    let mut bind = |prefix: &str, uri: &str| {
+        if !bound.insert(Prefix::from(prefix)) {
+            return;
+        }
+        source.push_str(" xmlns");
+        if !prefix.is_empty() {
+            source.push(':');
+            source.push_str(prefix);
+        }
+        source.push_str("=\"");
+        source.push_str(&xml::escape::escape_str_attribute(uri));
+        source.push('"');
+    };
+    for ancestor in node.inclusive_ancestors(ShadowIncluding::No) {
+        let Some(element) = ancestor.downcast::<Element>() else {
+            break;
+        };
+        if element.namespace() != &ns!() {
+            bind(
+                element.prefix().as_deref().unwrap_or(""),
+                element.namespace(),
+            );
+        }
+        for attr in element.attrs().borrow().iter() {
+            if attr.namespace() == &ns!(xmlns) {
+                let prefix = if attr.prefix().is_some() {
+                    &**attr.local_name()
+                } else {
+                    ""
+                };
+                bind(prefix, &attr.value());
+            }
+        }
+    }
+    source.push('>');
+    source.push_str(&markup.str());
+    source.push_str("</fragment>");
+    let document = node.owner_doc().clone_document(cx);
+    parse(cx, &document, source.into()).map_err(|_| Error::Syntax(None))?;
+    document.GetDocumentElement().ok_or(Error::Syntax(None))
+}
 
 fn qualified_name(name: OwnedName) -> QualName {
     QualName::new(
@@ -183,12 +241,14 @@ pub(super) fn parse(
                         attr.value.into(),
                     );
                 }
-                parent = parent.AppendChild(cx, element.upcast()).map_err(|_| ())?;
-                continue;
+                DomRoot::upcast(element)
             },
             XmlEvent::EndElement { .. } => {
                 vtable_for(&parent).pop(cx);
                 parent = parent.GetParentNode().ok_or(())?;
+                if let Some(fragment) = parent.downcast::<DocumentFragment>() {
+                    parent = DomRoot::upcast(fragment.host().ok_or(())?);
+                }
                 continue;
             },
             XmlEvent::ProcessingInstruction { name, data } => DomRoot::upcast(
@@ -206,6 +266,16 @@ pub(super) fn parse(
                 DomRoot::upcast(document.CreateTextNode(cx, text.into()))
             },
         };
-        parent.AppendChild(cx, &child).map_err(|_| ())?;
+        let contents = parent
+            .downcast::<HTMLTemplateElement>()
+            .map(|t| t.Content(cx));
+        let target = contents
+            .as_deref()
+            .map(|fragment| fragment.upcast::<Node>())
+            .unwrap_or(&parent);
+        target.AppendChild(cx, &child).map_err(|_| ())?;
+        if child.is::<Element>() {
+            parent = child;
+        }
     }
 }

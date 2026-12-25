@@ -381,8 +381,7 @@ fn write_xml_escaped(output: &mut String, value: &str, attribute: bool) {
 }
 
 fn write_xml_id(output: &mut String, id: &str) {
-    let quote = if id.contains('"') { '\'' } else { '"' };
-    output.push(quote);
+    output.push('"');
     output.push_str(id);
-    output.push(quote);
+    output.push('"');
 }

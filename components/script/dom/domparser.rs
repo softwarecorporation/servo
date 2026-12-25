@@ -28,6 +28,7 @@ use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::window::Window;
 
 mod xml;
+pub(crate) use self::xml::parse_xml_fragment;
 
 #[dom_struct]
 pub(crate) struct DOMParser {
