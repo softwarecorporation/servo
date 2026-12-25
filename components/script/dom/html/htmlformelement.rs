@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::borrow::{Cow, ToOwned};
-use std::cell::Cell;
+use std::cell::{Cell, Ref, RefCell};
 
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use dom_struct::dom_struct;
@@ -22,6 +22,7 @@ use script_bindings::codegen::GenericBindings::DocumentFragmentBinding::Document
 use script_bindings::match_domstring_ascii;
 use script_bindings::reflector::DomObject;
 use servo_constellation_traits::{LoadData, LoadOrigin, NavigationHistoryBehavior};
+use smallvec::SmallVec;
 use style::attr::AttrValue;
 use style::str::split_html_space_chars;
 use stylo_atoms::Atom;
@@ -75,6 +76,7 @@ use crate::dom::html::htmlselectelement::HTMLSelectElement;
 use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
 use crate::dom::html::input_element::HTMLInputElement;
 use crate::dom::input_element::input_type::InputType;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeFlags, NodeTraits, UnbindContext, VecPreOrderInsertionHelper};
 use crate::dom::nodelist::{NodeList, RadioListMode};
@@ -87,6 +89,13 @@ use crate::navigation::navigate;
 use crate::script_runtime::CanGc;
 use crate::script_thread::ScriptThread;
 
+#[derive(MallocSizeOf)]
+struct NamedControls {
+    name: Atom,
+    mode: RadioListMode,
+    positions: SmallVec<[usize; 2]>,
+}
+
 /// <https://html.spec.whatwg.org/multipage/#the-form-element>
 #[dom_struct]
 pub(crate) struct HTMLFormElement {
@@ -97,6 +106,9 @@ pub(crate) struct HTMLFormElement {
     elements: DomOnceCell<HTMLFormControlsCollection>,
     controls: DomRefCell<Vec<Dom<Element>>>,
     radio_lists: DOMTracker<RadioNodeList>,
+    named_version: Cell<u64>,
+    #[no_trace = "Names and positions in controls, never DOM references"]
+    named_controls: RefCell<Vec<NamedControls>>,
 
     /// It is safe to use FxBuildHasher here as `Atom` is in the string_cache.
     #[expect(clippy::type_complexity)]
@@ -135,6 +147,8 @@ impl HTMLFormElement {
             elements: Default::default(),
             controls: DomRefCell::new(Vec::new()),
             radio_lists: DOMTracker::new(),
+            named_version: Cell::new(0),
+            named_controls: RefCell::new(Vec::new()),
             past_names_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             current_name_generation: Cell::new(0),
             firing_submission_events: Cell::new(false),
@@ -160,33 +174,48 @@ impl HTMLFormElement {
     }
 
     fn filter_for_radio_list(mode: RadioListMode, child: &Element, name: &Atom) -> bool {
-        if let Some(child) = child.downcast::<Element>() {
-            match mode {
-                RadioListMode::ControlsExceptImageInputs => {
-                    if child
-                        .downcast::<HTMLElement>()
-                        .is_some_and(|c| c.is_listed_element()) &&
-                        (child.get_id().is_some_and(|i| i == *name) ||
-                            child.get_name().is_some_and(|n| n == *name))
-                    {
-                        if let Some(inp) = child.downcast::<HTMLInputElement>() {
-                            // input, only return it if it's not image-button state
-                            return !matches!(*inp.input_type(), InputType::Image(_));
-                        } else {
-                            // control, but not an input
-                            return true;
-                        }
-                    }
-                    return false;
-                },
-                RadioListMode::Images => {
-                    return child.is::<HTMLImageElement>() &&
-                        (child.get_id().is_some_and(|i| i == *name) ||
-                            child.get_name().is_some_and(|n| n == *name));
-                },
-            }
+        if child.get_id().as_ref() != Some(name) && child.get_name().as_ref() != Some(name) {
+            return false;
         }
-        false
+        match mode {
+            RadioListMode::Images => child.is::<HTMLImageElement>(),
+            RadioListMode::ControlsExceptImageInputs => {
+                child.downcast::<HTMLElement>().is_some_and(|c| c.is_listed_element()) &&
+                    !child.downcast::<HTMLInputElement>()
+                        .is_some_and(|input| matches!(*input.input_type(), InputType::Image(_)))
+            },
+        }
+    }
+
+    fn named_positions(&self, mode: RadioListMode, name: &Atom) -> Ref<'_, [usize]> {
+        // The document version includes external form= controls and detached trees.
+        let version = self.owner_document().upcast::<Node>().inclusive_descendants_version();
+        let mut cache = self.named_controls.borrow_mut();
+        if self.named_version.replace(version) != version {
+            cache.clear();
+        }
+        let index = cache
+            .iter()
+            .position(|entry| entry.mode == mode && entry.name == *name)
+            .unwrap_or_else(|| {
+                // Bound storage even when script probes arbitrarily many absent names.
+                if cache.len() == 4 {
+                    cache.remove(0);
+                }
+                let positions = self.controls.borrow().iter().enumerate()
+                    .filter_map(|(i, child)| {
+                        Self::filter_for_radio_list(mode, child, name).then_some(i)
+                    })
+                    .collect();
+                cache.push(NamedControls {
+                    name: name.clone(),
+                    mode,
+                    positions,
+                });
+                cache.len() - 1
+            });
+        drop(cache);
+        Ref::map(self.named_controls.borrow(), |cache| &cache[index].positions[..])
     }
 
     pub(crate) fn named_candidates(
@@ -196,13 +225,12 @@ impl HTMLFormElement {
         name: &Atom,
     ) -> Option<RadioNodeListOrElement> {
         {
-            let controls = self.controls.borrow();
-            let mut matches = controls
-                .iter()
-                .filter(|child| Self::filter_for_radio_list(mode, child, name));
-            let first = matches.next()?;
-            if matches.next().is_none() {
-                return Some(RadioNodeListOrElement::Element(DomRoot::from_ref(first)));
+            let positions = self.named_positions(mode, name);
+            let first = *positions.first()?;
+            if positions.len() == 1 {
+                return Some(RadioNodeListOrElement::Element(DomRoot::from_ref(
+                    &self.controls.borrow()[first],
+                )));
             }
         }
 
@@ -232,20 +260,12 @@ impl HTMLFormElement {
         mode: RadioListMode,
         name: &Atom,
     ) -> Option<DomRoot<Node>> {
-        self.controls
-            .borrow()
-            .iter()
-            .filter(|n| HTMLFormElement::filter_for_radio_list(mode, n, name))
-            .nth(index as usize)
-            .map(|n| DomRoot::from_ref(n.upcast::<Node>()))
+        let position = *self.named_positions(mode, name).get(index as usize)?;
+        Some(DomRoot::from_ref(self.controls.borrow()[position].upcast::<Node>()))
     }
 
     pub(crate) fn count_for_radio_list(&self, mode: RadioListMode, name: &Atom) -> u32 {
-        self.controls
-            .borrow()
-            .iter()
-            .filter(|n| HTMLFormElement::filter_for_radio_list(mode, n, name))
-            .count() as u32
+        self.named_positions(mode, name).len() as u32
     }
 }
 
@@ -1430,6 +1450,7 @@ impl HTMLFormElement {
             } else {
                 controls.push(Dom::from_ref(control_element));
             }
+            self.named_controls.borrow_mut().clear();
         }
         self.update_validity(cx);
     }
@@ -1442,6 +1463,7 @@ impl HTMLFormElement {
                 .iter()
                 .position(|c| &**c == control)
                 .map(|idx| controls.remove(idx));
+            self.named_controls.borrow_mut().clear();
 
             // https://html.spec.whatwg.org/multipage#forms.html#the-form-element:past-names-map-5
             // "If an element listed in a form element's past names map
@@ -1874,11 +1896,30 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
     fn moving_steps(&self, cx: &mut JSContext) {
         // If movedNode is a form-associated element with a non-null form owner and movedNode and
         // its form owner are no longer in the same tree, then reset the form owner of movedNode.
-        let same_subtree = self
-            .form_owner()
-            .is_none_or(|form| self.to_element().is_in_same_home_subtree(&*form));
-        if !same_subtree {
-            self.reset_form_owner(cx)
+        let Some(form) = self.form_owner() else {
+            return;
+        };
+        let element = self.to_element();
+        if !element.is_in_same_home_subtree(&*form) {
+            self.reset_form_owner(cx);
+            return;
+        }
+
+        // A state-preserving move can relocate a whole group without changing
+        // ownership. Restore tree order without dropping past names or validity.
+        let mut controls = form.controls.borrow_mut();
+        let Some(index) = controls.iter().position(|c| &**c == element) else {
+            return;
+        };
+        let node = element.upcast::<Node>();
+        if (index > 0 && node.is_before(controls[index - 1].upcast())) ||
+            controls.get(index + 1).is_some_and(|next| next.upcast::<Node>().is_before(node))
+        {
+            let root = node.GetRootNode(&GetRootNodeOptions::empty());
+            controls.sort_by(|a, b| {
+                a.upcast::<Node>().compare_dom_tree_position(b.upcast(), &root, ShadowIncluding::No)
+            });
+            form.named_controls.borrow_mut().clear();
         }
     }
 
@@ -1889,6 +1930,11 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
 impl VirtualMethods for HTMLFormElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
+    }
+
+    fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {
+        self.named_controls.borrow_mut().clear();
+        self.super_type().unwrap().adopting_steps(cx, old_doc);
     }
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
