@@ -3335,7 +3335,7 @@ impl Window {
 
     /// Whether or not this [`Window`] has any resize events that have not been processed.
     pub(crate) fn has_unhandled_resize_event(&self) -> bool {
-        self.unhandled_resize_event.get().is_some()
+        self.unhandled_resize_event.get().is_some() || self.has_changed_visual_viewport_dimension.get()
     }
 
     pub(crate) fn suspend(&self, cx: &mut JSContext) {
@@ -3484,7 +3484,7 @@ impl Window {
     pub(crate) fn run_the_resize_steps(&self, cx: &mut JSContext) -> bool {
         let layout_viewport_resized = self.run_resize_steps_for_layout_viewport(cx);
 
-        if self.has_changed_visual_viewport_dimension.get() {
+        if self.has_changed_visual_viewport_dimension.replace(false) {
             let visual_viewport = self.get_or_init_visual_viewport(CanGc::from_cx(cx));
 
             let uievent = UIEvent::new(
@@ -3498,8 +3498,6 @@ impl Window {
                 0u32,
             );
             uievent.upcast::<Event>().fire(cx, visual_viewport.upcast());
-
-            self.has_changed_visual_viewport_dimension.set(false);
         }
 
         layout_viewport_resized

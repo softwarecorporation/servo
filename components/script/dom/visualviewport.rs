@@ -82,6 +82,16 @@ impl VisualViewport {
         )
     }
 
+    fn size(&self) -> Size2D<f32, CSSPixel> {
+        if self.window.is_top_level() {
+            return self.viewport_rect.get().size;
+        }
+        // Only the top-level viewport can pinch zoom. For a child, use the
+        // current frame size without waiting for the paint thread round trip.
+        self.window.sync_iframe_viewport_for_style();
+        self.window.viewport_details().size
+    }
+
     /// Update just the scale of the [`VisualViewport`] without modifying the rect.
     /// Used to eagerly apply the initial-scale from a viewport meta tag
     /// before the paint thread round-trip completes.
@@ -191,7 +201,7 @@ impl VisualViewportMethods<crate::DomTypeHolder> for VisualViewport {
         // > 2. Otherwise, return the width of the visual viewport excluding the width of any rendered vertical
         // >    classic scrollbar that is fixed to the visual viewport.
         // TODO(#41341): when classic scrollbar is implemented, exclude it's size from visual viewport width.
-        Finite::wrap(self.viewport_rect.get().width() as f64)
+        Finite::wrap(self.size().width as f64)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-visualviewport-height>
@@ -204,7 +214,7 @@ impl VisualViewportMethods<crate::DomTypeHolder> for VisualViewport {
         // > 2. Otherwise, return the height of the visual viewport excluding the height of any rendered horizontal
         // >    classic scrollbar that is fixed to the visual viewport.
         // TODO(#41341): when classic scrollbar is implemented, exclude it's size from visual viewport height.
-        Finite::wrap(self.viewport_rect.get().height() as f64)
+        Finite::wrap(self.size().height as f64)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-visualviewport-scale>
