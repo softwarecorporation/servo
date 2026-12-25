@@ -22,7 +22,8 @@ use style::values::animated::{Animate, Procedure};
 use style::values::computed::Context;
 use style::values::computed::transform::TransformOperation;
 use style::values::generics::easing::BeforeFlag;
-use style::values::specified::{Inset, LengthPercentage, Margin};
+use style::values::specified::calc::{CalcNode, Leaf};
+use style::values::specified::{Color, ColorPropertyValue, Inset, LengthPercentage, Margin, Size};
 
 use crate::dom::animations::keyframeeffect::keyframe_input::{Composite, Keyframe};
 
@@ -159,6 +160,10 @@ impl SampledEffect {
             }
             match declaration {
                 PropertyDeclaration::Opacity(_) | PropertyDeclaration::FlexGrow(_) => {},
+                PropertyDeclaration::Color(ColorPropertyValue(Color::Absolute(_))) |
+                PropertyDeclaration::BackgroundColor(Color::Absolute(_)) => {},
+                PropertyDeclaration::Width(Size::LengthPercentage(value)) |
+                PropertyDeclaration::Height(Size::LengthPercentage(value)) if independent(&value.0) => {},
                 PropertyDeclaration::Top(inset)
                 | PropertyDeclaration::Right(inset)
                 | PropertyDeclaration::Bottom(inset)
@@ -280,10 +285,21 @@ fn renderable(value: AnimationValue) -> Option<AnimationValue> {
 }
 
 fn independent(value: &LengthPercentage) -> bool {
+    let supported = |node: &CalcNode| match node {
+        CalcNode::Leaf(Leaf::Percentage(_)) => true,
+        CalcNode::Leaf(Leaf::Length(length)) => {
+            let unit = length.length_unit();
+            unit.is_absolute() || unit.is_viewport_percentage()
+        },
+        _ => false,
+    };
     match value {
         LengthPercentage::Percentage(_) => true,
-        LengthPercentage::Length(length) => length.to_px_if_absolute().is_some(),
-        LengthPercentage::Calc(_) => false,
+        LengthPercentage::Length(length) => supported(&CalcNode::Leaf(Leaf::Length(*length))),
+        LengthPercentage::Calc(calc) => match &calc.0.node {
+            CalcNode::Sum(terms) => terms.iter().all(supported),
+            node => supported(node),
+        },
     }
 }
 

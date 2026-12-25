@@ -1,0 +1,31 @@
+<!doctype html>
+<title>Animated sizes and colors resolve against live geometry</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const parent = document.body.appendChild(document.createElement('section'));
+  t.add_cleanup(() => parent.remove());
+  parent.style.width = '240px';
+  const target = parent.appendChild(document.createElement('div'));
+  const a = target.animate({ width: ['20%', 'calc(40% + 12px)'], height: ['9px', '33px'],
+    color: ['rgb(4, 16, 60)', 'rgb(44, 96, 140)'],
+    backgroundColor: ['rgb(80, 160, 40)', 'rgb(0, 0, 120)'] }, 1000);
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  a.currentTime = 250;
+  const style = getComputedStyle(target);
+  assert_equals(target.offsetWidth, 63);
+  assert_equals(target.offsetHeight, 15);
+  assert_equals(style.color, 'rgb(14, 36, 80)');
+  assert_equals(style.backgroundColor, 'rgb(60, 120, 60)');
+  parent.style.width = '400px';
+  assert_equals(target.offsetWidth, 103);
+  a.currentTime = 750;
+  assert_equals(target.offsetWidth, 149);
+  assert_equals(target.offsetHeight, 27);
+  a.cancel();
+  assert_equals(target.offsetWidth, 400);
+}, 'A paused animation reacts to parent resizing and releases geometry on cancellation');
+</script>
