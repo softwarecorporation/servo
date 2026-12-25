@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Deletion keys in a focused editing host</title>
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<script src=/resources/testdriver.js></script>
+<script src=/resources/testdriver-vendor.js></script>
+<body>
+<script>
+for (const [key, type, offset] of [['\uE003', 'deleteContentBackward', 6], ['\uE017', 'deleteContentForward', 1]]) {
+  for (const mode of ['character', 'selection', 'keydown', 'beforeinput', 'boundary']) {
+    promise_test(async t => {
+      const host = document.body.appendChild(document.createElement('div'));
+      t.add_cleanup(() => host.remove());
+      host.contentEditable = 'true';
+      const initial = 'a👩‍🚀b';
+      host.textContent = initial;
+      host.focus();
+      const selection = getSelection();
+      if (mode === 'selection') selection.setBaseAndExtent(host.firstChild, 6, host.firstChild, 1);
+      else selection.collapse(host.firstChild, mode === 'boundary' ? (offset === 6 ? 0 : initial.length) : offset);
+      const events = [];
+      for (const name of ['beforeinput', 'input']) {
+        host.addEventListener(name, e => events.push([e.type, e.inputType, e.data === null, e.isTrusted].join(':')));
+      }
+      if (mode === 'keydown' || mode === 'beforeinput') host.addEventListener(mode, e => e.preventDefault());
+      await test_driver.send_keys(host, key);
+      const changed = mode === 'character' || mode === 'selection';
+      assert_equals(host.textContent, changed ? 'ab' : initial);
+      const before = `beforeinput:${type}:true:true`;
+      assert_array_equals(events, changed ? [before, `input:${type}:true:true`] : mode === 'keydown' ? [] : [before]);
+      if (changed) {
+        assert_true(selection.isCollapsed);
+        assert_equals(selection.anchorOffset, 1);
+      }
+    }, `${type}: ${mode}`);
+  }
+}
+</script>

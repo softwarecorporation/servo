@@ -33,7 +33,7 @@ fn is_command_listed_in_miscellaneous_section(command_name: CommandName) -> bool
 }
 
 /// <https://w3c.github.io/editing/docs/execCommand/#dfn-map-an-edit-command-to-input-type-value>
-fn mapped_value_of_command(command: CommandName) -> DOMString {
+pub(crate) fn mapped_value_of_command(command: CommandName) -> DOMString {
     match command {
         CommandName::BackColor => "formatBackColor",
         CommandName::Bold => "formatBold",

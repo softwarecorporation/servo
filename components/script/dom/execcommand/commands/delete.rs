@@ -3,9 +3,11 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use html5ever::local_name;
+use icu_segmenter::GraphemeClusterSegmenter;
 use script_bindings::inheritance::Castable;
 
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+use crate::dom::characterdata::CharacterData;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::execcommand::contenteditable::node::{
@@ -16,9 +18,39 @@ use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::html::htmlhrelement::HTMLHRElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
+use crate::dom::html::htmltablecellelement::HTMLTableCellElement;
 use crate::dom::html::htmltableelement::HTMLTableElement;
+use crate::dom::node::Node;
 use crate::dom::selection::Selection;
 use crate::dom::text::Text;
+
+pub(super) fn deletion_boundary(text: &Text, offset: u32, direction: SelectionDeleteDirection) -> u32 {
+    let data = text.upcast::<CharacterData>();
+    let backward = matches!(direction, SelectionDeleteDirection::Backward);
+    // ASCII boundaries are single units except between CR and LF.
+    if text.data().len() == text.upcast::<Node>().len() as usize {
+        let adjacent = if backward { offset - 1 } else { offset + 1 };
+        if adjacent > 0 && data.code_unit_at(adjacent - 1) == Some(13) && data.code_unit_at(adjacent) == Some(10) {
+            return if backward { adjacent - 1 } else { adjacent + 1 };
+        }
+        return adjacent;
+    }
+    let units;
+    let unpaired = data.unpaired_units();
+    let content = if let Some(raw) = unpaired.as_deref() {
+        raw
+    } else {
+        units = text.data().encode_utf16().collect::<Vec<_>>();
+        &units
+    };
+    let segmenter = GraphemeClusterSegmenter::new();
+    let mut boundaries = segmenter.segment_utf16(content);
+    if backward {
+        boundaries.take_while(|&i| i < offset as usize).last().unwrap_or(0) as u32
+    } else {
+        boundaries.find(|&i| i > offset as usize).unwrap_or(content.len()) as u32
+    }
+}
 
 /// <https://w3c.github.io/editing/docs/execCommand/#the-delete-command>
 pub(crate) fn execute_delete_command(
@@ -49,11 +81,17 @@ pub(crate) fn execute_delete_command(
     // Step 3. Let node and offset be the active range's start node and offset.
     let mut node = active_range.start_container();
     let mut offset = active_range.start_offset();
+    let Some(host) = node.editing_host_of() else {
+        return false;
+    };
 
     // Step 4. Repeat the following steps:
     loop {
         // Step 4.1. If offset is zero and node's previousSibling is an editable invisible node,
         // remove node's previousSibling from its parent.
+        if offset == 0 && node == host {
+            return true;
+        }
         if offset == 0 &&
             let Some(sibling) = node.GetPreviousSibling() &&
             sibling.is_editable() &&
@@ -80,7 +118,7 @@ pub(crate) fn execute_delete_command(
         }
         // Step 4.3. Otherwise, if offset is zero and node is an inline node, or if node is an invisible node,
         // set offset to the index of node, then set node to its parent.
-        if (offset == 0 && node.is_inline_node()) || node.is_invisible(cx.no_gc()) {
+        if node != host && ((offset == 0 && node.is_inline_node()) || node.is_invisible(cx.no_gc())) {
             offset = node.index();
             node = node.GetParentNode().expect("Must always have a parent");
             continue;
@@ -91,6 +129,9 @@ pub(crate) fn execute_delete_command(
                 .nth(offset as usize - 1)
                 .map(|node| node.as_rooted());
             if let Some(child) = child {
+                if !child.same_editing_host(&host) {
+                    return true;
+                }
                 // Step 4.4. Otherwise, if node has a child with index offset − 1 and that child is an editable a,
                 // remove that child from node, preserving its descendants. Then return true.
                 if child.is_editable() && child.is::<HTMLAnchorElement>() {
@@ -127,8 +168,10 @@ pub(crate) fn execute_delete_command(
     {
         // Step 5.1. Call collapse(node, offset) on the context object's selection.
         selection.collapse_current_range(&node, offset);
-        // Step 5.2. Call extend(node, offset − 1) on the context object's selection.
-        selection.extend_current_range(&node, offset - 1);
+        let start = node.downcast::<Text>().map_or(offset - 1, |text| {
+            deletion_boundary(text, offset, SelectionDeleteDirection::Backward)
+        });
+        selection.extend_current_range(&node, start);
         // Step 5.3. Delete the selection.
         selection.delete_the_selection(
             cx,
@@ -193,10 +236,9 @@ pub(crate) fn execute_delete_command(
         // Step 9.1. If start offset is zero,
         // set start offset to the index of start node and then set start node to its parent.
         if start_offset == 0 {
-            // NOTE: This is not in the spec, but required in case we are traversing out of
-            // an editing host and end up at the root node. Since below we start deleting
-            // backwards and stop at the editing host, it's fine to stop at the root node
-            // as well.
+            if start_node == host || start_node.is::<HTMLTableCellElement>() {
+                return true;
+            }
             let Some(parent) = start_node.GetParentNode() else {
                 break;
             };
@@ -294,6 +336,9 @@ pub(crate) fn execute_delete_command(
         let Some(child) = child else {
             break;
         };
+        if !child.same_editing_host(&host) {
+            return true;
+        }
         // Step 16.1. If start node's child with index start offset minus one
         // is editable and invisible, remove it from start node, then subtract one from start offset.
         if child.is_editable() && child.is_invisible(cx.no_gc()) {

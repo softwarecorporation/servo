@@ -2,13 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use icu_segmenter::GraphemeClusterSegmenter;
 use js::context::JSContext;
 use script_bindings::inheritance::Castable;
 
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
-use crate::dom::characterdata::CharacterData;
 use crate::dom::document::Document;
+use crate::dom::execcommand::commands::delete::deletion_boundary;
+use crate::dom::execcommand::contenteditable::selection::SelectionDeleteDirection;
 use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::html::htmlhrelement::HTMLHRElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
@@ -81,29 +81,10 @@ pub(crate) fn execute_forward_delete_command(
     let mut end = node.clone();
     let mut limit = offset;
     if let Some(text) = node.downcast::<Text>() {
-        let data = text.upcast::<CharacterData>();
-        let length = node.len();
-        if offset >= length {
+        if offset >= node.len() {
             return true;
         }
-        // DOM positions count UTF-16 units. Keep surrogate pairs, combining
-        // marks and joined emoji together, without copying ordinary ASCII.
-        if text.data().len() == length as usize && data.code_unit_at(offset) != Some(13) {
-            limit += 1;
-        } else {
-            let units;
-            let unpaired = data.unpaired_units();
-            let content = if let Some(raw) = unpaired.as_deref() {
-                raw
-            } else {
-                units = text.data().encode_utf16().collect::<Vec<_>>();
-                &units
-            };
-            limit = GraphemeClusterSegmenter::new()
-                .segment_utf16(content)
-                .find(|&boundary| boundary > offset as usize)
-                .unwrap_or(content.len()) as u32;
-        }
+        limit = deletion_boundary(text, offset, SelectionDeleteDirection::Forward);
     } else {
         // At a block boundary, select through to the first position in the
         // next block. A table is selected on the first press, not removed.

@@ -59,6 +59,7 @@ use crate::dom::document::FireMouseEventType;
 use crate::dom::document::focus::FocusableArea;
 use crate::dom::event::{EventBubbles, EventCancelable, EventComposed, EventFlags};
 use crate::dom::execcommand::basecommand::CommandName;
+use crate::dom::execcommand::execcommands::mapped_value_of_command;
 #[cfg(feature = "gamepad")]
 use crate::dom::gamepad::gamepad::{Gamepad, contains_user_gesture};
 #[cfg(feature = "gamepad")]
@@ -1530,10 +1531,10 @@ impl DocumentEventHandler {
         let target = &self.target_for_events_following_focus();
         let typing =
             if keyboard_event.event.state == KeyState::Down && !keyboard_event.event.is_composing {
-                Self::printable_key_text(&keyboard_event.event.key, keyboard_event.event.modifiers)
-                    .and_then(|text| {
+                Self::editing_key(&keyboard_event.event.key, keyboard_event.event.modifiers)
+                    .and_then(|(command, text)| {
                         self.contenteditable_typing_host(target)
-                            .map(|host| (host, text))
+                            .map(|host| (host, command, text))
                     })
             } else {
                 None
@@ -1583,27 +1584,28 @@ impl DocumentEventHandler {
         }
 
         if !flags.intersects(EventFlags::Canceled | EventFlags::Handled) &&
-            let Some((host, text)) = typing
+            let Some((host, command, text)) = typing
         {
             return InputEventResult::from(flags) |
-                self.insert_printable_key(cx, target, &host, text);
+                self.apply_editing_key(cx, target, &host, command, text);
         }
 
         flags.into()
     }
 
-    fn printable_key_text(key: &Key, modifiers: Modifiers) -> Option<&str> {
+    fn editing_key(key: &Key, modifiers: Modifiers) -> Option<(CommandName, Option<&str>)> {
         // Modified shortcuts are not text input; Shift and lock modifiers are allowed.
         if modifiers.intersects(Modifiers::CONTROL | Modifiers::META | Modifiers::ALT) {
             return None;
         }
-        let Key::Character(text) = key else {
-            return None;
-        };
-        if text.is_empty() || text.chars().any(char::is_control) {
-            return None;
+        match key {
+            Key::Named(NamedKey::Backspace) => Some((CommandName::Delete, None)),
+            Key::Named(NamedKey::Delete) => Some((CommandName::ForwardDelete, None)),
+            Key::Character(text) if !text.is_empty() && !text.chars().any(char::is_control) => {
+                Some((CommandName::InsertText, Some(text.as_str())))
+            },
+            _ => None,
         }
-        Some(text.as_str())
     }
 
     fn contenteditable_typing_host(&self, target: &EventTarget) -> Option<DomRoot<Node>> {
@@ -1650,17 +1652,19 @@ impl DocumentEventHandler {
         Some(selection)
     }
 
-    fn insert_printable_key(
+    fn apply_editing_key(
         &self,
         cx: &mut JSContext,
         target: &EventTarget,
         host: &Node,
-        text: &str,
+        command: CommandName,
+        text: Option<&str>,
     ) -> InputEventResult {
         if self.typing_selection(cx, target, host).is_none() {
             return InputEventResult::default();
         }
-        let text = DOMString::from(text);
+        let text = text.map(DOMString::from);
+        let input_type = mapped_value_of_command(command);
         let beforeinput = DOMInputEvent::new(
             cx,
             &self.window,
@@ -1670,9 +1674,9 @@ impl DocumentEventHandler {
             true,
             Some(&self.window),
             0,
-            Some(text.clone()),
+            text.clone(),
             false,
-            "insertText".into(),
+            input_type.clone(),
         );
         let event = beforeinput.upcast::<Event>();
         event.set_composed(true);
@@ -1683,7 +1687,10 @@ impl DocumentEventHandler {
         let Some(selection) = self.typing_selection(cx, target, host) else {
             return InputEventResult::Consumed;
         };
-        if !CommandName::InsertText.execute(cx, &self.window.Document(), &selection, text.clone()) {
+        let version = host.inclusive_descendants_version();
+        if !command.execute(cx, &self.window.Document(), &selection, text.clone().unwrap_or_default()) ||
+            host.inclusive_descendants_version() == version
+        {
             return InputEventResult::Consumed;
         }
         let input = DOMInputEvent::new(
@@ -1695,9 +1702,9 @@ impl DocumentEventHandler {
             false,
             Some(&self.window),
             0,
-            Some(text),
+            text,
             false,
-            "insertText".into(),
+            input_type,
         );
         let event = input.upcast::<Event>();
         event.set_composed(true);
@@ -2324,7 +2331,7 @@ impl DocumentEventHandler {
             Key::Named(NamedKey::PageUp) => KeyboardScroll::PageUp,
             Key::Character(string) if &string == " " => {
                 // Editable insertion runs after the cancelable legacy keypress event.
-                if Self::printable_key_text(&event.key(), event.modifiers()).is_some() &&
+                if Self::editing_key(&event.key(), event.modifiers()).is_some() &&
                     self.contenteditable_typing_host(node.upcast()).is_some()
                 {
                     return;
