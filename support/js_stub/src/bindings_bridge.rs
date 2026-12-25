@@ -25,12 +25,13 @@ type BindingKey = (String, usize, *const jsapi::JSJitInfo, i32);
 type BindingTemplates = indexmap::IndexMap<BindingKey, (Native, v8::Global<v8::FunctionTemplate>)>;
 struct BindingCallees {
     global: Option<*mut jsapi::JSObject>,
-    handles: RefCell<Vec<Option<(Native, *mut jsapi::JSObject, bool)>>>,
+    handles: RefCell<Vec<Option<(Native, *mut jsapi::JSObject, *const jsapi::JSJitInfo)>>>,
 }
 
 thread_local! {
     static BINDINGS: RefCell<BindingTemplates> = RefCell::new(BindingTemplates::new());
-    static FUNCTIONS: RefCell<HashMap<usize, *const jsapi::JSJitInfo>> = RefCell::new(HashMap::new());
+    static ACTIVE_BINDING: std::cell::Cell<(*mut jsapi::JSObject, *const jsapi::JSJitInfo)> =
+        const { std::cell::Cell::new((ptr::null_mut(), ptr::null())) };
     static CALLS: RefCell<Vec<(Native, *mut jsapi::JSObject, Option<Native>)>> = const { RefCell::new(Vec::new()) };
     pub(crate) static CONSTRUCTING: std::cell::Cell<*mut jsapi::JSVal> = const { std::cell::Cell::new(ptr::null_mut()) };
 }
@@ -360,18 +361,14 @@ fn binding_callback(
         .filter(|&global| global != v8_glue::current_global_object())
         .map(|global| crate::realm::AutoRealm::new((), global));
     let cached = callees.handles.borrow().get(index).copied().flatten();
-    let (op, callee, string_setter) = if let Some(call) = cached {
+    let (op, callee, info) = if let Some(call) = cached {
         call
     } else {
         let Some(call) = BINDINGS.with_borrow(|templates| {
             let ((_, _, info, _), (op, template)) = templates.get_index(index)?;
             let function = v8::Local::new(scope, template).get_function(scope)?;
             let handle = handle_for_object(scope, function.into())?;
-            FUNCTIONS.with_borrow_mut(|f| f.insert(handle as usize, *info));
-            // SAFETY: generated binding metadata is static, or null for plain callbacks.
-            let string_setter = unsafe { (*info).as_ref() }
-                .is_some_and(|info| info.__bindgen_anon_1.dom_string_setter);
-            Some((*op, handle, string_setter))
+            Some((*op, handle, *info))
         }) else {
             return;
         };
@@ -382,7 +379,14 @@ fn binding_callback(
         handles[index] = Some(call);
         call
     };
+    // Generic bindings ask for the current callee's static metadata. Nested JS
+    // calls can enter another realm before the outer callback returns.
+    let previous = ACTIVE_BINDING.replace((callee, info));
+    // SAFETY: generated binding metadata is static, or null for plain callbacks.
+    let string_setter = unsafe { info.as_ref() }
+        .is_some_and(|info| info.__bindgen_anon_1.dom_string_setter);
     invoke_native(scope, args, rv, op, callee, None, string_setter);
+    ACTIVE_BINDING.set(previous);
 }
 
 struct HolderProperty {
@@ -815,7 +819,6 @@ pub(crate) fn define_methods(
 
 /// Call information for a function object handle, for the generic binding bodies.
 pub(crate) fn function_jitinfo(handle: *mut jsapi::JSObject) -> *const jsapi::JSJitInfo {
-    FUNCTIONS
-        .with(|f| f.borrow().get(&(handle as usize)).copied())
-        .unwrap_or(ptr::null())
+    let (callee, info) = ACTIVE_BINDING.get();
+    if handle == callee { info } else { ptr::null() }
 }
