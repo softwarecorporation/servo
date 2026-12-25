@@ -137,9 +137,8 @@ use crate::dom::bluetooth::BluetoothExtraPermissionData;
 use crate::dom::cookiestore::CookieStore;
 use crate::dom::crypto::Crypto;
 use crate::dom::csp::GlobalCspReporting;
-use crate::dom::css::cssstyledeclaration::{
-    CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner,
-};
+use crate::dom::css::cssstyledeclaration::{CSSModificationAccess, CSSStyleOwner};
+use crate::dom::css::cssstyleproperties::CSSStyleProperties;
 use crate::dom::customelementregistry::CustomElementRegistry;
 use crate::dom::document::focus::FocusableArea;
 use crate::dom::document::{
@@ -1927,7 +1926,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         cx: &mut JSContext,
         element: &Element,
         pseudo: Option<DOMString>,
-    ) -> DomRoot<CSSStyleDeclaration> {
+    ) -> DomRoot<CSSStyleProperties> {
         // Steps 2–3: Ignore non-selectors, but return an empty declaration for
         // an invalid pseudo-element selector starting with a colon.
         let selector = pseudo.filter(|s| s.starts_with(':'));
@@ -1950,7 +1949,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // See: https://github.com/w3c/csswg-drafts/issues/6144
         //
         // Step 6:  Return a live CSSStyleProperties object with the following properties:
-        CSSStyleDeclaration::new(
+        CSSStyleProperties::new(
             cx,
             self,
             if selector.is_some() && pseudo.is_none() {

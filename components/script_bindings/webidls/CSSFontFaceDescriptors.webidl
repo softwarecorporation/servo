@@ -3,11 +3,23 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 // https://drafts.csswg.org/css-fonts-5/#cssfontfacedescriptors
-// Descriptors that are also properties (e.g. font-family) already have
-// accessors on Servo's generated CSSStyleDeclaration partial interface.
 [Exposed=Window]
 interface CSSFontFaceDescriptors : CSSStyleDeclaration {
   [SetterThrows] attribute [LegacyNullToEmptyString] DOMString src;
+  [SetterThrows] attribute [LegacyNullToEmptyString] DOMString fontFamily;
+  [SetterThrows] attribute [LegacyNullToEmptyString] DOMString font-family;
+  [SetterThrows] attribute [LegacyNullToEmptyString] DOMString fontStyle;
+  [SetterThrows] attribute [LegacyNullToEmptyString] DOMString font-style;
+  [SetterThrows] attribute [LegacyNullToEmptyString] DOMString fontWeight;
+  [SetterThrows] attribute [LegacyNullToEmptyString] DOMString font-weight;
+  [SetterThrows] attribute [LegacyNullToEmptyString] DOMString fontStretch;
+  [SetterThrows] attribute [LegacyNullToEmptyString] DOMString font-stretch;
+  [SetterThrows] attribute [LegacyNullToEmptyString] DOMString fontFeatureSettings;
+  [SetterThrows] attribute [LegacyNullToEmptyString] DOMString font-feature-settings;
+  [SetterThrows] attribute [LegacyNullToEmptyString] DOMString fontVariationSettings;
+  [SetterThrows] attribute [LegacyNullToEmptyString] DOMString font-variation-settings;
+  [SetterThrows] attribute [LegacyNullToEmptyString] DOMString fontLanguageOverride;
+  [SetterThrows] attribute [LegacyNullToEmptyString] DOMString font-language-override;
   [SetterThrows] attribute [LegacyNullToEmptyString] DOMString fontDisplay;
   [SetterThrows] attribute [LegacyNullToEmptyString] DOMString font-display;
   [SetterThrows] attribute [LegacyNullToEmptyString] DOMString unicodeRange;

@@ -15,9 +15,8 @@ use crate::dom::bindings::codegen::Bindings::HTMLOrSVGElementBinding::FocusOptio
 use crate::dom::bindings::codegen::Bindings::SVGElementBinding::SVGElementMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
-use crate::dom::css::cssstyledeclaration::{
-    CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner,
-};
+use crate::dom::css::cssstyledeclaration::{CSSModificationAccess, CSSStyleOwner};
+use crate::dom::css::cssstyleproperties::CSSStyleProperties;
 use crate::dom::document::Document;
 use crate::dom::document::focus::FocusableArea;
 use crate::dom::domstringmap::DOMStringMap;
@@ -31,7 +30,7 @@ use crate::dom::svg::svgsvgelement::SVGSVGElement;
 #[dom_struct]
 pub(crate) struct SVGElement {
     element: Element,
-    style_decl: MutNullableDom<CSSStyleDeclaration>,
+    style_decl: MutNullableDom<CSSStyleProperties>,
     dataset: MutNullableDom<DOMStringMap>,
 }
 
@@ -128,10 +127,10 @@ impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
-    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleDeclaration> {
+    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleProperties> {
         self.style_decl.or_init(|| {
             let global = self.owner_window();
-            CSSStyleDeclaration::new(
+            CSSStyleProperties::new(
                 cx,
                 &global,
                 CSSStyleOwner::Element(Dom::from_ref(self.upcast())),

@@ -6,5 +6,5 @@
 [Exposed=Window]
 interface CSSKeyframeRule : CSSRule {
   //          attribute DOMString           keyText;
-  [SameObject, PutForwards=cssText] readonly attribute CSSStyleDeclaration style;
+  [SameObject, PutForwards=cssText] readonly attribute CSSStyleProperties style;
 };

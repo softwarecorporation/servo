@@ -33,9 +33,8 @@ use crate::dom::bindings::inheritance::{Castable, ElementTypeId, HTMLElementType
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::characterdata::CharacterData;
-use crate::dom::css::cssstyledeclaration::{
-    CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner,
-};
+use crate::dom::css::cssstyledeclaration::{CSSModificationAccess, CSSStyleOwner};
+use crate::dom::css::cssstyleproperties::CSSStyleProperties;
 use crate::dom::customelementregistry::{CallbackReaction, CustomElementState};
 use crate::dom::document::Document;
 use crate::dom::document::focus::FocusableArea;
@@ -75,7 +74,7 @@ use crate::script_thread::ScriptThread;
 #[dom_struct]
 pub(crate) struct HTMLElement {
     element: Element,
-    style_decl: MutNullableDom<CSSStyleDeclaration>,
+    style_decl: MutNullableDom<CSSStyleProperties>,
     dataset: MutNullableDom<DOMStringMap>,
 }
 
@@ -227,10 +226,10 @@ impl HTMLElement {
 
 impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
-    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleDeclaration> {
+    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleProperties> {
         self.style_decl.or_init(|| {
             let global = self.owner_window();
-            CSSStyleDeclaration::new(
+            CSSStyleProperties::new(
                 cx,
                 &global,
                 CSSStyleOwner::Element(Dom::from_ref(self.upcast())),

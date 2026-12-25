@@ -16,6 +16,7 @@ use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLFontElementBinding::HTMLFontElementMethods;
 use crate::dom::bindings::str::DOMString;
+use crate::dom::css::cssstyledeclaration::CSSStyleDeclaration;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::execcommand::commands::backcolor::execute_backcolor_command;
@@ -299,13 +300,17 @@ impl CssPropertyName {
         element: &HTMLElement,
         new_value: DOMString,
     ) {
-        let style = element.Style(cx);
-
-        let _ = style.SetProperty(cx, self.property_name(), new_value, "".into());
+        let _ = element
+            .Style(cx)
+            .upcast::<CSSStyleDeclaration>()
+            .SetProperty(cx, self.property_name(), new_value, "".into());
     }
 
     pub(crate) fn remove_from_element(&self, cx: &mut JSContext, element: &HTMLElement) {
-        let _ = element.Style(cx).RemoveProperty(cx, self.property_name());
+        let _ = element
+            .Style(cx)
+            .upcast::<CSSStyleDeclaration>()
+            .RemoveProperty(cx, self.property_name());
     }
 }
 

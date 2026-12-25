@@ -58,6 +58,20 @@ impl CSSFontFaceDescriptorsMethods<crate::DomTypeHolder> for CSSFontFaceDescript
 
     descriptor_accessors! {
         Src, SetSrc, "src";
+        FontFamily, SetFontFamily, "font-family";
+        Font_family, SetFont_family, "font-family";
+        FontStyle, SetFontStyle, "font-style";
+        Font_style, SetFont_style, "font-style";
+        FontWeight, SetFontWeight, "font-weight";
+        Font_weight, SetFont_weight, "font-weight";
+        FontStretch, SetFontStretch, "font-stretch";
+        Font_stretch, SetFont_stretch, "font-stretch";
+        FontFeatureSettings, SetFontFeatureSettings, "font-feature-settings";
+        Font_feature_settings, SetFont_feature_settings, "font-feature-settings";
+        FontVariationSettings, SetFontVariationSettings, "font-variation-settings";
+        Font_variation_settings, SetFont_variation_settings, "font-variation-settings";
+        FontLanguageOverride, SetFontLanguageOverride, "font-language-override";
+        Font_language_override, SetFont_language_override, "font-language-override";
         FontDisplay, SetFontDisplay, "font-display";
         Font_display, SetFont_display, "font-display";
         UnicodeRange, SetUnicodeRange, "unicode-range";

@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 use dom_struct::dom_struct;
 use html5ever::local_name;
 use js::context::JSContext;
-use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
+use script_bindings::reflector::Reflector;
 use servo_arc::Arc;
 use servo_url::ServoUrl;
 use style::attr::AttrValue;
@@ -209,27 +209,6 @@ pub(crate) enum CSSModificationAccess {
     Readonly,
 }
 
-macro_rules! css_properties(
-    ( $([$getter:ident, $setter:ident, $id:expr],)* ) => (
-        $(
-            fn $getter(&self) -> DOMString {
-                debug_assert!(
-                    $id.enabled_for_all_content(),
-                    "Someone forgot a #[Pref] annotation"
-                );
-                self.get_property_value($id)
-            }
-            fn $setter(&self, cx: &mut JSContext, value: DOMString) -> ErrorResult {
-                debug_assert!(
-                    $id.enabled_for_all_content(),
-                    "Someone forgot a #[Pref] annotation"
-                );
-                self.set_property(cx, $id, value, DOMString::new())
-            }
-        )*
-    );
-);
-
 fn remove_property(decls: &mut PropertyDeclarationBlock, id: &PropertyId) -> bool {
     let first_declaration = decls.first_declaration_to_remove(id);
     let first_declaration = match first_declaration {
@@ -261,25 +240,6 @@ impl CSSStyleDeclaration {
             pseudo,
             custom_names: RefCell::default(),
         }
-    }
-
-    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-    pub(crate) fn new(
-        cx: &mut JSContext,
-        global: &Window,
-        owner: CSSStyleOwner,
-        pseudo: Option<PseudoElement>,
-        modification_access: CSSModificationAccess,
-    ) -> DomRoot<CSSStyleDeclaration> {
-        reflect_dom_object_with_cx(
-            Box::new(CSSStyleDeclaration::new_inherited(
-                owner,
-                pseudo,
-                modification_access,
-            )),
-            global,
-            cx,
-        )
     }
 
     pub(crate) fn update_property_declaration_block(
@@ -363,7 +323,7 @@ impl CSSStyleDeclaration {
         )
     }
 
-    fn get_property_value(&self, id: PropertyId) -> DOMString {
+    pub(super) fn get_property_value(&self, id: PropertyId) -> DOMString {
         if let CSSStyleOwner::FontFace(rule) = &self.owner {
             return match id {
                 PropertyId::NonCustom(id) => rule.descriptor_value(id.name()),
@@ -389,7 +349,7 @@ impl CSSStyleDeclaration {
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-setproperty>
-    fn set_property(
+    pub(super) fn set_property(
         &self,
         cx: &mut JSContext,
         id: PropertyId,
@@ -644,21 +604,6 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
         Ok(DOMString::from(string))
     }
 
-    /// <https://drafts.csswg.org/cssom/#dom-cssstyleproperties-cssfloat>
-    fn CssFloat(&self) -> DOMString {
-        self.get_property_value(PropertyId::NonCustom(LonghandId::Float.into()))
-    }
-
-    /// <https://drafts.csswg.org/cssom/#dom-cssstyleproperties-cssfloat>
-    fn SetCssFloat(&self, cx: &mut JSContext, value: DOMString) -> ErrorResult {
-        self.set_property(
-            cx,
-            PropertyId::NonCustom(LonghandId::Float.into()),
-            value,
-            DOMString::new(),
-        )
-    }
-
     /// <https://dev.w3.org/csswg/cssom/#the-cssstyledeclaration-interface>
     fn IndexedGetter(&self, index: u32) -> Option<DOMString> {
         if let CSSStyleOwner::FontFace(rule) = &self.owner {
@@ -727,7 +672,4 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
 
         Ok(())
     }
-
-    // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-_camel_cased_attribute
-    style::css_properties_accessors!(css_properties);
 }
