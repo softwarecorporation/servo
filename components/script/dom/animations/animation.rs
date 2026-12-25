@@ -112,7 +112,11 @@ impl Animation {
 
     /// <https://drafts.csswg.org/web-animations-1/#animation-set-the-timeline-of-an-animation>
     fn set_the_timeline(&self, timeline: Option<&AnimationTimeline>) {
-        self.pending_frame_time.set(None);
+        // A pending play created in rAF still belongs to that frame when
+        // switching between document timelines driven by the same clock.
+        self.pending_frame_time.set(self.pending_frame_time.get().and_then(|time| {
+            self.timeline.get()?.translate_frame_time(time, timeline?)
+        }));
         self.timeline.set(timeline);
         self.progress_snapshot.set(None);
         self.view_snapshot.set(None);

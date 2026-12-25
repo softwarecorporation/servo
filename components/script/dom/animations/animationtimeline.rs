@@ -54,6 +54,13 @@ impl AnimationTimeline {
         self.is::<ScrollTimeline>()
     }
 
+    pub(super) fn translate_frame_time(&self, time: f64, other: &Self) -> Option<f64> {
+        if self.is_progress() || other.is_progress() || !Rc::ptr_eq(&self.frame_time, &other.frame_time) {
+            return None;
+        }
+        Some(time + self.origin_time_ms - other.origin_time_ms)
+    }
+
     pub(crate) fn progress(&self) -> Option<f64> {
         self.downcast::<ScrollTimeline>()?.scroll_progress(self.frame_time.get())
     }
