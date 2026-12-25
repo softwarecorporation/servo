@@ -498,8 +498,7 @@ pub(crate) struct Document {
     animation_frame_list: DomRefCell<VecDeque<(u32, Option<AnimationFrameCallback>)>>,
     /// Whether we're in the process of running animation callbacks.
     ///
-    /// Tracking this is not necessary for correctness. Instead, it is an optimization to avoid
-    /// sending needless `ChangeRunningAnimationsState` messages to `Paint`.
+    /// Starts requested by these callbacks use the current frame's timestamp.
     running_animation_callbacks: Cell<bool>,
     /// Tracks all outstanding loads related to this document.
     loader: DomRefCell<DocumentLoader>,
@@ -1886,6 +1885,10 @@ impl Document {
         if let Some(element) = self.GetDocumentElement() {
             element.upcast::<Node>().dirty(NodeDamage::Style);
         }
+    }
+
+    pub(crate) fn running_animation_callbacks(&self) -> bool {
+        self.running_animation_callbacks.get()
     }
 
     /// Native smooth scrolls share the rAF tick source, not the JS callback list.

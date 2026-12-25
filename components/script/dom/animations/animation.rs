@@ -45,6 +45,7 @@ pub(crate) struct Animation {
     rate: Cell<Finite<f64>>,
     pending_rate: Cell<Option<Finite<f64>>>,
     pending_play: Cell<Option<bool>>,
+    pending_frame_time: Cell<Option<f64>>,
     order: u64,
     #[ignore_malloc_size_of = "Shared promise"]
     ready: DomRefCell<Option<Rc<Promise>>>,
@@ -70,6 +71,7 @@ impl Animation {
             rate: Cell::new(Finite::wrap(1.)),
             pending_rate: Default::default(),
             pending_play: Default::default(),
+            pending_frame_time: Default::default(),
             ready: Default::default(),
             finished: Default::default(),
             finish_notified: Cell::new(false),
@@ -88,6 +90,7 @@ impl Animation {
 
     /// <https://drafts.csswg.org/web-animations-1/#animation-set-the-timeline-of-an-animation>
     fn set_the_timeline(&self, timeline: Option<&AnimationTimeline>) {
+        self.pending_frame_time.set(None);
         self.timeline.set(timeline);
     }
 
@@ -231,6 +234,7 @@ impl Animation {
 
     fn complete_ready(&self, cx: &mut JSContext) {
         self.pending_play.set(None);
+        self.pending_frame_time.set(None);
         let ready = self.ready.borrow().clone();
         if let Some(promise) = ready.filter(|p| p.is_pending()) {
             promise.resolve_native(cx, self);
@@ -245,8 +249,11 @@ impl Animation {
             self.apply_pending_rate();
             if play {
                 if changing_rate || self.start.get().is_none() {
-                    self.resume_at(now, current);
-                    if self.PlayState() == AnimationPlayState::Finished {
+                    // Preserve an explicit seek past the boundary, but let the
+                    // normal finish step clamp a boundary crossed since rAF.
+                    let already_finished = self.PlayState() == AnimationPlayState::Finished;
+                    self.resume_at(self.pending_frame_time.get().unwrap_or(now), current);
+                    if already_finished {
                         self.hold.set(Some(current));
                     }
                 }
@@ -565,6 +572,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         self.hold.set(None);
         self.apply_pending_rate();
         self.pending_play.set(None);
+        self.pending_frame_time.set(None);
         self.finish_notified.set(false);
         self.publish(None);
         self.queue_playback_event("cancel".into());
@@ -634,6 +642,14 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         if self.finish_notified.replace(false) {
             self.finished.take();
         }
+        // Frame callbacks run after playback has ticked. Anchor a new start to
+        // their frame, but leave it pending until the next playback sample.
+        if self.start.get().is_none() && self.pending_play.get() != Some(true) {
+            let document = self.global().as_window().Document();
+            if document.running_animation_callbacks() {
+                self.pending_frame_time.set(self.now());
+            }
+        }
         self.pending_play.set(Some(true));
         self.schedule();
         Ok(())
@@ -657,6 +673,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         if !self.Pending() {
             self.ready.take();
         }
+        self.pending_frame_time.set(None);
         self.pending_play.set(Some(false));
         self.schedule();
         Ok(())
