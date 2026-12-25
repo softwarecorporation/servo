@@ -2304,10 +2304,7 @@ impl Window {
             .filter(|elem| is_named_element_with_name_attribute(elem));
 
         let elements_with_id = document.get_elements_with_id(cx, &name);
-        let id_iter = elements_with_id
-            .iter()
-            .map(|element| &**element)
-            .filter(|elem| is_named_element_with_id_attribute(elem));
+        let id_iter = elements_with_id.iter().map(|element| &**element);
 
         let mut elements = name_iter.chain(id_iter);
 
@@ -2327,22 +2324,9 @@ impl Window {
         }
         impl CollectionFilter for WindowNamedGetter {
             fn filter(&self, elem: &Element, _root: &Node) -> bool {
-                let type_ = match elem.upcast::<Node>().type_id() {
-                    NodeTypeId::Element(ElementTypeId::HTMLElement(type_)) => type_,
-                    _ => return false,
-                };
-                if elem.get_id().as_ref() == Some(&self.name) {
-                    return true;
-                }
-                match type_ {
-                    HTMLElementTypeId::HTMLEmbedElement |
-                    HTMLElementTypeId::HTMLFormElement |
-                    HTMLElementTypeId::HTMLImageElement |
-                    HTMLElementTypeId::HTMLObjectElement => {
-                        elem.get_name().as_ref() == Some(&self.name)
-                    },
-                    _ => false,
-                }
+                elem.get_id().as_ref() == Some(&self.name) ||
+                    (is_named_element_with_name_attribute(elem) &&
+                        elem.get_name().as_ref() == Some(&self.name))
             }
         }
         let collection = HTMLCollection::create(
@@ -4023,10 +4007,6 @@ fn is_named_element_with_name_attribute(elem: &Element) -> bool {
             HTMLElementTypeId::HTMLImageElement |
             HTMLElementTypeId::HTMLObjectElement
     )
-}
-
-fn is_named_element_with_id_attribute(elem: &Element) -> bool {
-    elem.is_html_element()
 }
 
 #[expect(unsafe_code)]
