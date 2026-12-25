@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Live named access across object and embed elements</title>
+<link rel=help href="https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem">
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<body>
+<script>
+test(t => {
+  const root = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => root.remove());
+  const object = root.appendChild(document.createElement('object'));
+  const embed = root.appendChild(document.createElement('embed'));
+  object.name = object.id = embed.id = 'mixedTarget';
+  assert_equals(document.mixedTarget, object);
+  embed.name = 'mixedTarget';
+  const matches = document.mixedTarget;
+  assert_true(matches instanceof HTMLCollection);
+  assert_array_equals(matches, [object, embed]);
+  root.prepend(embed);
+  object.name = 'different';
+  assert_array_equals(matches, [embed, object]);
+  object.removeAttribute('id');
+  assert_array_equals(matches, [embed]);
+  assert_equals(document.mixedTarget, embed);
+  embed.name = '';
+  assert_array_equals(matches, []);
+  assert_false('mixedTarget' in document);
+}, 'An object can match by name or ID but appears only once, and an embed requires a name');
+</script>

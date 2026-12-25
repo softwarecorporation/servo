@@ -89,6 +89,9 @@ impl ProcessDataURL for &HTMLObjectElement {
 }
 
 impl HTMLObjectElementMethods<crate::DomTypeHolder> for HTMLObjectElement {
+    make_getter!(Name, "name");
+    make_atomic_setter!(SetName, "name");
+
     // https://html.spec.whatwg.org/multipage/#dom-object-type
     make_getter!(Type, "type");
 
