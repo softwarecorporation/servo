@@ -15,13 +15,13 @@ use js::context::JSContext;
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
-use style::error_reporting::ParseErrorReporter;
-use style::font_face::SourceList;
+use style::font_face::{DescriptorId, SourceList};
 use style::properties::font_face::Descriptors;
-use style::stylesheets::{CssRuleType, FontFaceRule, UrlExtraData};
+use style::stylesheets::{CssRuleType, UrlExtraData};
+use style::values::computed::font::{FamilyName, FontFamilyNameSyntax};
 use style_traits::{ParsingMode, ToCss};
 
-use crate::css::parser_context_for_document_with_reporter;
+use crate::css::parser_context_for_document;
 use crate::dom::bindings::codegen::Bindings::FontFaceBinding::{
     FontFaceDescriptors, FontFaceLoadStatus, FontFaceMethods,
 };
@@ -73,29 +73,21 @@ pub struct FontFace {
     font_status_promise: Rc<Promise>,
 }
 
-/// Given the various font face descriptors, construct the equivalent `@font-face` css rule as a
-/// string and parse it using `style` crate. Returns `Err(Error::Syntax)` if parsing fails.
-///
-/// Due to lack of support in the `style` crate, parsing the whole `@font-face` rule is much easier
-/// to implement than parsing each declaration on its own.
+/// Parse each WebIDL value independently so it cannot introduce another declaration.
 fn parse_font_face_descriptors(
     global: &GlobalScope,
     family_name: &DOMString,
     sources: Option<&DOMString>,
     input_descriptors: &FontFaceDescriptors,
-) -> Fallible<FontFaceRule> {
+) -> Fallible<Descriptors> {
     let window = global.as_window(); // TODO: Support calling FontFace APIs from Worker
     let document = window.Document();
     let url_data = UrlExtraData(document.owner_global().api_base_url().get_arc());
-    let error_reporter = FontFaceErrorReporter {
-        not_encountered_error: Cell::new(true),
-    };
-    let parser_context = parser_context_for_document_with_reporter(
+    let parser_context = parser_context_for_document(
         &document,
         CssRuleType::FontFace,
         ParsingMode::DEFAULT,
         &url_data,
-        &error_reporter,
     );
 
     let FontFaceDescriptors {
@@ -111,53 +103,56 @@ fn parse_font_face_descriptors(
         weight,
     } = input_descriptors;
 
-    let maybe_sources = sources.map_or_else(String::new, |sources| format!("src: {sources};"));
-    let font_face_rule = format!(
-        r"
-        ascent-override: {ascentOverride};
-        descent-override: {descentOverride};
-        font-display: {display};
-        font-family: {family_name};
-        font-feature-settings: {featureSettings};
-        font-stretch: {stretch};
-        font-style: {style};
-        font-variation-settings: {variationSettings};
-        font-weight: {weight};
-        line-gap-override: {lineGapOverride};
-        unicode-range: {unicodeRange};
-        {maybe_sources}
-    "
-    );
-
-    // TODO: Should this be the source location in the script that invoked the font face API?
-    let location = cssparser::SourceLocation { line: 0, column: 0 };
-    let mut input = ParserInput::new(&font_face_rule);
-    let mut parser = Parser::new(&mut input);
-    let mut parsed_font_face_rule =
-        style::font_face::parse_font_face_block(&parser_context, &mut parser, location);
-
-    if let Some(ref mut sources) = parsed_font_face_rule.descriptors.src {
-        let supported_sources: Vec<_> = sources
+    let mut parsed = Descriptors::default();
+    let mut set = |id, value: &DOMString| {
+        let value = value.str();
+        let mut input = ParserInput::new(&value);
+        parsed
+            .set(id, &parser_context, &mut Parser::new(&mut input))
+            .map_err(|_| Error::Syntax(None))
+    };
+    for (id, value) in [
+        (DescriptorId::AscentOverride, ascentOverride),
+        (DescriptorId::DescentOverride, descentOverride),
+        (DescriptorId::FontDisplay, display),
+        (DescriptorId::FontFeatureSettings, featureSettings),
+        (DescriptorId::FontStretch, stretch),
+        (DescriptorId::FontStyle, style),
+        (DescriptorId::FontVariationSettings, variationSettings),
+        (DescriptorId::FontWeight, weight),
+        (DescriptorId::LineGapOverride, lineGapOverride),
+        (DescriptorId::UnicodeRange, unicodeRange),
+    ] {
+        set(id, value)?;
+    }
+    if let Some(source) = sources {
+        set(DescriptorId::Src, source)?;
+    }
+    // Treat invalid names, generics and significant whitespace as literal names.
+    let name = family_name.str();
+    if set(DescriptorId::FontFamily, family_name).is_err() ||
+        parsed.font_family.as_ref().is_some_and(|family| {
+            family.syntax == FontFamilyNameSyntax::Identifiers &&
+                (name.trim() != name.as_ref() ||
+                    name.contains("  ") ||
+                    name.contains(['\t', '\r', '\n', '\x0c']))
+        })
+    {
+        parsed.font_family = Some(FamilyName {
+            name: name.as_ref().into(),
+            syntax: FontFamilyNameSyntax::Quoted,
+        });
+    }
+    if let Some(sources) = &mut parsed.src {
+        sources
             .0
-            .iter()
-            .rev()
-            .filter(FontContext::is_supported_web_font_source)
-            .cloned()
-            .collect();
-        if supported_sources.is_empty() {
-            error_reporter.not_encountered_error.set(false);
-        } else {
-            sources.0 = supported_sources;
+            .retain(|source| FontContext::is_supported_web_font_source(&source));
+        sources.0.reverse();
+        if sources.0.is_empty() {
+            return Err(Error::Syntax(None));
         }
     }
-
-    if error_reporter.not_encountered_error.get() &&
-        parsed_font_face_rule.descriptors.font_family.is_some()
-    {
-        Ok(parsed_font_face_rule)
-    } else {
-        Err(Error::Syntax(None))
-    }
+    Ok(parsed)
 }
 
 fn serialize_parsed_descriptors(descriptors: &Descriptors) -> FontFaceDescriptors {
@@ -172,21 +167,6 @@ fn serialize_parsed_descriptors(descriptors: &Descriptors) -> FontFaceDescriptor
         unicodeRange: descriptors.unicode_range.to_css_string().into(),
         variationSettings: descriptors.font_variation_settings.to_css_string().into(),
         weight: descriptors.font_weight.to_css_string().into(),
-    }
-}
-
-struct FontFaceErrorReporter {
-    not_encountered_error: Cell<bool>,
-}
-
-impl ParseErrorReporter for FontFaceErrorReporter {
-    fn report_error(
-        &self,
-        _url: &UrlExtraData,
-        _location: cssparser::SourceLocation,
-        _error: style::error_reporting::ContextualParseError,
-    ) {
-        self.not_encountered_error.set(false);
     }
 }
 
@@ -242,7 +222,7 @@ impl FontFace {
         // descriptor of the @font-face rule.
         let parse_result = parse_font_face_descriptors(global, &family_name, source, descriptors);
 
-        let Ok(ref parsed_font_face_rule) = parse_result else {
+        let Ok(mut parsed) = parse_result else {
             // If any of them fail to parse correctly, reject font face’s
             // [[FontStatusPromise]] with a DOMException named "SyntaxError", set font face’s
             // corresponding attributes to the empty string, and set font face’s status attribute
@@ -253,7 +233,7 @@ impl FontFace {
         // Set its internal [[FontStatusPromise]] slot to a fresh pending Promise object.
         let font_status_promise = Promise::new(cx, global);
 
-        let sources = parsed_font_face_rule.descriptors.src.clone();
+        let sources = parsed.src.take();
 
         // Let font face be a fresh FontFace object.
         Self {
@@ -263,13 +243,11 @@ impl FontFace {
             status: Cell::new(FontFaceLoadStatus::Unloaded),
 
             // Set font face’s corresponding attributes to the serialization of the parsed values.
-            descriptors: DomRefCell::new(serialize_parsed_descriptors(
-                &parsed_font_face_rule.descriptors,
-            )),
+            descriptors: DomRefCell::new(serialize_parsed_descriptors(&parsed)),
 
             font_face_set: MutNullableDom::default(),
-            family_name: DomRefCell::new(family_name),
-            parsed: RefCell::new(Some(parsed_font_face_rule.into())),
+            family_name: DomRefCell::new(parsed.font_family.to_css_string().into()),
+            parsed: RefCell::new(Some((&parsed).into())),
             urls: DomRefCell::new(sources),
             template: RefCell::default(),
             font_status_promise,
@@ -440,8 +418,7 @@ impl FontFace {
             &new_descriptors,
         )?;
 
-        *self.descriptors.borrow_mut() =
-            serialize_parsed_descriptors(&parsed_font_face_rule.descriptors);
+        *self.descriptors.borrow_mut() = serialize_parsed_descriptors(&parsed_font_face_rule);
         self.parsed.replace(Some((&parsed_font_face_rule).into()));
         Ok(())
     }
@@ -491,7 +468,7 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
         let global = self.global();
         let rule = parse_font_face_descriptors(&global, &family_name, None, &descriptors)?;
         self.parsed.replace(Some((&rule).into()));
-        *self.family_name.borrow_mut() = family_name;
+        *self.family_name.borrow_mut() = rule.font_family.to_css_string().into();
         Ok(())
     }
 
