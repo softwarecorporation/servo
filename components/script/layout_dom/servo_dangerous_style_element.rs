@@ -18,12 +18,15 @@ use script_bindings::root::DomRoot;
 use selectors::Element as _;
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
 use selectors::bloom::{BLOOM_HASH_MASK, BloomFilter};
-use selectors::matching::{ElementSelectorFlags, MatchingContext, VisitedHandlingMode};
+use selectors::matching::{
+    ElementSelectorFlags, MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags,
+    VisitedHandlingMode,
+};
 use selectors::sink::Push;
 use servo_arc::{Arc, ArcBorrow};
 use style::CaseSensitivityExt;
 use style::animation::AnimationSetKey;
-use style::applicable_declarations::ApplicableDeclarationBlock;
+use style::applicable_declarations::{ApplicableDeclarationBlock, ApplicableDeclarationList};
 use style::attr::AttrValue;
 use style::bloom::each_relevant_element_hash;
 use style::context::{CascadeInputs, SharedStyleContext};
@@ -38,6 +41,7 @@ use style::selector_parser::{
 use style::shared_lock::Locked as StyleLocked;
 use style::stylesheets::layer_rule::LayerOrder;
 use style::stylesheets::scope_rule::ImplicitScopeRoot;
+use style::stylist::RuleInclusion;
 use style::values::computed::{Display, Image};
 use style::values::generics::counters::{Content, ContentItem, GenericContentItems};
 use style::values::specified::align::AlignFlags;
@@ -80,6 +84,7 @@ impl<'dom> ServoDangerousStyleElement<'dom> {
         context: &SharedStyleContext,
         parent: &ComputedValues,
         pseudo: Option<PseudoElement>,
+        base_opacity: impl FnOnce() -> f32,
     ) -> Option<Arc<StyleLocked<PropertyDeclarationBlock>>> {
         let mut samples = self.element.animation_samples().iter()
             .filter(|sample| sample.pseudo == pseudo).peekable();
@@ -91,6 +96,85 @@ impl<'dom> ServoDangerousStyleElement<'dom> {
             .unwrap_or_default();
         crate::dom::animations::sample::animation_rule(
             context, parent, &node.owner_doc().shared_style_locks().author, values, samples,
+            base_opacity,
+        )
+    }
+
+    // Stylo asks for the animation rule *before* matching the current rules.
+    // Rematch without animation or transition declarations only when the stack
+    // needs the target's base. Its stored style can be stale or already animated.
+    fn underlying_opacity(
+        &self,
+        context: &SharedStyleContext,
+        parent: Option<&ComputedValues>,
+    ) -> f32 {
+        let mut caches = Default::default();
+        let mut matching = MatchingContext::<SelectorImpl>::new(
+            MatchingMode::Normal,
+            None,
+            &mut caches,
+            context.quirks_mode(),
+            NeedsSelectorFlags::No,
+            MatchingForInvalidation::No,
+        );
+        let mut declarations = ApplicableDeclarationList::new();
+        context.stylist.push_applicable_declarations(
+            *self,
+            None,
+            self.style_attribute(),
+            self.smil_override(),
+            Default::default(),
+            RuleInclusion::All,
+            &mut declarations,
+            &mut matching,
+        );
+        let rules = context.stylist.rule_tree()
+            .compute_rule_node(&mut declarations, &context.guards);
+        let inputs = CascadeInputs {
+            rules: Some(rules),
+            flags: matching.extra_data.cascade_input_flags,
+            ..Default::default()
+        };
+        self.cascade_sample(context, parent, None, &inputs).get_effects().opacity
+    }
+
+    fn cascade_sample(
+        &self,
+        context: &SharedStyleContext,
+        inherited: Option<&ComputedValues>,
+        pseudo: Option<&PseudoElement>,
+        inputs: &CascadeInputs,
+    ) -> Arc<ComputedValues> {
+        // A display:contents parent still supplies inherited values but is not
+        // the layout parent for flex/grid display fixups.
+        let mut layout_parent = None;
+        if inherited.is_some_and(|style| style.is_display_contents()) {
+            let mut ancestor = if pseudo.is_some() {
+                *self
+            } else {
+                self.inheritance_parent().unwrap_or(*self)
+            };
+            while let Some(parent) = ancestor.inheritance_parent() {
+                let Some(data) = parent.borrow_data() else { break };
+                let Some(style) = data.styles.get_primary() else { break };
+                if !style.is_display_contents() {
+                    layout_parent = Some(style.clone());
+                    break;
+                }
+                ancestor = parent;
+            }
+        }
+        context.stylist.cascade_style_and_visited(
+            Some(*self),
+            pseudo,
+            inputs,
+            &context.guards,
+            inherited,
+            layout_parent.as_deref().or(inherited),
+            FirstLineReparenting::No,
+            &Default::default(),
+            None,
+            &mut Default::default(),
         )
     }
 
@@ -103,10 +187,17 @@ impl<'dom> ServoDangerousStyleElement<'dom> {
         pseudo: PseudoElement,
         base: Option<&ComputedValues>,
     ) -> Option<Arc<ComputedValues>> {
-        let rule = self.sampled_rule(context, origin, Some(pseudo))?;
+        let cascade = |inputs: &CascadeInputs| {
+            self.cascade_sample(context, Some(origin), Some(&pseudo), inputs)
+        };
         let tree = context.stylist.rule_tree();
         let mut inputs = base.map(CascadeInputs::new_from_style).unwrap_or_default();
         let path = inputs.rules.as_ref().unwrap_or_else(|| tree.root());
+        let rule = self.sampled_rule(context, origin, Some(pseudo), || {
+            let mut underlying = inputs.clone();
+            underlying.rules = Some(tree.remove_animation_rules(path));
+            cascade(&underlying).get_effects().opacity
+        })?;
         let mut important_changed = false;
         inputs.rules = Some(tree.update_rule_at_level(
             CascadeLevel::new(CascadeOrigin::Animations),
@@ -116,34 +207,7 @@ impl<'dom> ServoDangerousStyleElement<'dom> {
             &context.guards,
             &mut important_changed,
         )?);
-
-        // A display:contents origin still supplies inherited values but is not
-        // the layout parent for flex/grid display fixups.
-        let mut ancestor = *self;
-        let mut layout_parent = None;
-        if origin.is_display_contents() {
-            while let Some(parent) = ancestor.inheritance_parent() {
-                let Some(data) = parent.borrow_data() else { break };
-                let Some(style) = data.styles.get_primary() else { break };
-                if !style.is_display_contents() {
-                    layout_parent = Some(style.clone());
-                    break;
-                }
-                ancestor = parent;
-            }
-        }
-        Some(context.stylist.cascade_style_and_visited(
-            Some(*self),
-            Some(&pseudo),
-            &inputs,
-            &context.guards,
-            Some(origin),
-            Some(layout_parent.as_deref().unwrap_or(origin)),
-            FirstLineReparenting::No,
-            &Default::default(),
-            None,
-            &mut Default::default(),
-        ))
+        Some(cascade(&inputs))
     }
 }
 
@@ -284,9 +348,13 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         if self.element.animation_samples().iter().any(|sample| sample.pseudo.is_none()) {
             let parent = self.inheritance_parent();
             let data = parent.as_ref().and_then(|p| p.borrow_data());
-            let style = data.as_ref().and_then(|d| d.styles.primary.as_deref())
-                .unwrap_or_else(|| context.stylist.device().default_computed_values());
-            return self.sampled_rule(context, style, None);
+            let style = data.as_ref().and_then(|d| d.styles.primary.as_deref());
+            return self.sampled_rule(
+                context,
+                style.unwrap_or_else(|| context.stylist.device().default_computed_values()),
+                None,
+                || self.underlying_opacity(context, style),
+            );
         }
         context.animations.get_animation_declarations(
             &AnimationSetKey::new_for_non_pseudo(node.opaque()),

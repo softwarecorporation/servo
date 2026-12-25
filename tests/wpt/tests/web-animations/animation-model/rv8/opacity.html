@@ -1,0 +1,36 @@
+<!doctype html>
+<title>Opacity samples use the target's current underlying style</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  body { opacity: 0.9 }
+  div { opacity: 0.2 }
+  div::before { content: ''; opacity: 0.4 }
+  div.next { opacity: 0.6 }
+  div.next::before { opacity: 0.8 }
+  div.force, div.force::before { opacity: 0.31 !important }
+</style>
+<body>
+<script>
+for (const pseudoElement of [null, '::before']) {
+  test(t => {
+    const target = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => target.remove());
+    const animation = target.animate({opacity: 1}, {duration: 1000, pseudoElement});
+    t.add_cleanup(() => animation.cancel());
+    animation.pause();
+    animation.currentTime = 500;
+    const style = getComputedStyle(target, pseudoElement);
+    assert_approx_equals(+style.opacity, pseudoElement ? 0.7 : 0.6, 0.001);
+    target.className = 'next';
+    assert_approx_equals(+style.opacity, pseudoElement ? 0.9 : 0.8, 0.001);
+    target.className = 'force';
+    assert_approx_equals(+style.opacity, 0.31, 0.001);
+    target.className = '';
+    animation.effect.setKeyframes({opacity: [0.1, 0.3], composite: 'add'});
+    assert_approx_equals(+style.opacity, pseudoElement ? 0.6 : 0.4, 0.001);
+    animation.cancel();
+    assert_approx_equals(+style.opacity, pseudoElement ? 0.4 : 0.2, 0.001);
+  }, `Neutral and additive keyframes track the cascade on ${pseudoElement || 'the element'}`);
+}
+</script>

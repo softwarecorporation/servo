@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Style-thread sampling of normalized, replace-only Web Animation effects.
+//! Style-thread sampling of normalized Web Animation effects.
 
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use style::context::SharedStyleContext;
 use style::dom::AttributeTracker;
 use style::properties::animated_properties::{AnimationValue, AnimationValueMap};
 use style::properties::{
-    ComputedValues, LonghandIdSet, PropertyDeclaration, PropertyDeclarationBlock,
+    ComputedValues, LonghandId, LonghandIdSet, PropertyDeclaration, PropertyDeclarationBlock,
     PropertyDeclarationId, StyleBuilder,
 };
 use style::rule_cache::RuleCacheConditions;
@@ -66,13 +66,12 @@ const _: fn() = || {
 };
 
 impl SampledEffect {
-    /// Replace only properties for which we have a supported sample. Never use
-    /// the parent's opacity or transform as an implicit underlying endpoint.
-    pub(crate) fn apply(
+    fn apply(
         &self,
         shared: &SharedStyleContext,
         parent: &ComputedValues,
         values: &mut AnimationValueMap,
+        base_opacity: &dyn Fn() -> f32,
     ) {
         if !self.progress.is_finite() {
             return;
@@ -93,7 +92,12 @@ impl SampledEffect {
         let split = self.frames.entries.partition_point(|frame| frame.computed_offset <= self.progress);
         for property in self.frames.properties.iter() {
             let id = PropertyDeclarationId::Longhand(property);
-            if let Some(value) = self.sample(id, split, &mut context, parent, initial) {
+            // Both endpoints see the same lower stack, never the previous tick.
+            let underlying = || match values.get(&id.to_owned()) {
+                Some(AnimationValue::Opacity(value)) => *value,
+                _ => base_opacity(),
+            };
+            if let Some(value) = self.sample(id, split, &mut context, parent, initial, underlying) {
                 values.insert(id.to_owned(), value);
             }
         }
@@ -106,30 +110,51 @@ impl SampledEffect {
         context: &mut Context,
         parent: &ComputedValues,
         initial: &ComputedValues,
+        underlying: impl Fn() -> f32,
     ) -> Option<AnimationValue> {
         // Find neighbors in this property's track, not the union of offsets.
         // At a repeated offset the last declaration starts the outgoing interval.
         let frames = &self.frames.entries;
         let mut left = frames[..split].iter().rev().filter(|f| f.declarations.contains(id));
         let mut right = frames[split..].iter().filter(|f| f.declarations.contains(id));
+        // A missing boundary is a neutral additive keyframe with linear easing.
+        let opacity = id == PropertyDeclarationId::Longhand(LonghandId::Opacity);
         let (from, to) = if self.progress >= 1.0 {
             let last = left.next()?;
-            if last.computed_offset != 1.0 { return None; }
-            let prior = left.next().filter(|f| f.computed_offset != 1.0).unwrap_or(last);
-            (prior, last)
+            if last.computed_offset != 1.0 {
+                (Some(last), None)
+            } else {
+                let prior = match left.next() {
+                    Some(frame) if frame.computed_offset == 1.0 => Some(last),
+                    None if !opacity => Some(last),
+                    frame => frame,
+                };
+                (prior, Some(last))
+            }
         } else if self.progress < 0.0 {
             let first = right.next()?;
-            if first.computed_offset != 0.0 { return None; }
-            (first, right.next()?)
+            if first.computed_offset != 0.0 {
+                (None, Some(first))
+            } else {
+                (Some(first), right.next())
+            }
         } else {
-            (left.next()?, right.next()?)
+            (left.next(), right.next())
         };
-        let (start, _) = from.declarations.get(id)?;
-        let (end, _) = to.declarations.get(id)?;
-        let mut endpoint = |frame: &Keyframe, declaration: &PropertyDeclaration| {
-            if !matches!(frame.composite, Composite::Replace)
-                && !(self.replace && matches!(frame.composite, Composite::Auto))
-            {
+        if !opacity && (from.is_none() || to.is_none()) {
+            return None;
+        }
+        let mut endpoint = |frame: Option<&Keyframe>| {
+            let Some(frame) = frame else {
+                return opacity.then(|| AnimationValue::Opacity(underlying()));
+            };
+            let (declaration, _) = frame.declarations.get(id)?;
+            let replace = match frame.composite {
+                Composite::Auto => self.replace,
+                Composite::Replace => true,
+                Composite::Add | Composite::Accumulate => false,
+            };
+            if !replace && !opacity {
                 return None;
             }
             match declaration {
@@ -173,25 +198,30 @@ impl SampledEffect {
                 initial,
                 &mut AttributeTracker::new_dummy(),
             )?;
-            if matches!(&value, AnimationValue::Opacity(number) if !number.is_finite()) {
-                return None;
+            if let AnimationValue::Opacity(number) = value {
+                let number = if replace { number } else { underlying() + number };
+                return number.is_finite().then_some(AnimationValue::Opacity(number));
             }
             // Stylo requires matching variants when calling Animate::animate.
             (value.id() == id).then_some(value)
         };
         // Accumulate the track's final value onto each endpoint before easing.
         let accumulated = if self.accumulate > 0 {
-            let last = self.frames.entries.last()?;
-            let (declaration, _) = last.declarations.get(id)?;
-            if matches!(declaration, PropertyDeclaration::Transform(_)) {
+            if id == PropertyDeclarationId::Longhand(LonghandId::Transform) {
                 return None;
             }
-            Some(endpoint(last, declaration)?)
+            let last = if opacity {
+                frames.iter().rev().take_while(|f| f.computed_offset == 1.0)
+                    .find(|f| f.declarations.contains(id))
+            } else {
+                frames.last()
+            };
+            Some(endpoint(last)?)
         } else {
             None
         };
-        let mut endpoint = |frame: &Keyframe, declaration: &PropertyDeclaration| {
-            let value = endpoint(frame, declaration)?;
+        let mut endpoint = |frame: Option<&Keyframe>| {
+            let value = endpoint(frame)?;
             match &accumulated {
                 Some(last) => last
                     .animate(
@@ -204,23 +234,27 @@ impl SampledEffect {
                 None => Some(value),
             }
         };
-        let start = endpoint(from, start)?;
-        let span = to.computed_offset - from.computed_offset;
+        let start_offset = from.map_or(0.0, |f| f.computed_offset);
+        let span = to.map_or(1.0, |f| f.computed_offset) - start_offset;
         if span == 0.0 && (self.progress >= 1.0 || self.progress < 0.0) {
-            return Some(start);
+            return endpoint(from);
         }
         if !span.is_finite() || span <= 0.0 {
             return None;
         }
-        let local = (self.progress - from.computed_offset) / span;
-        let progress = from.easing.calculate_output(local, BeforeFlag::Unset, 1e-7);
+        let local = (self.progress - start_offset) / span;
+        let progress = from.map_or(local, |f| f.easing.calculate_output(local, BeforeFlag::Unset, 1e-7));
         if !(progress as f32).is_finite() {
             return None;
         }
+        if opacity && progress == 1.0 {
+            return endpoint(to);
+        }
+        let start = endpoint(from)?;
         if progress == 0.0 {
             return Some(start);
         }
-        let end = endpoint(to, end)?;
+        let end = endpoint(to)?;
         if progress == 1.0 {
             return Some(end);
         }
@@ -263,9 +297,11 @@ pub(crate) fn animation_rule<'a>(
     author: &SharedRwLock,
     mut values: AnimationValueMap,
     effects: impl Iterator<Item = &'a SampledEffect>,
+    base_opacity: impl FnOnce() -> f32,
 ) -> Option<ServoArc<Locked<PropertyDeclarationBlock>>> {
+    let base_opacity = std::cell::LazyCell::new(base_opacity);
     for effect in effects {
-        effect.apply(shared, parent, &mut values);
+        effect.apply(shared, parent, &mut values, &|| *base_opacity);
     }
     if values.is_empty() {
         return None;
