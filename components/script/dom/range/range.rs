@@ -340,8 +340,12 @@ impl Range {
 
     fn text_rects(window: &Window, text: &Text, from: u32, to: u32) -> layout_api::CSSPixelRectVec {
         let node = text.upcast::<Node>();
-        let range = if from == 0 && to == node.len() {
+        let length = node.len();
+        let range = if from == 0 && to == length {
             None
+        } else if text.upcast::<CharacterData>().data().len() == length as usize {
+            // Only ASCII has equal UTF-8 byte and UTF-16 code unit counts.
+            Some(from as usize..to as usize)
         } else {
             let data = text.upcast::<CharacterData>().data();
             // A boundary inside a surrogate pair includes the entire character.

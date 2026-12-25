@@ -106,4 +106,29 @@ test(t => {
     assert_equals(range.getClientRects()[0].top, before.getClientRects()[0].bottom);
   }
 }, 'Fractional spacer heights preserve shared edges and integral Range sizes');
+
+test(t => {
+  const line = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => line.remove());
+  line.style.cssText = 'font:20px monospace;white-space:pre';
+  const range = document.createRange();
+  for (const suffix of ['xyz', 'x😀z', 'xe\u0301z']) {
+    line.textContent = 'a'.repeat(128) + suffix;
+    const node = line.firstChild;
+    range.selectNodeContents(node);
+    const full = range.getBoundingClientRect();
+    range.setStart(node, 129);
+    range.setEnd(node, node.length - 1);
+    const middle = range.getBoundingClientRect();
+    assert_greater_than(middle.width, 0);
+    range.setStart(node, 0);
+    range.setEnd(node, 129);
+    assert_approx_equals(middle.left, range.getBoundingClientRect().right, 0.1);
+    range.setStart(node, node.length - 1);
+    range.setEnd(node, node.length);
+    const last = range.getBoundingClientRect();
+    assert_approx_equals(middle.right, last.left, 0.1);
+    assert_approx_equals(last.right, full.right, 0.1);
+  }
+}, 'Short selections near a line end include complete clusters and share edges');
 </script>

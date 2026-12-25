@@ -230,6 +230,9 @@ pub(crate) fn caret_source(
     let text = source.text_content();
     let run = run.borrow();
     let style = run.inline_styles.style.borrow();
+    if range.len() == text.len() && style.clone_text_transform().case() == TextTransformCase::None {
+        return Some((source.opaque(), target.try_into().ok()?));
+    }
     let mut low = 0;
     let mut high = text.chars().count();
     if range.len() == high && style.clone_text_transform().case() == TextTransformCase::None {
@@ -275,12 +278,18 @@ pub(crate) fn process_text_rects_request(
     let (start, end) = if let Some(Range { start, end }) = range {
         // Replay only partial selections. WhitespaceCollapse::count counts the input.
         let text = node.text_content();
-        let to_ifc = |offset| {
-            let length = rendered_prefix(&text, offset, &style, *trim, *boundary);
-            (node_range.start + length).min(node_range.end)
-        };
-        let from = to_ifc(start);
-        (from, if start == end { from } else { to_ifc(end) })
+        // Without case conversion, collapsing can only shorten the source.
+        // Equality with the byte length proves every boundary maps directly.
+        if node_range.len() == text.len() && style.clone_text_transform().case() == TextTransformCase::None {
+            (node_range.start + start, node_range.start + end)
+        } else {
+            let to_ifc = |offset| {
+                let length = rendered_prefix(&text, offset, &style, *trim, *boundary);
+                (node_range.start + length).min(node_range.end)
+            };
+            let from = to_ifc(start);
+            (from, if start == end { from } else { to_ifc(end) })
+        }
     } else {
         (node_range.start, node_range.end)
     };
@@ -544,12 +553,42 @@ fn text_range_rect(text: &TextFragment, start: usize, end: usize) -> Option<Rect
     let mut bounds: Option<(Au, Au)> = None;
     for slice in &text.glyphs {
         let next = index + slice.character_count();
-        if start > next || (start == next && start != end) {
-            advance += slice.total_advance() +
+        let slice_width = || {
+            slice.total_advance() +
                 text.justification_adjustment
-                    .scale_by(slice.total_word_separators() as f32);
+                    .scale_by(slice.total_word_separators() as f32)
+        };
+        if start > next || (start == next && start != end) {
+            advance += slice_width();
             index = next;
             continue;
+        }
+        // Start from the cached right edge for short LTR suffixes. A cluster's
+        // continuation glyphs precede its character count when walking backward.
+        if !text.is_rtl && start < end && end <= next && start > index + (next - index) / 2 {
+            let mut right = advance + slice_width();
+            let mut left = right;
+            let mut cursor = next;
+            for glyph in slice.glyphs().rev() {
+                left -= glyph.advance();
+                if glyph.char_is_word_separator() {
+                    left -= text.justification_adjustment;
+                }
+                let count = glyph.character_count();
+                if count == 0 {
+                    continue;
+                }
+                cursor -= count;
+                if cursor < end {
+                    let (min, max) = bounds.unwrap_or((right, right));
+                    bounds = Some((min.min(left), max.max(left)));
+                }
+                if cursor <= start {
+                    break;
+                }
+                right = left;
+            }
+            break;
         }
         // Slices are in logical order, but glyphs within a slice are stored
         // left-to-right. Include every glyph of a partially selected cluster.
