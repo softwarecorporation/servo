@@ -4945,6 +4945,9 @@ impl VirtualMethods for Element {
 
         if let Some(f) = self.as_maybe_form_control() {
             f.bind_form_control_to_tree(cx);
+            if self.state().contains(ElementState::INVALID) {
+                HTMLFieldSetElement::update_ancestor_validity(cx, context.parent);
+            }
         }
 
         if let Some(ref shadow_root) = self.shadow_root() {
@@ -4962,10 +4965,10 @@ impl VirtualMethods for Element {
         self.super_type().unwrap().unbind_from_tree(cx, context);
 
         if let Some(f) = self.as_maybe_form_control() {
-            // TODO: The valid state of ancestors might be wrong if the form control element
-            // has a fieldset ancestor, for instance: `<form><fieldset><input>`,
-            // if `<input>` is unbound, `<form><fieldset>` should trigger a call to `update_validity()`.
             f.unbind_form_control_from_tree(cx);
+            if self.state().contains(ElementState::INVALID) {
+                HTMLFieldSetElement::update_ancestor_validity(cx, context.parent);
+            }
         }
 
         if !context.tree_is_in_a_document_tree && !context.tree_is_in_a_shadow_tree {

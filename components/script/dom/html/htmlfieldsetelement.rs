@@ -71,6 +71,15 @@ impl HTMLFieldSetElement {
         )
     }
 
+    pub(crate) fn update_ancestor_validity(cx: &mut JSContext, parent: &Node) {
+        for fieldset in parent
+            .inclusive_ancestors(ShadowIncluding::No)
+            .filter_map(DomRoot::downcast::<HTMLFieldSetElement>)
+        {
+            fieldset.update_validity(cx);
+        }
+    }
+
     pub(crate) fn update_validity(&self, cx: &mut JSContext) {
         let has_invalid_child = self
             .upcast::<Node>()

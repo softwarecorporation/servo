@@ -14,6 +14,7 @@ use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 use stylo_dom::ElementState;
 
 use crate::dom::bindings::codegen::Bindings::ElementInternalsBinding::ValidityStateFlags;
+use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::ValidityStateBinding::ValidityStateMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot};
@@ -163,6 +164,7 @@ impl ValidityState {
     }
 
     pub(crate) fn update_pseudo_classes(&self, cx: &mut JSContext) {
+        let was_invalid = self.element.state().contains(ElementState::INVALID);
         if self.element.is_instance_validatable() {
             let is_valid = self.invalid_flags.get().is_empty();
             self.element.set_state(ElementState::VALID, is_valid);
@@ -175,19 +177,20 @@ impl ValidityState {
             self.update_user_pseudo_classes();
         }
 
+        // Only transitions into or out of :invalid affect the aggregate result.
+        // Tree insertion and removal update membership independently.
+        if was_invalid == self.element.state().contains(ElementState::INVALID) {
+            return;
+        }
+
         if let Some(form_control) = self.element.as_maybe_form_control() &&
             let Some(form_owner) = form_control.form_owner()
         {
             form_owner.update_validity(cx);
         }
 
-        if let Some(fieldset) = self
-            .element
-            .upcast::<Node>()
-            .ancestors()
-            .find_map(DomRoot::downcast::<HTMLFieldSetElement>)
-        {
-            fieldset.update_validity(cx);
+        if let Some(parent) = self.element.upcast::<Node>().GetParentNode() {
+            HTMLFieldSetElement::update_ancestor_validity(cx, &parent);
         }
     }
 }
