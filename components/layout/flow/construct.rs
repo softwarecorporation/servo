@@ -69,6 +69,36 @@ struct BlockLevelJob<'dom> {
     kind: BlockLevelCreator,
 }
 
+struct BlockLevelJobContinuation<'dom> {
+    info: NodeAndStyleInfo<'dom>,
+    box_slot: BoxSlot<'dom>,
+    remaining: std::vec::IntoIter<BlockLevelJob<'dom>>,
+    completed: Vec<ArcRefCell<BlockLevelBox>>,
+}
+
+enum BlockContainerConstruction<'dom> {
+    Ready(BlockContainer),
+    BlockLevelJobs(Vec<BlockLevelJob<'dom>>),
+}
+
+impl BlockContainerConstruction<'_> {
+    fn finish(self, context: &LayoutContext) -> BlockContainer {
+        let jobs = match self {
+            Self::Ready(contents) => return contents,
+            Self::BlockLevelJobs(jobs) => jobs,
+        };
+
+        let block_level_boxes = if context.should_parallelize(jobs.len()) {
+            jobs.into_par_iter()
+                .map(|job| job.finish(context))
+                .collect()
+        } else {
+            jobs.into_iter().map(|job| job.finish(context)).collect()
+        };
+        BlockContainer::BlockLevelBoxes(block_level_boxes)
+    }
+}
+
 pub(crate) enum BlockLevelCreator {
     SameFormattingContextBlock(IntermediateBlockContainer),
     Independent {
@@ -209,6 +239,16 @@ impl BlockContainer {
         propagated_data: PropagatedBoxTreeData,
         is_list_item: bool,
     ) -> BlockContainer {
+        Self::prepare(context, info, contents, propagated_data, is_list_item).finish(context)
+    }
+
+    fn prepare<'dom>(
+        context: &LayoutContext,
+        info: &NodeAndStyleInfo<'dom>,
+        contents: NonReplacedContents,
+        propagated_data: PropagatedBoxTreeData,
+        is_list_item: bool,
+    ) -> BlockContainerConstruction<'dom> {
         let mut builder = BlockContainerBuilder::new(context, info, propagated_data);
 
         if is_list_item &&
@@ -227,7 +267,7 @@ impl BlockContainer {
         }
 
         contents.traverse(context, info, &mut builder);
-        builder.finish()
+        builder.finish_contents()
     }
 }
 
@@ -276,7 +316,12 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
         )
     }
 
-    pub(crate) fn finish(mut self) -> BlockContainer {
+    pub(crate) fn finish(self) -> BlockContainer {
+        let context = self.context;
+        self.finish_contents().finish(context)
+    }
+
+    fn finish_contents(mut self) -> BlockContainerConstruction<'dom> {
         debug_assert!(!self.currently_processing_inline_box());
 
         self.finish_anonymous_table_if_needed();
@@ -286,28 +331,14 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
             // and child blocks OR this block was a single inline formatting context. In the latter case, we
             // just return the inline formatting context as the block itself.
             if self.block_level_boxes.is_empty() {
-                return BlockContainer::InlineFormattingContext(inline_formatting_context);
+                return BlockContainerConstruction::Ready(BlockContainer::InlineFormattingContext(
+                    inline_formatting_context,
+                ));
             }
             self.push_block_level_job_for_inline_formatting_context(inline_formatting_context);
         }
 
-        let context = self.context;
-        let block_level_boxes = if self
-            .context
-            .should_parallelize(self.block_level_boxes.len())
-        {
-            self.block_level_boxes
-                .into_par_iter()
-                .map(|block_level_job| block_level_job.finish(context))
-                .collect()
-        } else {
-            self.block_level_boxes
-                .into_iter()
-                .map(|block_level_job| block_level_job.finish(context))
-                .collect()
-        };
-
-        BlockContainer::BlockLevelBoxes(block_level_boxes)
+        BlockContainerConstruction::BlockLevelJobs(self.block_level_boxes)
     }
 
     fn finish_anonymous_table_if_needed(&mut self) {
@@ -729,108 +760,173 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
     }
 }
 
-impl BlockLevelJob<'_> {
+impl<'dom> BlockLevelJob<'dom> {
     fn finish(self, context: &LayoutContext) -> ArcRefCell<BlockLevelBox> {
-        let info = &self.info;
+        let mut job = self;
+        let mut pending: Vec<BlockLevelJobContinuation<'dom>> = Vec::new();
 
-        // If this `BlockLevelBox` exists, it has been laid out before and is
-        // reusable.
-        if let Some(block_level_box) = match &*self.box_slot.slot.borrow() {
-            Some(LayoutBox::BlockLevel(block_level_box)) => Some(block_level_box.clone()),
-            _ => None,
-        } {
-            return block_level_box;
-        }
+        'jobs: loop {
+            let Self {
+                info: job_info,
+                box_slot,
+                propagated_data,
+                kind,
+            } = job;
+            let info = &job_info;
 
-        let block_level_box = match self.kind {
-            BlockLevelCreator::SameFormattingContextBlock(intermediate_block_container) => {
-                let contents = intermediate_block_container.finish(context, info);
-                let contains_floats = contents.contains_floats();
-
-                let base = LayoutBoxBase::new(info.into(), info.style.clone());
-                base.set_subtree_size(contents.subtree_size() + 1);
-
-                ArcRefCell::new(BlockLevelBox::SameFormattingContextBlock(
-                    SameFormattingContextBlock::new(base, contents, contains_floats),
-                ))
-            },
-            BlockLevelCreator::Independent {
-                display_inside,
-                contents,
-            } => {
-                let context = IndependentFormattingContext::construct(
-                    context,
-                    info,
-                    display_inside,
-                    contents,
-                    self.propagated_data,
-                );
-                ArcRefCell::new(BlockLevelBox::Independent(context))
-            },
-            BlockLevelCreator::OutOfFlowAbsolutelyPositionedBox {
-                display_inside,
-                contents,
-            } => ArcRefCell::new(BlockLevelBox::OutOfFlowAbsolutelyPositionedBox(
-                ArcRefCell::new(AbsolutelyPositionedBox::construct(
-                    context,
-                    info,
-                    display_inside,
-                    contents,
-                )),
-            )),
-            BlockLevelCreator::OutOfFlowFloatBox {
-                display_inside,
-                contents,
-            } => ArcRefCell::new(BlockLevelBox::OutOfFlowFloatBox(FloatBox::construct(
-                context,
-                info,
-                display_inside,
-                contents,
-                self.propagated_data,
-            ))),
-            BlockLevelCreator::OutsideMarker {
-                contents,
-                list_item_style,
-            } => {
-                let contents = NonReplacedContents::OfPseudoElement(contents);
-                let block_container = BlockContainer::construct(
-                    context,
-                    info,
-                    contents,
-                    self.propagated_data,
-                    false, /* is_list_item */
-                );
-                // An outside ::marker must establish a BFC, and can't contain floats.
-                let block_formatting_context = BlockFormattingContext {
-                    contents: block_container,
-                    contains_floats: false,
+            // Reuse must be checked before traversing any deferred contents.
+            let reusable = match &*box_slot.slot.borrow() {
+                Some(LayoutBox::BlockLevel(block_level_box)) => Some(block_level_box.clone()),
+                _ => None,
+            };
+            let mut block_level_box = if let Some(block_level_box) = reusable {
+                block_level_box
+            } else {
+                let block_level_box = match kind {
+                    BlockLevelCreator::SameFormattingContextBlock(intermediate_block_container) => {
+                        let contents = match intermediate_block_container.prepare(context, info) {
+                            BlockContainerConstruction::BlockLevelJobs(jobs)
+                                if jobs.len() == 1 ||
+                                    (!jobs.is_empty() && !context.should_parallelize(jobs.len())) =>
+                            {
+                                // Keep sequential ancestors on the heap, but leave parallel
+                                // child lists on the existing Rayon path.
+                                let completed = Vec::with_capacity(jobs.len());
+                                let mut remaining = jobs.into_iter();
+                                let next = remaining.next().expect("Child jobs are not empty");
+                                pending.push(BlockLevelJobContinuation {
+                                    info: job_info,
+                                    box_slot,
+                                    remaining,
+                                    completed,
+                                });
+                                job = next;
+                                continue 'jobs;
+                            },
+                            construction => construction.finish(context),
+                        };
+                        Self::finish_same_formatting_context(info, contents)
+                    },
+                    BlockLevelCreator::Independent {
+                        display_inside,
+                        contents,
+                    } => {
+                        let context = IndependentFormattingContext::construct(
+                            context,
+                            info,
+                            display_inside,
+                            contents,
+                            propagated_data,
+                        );
+                        ArcRefCell::new(BlockLevelBox::Independent(context))
+                    },
+                    BlockLevelCreator::OutOfFlowAbsolutelyPositionedBox {
+                        display_inside,
+                        contents,
+                    } => ArcRefCell::new(BlockLevelBox::OutOfFlowAbsolutelyPositionedBox(
+                        ArcRefCell::new(AbsolutelyPositionedBox::construct(
+                            context,
+                            info,
+                            display_inside,
+                            contents,
+                        )),
+                    )),
+                    BlockLevelCreator::OutOfFlowFloatBox {
+                        display_inside,
+                        contents,
+                    } => ArcRefCell::new(BlockLevelBox::OutOfFlowFloatBox(FloatBox::construct(
+                        context,
+                        info,
+                        display_inside,
+                        contents,
+                        propagated_data,
+                    ))),
+                    BlockLevelCreator::OutsideMarker {
+                        contents,
+                        list_item_style,
+                    } => {
+                        let contents = NonReplacedContents::OfPseudoElement(contents);
+                        let block_container = BlockContainer::construct(
+                            context,
+                            info,
+                            contents,
+                            propagated_data,
+                            false, /* is_list_item */
+                        );
+                        // An outside ::marker must establish a BFC, and can't contain floats.
+                        let block_formatting_context = BlockFormattingContext {
+                            contents: block_container,
+                            contains_floats: false,
+                        };
+                        ArcRefCell::new(BlockLevelBox::OutsideMarker(OutsideMarker {
+                            context: IndependentFormattingContext::new(
+                                LayoutBoxBase::new(info.into(), info.style.clone()),
+                                IndependentFormattingContextContents::Flow(
+                                    block_formatting_context,
+                                ),
+                                propagated_data,
+                            ),
+                            list_item_style,
+                        }))
+                    },
+                    BlockLevelCreator::AnonymousTable { table_block } => table_block,
                 };
-                ArcRefCell::new(BlockLevelBox::OutsideMarker(OutsideMarker {
-                    context: IndependentFormattingContext::new(
-                        LayoutBoxBase::new(info.into(), info.style.clone()),
-                        IndependentFormattingContextContents::Flow(block_formatting_context),
-                        self.propagated_data,
-                    ),
-                    list_item_style,
-                }))
-            },
-            BlockLevelCreator::AnonymousTable { table_block } => table_block,
-        };
-        self.box_slot
-            .set(LayoutBox::BlockLevel(block_level_box.clone()));
-        block_level_box
+                box_slot.set(LayoutBox::BlockLevel(block_level_box.clone()));
+                block_level_box
+            };
+
+            loop {
+                let Some(parent) = pending.last_mut() else {
+                    return block_level_box;
+                };
+                parent.completed.push(block_level_box);
+                if let Some(next) = parent.remaining.next() {
+                    job = next;
+                    continue 'jobs;
+                }
+
+                let parent = pending.pop().expect("The parent continuation exists");
+                block_level_box = Self::finish_same_formatting_context(
+                    &parent.info,
+                    BlockContainer::BlockLevelBoxes(parent.completed),
+                );
+                parent
+                    .box_slot
+                    .set(LayoutBox::BlockLevel(block_level_box.clone()));
+            }
+        }
+    }
+
+    fn finish_same_formatting_context(
+        info: &NodeAndStyleInfo<'_>,
+        contents: BlockContainer,
+    ) -> ArcRefCell<BlockLevelBox> {
+        let contains_floats = contents.contains_floats();
+
+        let base = LayoutBoxBase::new(info.into(), info.style.clone());
+        base.set_subtree_size(contents.subtree_size() + 1);
+
+        ArcRefCell::new(BlockLevelBox::SameFormattingContextBlock(
+            SameFormattingContextBlock::new(base, contents, contains_floats),
+        ))
     }
 }
 
 impl IntermediateBlockContainer {
-    fn finish(self, context: &LayoutContext, info: &NodeAndStyleInfo<'_>) -> BlockContainer {
+    fn prepare<'dom>(
+        self,
+        context: &LayoutContext,
+        info: &NodeAndStyleInfo<'dom>,
+    ) -> BlockContainerConstruction<'dom> {
         match self {
             IntermediateBlockContainer::Deferred {
                 contents,
                 propagated_data,
                 is_list_item,
-            } => BlockContainer::construct(context, info, contents, propagated_data, is_list_item),
-            IntermediateBlockContainer::InlineFormattingContext(block_container) => block_container,
+            } => BlockContainer::prepare(context, info, contents, propagated_data, is_list_item),
+            IntermediateBlockContainer::InlineFormattingContext(block_container) => {
+                BlockContainerConstruction::Ready(block_container)
+            },
         }
     }
 }
