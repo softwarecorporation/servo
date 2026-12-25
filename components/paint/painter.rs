@@ -1053,10 +1053,17 @@ impl Painter {
         is_animated_image: bool,
     ) -> ImageData {
         match data {
-            SerializableImageData::Animation { poster, source } => {
+            SerializableImageData::Animation {
+                poster,
+                source,
+                frame_count,
+            } => {
                 let poster = poster.into_arc_vec();
-                let player =
-                    embedder_traits::AnimationPlayer::new(source.into_arc_vec(), poster.clone());
+                let player = embedder_traits::AnimationPlayer::new(
+                    source.into_arc_vec(),
+                    poster.clone(),
+                    frame_count,
+                );
                 self.animation_image_cache
                     .insert(key, CachedAnimation::Deferred(player));
                 ImageData::Raw(poster)

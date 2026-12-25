@@ -33,17 +33,19 @@ pub struct AnimationPlayer {
     first: Arc<Vec<u8>>,
     current: Arc<Vec<u8>>,
     index: usize,
+    frame_count: usize,
     decoder: Option<Frames<'static>>,
     failed_at: Option<usize>,
 }
 
 impl AnimationPlayer {
-    pub fn new(source: Arc<Vec<u8>>, first: Arc<Vec<u8>>) -> Self {
+    pub fn new(source: Arc<Vec<u8>>, first: Arc<Vec<u8>>, frame_count: usize) -> Self {
         Self {
             source,
             first: first.clone(),
             current: first,
             index: 0,
+            frame_count,
             decoder: None,
             failed_at: None,
         }
@@ -95,7 +97,9 @@ impl AnimationPlayer {
                 self.index = index;
             }
         }
-        self.decoder = Some(decoder);
+        // After the last frame, a loop or backward seek starts a fresh decoder.
+        // Keep the displayed pixels, but release the decoder's disposal canvas.
+        self.decoder = (target + 1 < self.frame_count).then_some(decoder);
         Some(self.current.clone())
     }
 }
@@ -231,8 +235,11 @@ mod tests {
                 image.webrender_image_descriptor_and_data_for_frame(0);
             assert!(cache);
             assert_eq!(descriptor.offset, 0);
-            let mut player =
-                AnimationPlayer::new(source.to_shared().into_arc_vec(), poster.into_arc_vec());
+            let mut player = AnimationPlayer::new(
+                source.to_shared().into_arc_vec(),
+                poster.into_arc_vec(),
+                image.frames.len(),
+            );
             assert_eq!(player.frame(0).unwrap(), image.bytes);
             assert!(player.decoder.is_none());
             let mut reference = player.start().unwrap().collect_frames().unwrap();
@@ -244,6 +251,10 @@ mod tests {
                 assert_eq!(metadata.delay, Some(frame.delay().into()));
                 rgba8_premultiply_inplace(frame.buffer_mut());
                 let actual = player.frame(metadata.byte_range.start).unwrap();
+                assert_eq!(
+                    player.decoder.is_some(),
+                    index > 0 && index + 1 < image.frames.len()
+                );
                 assert_eq!(&*actual, frame.buffer().as_raw());
                 assert!(Arc::ptr_eq(&actual, &player.frame(index).unwrap()));
                 assert!(previous.upgrade().is_none());
@@ -267,7 +278,8 @@ mod tests {
             Some(Duration::from_millis(100))
         );
         let source = image.animation.as_ref().unwrap();
-        let mut player = AnimationPlayer::new(source.0.clone(), image.bytes.clone());
+        let mut player =
+            AnimationPlayer::new(source.0.clone(), image.bytes.clone(), image.frames.len());
         assert!(player.frame(1).is_none());
         assert!(player.frame(1).is_none());
         assert_eq!(player.frame(0).unwrap(), image.bytes);

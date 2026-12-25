@@ -195,6 +195,7 @@ fn set_webrender_image_key(
         Some(animation) => SerializableImageData::Animation {
             poster: ipc_shared_memory,
             source: animation.to_shared(),
+            frame_count: image.frames.len(),
         },
         None => SerializableImageData::Raw(ipc_shared_memory),
     };

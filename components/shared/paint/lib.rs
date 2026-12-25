@@ -785,6 +785,7 @@ pub enum SerializableImageData {
     Animation {
         poster: GenericSharedMemory,
         source: GenericSharedMemory,
+        frame_count: usize,
     },
 }
 

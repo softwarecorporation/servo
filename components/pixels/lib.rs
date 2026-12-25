@@ -420,7 +420,9 @@ impl RasterImage {
         let bytes = if index != 0
             && let Some(source) = &self.animation
         {
-            let bytes = AnimationPlayer::new(source.0.clone(), self.bytes.clone()).frame(index)?;
+            let bytes =
+                AnimationPlayer::new(source.0.clone(), self.bytes.clone(), self.frames.len())
+                    .frame(index)?;
             Cow::Owned(Arc::unwrap_or_clone(bytes))
         } else {
             Cow::Borrowed(self.bytes.get(frame.byte_range.clone())?)
