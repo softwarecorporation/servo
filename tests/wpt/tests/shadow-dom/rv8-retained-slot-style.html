@@ -1,0 +1,42 @@
+<!doctype html>
+<title>Retained computed styles follow slot assignment before and after layout</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const mode of ['named', 'manual']) {
+  test(t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    const root = host.attachShadow({mode: 'open', slotAssignment: mode});
+    root.innerHTML = '<slot><section><b></b></section></slot>';
+    const slot = root.firstChild;
+    const child = document.createElement('div');
+    const leaf = child.appendChild(document.createElement('i'));
+    const fallbackLeaf = root.querySelector('b');
+    const fallback = getComputedStyle(fallbackLeaf);
+    const assigned = getComputedStyle(leaf);
+    function check(active) {
+      for (const flush of [false, true]) {
+        if (flush) void host.offsetWidth;
+        assert_equals(child.assignedSlot, active ? slot : null);
+        assert_not_equals((active ? assigned : fallback).item(0), '');
+        assert_equals(assigned.item(0), getComputedStyle(leaf).item(0), 'assigned descendant');
+        assert_equals(fallback.item(0), getComputedStyle(fallbackLeaf).item(0), 'fallback descendant');
+      }
+    }
+    check(false);
+    host.appendChild(child);
+    if (mode === 'manual') slot.assign(child);
+    check(true);
+    if (mode === 'manual') slot.assign();
+    else slot.name = 'other';
+    check(false);
+    if (mode === 'manual') slot.assign(child);
+    else child.slot = 'other';
+    check(true);
+    child.remove();
+    check(false);
+  }, `Retained computed styles with ${mode} slots`);
+}
+</script>

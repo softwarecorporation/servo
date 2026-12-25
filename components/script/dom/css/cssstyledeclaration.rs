@@ -47,6 +47,7 @@ pub(crate) struct CSSStyleDeclaration {
     pseudo: Option<PseudoElement>,
     #[no_trace]
     custom_names: RefCell<Option<Box<LayoutValue<Vec<Name>>>>>,
+    flat_tree_version: RefCell<Option<LayoutValue<u64>>>,
 }
 
 #[derive(JSTraceable, MallocSizeOf)]
@@ -272,6 +273,7 @@ impl CSSStyleDeclaration {
             readonly: modification_access == CSSModificationAccess::Readonly,
             pseudo,
             custom_names: RefCell::default(),
+            flat_tree_version: RefCell::default(),
         }
     }
 
@@ -292,11 +294,24 @@ impl CSSStyleDeclaration {
             return None;
         };
         let node = element.upcast::<Node>();
-        if !node.is_in_flat_tree() {
+        if !node.is_connected() {
             return None;
         }
         let document = node.owner_doc();
         let context = document.browsing_context()?;
+        if document.has_shadow_roots() {
+            // Hidden slot fallback can retain style data after layout. Reuse only a
+            // successful walk in this window, before any DOM or assignment change.
+            let version = document.upcast::<Node>().inclusive_descendants_version();
+            let window = document.window();
+            let mut cached = self.flat_tree_version.borrow_mut();
+            if cached.as_ref().and_then(|entry| entry.get_for_window(window)) != Some(&version) {
+                if !node.is_in_flat_tree() {
+                    return None;
+                }
+                *cached = Some(window.cache_layout_value(version));
+            }
+        }
         if let Some(frame) = context.frame_element() {
             // Flush before checking the frame's box or reusing cached custom property names.
             document.window().sync_iframe_viewport_for_style();
