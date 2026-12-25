@@ -73,9 +73,20 @@ impl Range {
             return None;
         }
 
-        self.ancestor_for_effectively_contained()
-            .traverse_preorder(ShadowIncluding::No)
-            .find(|child| child.is_formattable(no_gc) && self.is_effectively_contained_node(child))
+        // Only text, images and breaks are formattable. Check the partial
+        // text endpoints in tree order around the fully selected interval.
+        let start = self.start_container();
+        if start.is::<Text>() && self.start_offset() < start.len() && start.is_formattable(no_gc) {
+            return Some(start);
+        }
+        let end = self.end_container();
+        if start == end && start.is::<Text>() {
+            return None;
+        }
+        if let Some(node) = self.contained_subtrees(|node| node.is_formattable(no_gc)).next() {
+            return Some(node);
+        }
+        (end.is::<Text>() && self.end_offset() != 0 && end.is_formattable(no_gc)).then_some(end)
     }
 
     pub(crate) fn for_each_effectively_contained_child<Callback: FnMut(&Node)>(
