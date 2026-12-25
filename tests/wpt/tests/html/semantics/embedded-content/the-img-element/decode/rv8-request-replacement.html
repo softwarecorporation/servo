@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Replacing a decoding image with a cached resource</title>
+<link rel=help href="https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode">
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<body>
+<script>
+promise_test(async t => {
+  const warm = new Image();
+  warm.src = '/images/blue.png';
+  await warm.decode();
+  const img = new Image();
+  img.src = '/images/green.png?cold-' + Math.random();
+  const old = img.decode();
+  await Promise.resolve();
+  img.src = warm.src;
+  assert_true(img.complete, 'replacement must be cached');
+  await Promise.all([promise_rejects_dom(t, 'EncodingError', old), img.decode()]);
+}, 'A synchronous cache hit cannot fulfill an earlier request’s decode');
+</script>

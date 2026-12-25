@@ -635,10 +635,10 @@ impl HTMLImageElement {
         request.metadata = None;
         request.current_pixel_density = None;
 
-        if matches!(state, State::Broken) {
+        // CompletelyAvailable here belongs to a synchronous cache replacement,
+        // not the aborted request whose decode promises are still outstanding.
+        if matches!(state, State::Broken | State::CompletelyAvailable) {
             self.reject_image_decode_promises();
-        } else if matches!(state, State::CompletelyAvailable) {
-            self.resolve_image_decode_promises();
         }
     }
 
