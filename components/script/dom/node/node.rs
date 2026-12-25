@@ -3079,7 +3079,13 @@ impl Node {
         // NOTE: We already have the parent.
 
         // Step 3. Let index be node’s index.
-        let index = known_index.unwrap_or_else(|| node.index());
+        let index = known_index.unwrap_or_else(|| {
+            if node.next_sibling.get().is_none() {
+                parent.children_count() - 1
+            } else {
+                node.index()
+            }
+        });
 
         // Steps 4-5 are handled in Node::unbind_from_tree.
 
