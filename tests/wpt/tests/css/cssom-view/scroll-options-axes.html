@@ -1,0 +1,38 @@
+<!doctype html>
+<title>Omitted scroll coordinates and non-finite relative offsets</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-window-scroll">
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-element-scrollby">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  body { width: 200vw; height: 200vh; }
+  #box { width: 100px; height: 100px; overflow: scroll; }
+  #box div { width: 400px; height: 400px; }
+</style>
+<div id="box"><div></div></div>
+<script>
+for (const target of [window, document.getElementById('box')]) {
+  const name = target === window ? 'Window' : 'Element';
+  const position = () => target === window ? [scrollX, scrollY] : [target.scrollLeft, target.scrollTop];
+  for (const method of ['scroll', 'scrollTo']) {
+    test(() => {
+      target.scrollTo(37, 53);
+      target[method]({top: 78});
+      assert_array_equals(position(), [37, 78]);
+      target[method]({left: 19});
+      assert_array_equals(position(), [19, 78]);
+      target[method]({});
+      assert_array_equals(position(), [19, 78]);
+      target[method]({left: NaN});
+      assert_array_equals(position(), [0, 78]);
+    }, `${name}.${method} preserves omitted coordinates but normalizes explicit NaN`);
+  }
+  test(() => {
+    target.scrollTo(37, 53);
+    target.scrollBy({top: Infinity, left: 9});
+    assert_array_equals(position(), [46, 53]);
+    target.scrollBy(NaN, -11);
+    assert_array_equals(position(), [46, 42]);
+  }, `${name}.scrollBy normalizes non-finite deltas before adding the current position`);
+}
+</script>

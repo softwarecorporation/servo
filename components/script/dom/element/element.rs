@@ -3420,8 +3420,8 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scroll>
     fn Scroll(&self, cx: &mut JSContext, options: &ScrollToOptions) {
         // Step 1
-        let left = options.left.unwrap_or(self.ScrollLeft());
-        let top = options.top.unwrap_or(self.ScrollTop());
+        let left = options.left.unwrap_or_else(|| self.ScrollLeft());
+        let top = options.top.unwrap_or_else(|| self.ScrollTop());
         self.scroll(cx, left, top, options.parent.behavior);
     }
 
@@ -3443,8 +3443,8 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollby>
     fn ScrollBy(&self, cx: &mut JSContext, options: &ScrollToOptions) {
         // Step 2
-        let delta_left = options.left.unwrap_or(0.0f64);
-        let delta_top = options.top.unwrap_or(0.0f64);
+        let delta_left = options.left.filter(|x| x.is_finite()).unwrap_or_default();
+        let delta_top = options.top.filter(|y| y.is_finite()).unwrap_or_default();
         let left = self.ScrollLeft();
         let top = self.ScrollTop();
         self.scroll(
@@ -3457,9 +3457,10 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollby>
     fn ScrollBy_(&self, cx: &mut JSContext, x: f64, y: f64) {
-        let left = self.ScrollLeft();
-        let top = self.ScrollTop();
-        self.scroll(cx, left + x, top + y, ScrollBehavior::Auto);
+        let mut options = ScrollToOptions::empty();
+        options.left = Some(x);
+        options.top = Some(y);
+        self.ScrollBy(cx, &options);
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrolltop>

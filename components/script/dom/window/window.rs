@@ -2007,11 +2007,11 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // Step 1.1: Let options be the argument.
         // Step 1.2: Let x be the value of the left dictionary member of options, if
         // present, or the viewport’s current scroll position on the x axis otherwise.
-        let x = options.left.unwrap_or(0.0) as f32;
+        let x = options.left.map_or_else(|| self.scroll_offset().x, |x| x as f32);
 
         // Step 1.3: Let y be the value of the top dictionary member of options, if
         // present, or the viewport’s current scroll position on the y axis otherwise.
-        let y = options.top.unwrap_or(0.0) as f32;
+        let y = options.top.map_or_else(|| self.scroll_offset().y, |y| y as f32);
 
         // The rest of the specification continues from `Self::scroll`.
         self.scroll(cx, x, y, options.parent.behavior);
@@ -2048,20 +2048,10 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         //   This doesn't apply here.
 
         // Step 2: Normalize non-finite values for the left and top dictionary members of options.
-        let mut options = options.clone();
-        let x = options.left.unwrap_or(0.0);
-        let x = if x.is_finite() { x } else { 0.0 };
-        let y = options.top.unwrap_or(0.0);
-        let y = if y.is_finite() { y } else { 0.0 };
-
-        // Step 3: Add the value of scrollX to the left dictionary member.
-        options.left.replace(x + self.ScrollX() as f64);
-
-        // Step 4. Add the value of scrollY to the top dictionary member.
-        options.top.replace(y + self.ScrollY() as f64);
-
-        // Step 5: Act as if the scroll() method was invoked with options as the only argument.
-        self.Scroll(cx, &options)
+        let dx = options.left.filter(|x| x.is_finite()).unwrap_or_default();
+        let dy = options.top.filter(|y| y.is_finite()).unwrap_or_default();
+        let offset = self.scroll_offset();
+        self.scroll(cx, offset.x + dx as f32, offset.y + dy as f32, options.parent.behavior);
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollby>
@@ -2463,7 +2453,10 @@ impl Window {
 
         // Step 10: If position is the same as the viewport’s current scroll position, and
         // the viewport does not have an ongoing smooth scroll, abort these steps.
-        let scroll_offset = self.scroll_offset();
+        // The scrolling area query above already flushed layout.
+        let scroll_offset = self.scroll_offset_query_with_external_scroll_id_no_reflow(
+            self.pipeline_id().root_scroll_id(),
+        );
         if x == scroll_offset.x && y == scroll_offset.y {
             return;
         }
