@@ -8680,6 +8680,7 @@ dependencies = [
  "http 1.4.2",
  "httparse",
  "icu_locid",
+ "icu_segmenter 1.5.0",
  "indexmap",
  "ipc-channel",
  "itertools 0.15.0",
