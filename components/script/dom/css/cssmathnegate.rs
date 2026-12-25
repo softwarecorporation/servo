@@ -9,7 +9,6 @@ use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
 
 use super::cssmathvalue::CSSMathValue;
 use super::cssnumericvalue::CSSNumericValue;
-use super::cssunitvalue::CSSUnitValue;
 use crate::dom::bindings::codegen::Bindings::CSSMathNegateBinding::CSSMathNegateMethods;
 use crate::dom::bindings::codegen::Bindings::CSSMathValueBinding::CSSMathOperator;
 use crate::dom::bindings::codegen::UnionTypes::DoubleOrCSSNumericValue as CSSNumberish;
@@ -35,16 +34,7 @@ impl CSSMathNegateMethods<crate::DomTypeHolder> for CSSMathNegate {
         proto: Option<HandleObject>,
         arg: CSSNumberish,
     ) -> DomRoot<Self> {
-        let value = match arg {
-            CSSNumberish::Double(number) => DomRoot::upcast(CSSUnitValue::from_valid_unit(
-                cx,
-                window,
-                None,
-                number,
-                "number".into(),
-            )),
-            CSSNumberish::CSSNumericValue(value) => value,
-        };
+        let value = CSSNumericValue::rectify(cx, window, arg);
         let object = Self {
             math: CSSMathValue::new_inherited(CSSMathOperator::Negate),
             value: Dom::from_ref(&value),

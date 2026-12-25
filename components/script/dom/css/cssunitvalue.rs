@@ -12,7 +12,7 @@ use style::typed_om::numeric_values::NoCalcNumeric;
 use style::values::specified::NoCalcResolution;
 
 use super::cssnumericvalue::CSSNumericValue;
-use crate::dom::bindings::codegen::Bindings::CSSNumericValueBinding::CSSNumericType;
+use crate::dom::bindings::codegen::Bindings::CSSNumericValueBinding::CSSNumericBaseType;
 use crate::dom::bindings::codegen::Bindings::CSSUnitValueBinding::CSSUnitValueMethods;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::num::Finite;
@@ -62,47 +62,51 @@ impl CSSUnitValue {
     }
 
     /// <https://drafts.css-houdini.org/css-typed-om-1/#create-a-type>
-    pub(super) fn numeric_type(&self) -> CSSNumericType {
-        let mut result = CSSNumericType::empty();
-        match self.unit.as_str() {
-            "number" => {},
-            "percent" => result.percent = Some(1),
-            "deg" | "grad" | "rad" | "turn" => result.angle = Some(1),
-            "ms" | "s" => result.time = Some(1),
-            "hz" | "khz" => result.frequency = Some(1),
-            "dpi" | "dpcm" | "dppx" | "x" => result.resolution = Some(1),
-            "fr" => result.flex = Some(1),
+    pub(super) fn dimension(&self) -> Option<CSSNumericBaseType> {
+        Some(match self.unit.as_str() {
+            "number" => return None,
+            "percent" => CSSNumericBaseType::Percent,
+            "deg" | "grad" | "rad" | "turn" => CSSNumericBaseType::Angle,
+            "ms" | "s" => CSSNumericBaseType::Time,
+            "hz" | "khz" => CSSNumericBaseType::Frequency,
+            "dpi" | "dpcm" | "dppx" | "x" => CSSNumericBaseType::Resolution,
+            "fr" => CSSNumericBaseType::Flex,
             // All remaining validated units are lengths, even when conversion
             // to px would require a font, viewport or container.
-            _ => result.length = Some(1),
+            _ => CSSNumericBaseType::Length,
+        })
+    }
+
+    pub(super) fn canonical(unit: &str) -> (&str, f64) {
+        // Keep WebIDL doubles throughout. Relative lengths require layout context
+        // and can only convert to themselves, even when their value is zero.
+        match unit {
+            "in" => ("px", 96.),
+            "cm" => ("px", 96. / 2.54),
+            "mm" => ("px", 96. / 25.4),
+            "q" => ("px", 96. / 101.6),
+            "pt" => ("px", 96. / 72.),
+            "pc" => ("px", 16.),
+            "turn" => ("deg", 360.),
+            "grad" => ("deg", 0.9),
+            "rad" => ("deg", 180. / std::f64::consts::PI),
+            "s" => ("ms", 1000.),
+            "khz" => ("hz", 1000.),
+            "x" => ("dppx", 1.),
+            "dpi" => ("dppx", 1. / 96.),
+            "dpcm" => ("dppx", 2.54 / 96.),
+            _ => (unit, 1.),
         }
-        result
+    }
+
+    pub(super) fn canonical_value(&self) -> (&str, f64) {
+        let (unit, scale) = Self::canonical(&self.unit);
+        (unit, *self.value.get() * scale)
     }
 
     pub(super) fn convert(&self, target: &str) -> Option<Finite<f64>> {
-        // Keep WebIDL doubles throughout. Relative lengths require layout context
-        // and can only convert to themselves, even when their value is zero.
-        fn canonical(unit: &str) -> (&str, f64) {
-            match unit {
-                "in" => ("px", 96.),
-                "cm" => ("px", 96. / 2.54),
-                "mm" => ("px", 96. / 25.4),
-                "q" => ("px", 96. / 101.6),
-                "pt" => ("px", 96. / 72.),
-                "pc" => ("px", 16.),
-                "turn" => ("deg", 360.),
-                "grad" => ("deg", 0.9),
-                "rad" => ("deg", 180. / std::f64::consts::PI),
-                "s" => ("ms", 1000.),
-                "khz" => ("hz", 1000.),
-                "x" => ("dppx", 1.),
-                "dpi" => ("dppx", 1. / 96.),
-                "dpcm" => ("dppx", 2.54 / 96.),
-                _ => (unit, 1.),
-            }
-        }
-        let (from, a) = canonical(&self.unit);
-        let (to, b) = canonical(target);
+        let (from, a) = Self::canonical(&self.unit);
+        let (to, b) = Self::canonical(target);
         if from != to {
             return None;
         }
