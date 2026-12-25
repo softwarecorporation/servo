@@ -117,13 +117,12 @@ pub(crate) fn execute_delete_command(
     // a block node that has a child with index offset − 1 and that child is a br or hr or img:
     if (node.is::<Text>() && offset != 0) ||
         (offset > 0 &&
-            node.is_block_node() &&
             node.children_unrooted(cx.no_gc())
                 .nth(offset as usize - 1)
                 .is_some_and(|child| {
                     child.is::<HTMLBRElement>() ||
-                        child.is::<HTMLHRElement>() ||
-                        child.is::<HTMLImageElement>()
+                        (node.is_block_node() &&
+                            (child.is::<HTMLHRElement>() || child.is::<HTMLImageElement>()))
                 }))
     {
         // Step 5.1. Call collapse(node, offset) on the context object's selection.

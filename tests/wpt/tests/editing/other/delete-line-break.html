@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Backspace at the start of a line deletes just one break</title>
+<link rel=help href="https://w3c.github.io/editing/docs/execCommand/#the-delete-command">
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<body>
+<script>
+for (const prefix of ['foo', '<i>foo</i>', '<p>foo</p>', 'foo<br>', 'foo<br><br>']) {
+  for (const suffix of ['bar', '<b>bar</b>']) {
+    test(t => {
+      const host = document.body.appendChild(document.createElement('div'));
+      t.add_cleanup(() => host.remove());
+      host.contentEditable = 'true';
+      host.innerHTML = prefix + '<br>' + suffix;
+      host.focus();
+      getSelection().collapse(host.lastChild.firstChild || host.lastChild, 0);
+      assert_true(document.execCommand('delete'));
+      assert_equals(host.innerHTML, prefix + suffix);
+      assert_true(getSelection().isCollapsed);
+    }, `Remove a line break between ${prefix} and ${suffix}`);
+  }
+}
+</script>

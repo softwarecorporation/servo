@@ -870,8 +870,21 @@ impl HTMLBRElement {
         {
             return false;
         }
-        // TODO: Figure out what this actually makes it have no visual effect
-        !node.is_block_node()
+        // An empty formatting wrapper can carry a placeholder when its
+        // contents were deleted. Do not merge that wrapper into the next run.
+        if node.GetParentNode().is_some_and(|parent| {
+            parent.children_count() == 1 && parent.is_inline_node() && !parent.is_editing_host()
+        }) {
+            return true;
+        }
+        // A trailing break after inline content can be removed without
+        // changing the line count. A break starting a line occupies it, and
+        // a break before more inline content separates the two runs.
+        node.is_inline_node() &&
+            node.GetPreviousSibling().is_some_and(|previous| {
+                previous.is_inline_node() && !previous.is::<HTMLBRElement>()
+            }) &&
+            node.GetNextSibling().is_none_or(|next| next.is_block_node())
     }
 }
 
