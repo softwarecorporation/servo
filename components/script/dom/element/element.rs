@@ -1350,7 +1350,15 @@ impl<'dom> LayoutDom<'dom, Element> {
             ));
         }
 
-        let width = if let Some(this) = self.downcast::<HTMLIFrameElement>() {
+        let image_button = self.is::<HTMLInputElement>() &&
+            self.get_attr_val_for_layout(&ns!(), &local_name!("type"))
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("image"));
+        let width = if image_button {
+            self.get_attr_for_layout(&ns!(), &local_name!("width"))
+                .map(AttrValue::as_dimension)
+                .cloned()
+                .unwrap_or(LengthOrPercentageOrAuto::Auto)
+        } else if let Some(this) = self.downcast::<HTMLIFrameElement>() {
             this.get_width()
         } else if let Some(this) = self.downcast::<HTMLImageElement>() {
             this.get_width()
@@ -1390,7 +1398,12 @@ impl<'dom> LayoutDom<'dom, Element> {
             },
         }
 
-        let height = if let Some(this) = self.downcast::<HTMLIFrameElement>() {
+        let height = if image_button {
+            self.get_attr_for_layout(&ns!(), &local_name!("height"))
+                .map(AttrValue::as_dimension)
+                .cloned()
+                .unwrap_or(LengthOrPercentageOrAuto::Auto)
+        } else if let Some(this) = self.downcast::<HTMLIFrameElement>() {
             this.get_height()
         } else if let Some(this) = self.downcast::<HTMLImageElement>() {
             this.get_height()

@@ -34,6 +34,7 @@ use crate::dom::element::{AttributeMutation, CustomElementCreationMode, Element,
 use crate::dom::event::Event;
 use crate::dom::event::{EventBubbles, EventCancelable, EventComposed};
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::form::autocomplete::autocomplete;
 use crate::dom::html::htmlcollection::{CollectionFilter, CollectionSource, HTMLCollection};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlfieldsetelement::HTMLFieldSetElement;
@@ -693,6 +694,14 @@ impl HTMLSelectElementMethods<crate::DomTypeHolder> for HTMLSelectElement {
     ) -> ErrorResult {
         self.Options().Add(cx, element, before)
     }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete>
+    fn Autocomplete(&self) -> DOMString {
+        autocomplete(self.upcast::<Element>(), false)
+    }
+
+    // https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete
+    make_setter!(SetAutocomplete, "autocomplete");
 
     // https://html.spec.whatwg.org/multipage/#dom-fe-disabled
     make_bool_getter!(Disabled, "disabled");

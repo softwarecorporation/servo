@@ -35,6 +35,7 @@ use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::event::Event;
 use crate::dom::event::event::{EventBubbles, EventCancelable, EventComposed};
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::form::autocomplete::autocomplete;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlfieldsetelement::HTMLFieldSetElement;
 use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
@@ -104,6 +105,14 @@ const DEFAULT_MAX_LENGTH: i32 = -1;
 const DEFAULT_MIN_LENGTH: i32 = -1;
 
 impl HTMLTextAreaElement {
+    fn set_dimension(&self, cx: &mut JSContext, name: &LocalName, value: u32, default: u32) {
+        let value = match value {
+            1..=crate::dom::values::UNSIGNED_LONG_MAX => value,
+            _ => default,
+        };
+        self.upcast::<Element>().set_attribute(cx, name, value.into());
+    }
+
     fn new_inherited(
         local_name: LocalName,
         prefix: Option<Prefix>,
@@ -338,11 +347,21 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
     // TODO A few of these attributes have default values and additional
     // constraints
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete>
+    fn Autocomplete(&self) -> DOMString {
+        autocomplete(self.upcast::<Element>(), false)
+    }
+
+    // https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete
+    make_setter!(SetAutocomplete, "autocomplete");
+
     // https://html.spec.whatwg.org/multipage/#dom-textarea-cols
     make_uint_getter!(Cols, "cols", DEFAULT_COLS);
 
     // https://html.spec.whatwg.org/multipage/#dom-textarea-cols
-    make_limited_uint_setter!(SetCols, "cols", DEFAULT_COLS);
+    fn SetCols(&self, cx: &mut JSContext, value: u32) {
+        self.set_dimension(cx, &local_name!("cols"), value, DEFAULT_COLS);
+    }
 
     // https://html.spec.whatwg.org/multipage/#dom-input-dirName
     make_getter!(DirName, "dirname");
@@ -401,7 +420,9 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
     make_uint_getter!(Rows, "rows", DEFAULT_ROWS);
 
     // https://html.spec.whatwg.org/multipage/#dom-textarea-rows
-    make_limited_uint_setter!(SetRows, "rows", DEFAULT_ROWS);
+    fn SetRows(&self, cx: &mut JSContext, value: u32) {
+        self.set_dimension(cx, &local_name!("rows"), value, DEFAULT_ROWS);
+    }
 
     // https://html.spec.whatwg.org/multipage/#dom-textarea-wrap
     make_getter!(Wrap, "wrap");

@@ -9,7 +9,7 @@ use dom_struct::dom_struct;
 use embedder_traits::{EmbedderControlRequest, InputMethodRequest, RgbColor, SelectedFile};
 use encoding_rs::Encoding;
 use fonts::{ByteIndex, TextByteRange};
-use html5ever::{LocalName, Prefix, local_name};
+use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::JSContext;
 use js::jsapi::JSObject;
 use js::rust::{HandleObject, MutableHandleObject};
@@ -20,7 +20,7 @@ use script_bindings::cell::{DomRefCell, Ref};
 use script_bindings::domstring::parse_floating_point_number;
 use servo_base::generic_channel::GenericSender;
 use servo_base::text::Utf16CodeUnitLength;
-use style::attr::AttrValue;
+use style::attr::{AttrValue, parse_unsigned_integer};
 use style::str::split_commas;
 use stylo_atoms::Atom;
 use stylo_dom::ElementState;
@@ -51,6 +51,7 @@ use crate::dom::event::Event;
 use crate::dom::event::event::{EventBubbles, EventCancelable, EventComposed};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::filelist::FileList;
+use crate::dom::form::autocomplete::autocomplete;
 use crate::dom::html::htmldatalistelement::HTMLDataListElement;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlfieldsetelement::HTMLFieldSetElement;
@@ -1038,6 +1039,25 @@ impl HTMLInputElement {
     }
 }
 
+impl HTMLInputElement {
+    fn image_dimension(&self, name: &LocalName) -> u32 {
+        if !matches!(*self.input_type(), InputType::Image(_)) {
+            return 0;
+        }
+        let node = self.upcast::<Node>();
+        if node.is_connected() && let Some(rect) = node.content_box() {
+            return if name == &local_name!("width") {
+                rect.size.width.to_px() as u32
+            } else {
+                rect.size.height.to_px() as u32
+            };
+        }
+        self.upcast::<Element>()
+            .with_attribute(&ns!(), name, |attr| parse_unsigned_integer(attr.value().chars()).unwrap_or(0))
+            .unwrap_or(0)
+    }
+}
+
 impl<'dom> LayoutDom<'dom, HTMLInputElement> {
     /// Textual input, specifically text entry and domain specific input has
     /// a default preferred size.
@@ -1158,6 +1178,19 @@ impl TextControlElement for HTMLInputElement {
 }
 
 impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+
+    fn Width(&self) -> u32 {
+        self.image_dimension(&local_name!("width"))
+    }
+    make_dimension_uint_setter!(SetWidth, "width");
+
+    fn Height(&self) -> u32 {
+        self.image_dimension(&local_name!("height"))
+    }
+    make_dimension_uint_setter!(SetHeight, "height");
+
     // https://html.spec.whatwg.org/multipage/#dom-input-accept
     make_getter!(Accept, "accept");
 
@@ -1175,6 +1208,17 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
 
     // https://html.spec.whatwg.org/multipage/#dom-input-alt
     make_setter!(SetAlt, "alt");
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete>
+    fn Autocomplete(&self) -> DOMString {
+        autocomplete(
+            self.upcast::<Element>(),
+            matches!(*self.input_type(), InputType::Hidden(_)),
+        )
+    }
+
+    // https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete
+    make_setter!(SetAutocomplete, "autocomplete");
 
     // https://html.spec.whatwg.org/multipage/#dom-input-dirName
     make_getter!(DirName, "dirname");
@@ -2383,8 +2427,16 @@ impl VirtualMethods for HTMLInputElement {
         }
     }
 
+    fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
+        match *attr.local_name() {
+            local_name!("width") | local_name!("height") | local_name!("type") => true,
+            _ => self.super_type().unwrap().attribute_affects_presentational_hints(attr),
+        }
+    }
+
     fn parse_plain_attribute(&self, name: &LocalName, value: DOMString) -> AttrValue {
         match *name {
+            local_name!("width") | local_name!("height") => AttrValue::from_dimension(value.into()),
             local_name!("accept") => AttrValue::from_comma_separated_tokenlist(value.into()),
             local_name!("size") => AttrValue::from_limited_u32(value.into(), DEFAULT_INPUT_SIZE),
             local_name!("type") => AttrValue::from_atomic(value.into()),
