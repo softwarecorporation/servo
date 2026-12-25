@@ -2569,15 +2569,21 @@ impl Window {
         }
 
         debug!("script: performing reflow for goal {reflow_goal:?}");
+        let fonts = document.Fonts(cx);
+        fonts.prepare_for_layout(self.font_context());
+        let style_query = reflow_goal == ReflowGoal::LayoutQuery(QueryMsg::StyleQuery);
+        let restyle_reason = document.restyle_reason();
+        if style_query && restyle_reason.contains(RestyleReason::LayoutPending) &&
+            (RestyleReason::LayoutPending | RestyleReason::DOMChanged).contains(restyle_reason)
+        {
+            return Default::default();
+        }
         let marker = if self.need_emit_timeline_marker(TimelineMarkerType::Reflow) {
             Some(TimelineMarker::start("Reflow".to_owned()))
         } else {
             None
         };
 
-        let fonts = document.Fonts(cx);
-        fonts.prepare_for_layout(self.font_context());
-        let restyle_reason = document.restyle_reason();
         document.clear_restyle_reasons();
         let restyle = if restyle_reason.needs_restyle() {
             debug!("Invalidating layout cache due to reflow condition {restyle_reason:?}",);
@@ -2588,6 +2594,15 @@ impl Window {
 
             let stylesheets_changed = document.flush_stylesheets_for_reflow();
             let pending_restyles = document.drain_pending_restyles();
+            let may_defer_layout = style_query &&
+                !stylesheets_changed &&
+                (RestyleReason::DOMChanged | RestyleReason::PendingRestyles | RestyleReason::LayoutPending)
+                    .contains(restyle_reason);
+            if may_defer_layout {
+                // A later mutation can be in a different branch. Keep the path to
+                // today's damage reachable even if that mutation widens the root.
+                document.upcast::<Node>().note_dirty_descendants();
+            }
             let dirty_root = document
                 .take_dirty_root()
                 .filter(|_| !stylesheets_changed)
@@ -2595,6 +2610,7 @@ impl Window {
                 .map(|root| root.upcast::<Node>().to_trusted_node_address());
 
             Some(ReflowRequestRestyle {
+                may_defer_layout,
                 reason: restyle_reason,
                 dirty_root,
                 stylesheets_changed,
@@ -2630,6 +2646,12 @@ impl Window {
         };
 
         let result = self.layout.borrow_mut().reflow(reflow);
+        if result.as_ref().is_some_and(|result| {
+            result.reflow_phases_run.contains(ReflowPhasesRun::DeferredLayout)
+        }) {
+            document.upcast::<Node>().note_dirty_descendants();
+            document.add_restyle_reason(RestyleReason::LayoutPending);
+        }
         fonts.load_requested_faces(cx, self.font_context());
         let Some(reflow_result) = result else {
             return Default::default();

@@ -624,6 +624,8 @@ bitflags! {
         const ThemeChanged = 1 << 4;
         const ViewportChanged = 1 << 5;
         const PaintWorkletLoaded = 1 << 6;
+        /// The previous traversal updated styles but left box damage pending.
+        const LayoutPending = 1 << 7;
     }
 }
 
@@ -662,6 +664,8 @@ bitflags! {
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct ReflowPhasesRun: u8 {
         const RanLayout = 1 << 0;
+        /// Style is current, but the next rendering or geometry request must consume damage.
+        const DeferredLayout = 1 << 1;
         const BuiltStackingContextTree = 1 << 2;
         const BuiltDisplayList = 1 << 3;
         const UpdatedScrollNodeOffset = 1 << 4;
@@ -696,6 +700,8 @@ pub struct ReflowStatistics {
 /// and reconstruction of box and fragment trees.
 #[derive(Debug)]
 pub struct ReflowRequestRestyle {
+    /// Script preserved the dirty paths needed to postpone box construction.
+    pub may_defer_layout: bool,
     /// Whether or not (and for what reasons) restyle needs to happen.
     pub reason: RestyleReason,
     /// The dirty root from which to restyle.

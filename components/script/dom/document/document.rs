@@ -826,6 +826,13 @@ impl Document {
             return;
         }
 
+        // Even a node already marked dirty for layout may now need new styles.
+        if self.needs_restyle.get().contains(RestyleReason::LayoutPending) {
+            self.needs_restyle.set(
+                self.needs_restyle.get() - RestyleReason::LayoutPending | RestyleReason::DOMChanged,
+            );
+        }
+
         let parent = match node.parent_in_flat_tree() {
             Some(parent) => parent,
             None => {

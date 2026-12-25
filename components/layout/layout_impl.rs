@@ -1111,6 +1111,12 @@ impl LayoutThread {
             root_element,
             &image_resolver,
         );
+        if reflow_phases_run.contains(ReflowPhasesRun::DeferredLayout) {
+            return Some(ReflowResult {
+                reflow_phases_run,
+                ..Default::default()
+            });
+        }
         if self.build_stacking_context_tree_for_reflow(&reflow_request) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
         }
@@ -1312,6 +1318,25 @@ impl LayoutThread {
             }
 
             dirty_root = driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node();
+        }
+
+        // A computed-style read does not need boxes or fragments. Leave the
+        // damage and dirty descendant flags intact for the next layout.
+        // Post-reflow animation maintenance inspects boxes. Check after Stylo
+        // traversal, which can itself start a transition or animation.
+        if restyle.may_defer_layout &&
+            !device_has_changed &&
+            self.fragment_tree.borrow().is_some() &&
+            self.box_tree.borrow().is_some() &&
+            !self.needs_accessibility_update() &&
+            reflow_request.animations.sets.read().is_empty() &&
+            reflow_request.animating_images.read().is_empty() &&
+            image_resolver.pending_images.lock().is_empty() &&
+            image_resolver.pending_rasterization_images.lock().is_empty() &&
+            image_resolver.pending_svg_elements_for_serialization.lock().is_empty()
+        {
+            layout_context.style_context.stylist.rule_tree().maybe_gc();
+            return (ReflowPhasesRun::DeferredLayout, IFrameSizes::default());
         }
 
         let root_node = root_element.as_node();
@@ -1903,7 +1928,8 @@ impl SnapshotSetter<'_> {
 
             // Stash the data on the element for processing by the style system.
             style_data.hint.insert(restyle.hint);
-            style_data.damage = restyle.damage;
+            // An earlier style query may have left unconsumed box damage.
+            style_data.damage |= restyle.damage;
         }
         Self {
             elements_with_snapshot,

@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Editing style queries preserve pending layout changes</title>
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<style>
+  section { font: 16px monospace; white-space: pre; }
+  section > div { display:inline-block; vertical-align:top; }
+  .active + div { width: 133px; }
+</style>
+<body>
+<script>
+for (const mode of ['paint', 'sibling', 'hide', 'move', 'sheet', 'replace', 'frame']) {
+  promise_test(async t => {
+    const root = document.body.appendChild(document.createElement('section'));
+    t.add_cleanup(() => root.remove());
+    root.innerHTML = '<div contenteditable=true><font face=monospace>ab</font></div><div>x</div>';
+    const host = root.firstChild, other = root.lastChild, text = host.firstChild.firstChild;
+    host.focus();
+    const s = getSelection();
+    const old = host.offsetWidth;
+    const query = () => {
+      s.setBaseAndExtent(text, 0, text, 1);
+      assert_equals(document.queryCommandValue('fontName'), 'monospace');
+    };
+    text.appendData('abcdefghij');
+    query();
+    host.firstChild.style.color = 'red';
+    other.textContent = 'abcdefg';
+    query();
+    if (mode === 'paint') host.firstChild.style.background = 'orange';
+    if (mode === 'sibling') host.className = 'active';
+    if (mode === 'hide') other.style.display = 'none';
+    if (mode === 'move') root.insertBefore(other, host);
+    if (mode === 'sheet') {
+      const style = document.head.appendChild(document.createElement('style'));
+      t.add_cleanup(() => style.remove());
+      style.textContent = 'section > div:last-child { width:91px }';
+    }
+    if (mode === 'replace') host.firstChild.replaceWith('abcdefghijkl');
+    if (mode === 'frame') await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    assert_greater_than(host.offsetWidth, old * 4);
+    if (mode === 'sibling') assert_equals(other.offsetWidth, 133);
+    else if (mode === 'sheet') assert_equals(other.offsetWidth, 91);
+    else if (mode === 'hide') assert_equals(other.offsetWidth, 0);
+    else assert_greater_than(other.offsetWidth, old * 2);
+    if (mode !== 'replace') assert_equals(getComputedStyle(host.firstChild).color, 'rgb(255, 0, 0)');
+    const box = host.getBoundingClientRect();
+    assert_true(host.contains(document.elementFromPoint(box.right - 2, box.top + 4)));
+  }, `Layout after editing and a ${mode} change`);
+}
+</script>
