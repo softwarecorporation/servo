@@ -2578,10 +2578,8 @@ impl Document {
             return;
         }
 
-        // Step 5.1. Spin the event loop until the first script in the list of scripts that will execute when the
-        // document has finished parsing has its ready to be parser-executed set to true and the parser's Document
-        // has no style sheet that is blocking scripts.
-        loop {
+        // Step 5. Stylesheets block deferred scripts, not DOMContentLoaded itself.
+        while !self.deferred_scripts.is_empty() {
             if self.has_a_stylesheet_that_is_blocking_scripts() {
                 return;
             }
@@ -2592,16 +2590,13 @@ impl Document {
                 // Step 5.2. Execute the script element given by the first script in the list of scripts that will execute when the document has finished parsing.
                 element.execute(cx, result);
             } else {
-                break;
+                return;
             }
         }
-        // Step 5. While the list of scripts that will execute when the document has finished parsing is not empty:
-        if self.deferred_scripts.is_empty() {
-            self.current_the_end_loading_phase
-                .set(TheEndLoadingPhase::ProcessingAsSoonAsPossibleScripts);
-            // TODO(43149): Use `dispatch_dom_content_loaded` when document replacement is implemented
-            self.maybe_dispatch_dom_content_loaded();
-        }
+        self.current_the_end_loading_phase
+            .set(TheEndLoadingPhase::ProcessingAsSoonAsPossibleScripts);
+        // TODO(43149): Use `dispatch_dom_content_loaded` when document replacement is implemented
+        self.maybe_dispatch_dom_content_loaded();
     }
 
     /// Step 6. of <https://html.spec.whatwg.org/multipage/#the-end>
