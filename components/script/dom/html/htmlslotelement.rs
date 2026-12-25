@@ -71,13 +71,7 @@ impl HTMLSlotElementMethods<crate::DomTypeHolder> for HTMLSlotElement {
         }
 
         // Step 2. Return the result of finding flattened slottables with this.
-        rooted_vec!(let mut flattened_slottables);
-        self.find_flattened_slottables(cx, &mut flattened_slottables);
-
-        flattened_slottables
-            .iter()
-            .map(|slottable| DomRoot::from_ref(slottable.node()))
-            .collect()
+        self.find_flattened_slottables(cx)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-slot-assignedelements>
@@ -223,53 +217,35 @@ impl HTMLSlotElement {
     }
 
     /// <https://dom.spec.whatwg.org/#find-flattened-slotables>
-    fn find_flattened_slottables(&self, cx: &JSContext, result: &mut RootedVec<Slottable>) {
-        // Step 1. Let result be an empty list.
-        // NOTE: In our case "result" is not necessarily empty, because it contains
-        // the results of multiple successive calls to "find_flattened_slottables". This method
-        // only appends to it, so that doesn't matter.
-
-        // Step 2. If slot’s root is not a shadow root, then return result.
+    fn find_flattened_slottables(&self, cx: &JSContext) -> Vec<DomRoot<Node>> {
+        let mut result = Vec::new();
         if !self.upcast::<Node>().is_in_a_shadow_tree() {
-            return;
-        };
+            return result;
+        }
 
-        // Step 3. Let slottables be the result of finding slottables given slot.
-        rooted_vec!(let mut slottables);
-        self.find_slottables(cx, &mut slottables);
-
-        // Step 4. If slottables is the empty list, then append each slottable
-        // child of slot, in tree order, to slottables.
-        if slottables.is_empty() {
-            for child in self.upcast::<Node>().children_unrooted(cx) {
-                let is_slottable = matches!(
-                    child.type_id(),
-                    NodeTypeId::Element(_) |
-                        NodeTypeId::CharacterData(CharacterDataTypeId::Text(_))
-                );
-                if is_slottable {
-                    slottables.push(Slottable(Dom::from_ref(&*child)));
+        // Mutations synchronously maintain each assigned list. Expand nested slots
+        // in tree order without rescanning the host or recursing through fallback.
+        let mut pending = vec![DomRoot::from_ref(self.upcast::<Node>())];
+        while let Some(node) = pending.pop() {
+            let Some(slot) = node.downcast::<HTMLSlotElement>().filter(|_| node.is_in_a_shadow_tree()) else {
+                result.push(node);
+                continue;
+            };
+            let assigned = slot.assigned_nodes();
+            if assigned.is_empty() {
+                let start = pending.len();
+                for child in node.children_unrooted(cx) {
+                    if matches!(child.type_id(), NodeTypeId::Element(_) |
+                        NodeTypeId::CharacterData(CharacterDataTypeId::Text(_))) {
+                        pending.push(DomRoot::from_ref(&*child));
+                    }
                 }
+                pending[start..].reverse();
+            } else {
+                pending.extend(assigned.iter().rev().map(|item| DomRoot::from_ref(item.node())));
             }
         }
-
-        // Step 5. For each node in slottables:
-        for slottable in slottables.iter() {
-            // Step 5.1 If node is a slot whose root is a shadow root:
-            match slottable.0.downcast::<HTMLSlotElement>() {
-                Some(slot_element) if slot_element.upcast::<Node>().is_in_a_shadow_tree() => {
-                    // Step 5.1.1 Let temporaryResult be the result of finding flattened slottables given node.
-                    // Step 5.1.2 Append each slottable in temporaryResult, in order, to result.
-                    slot_element.find_flattened_slottables(cx, result);
-                },
-                // Step 5.2 Otherwise, append node to result.
-                _ => {
-                    result.push(slottable.clone());
-                },
-            };
-        }
-
-        // Step 6. Return result.
+        result
     }
 
     /// <https://dom.spec.whatwg.org/#find-slotables>

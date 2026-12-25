@@ -1,0 +1,61 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Flattened nested slot fallback follows assignment and fallback mutations</title>
+<link rel="help" href="https://dom.spec.whatwg.org/#find-flattened-slotables">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const mode of ['named', 'manual']) {
+  test(t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    const root = host.attachShadow({mode: 'open', slotAssignment: mode});
+    const outer = root.appendChild(document.createElement('slot'));
+    outer.name = 'outer';
+    const before = outer.appendChild(document.createTextNode('before'));
+    const inner = outer.appendChild(document.createElement('slot'));
+    inner.name = 'inner';
+    const text = inner.appendChild(document.createTextNode('fallback'));
+    inner.appendChild(document.createComment('not slottable'));
+    const element = inner.appendChild(document.createElement('b'));
+    const after = outer.appendChild(document.createTextNode('after'));
+    const a = host.appendChild(document.createElement('i'));
+    const b = host.appendChild(document.createElement('i'));
+    const flat = () => outer.assignedNodes({flatten: true});
+
+    assert_array_equals(outer.assignedNodes(), []);
+    assert_array_equals(flat(), [before, text, element, after]);
+    if (mode === 'manual') inner.assign(a, b);
+    else { a.slot = 'inner'; b.slot = 'inner'; }
+    assert_array_equals(inner.assignedNodes(), [a, b]);
+    assert_array_equals(flat(), [before, a, b, after]);
+
+    if (mode === 'manual') inner.assign(b, a);
+    else host.prepend(b);
+    assert_array_equals(inner.assignedNodes(), [b, a]);
+    assert_array_equals(flat(), [before, b, a, after]);
+
+    if (mode === 'manual') outer.assign(a);
+    else a.slot = 'outer';
+    assert_equals(a.assignedSlot, outer);
+    assert_equals(b.assignedSlot, inner);
+    assert_array_equals(inner.assignedNodes(), [b]);
+    assert_array_equals(flat(), [a]);
+
+    if (mode === 'manual') outer.assign();
+    else a.slot = 'unused';
+    assert_array_equals(flat(), [before, b, after]);
+    if (mode === 'manual') inner.assign();
+    else b.slot = 'unused';
+    assert_equals(a.assignedSlot, null);
+    assert_equals(b.assignedSlot, null);
+    assert_array_equals(flat(), [before, text, element, after]);
+
+    const extra = inner.appendChild(document.createTextNode('extra'));
+    assert_array_equals(flat(), [before, text, element, extra, after]);
+    text.remove();
+    assert_array_equals(flat(), [before, element, extra, after]);
+  }, `${mode} reassignments update nested flattened fallback synchronously`);
+}
+</script>
