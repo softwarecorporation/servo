@@ -3,7 +3,6 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Ref;
-use std::ops::{Add, Div};
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, QualName, local_name, ns};
@@ -156,7 +155,14 @@ impl HTMLMeterElement {
 
         // Update the visual width of the meter
         let shadow_tree = self.shadow_tree(cx);
-        let position = (value - min) / (max - min) * 100.0;
+        let span = max - min;
+        let position = if span == 0.0 {
+            0.0
+        } else if span.is_infinite() {
+            (value * 0.5 - min * 0.5) / (max * 0.5 - min * 0.5) * 100.0
+        } else {
+            (value - min) / span * 100.0
+        };
         let style = format!("width: {position}%");
         shadow_tree
             .meter_value
@@ -185,8 +191,7 @@ impl HTMLMeterElementMethods<crate::DomTypeHolder> for HTMLMeterElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-meter-value>
     fn SetValue(&self, cx: &mut js::context::JSContext, value: Finite<f64>) {
-        let mut string_value = DOMString::from((*value).to_string());
-        string_value.set_best_representation_of_the_floating_point_number();
+        let string_value = DOMString::from_number(*value);
         self.upcast::<Element>()
             .set_string_attribute(cx, &local_name!("value"), string_value);
     }
@@ -203,8 +208,7 @@ impl HTMLMeterElementMethods<crate::DomTypeHolder> for HTMLMeterElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-meter-min>
     fn SetMin(&self, cx: &mut js::context::JSContext, value: Finite<f64>) {
-        let mut string_value = DOMString::from((*value).to_string());
-        string_value.set_best_representation_of_the_floating_point_number();
+        let string_value = DOMString::from_number(*value);
         self.upcast::<Element>()
             .set_string_attribute(cx, &local_name!("min"), string_value);
     }
@@ -222,8 +226,7 @@ impl HTMLMeterElementMethods<crate::DomTypeHolder> for HTMLMeterElement {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-meter-maximum>
     fn SetMax(&self, cx: &mut js::context::JSContext, value: Finite<f64>) {
-        let mut string_value = DOMString::from((*value).to_string());
-        string_value.set_best_representation_of_the_floating_point_number();
+        let string_value = DOMString::from_number(*value);
         self.upcast::<Element>()
             .set_string_attribute(cx, &local_name!("max"), string_value);
     }
@@ -245,8 +248,7 @@ impl HTMLMeterElementMethods<crate::DomTypeHolder> for HTMLMeterElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-meter-low>
     fn SetLow(&self, cx: &mut js::context::JSContext, value: Finite<f64>) {
-        let mut string_value = DOMString::from((*value).to_string());
-        string_value.set_best_representation_of_the_floating_point_number();
+        let string_value = DOMString::from_number(*value);
         self.upcast::<Element>()
             .set_string_attribute(cx, &local_name!("low"), string_value);
     }
@@ -272,8 +274,7 @@ impl HTMLMeterElementMethods<crate::DomTypeHolder> for HTMLMeterElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-meter-high>
     fn SetHigh(&self, cx: &mut js::context::JSContext, value: Finite<f64>) {
-        let mut string_value = DOMString::from((*value).to_string());
-        string_value.set_best_representation_of_the_floating_point_number();
+        let string_value = DOMString::from_number(*value);
         self.upcast::<Element>()
             .set_string_attribute(cx, &local_name!("high"), string_value);
     }
@@ -287,7 +288,7 @@ impl HTMLMeterElementMethods<crate::DomTypeHolder> for HTMLMeterElement {
             self.upcast::<Element>()
                 .get_string_attribute(&local_name!("optimum"))
                 .parse_floating_point_number()
-                .map_or(max.add(min).div(2.0), |candidate_optimum_point| {
+                .map_or(max.midpoint(min), |candidate_optimum_point| {
                     candidate_optimum_point.clamp(min, max)
                 }),
         )
@@ -295,8 +296,7 @@ impl HTMLMeterElementMethods<crate::DomTypeHolder> for HTMLMeterElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-meter-optimum>
     fn SetOptimum(&self, cx: &mut js::context::JSContext, value: Finite<f64>) {
-        let mut string_value = DOMString::from((*value).to_string());
-        string_value.set_best_representation_of_the_floating_point_number();
+        let string_value = DOMString::from_number(*value);
         self.upcast::<Element>()
             .set_string_attribute(cx, &local_name!("optimum"), string_value);
     }

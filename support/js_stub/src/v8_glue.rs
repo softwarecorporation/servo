@@ -553,6 +553,23 @@ pub(crate) fn store_object_in_context(
     handle
 }
 
+/// ECMAScript Number::toString without calling a page-overridable method.
+pub fn number_to_string(value: f64) -> String {
+    let integer = value as i32;
+    if f64::from(integer) == value {
+        return integer.to_string();
+    }
+    if !isolate_ready() {
+        return value.to_string();
+    }
+    with_scope(|scope| {
+        v8::Number::new(scope, value)
+            .to_string(scope)
+            .map(|text| text.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| value.to_string())
+    })
+}
+
 /// A Rust string as a script string value. Undefined when no page context exists.
 pub fn string_to_jsval(text: &str) -> jsapi::JSVal {
     if !isolate_ready() {

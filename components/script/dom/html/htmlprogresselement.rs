@@ -146,8 +146,7 @@ impl HTMLProgressElementMethods<crate::DomTypeHolder> for HTMLProgressElement {
     /// <https://html.spec.whatwg.org/multipage/#dom-progress-value>
     fn SetValue(&self, cx: &mut JSContext, new_val: Finite<f64>) {
         if *new_val >= 0.0 {
-            let mut string_value = DOMString::from((*new_val).to_string());
-            string_value.set_best_representation_of_the_floating_point_number();
+            let string_value = DOMString::from_number(*new_val);
             self.upcast::<Element>()
                 .set_string_attribute(cx, &local_name!("value"), string_value);
         }
@@ -173,8 +172,7 @@ impl HTMLProgressElementMethods<crate::DomTypeHolder> for HTMLProgressElement {
     /// <https://html.spec.whatwg.org/multipage/#dom-progress-max>
     fn SetMax(&self, cx: &mut JSContext, new_val: Finite<f64>) {
         if *new_val > 0.0 {
-            let mut string_value = DOMString::from((*new_val).to_string());
-            string_value.set_best_representation_of_the_floating_point_number();
+            let string_value = DOMString::from_number(*new_val);
             self.upcast::<Element>()
                 .set_string_attribute(cx, &local_name!("max"), string_value);
         }

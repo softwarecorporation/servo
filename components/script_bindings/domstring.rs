@@ -20,7 +20,7 @@ use js::jsapi::{JSString, JSVal};
 use js::rust::Trace;
 use js::v8_glue;
 use malloc_size_of::MallocSizeOfOps;
-use num_traits::{ToPrimitive, Zero};
+use num_traits::ToPrimitive;
 use regex::Regex;
 use servo_base::text::{Utf8CodeUnitLength, Utf16CodeUnitLength};
 use style::Atom;
@@ -475,13 +475,8 @@ impl DOMString {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#best-representation-of-the-number-as-a-floating-point-number>
-    pub fn set_best_representation_of_the_floating_point_number(&mut self) {
-        if let Some(val) = self.parse_floating_point_number() {
-            // [tc39] Step 2: If x is either +0 or -0, return "0".
-            let parsed_value = if val.is_zero() { 0.0_f64 } else { val };
-
-            *self.0.borrow_mut() = DOMStringType::Rust(parsed_value.to_string());
-        }
+    pub fn from_number(value: f64) -> Self {
+        v8_glue::number_to_string(value).into()
     }
 
     pub fn to_lowercase(&self) -> String {

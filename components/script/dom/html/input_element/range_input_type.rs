@@ -112,9 +112,7 @@ impl SpecificInputType for RangeInputType {
 
     /// <https://html.spec.whatwg.org/multipage/#range-state-(type=range):concept-input-value-string-number>
     fn convert_number_to_string(&self, input: f64) -> Option<DOMString> {
-        let mut value = DOMString::from(input.to_string());
-        value.set_best_representation_of_the_floating_point_number();
-        Some(value)
+        Some(DOMString::from_number(input))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#range-state-(type=range):suffering-from-bad-input>
