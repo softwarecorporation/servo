@@ -36,9 +36,9 @@ pub(crate) struct HitTest<'a> {
     stacking_context_tree: &'a StackingContextTree,
     /// The resulting [`HitTestResultItems`] for this hit test.
     results: Vec<ElementsFromPointResult>,
-    // Only caret queries retain the topmost hit's shaping data.
+    // Resolve text only for the topmost hit, after paint traversal.
     caret: bool,
-    text: Option<Arc<TextFragment>>,
+    target: Option<Fragment>,
     /// A cache of hit test results for shared clip nodes.
     clip_hit_test_results: FxHashMap<ClipId, bool>,
 }
@@ -59,11 +59,19 @@ impl<'a> HitTest<'a> {
         point: LayoutPoint,
     ) -> Option<(ElementsFromPointResult, Option<layout_api::CaretHit>)> {
         let mut hits = Self::collect(tree, point, true);
-        let hit = hits.results.pop()?;
-        let offset = hits
-            .text
-            .as_ref()
-            .and_then(|text| crate::query::caret_at_point(text, hit.point_in_target));
+        let mut hit = hits.results.pop()?;
+        let offset = match hits.target.as_ref()? {
+            Fragment::Text(text) => crate::query::caret_at_point(text, hit.point_in_target),
+            Fragment::Box(b) | Fragment::Float(b) => {
+                let point = hit.point_in_target.map(Au::from_f32_px) -
+                    (b.content_rect().origin - b.border_rect().origin);
+                crate::query::nearest_caret(&b.children, point).map(|(node, offset)| {
+                    hit.node = node;
+                    offset
+                })
+            },
+            _ => None,
+        };
         Some((hit, offset))
     }
 
@@ -75,7 +83,7 @@ impl<'a> HitTest<'a> {
         let mut hit_test = Self {
             point_to_test,
             caret,
-            text: None,
+            target: None,
             projected_point_to_test: None,
             stacking_context_tree,
             results: Vec::new(),
@@ -230,10 +238,7 @@ impl Fragment {
 
                 if hit_test.caret {
                     hit_test.results.clear();
-                    hit_test.text = match self {
-                        Fragment::Text(text) => Some(text.clone()),
-                        _ => None,
-                    };
+                    hit_test.target = Some(self.clone());
                 }
                 hit_test.results.push(ElementsFromPointResult {
                     node: tag.node,

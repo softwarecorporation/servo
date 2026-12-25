@@ -63,6 +63,39 @@ test(t => {
   assert_equals(caret.offset, 2);
 }, 'Caret geometry follows layout without changing the saved position');
 
+test(t => {
+  const box = fixture(t, '');
+  box.style.cssText = 'display:flex; width:240px; height:100px; font:20px/24px monospace';
+  box.innerHTML = '<div style="pointer-events:none; flex:1"><span>middle</span></div>';
+  const rect = box.getBoundingClientRect();
+  const text = box.firstChild.firstChild.firstChild;
+  for (const [x, y, offset] of [[2, 10, 0], [220, 10, 6], [2, 90, 6]]) {
+    assert_equals(document.elementFromPoint(rect.x + x, rect.y + y), box);
+    const caret = document.caretPositionFromPoint(rect.x + x, rect.y + y);
+    assert_equals(caret.offsetNode, text);
+    assert_equals(caret.offset, offset);
+  }
+}, 'Caret placement follows nested text and line ends without changing pointer targets');
+
+test(t => {
+  const box = fixture(t, '');
+  box.style.cssText = 'display:block; width:180px; height:80px';
+  const rect = box.getBoundingClientRect();
+  const caret = document.caretPositionFromPoint(rect.x + 90, rect.y + 40);
+  assert_equals(caret.offsetNode, box);
+  assert_equals(caret.offset, 0);
+}, 'An empty block provides a caret at its start');
+
+test(t => {
+  const box = fixture(t, '');
+  box.style.cssText = 'display:block; width:320px; font:20px/24px monospace';
+  box.innerHTML = '<p style="margin:0 0 72px">first</p><p style="margin:0">second</p>';
+  const rect = box.getBoundingClientRect();
+  const caret = document.caretPositionFromPoint(rect.x + 160, rect.y + 60);
+  assert_equals(caret.offsetNode, box.lastChild.firstChild);
+  assert_equals(caret.offset, 0);
+}, 'A caret midway between paragraphs starts the following line');
+
 test(() => {
   assert_equals(document.caretPositionFromPoint(-1, 0), null);
   assert_equals(document.caretPositionFromPoint(0, innerHeight + 1), null);

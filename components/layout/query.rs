@@ -432,6 +432,68 @@ fn cluster_advances(
     })
 }
 
+/// A box hit can land in trailing whitespace or over a non-pointer-target
+/// descendant. Stay inside the containing child before choosing a text line.
+pub(crate) fn nearest_caret(
+    mut children: &[Fragment],
+    mut point: Point2D<Au, CSSPixel>,
+) -> Option<(style::dom::OpaqueNode, layout_api::CaretHit)> {
+    loop {
+        let (_, child, rect) = children
+            .iter()
+            .rev()
+            .filter_map(|child| {
+                let base = child.base()?;
+                let rect = base.rect();
+                match child {
+                    Fragment::Text(text)
+                        if text.offsets.is_none()
+                            && base.tag?.pseudo_element_chain.primary.is_none()
+                            && base.style().get_inherited_box().visibility
+                                == Visibility::Visible => {},
+                    Fragment::Positioning(_) => {},
+                    Fragment::Box(b) | Fragment::Float(b)
+                        if !b.style().clone_position().is_absolutely_positioned()
+                            && (b.with_style().is_inline_box()
+                                || (b.border_rect().min_x()..b.border_rect().max_x())
+                                    .contains(&point.x)) => {},
+                    _ => return None,
+                }
+                let dx = (rect.min_x() - point.x)
+                    .max(point.x - rect.max_x())
+                    .max(Au::zero());
+                let dy = (rect.min_y() - point.y)
+                    .max(point.y - rect.max_y())
+                    .max(Au::zero());
+                Some(((dy, dx), child, rect))
+            })
+            .min_by_key(|(distance, ..)| *distance)?;
+        point -= rect.origin.to_vector();
+        children = match child {
+            Fragment::Text(text) => {
+                let offset = caret_at_point(text, point.map(Au::to_f32_px))?;
+                return Some((text.base.tag?.node, offset));
+            },
+            Fragment::Box(b) | Fragment::Float(b) => &b.children,
+            Fragment::Positioning(line) => {
+                if line.is_line_box() && line.base.style().writing_mode.is_horizontal() {
+                    // Above or below the line, prefer its logical start or end.
+                    let rtl = !line.base.style().writing_mode.is_bidi_ltr();
+                    if point.y < Au::zero() || point.y >= rect.height() {
+                        point.x = if (point.y < Au::zero()) != rtl {
+                            Au::zero()
+                        } else {
+                            rect.width()
+                        };
+                    }
+                }
+                &line.children
+            },
+            _ => return None,
+        };
+    }
+}
+
 pub(crate) fn caret_at_point(
     text: &TextFragment,
     point: Point2D<f32, CSSPixel>,

@@ -177,6 +177,7 @@ use crate::dom::html::htmlheadelement::HTMLHeadElement;
 use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
+use crate::dom::html::htmlmediaelement::HTMLMediaElement;
 use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult};
 use crate::dom::html::htmltitleelement::HTMLTitleElement;
 use crate::dom::htmldetailselement::DetailsNameGroups;
@@ -6692,9 +6693,14 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         let (hit, index) = self.caret_hit(x, y)?;
         let (node, offset) = if let Some(offset) = index {
             CaretPosition::normalize_text_boundary(hit, offset)?
-        } else {
+        } else if let Some(media) = hit.downcast::<HTMLMediaElement>() &&
+            media.upcast::<Element>().has_attribute(&local_name!("controls"))
+        {
+            // The rendered media box is atomic. Place the caret before it, not
+            // inside its fallback content or playback controls.
+            (hit.GetParentNode()?, hit.index())
+        } else if let Some(control) = CaretPosition::text_control_for_hit(&hit) {
             // Padding and empty lines can hit the editor box instead of a glyph.
-            let control = CaretPosition::text_control_for_hit(&hit)?;
             let window = self.window();
             window.layout_reflow(QueryMsg::TextIndexQuery);
             let index = window.layout().query_text_index(
@@ -6702,6 +6708,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
                 Point2D::new(Au::from_f64_px(x), Au::from_f64_px(y)),
             );
             CaretPosition::text_control_boundary(control, index)?
+        } else {
+            (hit, 0)
         };
 
         let (node, offset) = Self::retarget_caret(node, offset, Some(options))?;
