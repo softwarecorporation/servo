@@ -3435,21 +3435,34 @@ impl Node {
 
     /// <https://html.spec.whatwg.org/multipage/#child-text-content>
     pub(crate) fn child_text_content(&self) -> DOMString {
-        Node::collect_text_contents(self.children())
+        self.collect_text_contents(false)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#descendant-text-content>
     pub(crate) fn descendant_text_content(&self) -> DOMString {
-        Node::collect_text_contents(self.traverse_preorder(ShadowIncluding::No))
+        self.collect_text_contents(true)
     }
 
-    pub(crate) fn collect_text_contents<T: Iterator<Item = DomRoot<Node>>>(
-        iterator: T,
-    ) -> DOMString {
+    fn collect_text_contents(&self, descendants: bool) -> DOMString {
         let mut content = TextBuffer::default();
-        for node in iterator {
+        // This walk neither runs script nor mutates the tree. Borrow light-DOM
+        // links from the live root instead of rooting every intermediate node.
+        let mut next = self.first_child.if_is_some(|child| child);
+        while let Some(mut node) = next {
             if let Some(text) = node.downcast::<Text>() {
                 text.upcast::<CharacterData>().append_to(&mut content);
+            } else if descendants && let Some(child) = node.first_child.if_is_some(|child| child) {
+                next = Some(child);
+                continue;
+            }
+
+            next = node.next_sibling.if_is_some(|sibling| sibling);
+            while descendants && next.is_none() {
+                node = node.parent_node.if_is_some(|parent| parent).unwrap();
+                if node == self {
+                    break;
+                }
+                next = node.next_sibling.if_is_some(|sibling| sibling);
             }
         }
         content.into_dom_string()
@@ -3939,9 +3952,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
     fn GetTextContent(&self) -> Option<DOMString> {
         match self.type_id() {
             NodeTypeId::DocumentFragment(_) | NodeTypeId::Element(..) => {
-                let content =
-                    Node::collect_text_contents(self.traverse_preorder(ShadowIncluding::No));
-                Some(content)
+                Some(self.descendant_text_content())
             },
             NodeTypeId::Attr => Some(self.downcast::<Attr>().unwrap().Value()),
             NodeTypeId::CharacterData(..) => {
