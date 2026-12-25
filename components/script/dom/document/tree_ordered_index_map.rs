@@ -216,6 +216,24 @@ impl TreeOrderedIndexMap {
         entry.element.get()
     }
 
+    /// A missing key or a known first match needs no ordering work. If the first
+    /// match is unknown, keep querySelector's single pass over all dirty keys so
+    /// querying many distinct duplicate IDs doesn't walk the tree for each one.
+    pub(crate) fn first_for_query(
+        &self,
+        no_gc: &NoGC,
+        scope: &Node,
+        key: &Atom,
+    ) -> Option<DomRoot<Element>> {
+        assert_in_script();
+        let first = self.map.borrow().get(key)?.element.get();
+        if first.is_some() {
+            return first;
+        }
+        self.resolve_all(no_gc, scope);
+        self.get(no_gc, scope, key)
+    }
+
     /// Callers without a NoGC token only need the first match. Root each node
     /// on a duplicate-key miss and leave the full ordering lazy for get_all.
     pub(crate) fn first_rooted(&self, scope: &Node, key: &Atom) -> Option<DomRoot<Element>> {

@@ -37,6 +37,7 @@ use script_bindings::codegen::GenericBindings::EventBinding::EventMethods;
 use script_bindings::codegen::GenericBindings::ProcessingInstructionBinding::ProcessingInstructionMethods;
 use script_bindings::codegen::InheritTypes::{DocumentFragmentTypeId, TextTypeId};
 use script_bindings::reflector::{DomObject, DomObjectWrap, reflect_dom_object_with_proto_and_cx};
+use selectors::parser::Component;
 use servo_arc::Arc as ServoArc;
 use servo_base::id::PipelineId;
 use servo_config::pref;
@@ -1712,6 +1713,15 @@ impl Node {
         // > The querySelector(selectors) method steps are to return the first result of running scope-match
         // > a selectors string selectors against this, if the result is not an empty list; otherwise null.
         let selectors = self.owner_document().parse_dom_selectors(&selectors.str())?;
+
+        // Only a bare, case-sensitive document #id can use the first match directly.
+        if let [selector] = selectors.slice() &&
+            let [Component::ID(id)] = selector.iter_raw_match_order().as_slice() &&
+            let Some(document) = self.downcast::<Document>() &&
+            document.quirks_mode() != QuirksMode::Quirks
+        {
+            return Ok(document.id_map().first_for_query(no_gc, self, &id.0));
+        }
 
         // If there are any duplicate ids, their targets may need to be updated in the id map before
         // layout runs, so that the map can gather their elements in DOM order.
