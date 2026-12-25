@@ -71,6 +71,12 @@ impl HTMLTemplateElement {
 
 #[expect(unused_doc_comments)]
 impl HTMLTemplateElementMethods<crate::DomTypeHolder> for HTMLTemplateElement {
+    /// <https://html.spec.whatwg.org/multipage/#dom-template-htmlfor>
+    make_getter!(HtmlFor, "for");
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-template-htmlfor>
+    make_setter!(SetHtmlFor, "for");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-template-shadowrootmode>
     make_enumerated_getter!(
         ShadowRootMode,
