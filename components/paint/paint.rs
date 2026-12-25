@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::create_dir_all;
 use std::rc::Rc;
@@ -747,18 +747,24 @@ impl Paint {
             _ => true,
         });
 
-        // Script sends absolute offsets. Keep the last position in each run,
-        // never crossing a display list, hit test, or another scroll target.
-        messages.dedup_by(|next, previous| match (next, previous) {
-            (
-                PaintMessage::ScrollNodeByDelta(view, pipeline, offset, id),
-                PaintMessage::ScrollNodeByDelta(old_view, old_pipeline, old_offset, old_id),
-            ) if view == old_view && pipeline == old_pipeline && id == old_id => {
-                *old_offset = *offset;
-                true
-            },
-            _ => false,
-        });
+        // Script sends absolute offsets. Keep each target's last write in a run,
+        // in order, without crossing a hit test, display list or other message.
+        if messages.windows(2).any(|pair| matches!(pair, [
+            PaintMessage::ScrollNodeByDelta(..), PaintMessage::ScrollNodeByDelta(..)
+        ])) {
+            let mut seen = HashSet::new();
+            messages.reverse();
+            messages.retain(|message| match message {
+                PaintMessage::ScrollNodeByDelta(view, pipeline, _, id) => {
+                    seen.insert((*view, *pipeline, *id))
+                },
+                _ => {
+                    seen.clear();
+                    true
+                },
+            });
+            messages.reverse();
+        }
 
         for message in messages {
             self.handle_browser_message(message);
