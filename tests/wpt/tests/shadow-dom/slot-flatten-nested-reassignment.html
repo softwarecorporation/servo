@@ -42,6 +42,16 @@ for (const mode of ['named', 'manual']) {
     assert_equals(b.assignedSlot, inner);
     assert_array_equals(inner.assignedNodes(), [b]);
     assert_array_equals(flat(), [a]);
+    flat().pop();
+    assert_array_equals(flat(), [a], 'each call returns a fresh array');
+
+    const lightSlot = host.appendChild(document.createElement('slot'));
+    lightSlot.textContent = 'not fallback in the light tree';
+    if (mode === 'manual') outer.assign(a, lightSlot);
+    else lightSlot.slot = 'outer';
+    assert_array_equals(flat(), [a, lightSlot]);
+    assert_array_equals(outer.assignedElements({flatten: true}), [a, lightSlot]);
+    lightSlot.remove();
 
     if (mode === 'manual') outer.assign();
     else a.slot = 'unused';

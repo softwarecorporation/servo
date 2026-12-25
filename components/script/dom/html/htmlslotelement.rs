@@ -59,11 +59,15 @@ impl HTMLSlotElementMethods<crate::DomTypeHolder> for HTMLSlotElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-slot-assignednodes>
     fn AssignedNodes(&self, cx: &JSContext, options: &AssignedNodesOptions) -> Vec<DomRoot<Node>> {
-        // Step 1. If options["flatten"] is false, then return this's assigned nodes.
-        if !options.flatten {
-            return self
-                .assigned_nodes
-                .borrow()
+        // Assigned nodes are children of the same host. Outside a shadow tree
+        // none can expand, even when a light child is itself a slot.
+        let assigned = self.assigned_nodes();
+        if !options.flatten ||
+            assigned
+                .first()
+                .is_some_and(|item| !item.node().is_in_a_shadow_tree())
+        {
+            return assigned
                 .iter()
                 .map(|slottable| slottable.node())
                 .map(DomRoot::from_ref)
