@@ -1311,15 +1311,6 @@ impl VirtualMethods for HTMLElement {
                     internals.validity_state(cx).update_pseudo_classes(cx);
                 }
             },
-            (&local_name!("nonce"), mutation) => match mutation {
-                AttributeMutation::Set(..) => {
-                    let nonce = &**attr.value();
-                    element.update_nonce_internal_slot(nonce.to_owned());
-                },
-                AttributeMutation::Removed => {
-                    element.update_nonce_internal_slot("".to_owned());
-                },
-            },
             _ => {},
         }
     }

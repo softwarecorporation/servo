@@ -20,8 +20,7 @@ use crate::dom::css::cssstyleproperties::CSSStyleProperties;
 use crate::dom::document::Document;
 use crate::dom::document::focus::FocusableArea;
 use crate::dom::domstringmap::DOMStringMap;
-use crate::dom::element::attributes::storage::AttrRef;
-use crate::dom::element::{AttributeMutation, Element};
+use crate::dom::element::Element;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::scrolling_box::{ScrollAxisState, ScrollRequirement};
@@ -82,29 +81,6 @@ impl SVGElement {
 impl VirtualMethods for SVGElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.as_element() as &dyn VirtualMethods)
-    }
-
-    fn attribute_mutated(
-        &self,
-        cx: &mut js::context::JSContext,
-        attr: AttrRef<'_>,
-        mutation: AttributeMutation,
-    ) {
-        self.super_type()
-            .unwrap()
-            .attribute_mutated(cx, attr, mutation);
-        let element = self.as_element();
-        if let (&local_name!("nonce"), mutation) = (attr.local_name(), mutation) {
-            match mutation {
-                AttributeMutation::Set(..) => {
-                    let nonce = &**attr.value();
-                    element.update_nonce_internal_slot(nonce.to_owned());
-                },
-                AttributeMutation::Removed => {
-                    element.update_nonce_internal_slot(String::new());
-                },
-            }
-        }
     }
 }
 

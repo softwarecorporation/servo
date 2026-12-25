@@ -6,6 +6,7 @@ use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, ns};
 use js::context::JSContext;
 use js::rust::HandleObject;
+use script_bindings::str::DOMString;
 
 use crate::dom::bindings::codegen::Bindings::MathMLElementBinding::MathMLElementMethods;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
@@ -41,6 +42,15 @@ impl MathMLElement {
 }
 
 impl MathMLElementMethods<crate::DomTypeHolder> for MathMLElement {
+    /// <https://html.spec.whatwg.org/multipage/#dom-noncedelement-nonce>
+    fn Nonce(&self) -> DOMString {
+        self.element.nonce_value().into()
+    }
+
+    fn SetNonce(&self, _cx: &mut JSContext, value: DOMString) {
+        self.element.update_nonce_internal_slot(value.into());
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-dataset>
     fn Dataset(&self, cx: &mut JSContext) -> DomRoot<DOMStringMap> {
         self.dataset

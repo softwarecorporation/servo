@@ -132,12 +132,11 @@ impl SVGScriptElement {
         self.script_document.set(Some(&doc));
         let global = doc.global();
 
-        let cryptographic_nonce =
-            if element.is_nonceable() || !element.has_attribute(&local_name!("nonce")) {
-                element.nonce_value().trim().to_owned()
-            } else {
-                String::new()
-            };
+        let cryptographic_nonce = if element.is_nonceable() {
+            element.nonce_value().trim().to_owned()
+        } else {
+            String::new()
+        };
         let mut options = ScriptFetchOptions {
             cryptographic_nonce,
             integrity_metadata: element

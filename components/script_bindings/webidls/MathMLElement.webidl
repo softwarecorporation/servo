@@ -6,6 +6,7 @@
 [Exposed=Window]
 interface MathMLElement : Element {
   [SameObject] readonly attribute DOMStringMap dataset;
+  attribute DOMString nonce;
 };
 
 MathMLElement includes ElementCSSInlineStyle;

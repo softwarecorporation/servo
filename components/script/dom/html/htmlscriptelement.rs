@@ -725,15 +725,11 @@ impl HTMLScriptElement {
         let module_credentials_mode = cors_settings_attribute_credential_mode(element);
 
         // Step 24. Let cryptographic nonce be el's [[CryptographicNonce]] internal slot's value.
-        // If the element has a nonce content attribute but is not nonceable strip the nonce to prevent injection attacks.
-        // Elements without a nonce content attribute (e.g. JS-created with .nonce = "abc")
-        // use the internal slot directly — the nonceable check only applies to parser-created elements.
-        let cryptographic_nonce =
-            if element.is_nonceable() || !element.has_attribute(&local_name!("nonce")) {
-                element.nonce_value().trim().to_owned()
-            } else {
-                String::new()
-            };
+        let cryptographic_nonce = if element.is_nonceable() {
+            element.nonce_value().trim().to_owned()
+        } else {
+            String::new()
+        };
 
         // Step 25. If el has an integrity attribute, then let integrity metadata be that attribute's value.
         // Otherwise, let integrity metadata be the empty string.

@@ -2827,8 +2827,9 @@ impl Element {
 
     /// <https://www.w3.org/TR/CSP/#is-element-nonceable>
     pub(crate) fn is_nonceable(&self) -> bool {
-        // Step 1: If element does not have an attribute named "nonce", return "Not Nonceable".
-        if !self.has_attribute(&local_name!("nonce")) {
+        // Setting the IDL property populates the internal slot without creating
+        // a content attribute. Apply the same checks to both sources.
+        if !self.rare_data().as_ref().is_some_and(|data| !data.cryptographic_nonce.is_empty()) {
             return false;
         }
         // Step 2: If element is a script element, then for each attribute of element’s attribute list:
@@ -4984,6 +4985,13 @@ impl VirtualMethods for Element {
             }
         }
         match *attr.local_name() {
+            local_name!("nonce") if matches!(*self.namespace(), ns!(html) | ns!(svg) | ns!(mathml)) => {
+                let nonce = match mutation {
+                    AttributeMutation::Set(..) => (&**attr.value()).to_owned(),
+                    AttributeMutation::Removed => String::new(),
+                };
+                self.update_nonce_internal_slot(nonce);
+            },
             // https://html.spec.whatwg.org/multipage/#event-handler-attributes:event-handler-content-attributes-3
             // Event handler content attributes are defined on `Element` rather than `HTMLElement`
             // so that other element types (such as SVG elements) activate them as well.
