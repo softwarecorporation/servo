@@ -148,6 +148,9 @@ pub trait DangerousStyleElement<'dom>:
     /// Get a handle to the original "safe" version of this element, a [`LayoutElement`].
     fn layout_element(&self) -> LayoutElementOf<'dom, Self::ConcreteTypeBundle>;
 
+    /// Whether matching the element must also sample script animation rules.
+    fn has_script_animation_rule(&self) -> bool;
+
     /// Sample script effects against the freshly cascaded eager pseudo styles.
     fn update_animated_pseudos(&self, context: &SharedStyleContext);
 }

@@ -70,6 +70,10 @@ impl Keyframes {
                     PropertyDeclaration::Transform(list) => list.to_transform_3d_matrix(None).is_err(),
                     PropertyDeclaration::Width(Size::LengthPercentage(value)) |
                     PropertyDeclaration::Height(Size::LengthPercentage(value)) => !independent(&value.0),
+                    PropertyDeclaration::MarginTop(Margin::LengthPercentage(value)) |
+                    PropertyDeclaration::MarginRight(Margin::LengthPercentage(value)) |
+                    PropertyDeclaration::MarginBottom(Margin::LengthPercentage(value)) |
+                    PropertyDeclaration::MarginLeft(Margin::LengthPercentage(value)) => !independent(value),
                     PropertyDeclaration::BoxShadow(list) => list.0.iter().any(|shadow| {
                         !independent_shadow(&shadow.base) || shadow.spread.as_ref().is_some_and(|v| !absolute(v))
                     }),
@@ -201,10 +205,12 @@ impl SampledEffect {
             PropertyDeclarationId::Longhand(property) => PropertyDeclarationId::Longhand(property.to_physical(context.builder.writing_mode)),
             _ => id,
         };
-        let geometry = matches!(physical, PropertyDeclarationId::Longhand(
-            LonghandId::Width | LonghandId::Height | LonghandId::Transform |
-            LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale |
+        let margin = matches!(physical, PropertyDeclarationId::Longhand(
             LonghandId::MarginTop | LonghandId::MarginBottom | LonghandId::MarginLeft | LonghandId::MarginRight
+        ));
+        let geometry = margin || matches!(physical, PropertyDeclarationId::Longhand(
+            LonghandId::Width | LonghandId::Height | LonghandId::Transform |
+            LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
         ));
         let neutral = opacity || list || geometry || matches!(id, PropertyDeclarationId::Custom(_));
         let (from, to) = if self.progress >= 1.0 {
@@ -242,13 +248,13 @@ impl SampledEffect {
                 Composite::Replace => true,
                 Composite::Add | Composite::Accumulate => false,
             };
-            if !replace && !opacity {
+            if !replace && !opacity && !margin {
                 return None;
             }
             match declaration {
                 PropertyDeclaration::CSSWideKeyword(keyword) if (opacity || list || geometry) && matches!(keyword.keyword,
                     CSSWideKeyword::Initial | CSSWideKeyword::Inherit | CSSWideKeyword::Unset) => {},
-                PropertyDeclaration::WithVariables(_) if opacity => {},
+                PropertyDeclaration::WithVariables(_) if opacity || margin => {},
                 PropertyDeclaration::Custom(_) => {},
                 PropertyDeclaration::BackgroundPositionX(_) | PropertyDeclaration::BackgroundPositionY(_) |
                 PropertyDeclaration::Translate(_) | PropertyDeclaration::Rotate(_) | PropertyDeclaration::Scale(_) |
@@ -290,14 +296,7 @@ impl SampledEffect {
                 | PropertyDeclaration::MarginBlockEnd(margin)
                 | PropertyDeclaration::MarginRight(margin)
                 | PropertyDeclaration::MarginBottom(margin)
-                | PropertyDeclaration::MarginLeft(margin) => {
-                    let Margin::LengthPercentage(value) = margin else {
-                        return None;
-                    };
-                    if !independent(value) {
-                        return None;
-                    }
-                },
+                | PropertyDeclaration::MarginLeft(margin) if matches!(margin, Margin::LengthPercentage(_)) => {},
                 PropertyDeclaration::Transform(_) => {},
                 // In particular, don't resolve var() or revert against a parent
                 // masquerading as the target's underlying style.
@@ -318,7 +317,14 @@ impl SampledEffect {
                 return number.is_finite().then_some(AnimationValue::Opacity(number));
             }
             // Stylo requires matching variants when calling Animate::animate.
-            (value.id() == physical).then_some(value)
+            if value.id() != physical {
+                return None;
+            }
+            if margin && !replace {
+                // Compose each endpoint with the lower stack before interpolation.
+                return Some(underlying()?.animate(&value, Procedure::Add).unwrap_or(value));
+            }
+            Some(value)
         };
         // Accumulate the track's final value onto each endpoint before easing.
         let accumulated = if self.accumulate > 0 {

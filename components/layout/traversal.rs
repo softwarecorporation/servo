@@ -11,6 +11,7 @@ use script::layout_dom::ServoLayoutNode;
 use style::context::{SharedStyleContext, StyleContext};
 use style::data::ElementData;
 use style::dom::{NodeInfo, TElement, TNode};
+use style::invalidation::element::restyle_hints::RestyleHint;
 use style::selector_parser::RestyleDamage;
 use style::traversal::{DomTraversal, PerLevelTraversalData, recalc_style_at};
 
@@ -58,6 +59,13 @@ where
         let mut element_data = dangerous_style_element.mutate_data().unwrap();
         if !had_style_data {
             element_data.damage = RestyleDamage::reconstruct();
+        } else if !element_data.hint.is_empty() &&
+            !element_data.hint.contains(RestyleHint::RESTYLE_SELF) &&
+            dangerous_style_element.has_script_animation_rule()
+        {
+            // A recascade reuses the sampled declarations. Rematch this target
+            // so inherited units and variables see the new parent style.
+            element_data.hint.insert(RestyleHint::RESTYLE_SELF);
         }
 
         recalc_style_at(

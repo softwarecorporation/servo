@@ -256,6 +256,10 @@ impl<'dom> DangerousStyleElement<'dom> for ServoDangerousStyleElement<'dom> {
         self.element.into()
     }
 
+    fn has_script_animation_rule(&self) -> bool {
+        self.element.animation_samples().iter().any(|sample| sample.pseudo.is_none())
+    }
+
     fn update_animated_pseudos(&self, context: &SharedStyleContext) {
         if !self.element.animation_samples().iter().any(|sample| sample.pseudo.is_some()) {
             return;
@@ -377,7 +381,7 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     ) -> Option<Arc<StyleLocked<PropertyDeclarationBlock>>> {
         let node = self.as_node();
         let document = node.owner_doc();
-        if self.element.animation_samples().iter().any(|sample| sample.pseudo.is_none()) {
+        if self.has_script_animation_rule() {
             let parent = self.inheritance_parent();
             let data = parent.as_ref().and_then(|p| p.borrow_data());
             let style = data.as_ref().and_then(|d| d.styles.primary.as_deref());
