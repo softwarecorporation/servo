@@ -12,6 +12,7 @@ use stylo_atoms::Atom;
 use crate::dom::UniqueId;
 use crate::dom::bindings::root::{Dom, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::weakref::DOMTracker;
 use crate::dom::customelementregistry::{
     CustomElementDefinition, CustomElementReaction, CustomElementRegistry, CustomElementState,
 };
@@ -20,6 +21,7 @@ use crate::dom::elementinternals::ElementInternals;
 use crate::dom::html::htmlslotelement::SlottableData;
 use crate::dom::intersectionobserver::IntersectionObserverRegistration;
 use crate::dom::mutationobserver::RegisteredObserver;
+use crate::dom::nodeiterator::NodeIterator;
 use crate::dom::nodelist::NodeList;
 use crate::dom::range::{Range, WeakRangeVec};
 use crate::dom::shadowroot::ShadowRoot;
@@ -48,6 +50,8 @@ pub(crate) struct NodeRareData {
     /// twice in this vector, even if both the start and end containers
     /// are this node.
     pub(crate) ranges: WeakRangeVec,
+
+    pub(crate) node_iterators: Option<Box<DOMTracker<NodeIterator>>>,
 
     /// The live list of children return by .childNodes.
     pub(crate) child_list: MutNullableDom<NodeList>,

@@ -233,6 +233,9 @@ bitflags! {
 
         /// Whether this node has a pseudo-element style which uses `attr()` in the `content` attribute.
         const USES_ATTR_IN_CONTENT_ATTRIBUTE = 1 << 13;
+
+        /// A document can skip the ancestor walk until it has hosted an iterator root.
+        const HAS_NODE_ITERATORS = 1 << 14;
     }
 }
 
@@ -1432,8 +1435,8 @@ impl Node {
         // Step 9. Run the live range pre-remove steps, given node.
         let cached_index = Node::live_range_pre_remove_steps(node, &old_parent);
 
-        // TODO Step 10. For each NodeIterator object iterator whose root’s node document is node’s
-        // node document: run the NodeIterator pre-remove steps given node and iterator.
+        // Step 10.
+        node.notify_iterators_before_removal(cx);
 
         // Step 11. Let oldPreviousSibling be node’s previous sibling.
         let old_previous_sibling = node.prev_sibling.get();
@@ -1722,6 +1725,9 @@ impl Node {
 
     pub(crate) fn set_owner_doc(&self, document: &Document) {
         self.owner_doc.set(Some(document));
+        if self.rare_data.borrow().as_ref().is_some_and(|data| data.node_iterators.is_some()) {
+            document.upcast::<Node>().set_flag(NodeFlags::HAS_NODE_ITERATORS, true);
+        }
     }
 
     pub(crate) fn containing_shadow_root(&self) -> Option<DomRoot<ShadowRoot>> {
@@ -2880,7 +2886,8 @@ impl Node {
         // https://dom.spec.whatwg.org/#live-range-pre-remove-steps
         let cached_index = Node::live_range_pre_remove_steps(node, parent);
 
-        // TODO: Step 4. Pre-removing steps for node iterators
+        // Step 4.
+        node.notify_iterators_before_removal(cx);
 
         // Step 5.
         let old_previous_sibling = node.GetPreviousSibling();
@@ -2955,6 +2962,28 @@ impl Node {
             MutationObserver::queue_a_mutation_record(parent, mutation);
         }
         parent.owner_doc().remove_script_and_layout_blocker(cx);
+    }
+
+    fn notify_iterators_before_removal(&self, cx: &JSContext) {
+        let document = self.owner_doc.get_unrooted(cx.no_gc()).unwrap();
+        if !document.upcast::<Node>().get_flag(NodeFlags::HAS_NODE_ITERATORS) {
+            return;
+        }
+        // Only strict ancestor roots can lose a node. Tracking the root also
+        // keeps detached and adopted subtrees independent of their document.
+        for root in self
+            .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No)
+            .skip(1)
+        {
+            if let Some(iterators) = root
+                .rare_data
+                .borrow()
+                .as_ref()
+                .and_then(|data| data.node_iterators.as_ref())
+            {
+                iterators.for_each(|iterator| iterator.pre_remove(self));
+            }
+        }
     }
 
     /// <https://dom.spec.whatwg.org/#live-range-pre-remove-steps>

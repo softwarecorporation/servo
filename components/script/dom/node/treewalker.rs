@@ -462,6 +462,7 @@ impl TreeWalker {
             // Step 4.
             Filter::None => Ok(NodeFilterConstants::FILTER_ACCEPT),
             Filter::Dom(ref callback) => {
+                super::nodeiterator::check_filter_realm(callback)?;
                 // Step 5.
                 self.active.set(true);
                 // Step 6.
