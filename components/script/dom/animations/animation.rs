@@ -872,12 +872,16 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         self.start.set(None);
         self.hold.set(None);
         self.apply_pending_rate();
-        self.pending_play.set(None);
+        let pending_ready = if self.pending_play.take().is_some() {
+            self.ready.take()
+        } else {
+            None
+        };
         self.pending_frame_time.set(None);
         self.finish_notified.set(false);
         self.unpublish();
         self.queue_playback_event("cancel".into());
-        for promise in [self.ready.take(), self.finished.take()]
+        for promise in [pending_ready, self.finished.take()]
             .into_iter()
             .flatten()
         {
