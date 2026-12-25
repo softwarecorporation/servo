@@ -28,11 +28,12 @@ use style::values::specified::{
     LengthPercentage, Margin, SimpleShadow, Size,
 };
 
-use crate::dom::animations::keyframeeffect::keyframe_input::{Composite, Keyframe};
+use crate::dom::animations::keyframeeffect::keyframe_input::{Composite, Keyframe, UnreachableKeyframe};
 
 #[derive(Default, MallocSizeOf)]
 pub(crate) struct Keyframes {
     pub(super) entries: Vec<Keyframe>,
+    pub(super) unreachable: Vec<UnreachableKeyframe>,
     #[ignore_malloc_size_of = "Inline bitset"]
     pub(crate) properties: LonghandIdSet,
     pub(crate) custom: Vec<style::custom_properties::Name>,
@@ -46,7 +47,7 @@ impl Keyframes {
             .chain(self.custom.iter().map(PropertyDeclarationId::Custom))
     }
 
-    pub(super) fn new(entries: Vec<Keyframe>) -> Self {
+    pub(super) fn new(entries: Vec<Keyframe>, unreachable: Vec<UnreachableKeyframe>) -> Self {
         let mut properties = LonghandIdSet::new();
         let mut custom = rustc_hash::FxHashSet::default();
         let mut needs_target_style = false;
@@ -104,7 +105,7 @@ impl Keyframes {
                 }
             }
         }
-        Self { entries, properties, custom: custom.into_iter().collect(), sparse_tracks, needs_target_style }
+        Self { entries, unreachable, properties, custom: custom.into_iter().collect(), sparse_tracks, needs_target_style }
     }
 }
 

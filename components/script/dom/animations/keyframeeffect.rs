@@ -9,14 +9,14 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::gc::RootedVec;
 use js::jsapi::{Heap, JSObject};
-use js::jsval::{DoubleValue, NullValue};
+use js::jsval::{DoubleValue, NullValue, ObjectValue};
 use js::rust::HandleObject;
 use js::v8_glue::{js_new_object, set_property, string_to_jsval};
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericUnionTypes::{
     UnrestrictedDoubleOrKeyframeEffectOptions, UnrestrictedDoubleOrString,
 };
-use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
+use script_bindings::reflector::{DomObject, reflect_dom_object_with_proto_and_cx};
 use script_bindings::root::{Dom, DomRoot};
 use style::selector_parser::PseudoElement;
 use style_traits::ToCss as _;
@@ -242,12 +242,17 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
     /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-getkeyframes>
     fn GetKeyframes(
         &self,
-        _cx: crate::script_runtime::JSContext,
+        mut cx: crate::script_runtime::JSContext,
         result: &mut RootedVec<'_, Box<Heap<*mut JSObject>>>,
     ) -> ErrorResult {
         use keyframe_input::Composite;
+        use crate::dom::bindings::codegen::Bindings::CSSBinding::CSSMethods;
+        use crate::dom::css::css::CSS;
 
-        for frame in &self.keyframes.borrow().entries {
+        let frames = self.frames();
+        let mut named = frames.unreachable.iter().peekable();
+        let mut next = 0;
+        for index in 0..frames.entries.len() + frames.unreachable.len() {
             let object = js_new_object();
             result.push(Heap::boxed(object));
             let define = |name: &str, value| {
@@ -255,8 +260,24 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
                     .then_some(())
                     .ok_or(Error::JSFailed)
             };
-            define("offset", frame.offset.map_or_else(NullValue, DoubleValue))?;
-            define("computedOffset", DoubleValue(frame.computed_offset))?;
+            let frame = if let Some(range) = named.next_if(|r| r.index == index) {
+                let percent = CSS::Percent(&mut cx, &self.window, range.percent);
+                let offset = js_new_object();
+                define("offset", ObjectValue(offset))?;
+                if !set_property(offset, "rangeName", string_to_jsval(&range.name.to_css_string())) ||
+                    !set_property(offset, "offset", ObjectValue(percent.reflector().get_jsobject().get()))
+                {
+                    return Err(Error::JSFailed);
+                }
+                define("computedOffset", NullValue())?;
+                &range.frame
+            } else {
+                let frame = &frames.entries[next];
+                next += 1;
+                define("offset", frame.offset.map_or_else(NullValue, DoubleValue))?;
+                define("computedOffset", DoubleValue(frame.computed_offset))?;
+                frame
+            };
             define("easing", string_to_jsval(&frame.easing.to_css_string()))?;
             let composite = match frame.composite {
                 Composite::Auto => "auto",
@@ -276,7 +297,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
     fn SetKeyframes(&self, cx: &mut JSContext, keyframes: *mut JSObject) -> ErrorResult {
         // Getters can re-enter setKeyframes. Borrow only after all conversions succeed.
         let frames = keyframe_input::process(cx, &self.window, keyframes)?;
-        *self.keyframes.borrow_mut() = std::sync::Arc::new(super::sample::Keyframes::new(frames));
+        *self.keyframes.borrow_mut() = std::sync::Arc::new(frames);
         if let Some(animation) = self.animationeffect.animation().get() {
             animation.schedule();
         }

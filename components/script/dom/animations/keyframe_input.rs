@@ -21,13 +21,16 @@ use style::properties::{
 use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::values::computed::TimingFunction;
 use style::values::generics::easing::TimingKeyword;
-use style::values::specified::NumberOrPercentage;
+use style::values::specified::animation::TimelineRangeName;
 use style::values::specified::easing::TimingFunction as SpecifiedTimingFunction;
+use style::values::specified::{NumberOrPercentage, Percentage};
 use style_traits::ParsingMode;
 
+use super::super::sample::Keyframes;
 use crate::css::parser_context_for_document;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::window::Window;
 
@@ -50,6 +53,17 @@ pub(crate) struct Keyframe {
     pub(crate) composite: Composite,
     pub(crate) declarations: PropertyDeclarationBlock,
     pub(super) properties: Vec<(String, String)>,
+}
+
+/// Named ranges have no position on a document timeline. Keep their original
+/// order for getKeyframes(), outside the tracks used for spacing and sampling.
+#[derive(MallocSizeOf)]
+pub(crate) struct UnreachableKeyframe {
+    pub(super) index: usize,
+    #[ignore_malloc_size_of = "Inline range name"]
+    pub(super) name: TimelineRangeName,
+    pub(super) percent: Finite<f64>,
+    pub(super) frame: Keyframe,
 }
 
 #[derive(Default)]
@@ -227,9 +241,9 @@ pub(super) fn process(
     cx: &mut JSContext,
     window: &Window,
     object: *mut JSObject,
-) -> Fallible<Vec<Keyframe>> {
+) -> Fallible<Keyframes> {
     if object.is_null() {
-        return Ok(Vec::new());
+        return Ok(Keyframes::default());
     }
     rooted!(&in(cx) let object = ObjectValue(object));
     let (inputs, indexed) = match Vec::<Input>::safe_from_jsval(cx, object.handle(), ())
@@ -244,6 +258,7 @@ pub(super) fn process(
     let context =
         parser_context_for_document(&document, CssRuleType::Keyframe, ParsingMode::DEFAULT, &url);
     let mut frames = Vec::new();
+    let mut unreachable = Vec::new();
     for input in inputs {
         // Merge indexed lists at equal provisional positions, not at equal
         // explicit offsets. Sequence entries (including empty ones) stay distinct.
@@ -312,31 +327,55 @@ pub(super) fn process(
                     properties.push((name, css));
                 }
             }
+            let mut range = None;
             let offset = match input.offsets.get(index).and_then(Option::as_ref) {
                 None => None,
                 Some(UnrestrictedDoubleOrString::UnrestrictedDouble(n)) => Some(*n),
                 Some(UnrestrictedDoubleOrString::String(text)) => {
                     let text = text.str();
                     let mut source = ParserInput::new(&text);
-                    let number = Parser::new(&mut source)
-                        .parse_entirely(|parser| NumberOrPercentage::parse(&context, parser))
-                        .ok()
-                        .and_then(|value| value.to_computed_value_without_context().ok())
-                        .ok_or_else(|| Error::Type(c"Invalid keyframe offset".to_owned()))?;
-                    Some(f64::from(number.value()))
+                    let mut parser = Parser::new(&mut source);
+                    let invalid = || Error::Type(c"Invalid keyframe offset".to_owned());
+                    if let Ok(name) = parser.try_parse(TimelineRangeName::parse) {
+                        let percent = parser
+                            .parse_entirely(|p| Percentage::parse(&context, p))
+                            .ok()
+                            .and_then(|p| p.resolve())
+                            .and_then(|p| Finite::new(f64::from(p) * 100.0))
+                            .ok_or_else(invalid)?;
+                        range = Some((name, percent));
+                        None
+                    } else {
+                        let number = parser
+                            .parse_entirely(|p| NumberOrPercentage::parse(&context, p))
+                            .ok()
+                            .and_then(|value| value.to_computed_value_without_context().ok())
+                            .ok_or_else(invalid)?;
+                        Some(f64::from(number.value()))
+                    }
                 },
             };
-            frames.push(Keyframe {
+            let frame = Keyframe {
                 offset,
                 computed_offset: 0.0,
                 easing: easings[index % easings.len()].clone(),
                 composite: composites[index % composites.len()],
                 declarations,
                 properties,
-            });
+            };
+            if let Some((name, percent)) = range {
+                unreachable.push(UnreachableKeyframe {
+                    index: frames.len() + unreachable.len(),
+                    name,
+                    percent,
+                    frame,
+                });
+            } else {
+                frames.push(frame);
+            }
             index += 1;
         }
     }
     space(&mut frames)?;
-    Ok(frames)
+    Ok(Keyframes::new(frames, unreachable))
 }
