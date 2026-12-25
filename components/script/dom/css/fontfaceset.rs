@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use cssparser::{Parser, ParserInput};
@@ -16,6 +17,7 @@ use script_bindings::codegen::GenericBindings::FontFaceBinding::{
 };
 use script_bindings::like::Setlike;
 use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
+use smallvec::SmallVec;
 use style::properties::shorthands::font;
 use style::stylesheets::{CssRuleType, UrlExtraData};
 use style::values::computed::font::{FontStyle, FontWeight, SingleFontFamily};
@@ -54,6 +56,8 @@ pub(crate) struct FontFaceSet {
     status: Cell<FontFaceSetLoadStatus>,
     loading_batch: DomRefCell<Vec<Dom<FontFace>>>,
     set_entries: DomRefCell<Vec<Dom<FontFace>>>,
+    #[no_trace = "Only family names and positions in set_entries"]
+    families: RefCell<Option<HashMap<LowercaseFontFamilyName, SmallVec<[usize; 1]>>>>,
 }
 
 impl FontFaceSet {
@@ -64,6 +68,7 @@ impl FontFaceSet {
             status: Cell::new(FontFaceSetLoadStatus::Loaded),
             loading_batch: Default::default(),
             set_entries: Default::default(),
+            families: Default::default(),
         }
     }
 
@@ -157,6 +162,21 @@ impl FontFaceSet {
             .any(|face| &**face == target)
     }
 
+    pub(super) fn invalidate_families(&self) {
+        self.families.take();
+    }
+
+    fn append_face(&self, face: &FontFace) {
+        let mut entries = self.set_entries.borrow_mut();
+        if let Some(index) = self.families.borrow_mut().as_mut() {
+            if let Some(key) = face.family_key() {
+                index.entry(key).or_default().push(entries.len());
+            }
+        }
+        entries.push(Dom::from_ref(face));
+        face.attach(self);
+    }
+
     /// Matches script-added faces. CSS-connected faces are not in set_entries yet.
     fn matching_faces(
         &self,
@@ -201,18 +221,30 @@ impl FontFaceSet {
         if entries.is_empty() || text.is_empty() {
             return Ok(matches);
         }
+        let mut index = self.families.borrow_mut();
+        let index = index.get_or_insert_with(|| {
+            let mut by_family = HashMap::<_, SmallVec<[usize; 1]>>::new();
+            for (position, face) in entries.iter().enumerate() {
+                if let Some(key) = face.family_key() {
+                    by_family.entry(key).or_default().push(position);
+                }
+            }
+            by_family
+        });
         for family in families.iter() {
             let SingleFontFamily::FamilyName(requested) = family else {
                 // Generic families cannot match a script-added FontFace.
                 continue;
             };
             let requested = LowercaseFontFamilyName::from(requested.name.clone());
+            let Some(positions) = index.get(&requested) else {
+                continue;
+            };
             let start = matches.len();
             let mut best = (f32::INFINITY, f32::INFINITY, f32::INFINITY);
-            for face in entries.iter() {
-                let Some(descriptor) = face.matching_descriptor(&requested) else {
-                    continue;
-                };
+            for &position in positions {
+                let face = &entries[position];
+                let descriptor = face.matching_descriptor();
                 // Select the family variant before filtering its unicode ranges.
                 let distance = (
                     stretch.match_distance(&descriptor.stretch),
@@ -241,12 +273,13 @@ impl FontFaceSet {
             return false;
         };
         set_entries.remove(index);
+        self.invalidate_families();
         self.loading_batch
             .borrow_mut()
             .retain(|face| &**face != target);
         let global = self.global();
         let window = global.as_window();
-        if target.detach(window.font_context()) {
+        if target.detach(self, window.font_context()) {
             window.Document().dirty_all_nodes();
         }
         true
@@ -299,8 +332,7 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
         // exception and exit this algorithm immediately.
 
         // Step 3. Add the font argument to the FontFaceSet’s set entries.
-        self.set_entries.borrow_mut().push(Dom::from_ref(font_face));
-        font_face.set_associated_font_face_set(self);
+        self.append_face(font_face);
 
         // Step 4. If font’s status attribute is "loading":
         // Step 4.1 If the FontFaceSet’s [[LoadingFonts]] list is empty, switch the FontFaceSet to loading.
@@ -330,9 +362,10 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
         let global = self.global();
         let window = global.as_window();
         let mut changed = false;
+        self.invalidate_families();
         self.loading_batch.borrow_mut().clear();
         for face in self.set_entries.borrow_mut().drain(..) {
-            changed |= face.detach(window.font_context());
+            changed |= face.detach(self, window.font_context());
         }
         if changed {
             window.Document().dirty_all_nodes();
@@ -392,7 +425,7 @@ impl Setlike for FontFaceSet {
 
     #[inline(always)]
     fn add(&self, face: Self::Key) {
-        self.set_entries.borrow_mut().push(face.as_traced());
+        self.append_face(&face);
     }
 
     #[inline(always)]

@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>FontFaceSet matching follows live family and descriptor changes</title>
+<link rel="help" href="https://drafts.csswg.org/css-font-loading/#find-the-matching-font-faces">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const frame = document.createElement('iframe');
+  document.body.append(frame);
+  t.add_cleanup(() => frame.remove());
+  const sets = [document.fonts, frame.contentDocument.fonts];
+  const face = new FontFace('InitialFace', 'url(/fonts/Ahem.ttf)');
+  for (const set of sets) {
+    set.add(face);
+    t.add_cleanup(() => { set.delete(face); });
+    assert_false(set.check('16px InitialFace'));
+    assert_true(set.check('16px RenamedFace'));
+  }
+  face.family = 'RenamedFace';
+  for (const set of sets) {
+    assert_true(set.check('16px InitialFace'));
+    assert_false(set.check('16px RenamedFace'));
+  }
+  sets[1].delete(face);
+  face.family = 'FinalFace';
+  assert_true(sets[0].check('16px RenamedFace'));
+  assert_false(sets[0].check('16px FinalFace'));
+  assert_true(sets[1].check('16px FinalFace'));
+  assert_equals(face.status, 'unloaded');
+}, 'Renaming one face updates all member sets, even after another set removes it');
+
+test(t => {
+  const set = document.fonts;
+  const a = new FontFace('FirstFace', 'url(/fonts/Ahem.ttf)');
+  const b = new FontFace('SecondFace', 'url(/fonts/Ahem.ttf)');
+  t.add_cleanup(() => { set.delete(a); set.delete(b); });
+  set.add(a);
+  assert_true(set.check('16px SecondFace'));
+  set.add(b);
+  assert_false(set.check('16px SecondFace'));
+  set.delete(a);
+  assert_false(set.check('16px SecondFace'));
+  b.unicodeRange = 'U+0042';
+  assert_true(set.check('16px SecondFace', 'A'));
+  assert_false(set.check('16px SecondFace', 'B'));
+  assert_throws_dom('SyntaxError', () => { b.weight = 'bold; font-style: italic'; });
+  assert_equals(b.weight, 'normal');
+  assert_equals(b.style, 'normal');
+}, 'Adding and deleting faces shifts positions without caching stale descriptor results');
+</script>
