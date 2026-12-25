@@ -6,6 +6,8 @@
 //!
 //! <https://html.spec.whatwg.org/multipage/#the-end>
 
+use std::collections::VecDeque;
+
 use net_traits::request::RequestBuilder;
 use net_traits::{BoxedFetchCallback, ResourceThreads, fetch_async};
 use script_bindings::cell::DomRefCell;
@@ -89,7 +91,8 @@ impl Drop for LoadBlocker {
 pub(crate) struct DocumentLoader {
     #[no_trace]
     resource_threads: ResourceThreads,
-    blocking_loads: Vec<LoadType>,
+    // Inline modules commonly finish in insertion order, often with identical URLs.
+    blocking_loads: VecDeque<LoadType>,
     events_inhibited: bool,
     cancellers: Vec<FetchCanceller>,
 }
@@ -126,7 +129,7 @@ impl DocumentLoader {
             load,
             self.blocking_loads.len()
         );
-        self.blocking_loads.push(load);
+        self.blocking_loads.push_back(load);
     }
 
     /// Initiate a new fetch given a response callback.
