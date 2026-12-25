@@ -309,6 +309,25 @@ impl HTMLSlotElement {
         // Step 7. Return result.
     }
 
+    /// Removing one light child leaves the other named assignments in tree order.
+    pub(crate) fn remove_assigned_node(&self, cx: &JSContext, node: &Node, parent: &Node) {
+        if let Some(root) = self.upcast::<Node>().containing_shadow_root() &&
+            root.SlotAssignment() == SlotAssignmentMode::Named &&
+            root.Host().upcast::<Node>() == parent
+        {
+            let index = self.assigned_nodes().iter().position(|item| item.node() == node);
+            if let Some(index) = index {
+                node.remove_style_and_layout_data_from_subtree(cx);
+                node.dirty(NodeDamage::Other);
+                self.signal_a_slot_change();
+                node.set_assigned_slot(None);
+                self.assigned_nodes.borrow_mut().remove(index);
+                return;
+            }
+        }
+        self.assign_slottables(cx);
+    }
+
     /// <https://dom.spec.whatwg.org/#assign-slotables>
     pub(crate) fn assign_slottables(&self, cx: &JSContext) {
         // Step 1. Let slottables be the result of finding slottables for slot.
