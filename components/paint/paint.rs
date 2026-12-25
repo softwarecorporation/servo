@@ -747,6 +747,19 @@ impl Paint {
             _ => true,
         });
 
+        // Script sends absolute offsets. Keep the last position in each run,
+        // never crossing a display list, hit test, or another scroll target.
+        messages.dedup_by(|next, previous| match (next, previous) {
+            (
+                PaintMessage::ScrollNodeByDelta(view, pipeline, offset, id),
+                PaintMessage::ScrollNodeByDelta(old_view, old_pipeline, old_offset, old_id),
+            ) if view == old_view && pipeline == old_pipeline && id == old_id => {
+                *old_offset = *offset;
+                true
+            },
+            _ => false,
+        });
+
         for message in messages {
             self.handle_browser_message(message);
             if self.shutdown_state() == ShutdownState::FinishedShuttingDown {

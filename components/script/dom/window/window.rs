@@ -2492,7 +2492,8 @@ impl Window {
             cx,
             ReflowGoal::UpdateScrollNode(scroll_id, Vector2D::new(x, y)),
         );
-        if reflow_phases_run.needs_frame() {
+        // The painter already requests a frame in the scroll transaction.
+        if (reflow_phases_run - ReflowPhasesRun::UpdatedScrollNodeOffset).needs_frame() {
             self.paint_api()
                 .generate_frame(vec![self.webview_id().into()]);
         }
