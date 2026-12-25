@@ -307,14 +307,15 @@ impl RadioList {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct ElementsByNameList {
     document: Dom<Document>,
-    name: DOMString,
+    #[no_trace]
+    name: Atom,
 }
 
 impl ElementsByNameList {
     pub(crate) fn new(document: &Document, name: DOMString) -> ElementsByNameList {
         ElementsByNameList {
             document: Dom::from_ref(document),
-            name,
+            name: Atom::from(name),
         }
     }
 
@@ -323,8 +324,6 @@ impl ElementsByNameList {
     }
 
     pub(crate) fn item(&self, index: u32) -> Option<DomRoot<Node>> {
-        self.document
-            .nth_element_by_name(index, &self.name)
-            .map(|n| DomRoot::from_ref(&*n))
+        self.document.nth_element_by_name(index, &self.name)
     }
 }

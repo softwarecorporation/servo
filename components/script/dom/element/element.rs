@@ -2962,7 +2962,7 @@ impl Element {
             if let Some(ref id) = *self.id_attribute.borrow() {
                 document.register_element_id(cx, self, id);
             }
-            if let Some(ref name) = self.name_attribute() {
+            if self.namespace() == &ns!(html) && let Some(ref name) = self.name_attribute() {
                 document.register_element_name(self, name);
             }
         }
@@ -2984,7 +2984,7 @@ impl Element {
             if let Some(ref id) = *self.id_attribute.borrow() {
                 document.unregister_element_id(cx, id);
             }
-            if let Some(ref name) = self.name_attribute() {
+            if self.namespace() == &ns!(html) && let Some(ref name) = self.name_attribute() {
                 document.unregister_element_name(name);
             }
         }
@@ -4824,9 +4824,8 @@ impl VirtualMethods for Element {
                             None
                         }
                     });
-                // Keep the document name_map up to date
-                // (if we're not in shadow DOM)
-                if node.is_connected() && node.containing_shadow_root().is_none() {
+                // Only HTML elements in the document tree participate in name lookups.
+                if self.namespace() == &ns!(html) && node.is_in_a_document_tree() {
                     let value = attr.value().as_atom().clone();
                     match mutation {
                         AttributeMutation::Set(old_value, _) => {

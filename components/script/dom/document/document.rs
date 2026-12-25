@@ -4407,60 +4407,33 @@ impl Document {
         })
     }
 
-    pub(crate) fn elements_by_name_count(&self, name: &DOMString) -> u32 {
+    // The index omits empty keys, but an explicit name="" differs from no attribute.
+    fn elements_with_empty_name(&self) -> impl Iterator<Item = DomRoot<Node>> {
+        self.upcast::<Node>()
+            .traverse_preorder(ShadowIncluding::No)
+            .filter(|node| node.downcast::<Element>().is_some_and(|element| {
+                element.namespace() == &ns!(html) &&
+                    element.get_name().is_none() &&
+                    element.has_attribute(&local_name!("name"))
+            }))
+    }
+
+    pub(crate) fn elements_by_name_count(&self, name: &Atom) -> u32 {
         if name.is_empty() {
-            return 0;
+            return self.elements_with_empty_name().count() as u32;
         }
-        self.count_node_list(|n| Document::is_element_in_get_by_name(n, name))
+        self.name_map.count(name) as u32
     }
 
     pub(crate) fn nth_element_by_name(
         &self,
         index: u32,
-        name: &DOMString,
+        name: &Atom,
     ) -> Option<DomRoot<Node>> {
         if name.is_empty() {
-            return None;
+            return self.elements_with_empty_name().nth(index as usize);
         }
-        self.nth_in_node_list(index, |n| Document::is_element_in_get_by_name(n, name))
-    }
-
-    // Note that document.getByName does not match on the same conditions
-    // as the document named getter.
-    fn is_element_in_get_by_name(node: &Node, name: &DOMString) -> bool {
-        let element = match node.downcast::<Element>() {
-            Some(element) => element,
-            None => return false,
-        };
-        if element.namespace() != &ns!(html) {
-            return false;
-        }
-        element.get_name().is_some_and(|n| &*n == name)
-    }
-
-    fn count_node_list<F: Fn(&Node) -> bool>(&self, callback: F) -> u32 {
-        let doc = self.GetDocumentElement();
-        let maybe_node = doc.as_deref().map(Castable::upcast::<Node>);
-        maybe_node
-            .iter()
-            .flat_map(|node| node.traverse_preorder(ShadowIncluding::No))
-            .filter(|node| callback(node))
-            .count() as u32
-    }
-
-    fn nth_in_node_list<F: Fn(&Node) -> bool>(
-        &self,
-        index: u32,
-        callback: F,
-    ) -> Option<DomRoot<Node>> {
-        let doc = self.GetDocumentElement();
-        let maybe_node = doc.as_deref().map(Castable::upcast::<Node>);
-        maybe_node
-            .iter()
-            .flat_map(|node| node.traverse_preorder(ShadowIncluding::No))
-            .filter(|node| callback(node))
-            .nth(index as usize)
-            .map(|n| DomRoot::from_ref(&*n))
+        self.name_map.nth_rooted(self.upcast(), name, index as usize)
     }
 
     fn get_html_element(&self) -> Option<DomRoot<HTMLHtmlElement>> {

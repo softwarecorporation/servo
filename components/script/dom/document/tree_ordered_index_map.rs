@@ -5,6 +5,7 @@
 use std::cell::{Cell, Ref};
 use std::collections::hash_map::Entry;
 
+use html5ever::ns;
 use js::context::NoGC;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use script_bindings::assert::assert_in_script;
@@ -64,6 +65,12 @@ impl TreeOrderedIndexMapEntry {
         self.count > 0
     }
 
+    fn record_match(&mut self, element: &Element) -> bool {
+        self.elements.push(Dom::from_ref(element));
+        self.element.or_init(|| DomRoot::from_ref(element));
+        self.elements.len() == self.count
+    }
+
     /// Returns true if this entry needs to be resolved. An entry will need to be
     /// resolved if it ever gains more than one element associated with it or has
     /// more than one element associated and `Self::remove()` is called.
@@ -84,7 +91,8 @@ impl IndexType {
     fn get(&self, element: &Element) -> Option<Atom> {
         match self {
             IndexType::Id => element.get_id(),
-            IndexType::Name => element.get_name(),
+            IndexType::Name if element.namespace() == &ns!(html) => element.get_name(),
+            IndexType::Name => None,
         }
     }
 }
@@ -225,6 +233,36 @@ impl TreeOrderedIndexMap {
         Some(first)
     }
 
+    pub(crate) fn count(&self, key: &Atom) -> usize {
+        self.map.borrow().get(key).map_or(0, |entry| entry.count)
+    }
+
+    /// NodeList getters have no NoGC token. Resolve duplicate names with rooted nodes
+    /// only when an in-range item is requested, sharing the order with named access.
+    pub(crate) fn nth_rooted(
+        &self,
+        scope: &Node,
+        key: &Atom,
+        index: usize,
+    ) -> Option<DomRoot<Node>> {
+        let mut map = self.map.borrow_mut();
+        let entry = map.get_mut(key)?;
+        if index >= entry.count {
+            return None;
+        }
+        if entry.needs_resolution() {
+            for node in scope.traverse_preorder(ShadowIncluding::No) {
+                if let Some(element) = node.downcast::<Element>() &&
+                    self.index_type.get(element).as_ref() == Some(key) &&
+                    entry.record_match(element)
+                {
+                    break;
+                }
+            }
+        }
+        entry.elements.get(index).map(|element| DomRoot::from_ref(element.upcast()))
+    }
+
     /// Get all of the entries in the map, in DOM order that share a particular `key`. If the
     /// entry for this key is unresolved, it will be resolved.
     ///
@@ -293,16 +331,8 @@ impl TreeOrderedIndexMap {
             let Some(element) = node.downcast::<Element>() else {
                 continue;
             };
-            match index_type.get(element) {
-                Some(id) if id == *key => {
-                    entry.elements.push(Dom::from_ref(element));
-                    entry.element.or_init(|| DomRoot::from_ref(element));
-
-                    if entry.count == entry.elements.len() {
-                        return;
-                    }
-                },
-                _ => {},
+            if index_type.get(element).as_ref() == Some(key) && entry.record_match(element) {
+                return;
             }
         }
     }
@@ -329,15 +359,10 @@ impl TreeOrderedIndexMap {
                 continue;
             };
 
-            let mut complete = false;
-            if let Some(entry) = entries_needing_rebuild.get_mut(&index) {
-                entry.elements.push(Dom::from_ref(element));
-                entry.element.or_init(|| DomRoot::from_ref(element));
-                complete = entry.count == entry.elements.len();
-            }
-
             // Stop tracking entries that are complete.
-            if complete {
+            if let Some(entry) = entries_needing_rebuild.get_mut(&index) &&
+                entry.record_match(element)
+            {
                 entries_needing_rebuild.remove(&index);
 
                 // When we have completed all entries, exit this method entirely.

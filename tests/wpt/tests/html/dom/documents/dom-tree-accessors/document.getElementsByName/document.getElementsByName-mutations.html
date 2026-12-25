@@ -1,0 +1,41 @@
+<!doctype html>
+<title>Retained getElementsByName lists follow scope, order and attribute changes</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(() => {
+  const doc = document.implementation.createHTMLDocument();
+  const root = doc.body;
+  root.innerHTML = '<input name="n"><svg name="n"></svg><div name="n"></div>';
+  const [a, foreign, b] = root.children;
+  const list = doc.getElementsByName('n');
+  assert_array_equals(Array.from(list), [a, b]);
+  root.moveBefore(b, a);
+  assert_equals(list.item(0), b);
+  b.removeAttribute('name');
+  assert_equals(list[0], a);
+  assert_equals(list.item(1), null);
+  foreign.removeAttribute('name');
+  foreign.setAttribute('name', 'n');
+  b.setAttribute('name', 'n');
+  assert_array_equals(Array.from(list), [b, a]);
+  b.attachShadow({mode: 'open'}).append(a);
+  assert_array_equals(Array.from(list), [b]);
+  const other = document.implementation.createHTMLDocument();
+  other.body.append(b);
+  assert_equals(list.length, 0);
+  assert_array_equals(Array.from(other.getElementsByName('n')), [b]);
+}, 'Indexed reads reflect moves, scope changes, renaming and adoption without a length refresh');
+
+test(() => {
+  const doc = document.implementation.createHTMLDocument();
+  const list = doc.getElementsByName('');
+  const input = doc.body.appendChild(doc.createElement('input'));
+  assert_equals(list.length, 0);
+  input.name = '';
+  assert_equals(list[0], input);
+  input.removeAttribute('name');
+  assert_equals(list.item(0), null);
+}, 'An explicit empty name differs from an absent name');
+</script>
