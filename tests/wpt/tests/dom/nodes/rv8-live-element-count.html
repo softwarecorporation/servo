@@ -1,0 +1,34 @@
+<!doctype html>
+<title>Live element counts during moves and fragment insertion</title>
+<link rel="help" href="https://dom.spec.whatwg.org/#dom-parentnode-childelementcount">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const root = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => root.remove());
+  root.innerHTML = '<div>text<i></i><!-- comment --></div><div>text</div>';
+  const left = root.firstChild;
+  const right = root.lastChild;
+  const counts = () => [left.childElementCount, right.childElementCount];
+  assert_array_equals(counts(), [1, 0]);
+  right.moveBefore(left.children[0], null);
+  assert_array_equals(counts(), [0, 1]);
+  right.moveBefore(right.lastChild, right.firstChild);
+  assert_array_equals(counts(), [0, 1]);
+  left.appendChild(right.firstChild);
+  assert_array_equals(counts(), [1, 0]);
+  const fragment = document.createDocumentFragment();
+  fragment.append('text', document.createElement('b'), document.createElement('i'));
+  assert_equals(fragment.childElementCount, 2);
+  left.replaceChildren(fragment);
+  assert_array_equals(counts(), [2, 0]);
+  assert_equals(fragment.childElementCount, 0);
+  fragment.append('text');
+  assert_equals(fragment.childElementCount, 0);
+  fragment.appendChild(left.firstElementChild);
+  assert_equals(fragment.childElementCount, 1);
+  assert_array_equals(counts(), [1, 0]);
+}, 'Moving elements updates both parents and draining a fragment clears its count');
+</script>

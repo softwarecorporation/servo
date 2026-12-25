@@ -35,6 +35,7 @@ use crate::dom::window::LayoutValue;
 #[derive(Default, JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct NodeRareData {
+    pub(crate) child_element_count: Cell<Option<u32>>,
     /// The shadow root the node belongs to.
     /// This is None if the node is not in a shadow tree or
     /// if it is a ShadowRoot.

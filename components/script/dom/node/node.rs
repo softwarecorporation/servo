@@ -340,6 +340,7 @@ impl Node {
 
         new_child.parent_node.set(Some(self));
         self.children_count.set(self.children_count.get() + 1);
+        self.update_element_count(new_child, 1);
         if self.get_flag(NodeFlags::EDITABLE_SUBTREE) != new_child.get_flag(NodeFlags::EDITABLE_SUBTREE) {
             new_child.refresh_editability();
         }
@@ -557,6 +558,7 @@ impl Node {
         child.next_sibling.set(None);
         child.parent_node.set(None);
         self.children_count.set(self.children_count.get() - 1);
+        self.update_element_count(child, -1);
 
         Self::complete_remove_subtree(cx, child, &context);
     }
@@ -569,6 +571,7 @@ impl Node {
         child.next_sibling.set(None);
         child.parent_node.set(None);
         self.children_count.set(self.children_count.get() - 1);
+        self.update_element_count(child, -1);
         Self::complete_move_subtree(cx, child)
     }
 
@@ -837,6 +840,28 @@ impl Node {
 
     pub(crate) fn children_count(&self) -> u32 {
         self.children_count.get()
+    }
+
+    pub(crate) fn child_element_count(&self) -> u32 {
+        if self.children_count() == 0 {
+            return 0;
+        }
+        if let Some(count) = self.rare_data.borrow().as_ref().and_then(|d| d.child_element_count.get()) {
+            return count;
+        }
+        let count = self.child_elements().count() as u32;
+        self.ensure_rare_data().child_element_count.set(Some(count));
+        count
+    }
+
+    // Maintain a requested count at the link change, before callbacks can read it.
+    fn update_element_count(&self, child: &Node, delta: i32) {
+        if let Some(data) = self.rare_data.borrow().as_ref()
+            && let Some(count) = data.child_element_count.get()
+            && child.is::<Element>()
+        {
+            data.child_element_count.set(Some(count.strict_add_signed(delta)));
+        }
     }
 
     pub(crate) fn ranges(&self) -> RefMut<'_, WeakRangeVec> {
