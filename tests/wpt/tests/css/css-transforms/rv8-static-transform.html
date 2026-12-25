@@ -1,0 +1,24 @@
+<!doctype html>
+<title>Resolved transforms follow an unpositioned element's border box</title>
+<link rel="help" href="https://drafts.csswg.org/css-transforms/#transform-property">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const el = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => el.remove());
+  el.style.cssText = `width:160px;height:60px;padding:8px;border:2px solid;
+    transform:translate(50%, -25%);transform-origin:25% 75% 3px;
+    perspective-origin:75% 25%;left:30%`;
+  const style = getComputedStyle(el);
+  assert_equals(style.transform, 'matrix(1, 0, 0, 1, 90, -20)');
+  assert_equals(style.transformOrigin, '45px 60px 3px');
+  assert_equals(style.perspectiveOrigin, '135px 20px');
+  assert_equals(style.left, '30%');
+  el.style.width = '220px';
+  assert_equals(style.transform, 'matrix(1, 0, 0, 1, 120, -20)');
+  assert_equals(style.transformOrigin, '60px 60px 3px');
+  assert_equals(style.perspectiveOrigin, '180px 20px');
+}, 'Static transform percentages resolve against the current border box without resolving insets');
+</script>

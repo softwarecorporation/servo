@@ -806,12 +806,34 @@ pub fn process_resolved_style_request(
     }
 
     let resolve_for_fragment = |fragment: &Fragment| {
-        if let Some(box_fragment) = fragment.retrieve_box_fragment() &&
-            style.get_box().position != Position::Static
-        {
+        if let Some(box_fragment) = fragment.retrieve_box_fragment() {
             let resolved_insets =
                 || box_fragment.calculate_resolved_insets_if_positioned(layout_thread.into());
             match longhand_id {
+                LonghandId::TransformOrigin | LonghandId::PerspectiveOrigin => {
+                    let size = box_fragment.border_rect().size;
+                    let (x, y, depth) = if longhand_id == LonghandId::TransformOrigin {
+                        let origin = &style.get_box().transform_origin;
+                        (&origin.horizontal, &origin.vertical, Some(origin.depth))
+                    } else {
+                        let origin = &style.get_box().perspective_origin;
+                        (&origin.horizontal, &origin.vertical, None)
+                    };
+                    let mut value = x.percentage_relative_to(size.width.into()).to_css_string();
+                    value.push(' ');
+                    value.push_str(&y.percentage_relative_to(size.height.into()).to_css_string());
+                    if let Some(z) = depth.filter(|z| z.px() != 0.0) {
+                        value.push(' ');
+                        value.push_str(&z.to_css_string());
+                    }
+                    return value;
+                },
+                LonghandId::Transform => {
+                    if let Ok(string) = serialize_transform_value(Some(&box_fragment)) {
+                        return string;
+                    }
+                },
+                _ if style.get_box().position == Position::Static => {},
                 LonghandId::Top => return resolved_insets().top.to_css_string(),
                 LonghandId::Right => {
                     return resolved_insets().right.to_css_string();
@@ -821,13 +843,6 @@ pub fn process_resolved_style_request(
                 },
                 LonghandId::Left => {
                     return resolved_insets().left.to_css_string();
-                },
-                LonghandId::Transform => {
-                    // If we can compute the string do it, but otherwise fallback to a cruder serialization
-                    // of the value.
-                    if let Ok(string) = serialize_transform_value(Some(&box_fragment)) {
-                        return string;
-                    }
                 },
                 _ => {},
             }
