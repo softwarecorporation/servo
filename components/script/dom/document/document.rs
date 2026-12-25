@@ -6189,10 +6189,9 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
                 cx,
                 &self.window,
             ))),
-            "touchevent" => Ok(DomRoot::upcast(DomTouchEvent::new_uninitialized(
-                cx,
-                &self.window,
-            ))),
+            "touchevent" if pref!(dom_touch_events_legacy_apis_enabled) => {
+                Ok(DomRoot::upcast(DomTouchEvent::new_uninitialized(cx, &self.window)))
+            },
             "uievent" | "uievents" => Ok(DomRoot::upcast(UIEvent::new_uninitialized(
                 cx,
                 &self.window,

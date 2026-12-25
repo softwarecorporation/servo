@@ -6,14 +6,20 @@ use std::cell::Cell;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use script_bindings::reflector::reflect_dom_object_with_cx;
+use js::rust::HandleObject;
+use script_bindings::reflector::{
+    reflect_dom_object_with_cx, reflect_dom_object_with_proto_and_cx,
+};
 use style::Atom;
 
-use crate::dom::bindings::codegen::Bindings::TouchEventBinding::TouchEventMethods;
+use crate::dom::bindings::codegen::Bindings::TouchEventBinding::{
+    TouchEventInit, TouchEventMethods,
+};
 use crate::dom::bindings::codegen::Bindings::UIEventBinding::UIEventMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+use crate::dom::bindings::str::DOMString;
 use crate::dom::event::{Event, EventBubbles, EventCancelable, EventComposed};
 use crate::dom::touchlist::TouchList;
 use crate::dom::uievent::UIEvent;
@@ -103,6 +109,50 @@ impl TouchEvent {
 }
 
 impl TouchEventMethods<crate::DomTypeHolder> for TouchEvent {
+    /// <https://w3c.github.io/touch-events/#dom-touchevent-touchevent>
+    fn Constructor(
+        cx: &mut JSContext,
+        window: &Window,
+        proto: Option<HandleObject>,
+        event_type: DOMString,
+        init: &TouchEventInit,
+    ) -> DomRoot<TouchEvent> {
+        let ev = reflect_dom_object_with_proto_and_cx(
+            Box::new(Self::new_inherited()),
+            window,
+            proto,
+            cx,
+        );
+        let modifiers = &init.parent;
+        let ui = &modifiers.parent;
+        ev.uievent.init_event(
+            event_type.into(),
+            ui.parent.bubbles,
+            ui.parent.cancelable,
+            ui.view.as_deref(),
+            ui.detail,
+        );
+        ev.uievent.set_which(ui.which);
+        ev.upcast::<Event>().set_composed(ui.parent.composed);
+        ev.ctrl_key.set(modifiers.ctrlKey);
+        ev.alt_key.set(modifiers.altKey);
+        ev.shift_key.set(modifiers.shiftKey);
+        ev.meta_key.set(modifiers.metaKey);
+
+        // Leave empty lists for the corresponding getter to create on first access.
+        for (slot, touches) in [
+            (&ev.touches, &init.touches),
+            (&ev.target_touches, &init.targetTouches),
+            (&ev.changed_touches, &init.changedTouches),
+        ] {
+            if !touches.is_empty() {
+                let refs: Vec<_> = touches.iter().map(|touch| &**touch).collect();
+                slot.set(Some(&TouchList::new(cx, window, &refs)));
+            }
+        }
+        ev
+    }
+
     /// <https://w3c.github.io/touch-events/#widl-TouchEvent-ctrlKey>
     fn CtrlKey(&self) -> bool {
         self.ctrl_key.get()
