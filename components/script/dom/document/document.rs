@@ -76,7 +76,8 @@ use style::shared_lock::{Locked, SharedRwLock, SharedRwLockReadGuard};
 use style::str::{split_html_space_chars, str_join};
 use style::stylesheet_set::DocumentStylesheetSet;
 use style::stylesheets::{
-    CssRule, CustomMediaMap, FontFaceRule, Origin, OriginSet, Stylesheet, StylesheetInDocument,
+    AllRules, CssRule, CustomMediaMap, FontFaceRule, Origin, OriginSet, Stylesheet,
+    StylesheetInDocument,
 };
 use style::stylist::Stylist;
 use stylo_atoms::Atom;
@@ -4865,6 +4866,15 @@ impl Document {
         }
     }
 
+    pub(crate) fn invalidate_font_rule_hint(&self, changed: &Arc<Stylesheet>) {
+        // CSSOM deletion may hold the write lock. Compare identities only.
+        for (sheet, _) in self.stylesheets.borrow().iter() {
+            if Arc::ptr_eq(&sheet.sheet, changed) {
+                sheet.has_font_rules_or_imports.set(None);
+            }
+        }
+    }
+
     pub(crate) fn effective_font_rules(&self) -> Vec<Arc<Locked<FontFaceRule>>> {
         let mut rules = Vec::new();
         if !self.has_browsing_context() {
@@ -4879,10 +4889,26 @@ impl Document {
             if !sheet.enabled() || !sheet.is_effective_for_device(device, &media, &guard) {
                 continue;
             }
-            for rule in sheet
-                .contents(&guard)
-                .effective_rules(device, &media, &guard)
-            {
+            let contents = sheet.contents(&guard);
+            let may_have_fonts = sheet.has_font_rules_or_imports.get().unwrap_or_else(|| {
+                // An import may still be loading. Inspect inactive groups too, since
+                // media changes need not change the sheet's rule tree.
+                let mut all = contents.iter_rules::<AllRules, _>(device, &media, &guard);
+                let found = loop {
+                    match all.next() {
+                        Some(CssRule::FontFace(_) | CssRule::Import(_)) => break true,
+                        Some(CssRule::Style(_) | CssRule::Page(_)) => all.skip_children(),
+                        Some(_) => {},
+                        None => break false,
+                    }
+                };
+                sheet.has_font_rules_or_imports.set(Some(found));
+                found
+            });
+            if !may_have_fonts {
+                continue;
+            }
+            for rule in contents.effective_rules(device, &media, &guard) {
                 let CssRule::FontFace(lock) = rule else {
                     continue;
                 };

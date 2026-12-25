@@ -352,11 +352,17 @@ impl CSSStyleSheet {
         if let Some(parent) = self.parent_stylesheet() {
             return parent.notify_invalidations();
         }
+        let invalidate = |owner: &StyleSheetListOwner| {
+            if let StyleSheetListOwner::Document(document) = owner {
+                document.invalidate_font_rule_hint(&self.style_stylesheet());
+            }
+            owner.invalidate_stylesheets();
+        };
         if let Some(owner) = self.owner_node() {
-            owner.stylesheet_list_owner().invalidate_stylesheets();
+            invalidate(&owner.stylesheet_list_owner());
         }
         for adopter in self.adopters.borrow().iter() {
-            adopter.invalidate_stylesheets();
+            invalidate(adopter);
         }
     }
 

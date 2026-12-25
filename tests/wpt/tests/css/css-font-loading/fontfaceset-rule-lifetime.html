@@ -54,6 +54,36 @@ test(t => {
   assert_true(Array.from(fonts).some(f => f.family === 'LaterFace'));
 }, 'Only complete rules in enabled sheets contribute faces, with default descriptors');
 
+test(t => {
+  const fonts = document.fonts;
+  const css = sheet(t, '@media all { .a { color: red } }');
+  const group = css.cssRules[0];
+  assert_equals(fonts.size, 0);
+  group.insertRule(rule('NestedFace'), 1);
+  assert_equals([...fonts][0].family, 'NestedFace');
+  group.deleteRule(1);
+  assert_equals(fonts.size, 0);
+  group.insertRule('@font-face {font-family: IncompleteFace}', 0);
+  assert_equals(fonts.size, 0);
+  group.cssRules[0].style.setProperty('src', source);
+  assert_equals([...fonts][0].family, 'IncompleteFace');
+}, 'A previously font-free group exposes inserted and completed face rules immediately');
+
+test(t => {
+  const fonts = document.fonts;
+  const css = new CSSStyleSheet();
+  css.replaceSync('.a { color: blue }');
+  document.adoptedStyleSheets.push(css);
+  t.add_cleanup(() => { document.adoptedStyleSheets.pop(); });
+  assert_equals(fonts.size, 0);
+  css.replaceSync(`@layer { ${rule('ConstructedFace')} }`);
+  assert_equals([...fonts][0].family, 'ConstructedFace');
+  css.replaceSync('');
+  assert_equals(fonts.size, 0);
+  css.insertRule(rule('InsertedFace'));
+  assert_equals([...fonts][0].family, 'InsertedFace');
+}, 'Constructed stylesheet replacement and insertion update a retained font set');
+
 promise_test(async t => {
   const fonts = document.fonts;
   const css = sheet(t, rule('RenderedFace'));
