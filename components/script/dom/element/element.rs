@@ -2323,20 +2323,15 @@ impl Element {
 
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-change>
     pub(crate) fn change_attribute(&self, cx: &mut JSContext, attr: &Attr, mut value: AttrValue) {
-        // Step 1. Let oldValue be attribute’s value.
-        //
-        // Clone to avoid double borrow
-        let old_value = &attr.value().clone();
-        // Step 2. Set attribute’s value to value.
+        // Steps 1–2. The swap leaves the old value in `value`.
         self.will_mutate_attr(AttrRef::Dom(attr));
         attr.swap_value(&mut value);
+        let old_value = value;
         // Step 3. Handle attribute changes for attribute with attribute’s element, oldValue, and value.
-        //
-        // Put on a separate line to avoid double borrow
         self.handle_attribute_changes(
             cx,
             AttrRef::Dom(attr),
-            Some(old_value),
+            Some(&old_value),
             Some(&*attr.value()),
             AttributeMutationReason::Directly,
         );
@@ -2525,7 +2520,6 @@ impl Element {
         if let Some(idx) = found_idx {
             let attr = self.attrs.ensure_dom(cx, idx, self);
             // Step 3. Change attribute to value.
-            self.will_mutate_attr(AttrRef::Dom(&attr));
             self.change_attribute(cx, &attr, value);
         } else {
             // Step 2. If attribute is null, create an attribute whose namespace is namespace,
@@ -2627,8 +2621,11 @@ impl Element {
     }
 
     pub(crate) fn will_mutate_attr(&self, attr: AttrRef<'_>) {
-        let node = self.upcast::<Node>();
-        node.owner_doc().element_attr_will_change(self, attr);
+        // Detachment clears style data. Insertion styles the current attributes
+        // from scratch, so there is no previous style to invalidate.
+        if self.is_connected() {
+            self.node.owner_doc().element_attr_will_change(self, attr);
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>

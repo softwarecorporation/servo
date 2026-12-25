@@ -1,0 +1,49 @@
+<!doctype html>
+<title>Reinserting a subtree after detached attribute changes</title>
+<link rel=help href="https://dom.spec.whatwg.org/#concept-element-attributes-change">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  .target { width: 31px }
+  [data-mode=wide] > .target { width: 79px }
+</style>
+<body>
+<script>
+test(t => {
+  const parent = document.createElement('section');
+  const child = parent.appendChild(document.createElement('div'));
+  t.add_cleanup(() => parent.remove());
+  const records = new MutationObserver(() => {});
+  records.observe(parent, {attributes: true, attributeOldValue: true, subtree: true});
+  child.className = 'target';
+  document.body.append(parent);
+  assert_equals(child.offsetWidth, 31);
+  parent.remove();
+  parent.setAttribute('data-mode', 'wide');
+  child.style.height = '43px';
+  document.body.append(parent);
+  assert_equals(child.offsetWidth, 79);
+  assert_equals(child.offsetHeight, 43);
+  parent.remove();
+  parent.removeAttribute('data-mode');
+  document.body.append(parent);
+  assert_equals(child.offsetWidth, 31);
+  assert_array_equals(records.takeRecords().map(r => r.oldValue), [null, null, null, 'wide']);
+}, 'Reinsertion uses current attributes and preserves mutation records across layout flushes');
+
+test(t => {
+  const host = document.createElement('div');
+  const shadow = host.attachShadow({mode: 'open'});
+  shadow.innerHTML = '<style>::slotted(.hot){height:29px}</style><slot></slot>';
+  const child = host.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  document.body.append(host);
+  assert_equals(child.offsetHeight, 0);
+  host.remove();
+  child.className = 'hot';
+  document.body.append(host);
+  assert_equals(child.offsetHeight, 29);
+  child.className = 'cold';
+  assert_equals(child.offsetHeight, 0);
+}, 'Slotted elements pick up detached mutations and still invalidate while connected');
+</script>
