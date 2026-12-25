@@ -48,6 +48,7 @@ enum TextData {
 struct UnpairedText {
     text: String,
     units: Vec<u16>,
+    lone_surrogates: usize,
 }
 
 /// Unlike a live Text node, a read result needs no lossy layout view. Switch
@@ -112,10 +113,20 @@ impl TextData {
     fn from_units(units: Cow<'_, [u16]>) -> Self {
         match String::from_utf16(&units) {
             Ok(text) => Self::Utf8(text),
-            Err(_) => Self::Unpaired(Box::new(UnpairedText {
-                text: String::from_utf16_lossy(&units),
-                units: units.into_owned(),
-            })),
+            Err(_) => {
+                let mut lone_surrogates = 0;
+                let text = char::decode_utf16(units.iter().copied())
+                    .map(|unit| unit.unwrap_or_else(|_| {
+                        lone_surrogates += 1;
+                        char::REPLACEMENT_CHARACTER
+                    }))
+                    .collect();
+                Self::Unpaired(Box::new(UnpairedText {
+                    text,
+                    units: units.into_owned(),
+                    lone_surrogates,
+                }))
+            },
         }
     }
 
@@ -144,14 +155,31 @@ impl TextData {
     }
 
     fn append(&mut self, other: &Self) {
-        if let Self::Unpaired(tail) = other {
-            // A leading low surrogate can complete a pair across the boundary.
-            let mut units = self.units();
-            units.extend_from_slice(&tail.units);
-            *self = Self::from_units(Cow::Owned(units));
-        } else {
+        let Self::Unpaired(tail) = other else {
             self.push_str(other.text());
+            return;
+        };
+        if let Self::Utf8(text) = self {
+            *self = Self::Unpaired(Box::new(UnpairedText {
+                units: text.encode_utf16().collect(),
+                text: std::mem::take(text),
+                lone_surrogates: 0,
+            }));
         }
+        let Self::Unpaired(data) = self else { unreachable!() };
+        // Only the boundary can change the two existing layout strings.
+        data.lone_surrogates += tail.lone_surrogates;
+        if let (Some(high @ 0xd800..=0xdbff), Some(low @ 0xdc00..=0xdfff)) =
+            (data.units.last().copied(), tail.units.first().copied())
+        {
+            data.lone_surrogates -= 2;
+            data.text.pop();
+            data.text.push(char::decode_utf16([high, low]).next().unwrap().unwrap());
+            data.text.push_str(&tail.text[char::REPLACEMENT_CHARACTER.len_utf8()..]);
+        } else {
+            data.text.push_str(&tail.text);
+        }
+        data.units.extend_from_slice(&tail.units);
     }
 }
 
@@ -233,10 +261,20 @@ impl CharacterData {
         }
     }
 
-    pub(crate) fn append_sibling(&self, cx: &mut JSContext, sibling: &Self) {
+    pub(crate) fn append_sibling(&self, cx: &mut JSContext, sibling: &Self, length: u32) {
         self.queue_mutation_record();
         self.data.borrow_mut().append(&sibling.data.borrow());
-        self.content_changed(cx, None);
+        self.content_changed(cx, Some(length));
+    }
+
+    // Compact once per run, not each time a split pair becomes valid.
+    pub(crate) fn finish_append(&self) {
+        let mut data = self.data.borrow_mut();
+        if let TextData::Unpaired(wide) = &mut *data
+            && wide.lone_surrogates == 0
+        {
+            *data = TextData::Utf8(std::mem::take(&mut wide.text));
+        }
     }
 
     #[inline]
@@ -335,6 +373,7 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
     fn AppendData(&self, cx: &mut JSContext, data: DOMString) {
         self.queue_mutation_record();
         self.data.borrow_mut().append(&data.into());
+        self.finish_append();
         self.content_changed(cx, None);
     }
 

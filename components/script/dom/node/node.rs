@@ -4042,10 +4042,12 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
 
     /// <https://dom.spec.whatwg.org/#dom-node-normalize>
     fn Normalize(&self, cx: &mut JSContext) {
-        let mut children = self.children().enumerate().peekable();
-        while let Some((_, node)) = children.next() {
+        let mut children = self.children().peekable();
+        let mut index = 0;
+        while let Some(node) = children.next() {
             if let Some(text) = node.downcast::<Text>() {
                 if text.is::<CDATASection>() {
+                    index += 1;
                     continue;
                 }
                 let cdata = text.upcast::<CharacterData>();
@@ -4054,23 +4056,33 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                     Node::remove(cx, &node, self, SuppressObserver::Unsuppressed);
                     continue;
                 }
-                while children.peek().is_some_and(|(_, sibling)| {
+                let original_length = length;
+                while children.peek().is_some_and(|sibling| {
                     sibling.is::<Text>() && !sibling.is::<CDATASection>()
                 }) {
-                    let (index, sibling) = children.next().unwrap();
-                    sibling
-                        .ranges()
-                        .drain_to_preceding_text_sibling(&sibling, &node, length);
-                    self.ranges()
-                        .move_to_text_child_at(self, index as u32, &node, length);
+                    let sibling = children.next().unwrap();
                     let sibling_cdata = sibling.downcast::<CharacterData>().unwrap();
-                    length += sibling_cdata.Length();
-                    cdata.append_sibling(cx, sibling_cdata);
+                    let added = sibling_cdata.Length();
+                    if added != 0 {
+                        if !sibling.ranges_is_empty() {
+                            sibling.ranges().drain_to_preceding_text_sibling(&sibling, &node, length);
+                        }
+                        if !self.ranges_is_empty() {
+                            self.ranges().move_to_text_child_at(self, index + 1, &node, length);
+                        }
+                        length += added;
+                        cdata.append_sibling(cx, sibling_cdata, length);
+                    }
                     Node::remove(cx, &sibling, self, SuppressObserver::Unsuppressed);
+                }
+                if length != original_length {
+                    cdata.finish_append();
                 }
             } else {
                 node.Normalize(cx);
             }
+            // Only retained children advance the next live sibling index.
+            index += 1;
         }
     }
 

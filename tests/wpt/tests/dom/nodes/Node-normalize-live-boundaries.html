@@ -1,0 +1,49 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Live boundaries and mutation records while normalizing text</title>
+<link rel=help href="https://dom.spec.whatwg.org/#dom-node-normalize">
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<script>
+test(() => {
+  const root = document.createElement('div');
+  root.append('', 'a', 'bc', '', 'd', document.createElement('br'), 'e', 'f', 'g');
+  const first = root.childNodes[1], second = root.childNodes[6];
+  const ranges = Array.from({length: root.childNodes.length + 1}, (_, i) => {
+    const r = document.createRange();
+    r.setStart(root, i);
+    r.collapse(true);
+    return r;
+  });
+  root.normalize();
+  assert_equals(root.innerHTML, 'abcd<br>efg');
+  assert_array_equals(ranges.map(r => r.startContainer),
+    [root, root, first, first, first, root, root, second, second, root]);
+  assert_array_equals(ranges.map(r => r.startOffset), [0, 0, 1, 3, 3, 1, 2, 1, 2, 3]);
+  assert_true(ranges.every(r => r.collapsed));
+}, 'Parent boundaries track live indices across empty nodes and multiple runs');
+
+test(() => {
+  const root = document.createDocumentFragment();
+  root.append('a', 'b', '');
+  const range = document.createRange();
+  range.setStart(root, 2);
+  range.setEnd(root.lastChild, 0);
+  root.normalize();
+  assert_equals(range.startContainer, root);
+  assert_equals(range.startOffset, 1);
+  assert_true(range.collapsed);
+}, 'Removing trailing empty text leaves both endpoints on the parent');
+
+test(() => {
+  const root = document.createDocumentFragment();
+  root.append('a', 'bc', '', 'd');
+  const observer = new MutationObserver(() => {});
+  observer.observe(root, {subtree: true, characterDataOldValue: true, childList: true});
+  root.normalize();
+  const records = observer.takeRecords();
+  assert_array_equals(records.map(m => m.type === 'characterData' ?
+    'old:' + m.oldValue : 'removed:' + m.removedNodes[0].data),
+    ['old:a', 'removed:bc', 'removed:', 'old:abc', 'removed:d']);
+}, 'Removing empty siblings does not report a text change');
+</script>
