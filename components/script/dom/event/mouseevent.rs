@@ -31,7 +31,7 @@ use crate::dom::document::FireMouseEventType;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::inputevent::HitTestResult;
-use crate::dom::node::Node;
+use crate::dom::node::{Node, NodeTraits};
 use crate::dom::pointerevent::{PointerEvent, PointerId};
 use crate::dom::uievent::UIEvent;
 use crate::dom::window::Window;
@@ -329,7 +329,12 @@ impl MouseEvent {
 
         // Synthetic client coordinates are viewport-relative. client_rect() only
         // gives the padding edge relative to the node's own border box.
-        let origin = node.padding_box().unwrap_or_default().origin;
+        let window = node.owner_window();
+        window.layout_reflow(layout_api::QueryMsg::BoxArea);
+        let origin = window
+            .layout()
+            .query_mouse_offset_origin(node.to_trusted_node_address())
+            .unwrap_or_default();
         Point2D::new(origin.x.to_nearest_px(), origin.y.to_nearest_px())
     }
 

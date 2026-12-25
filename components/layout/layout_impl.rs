@@ -497,6 +497,15 @@ impl Layout for LayoutThread {
     }
 
     #[servo_tracing::instrument(skip_all)]
+    fn query_mouse_offset_origin(&self, node: TrustedNodeAddress) -> Option<Point2D<Au, CSSPixel>> {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            let tree = self.stacking_context_tree.borrow();
+            crate::query::mouse_offset_origin(self, tree.as_ref()?, node)
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
     fn query_current_css_zoom(&self, node: TrustedNodeAddress) -> f32 {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };

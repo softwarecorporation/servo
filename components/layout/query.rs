@@ -94,6 +94,26 @@ pub(crate) fn process_padding_request(node: ServoLayoutNode<'_>) -> Option<Physi
     )
 }
 
+pub(crate) fn mouse_offset_origin(
+    layout: &LayoutThread,
+    tree: &StackingContextTree,
+    node: ServoLayoutNode<'_>,
+) -> Option<Point2D<Au, CSSPixel>> {
+    let fragments = node.fragments_for_pseudo(None);
+    if let Some(inline) = fragments.first()?.retrieve_box_fragment() &&
+        inline.with_style().is_inline_box()
+    {
+        // A non-atomic inline has no independent coordinate space. Its border
+        // inset is relative to the containing block, not the first line box.
+        let block = containing_block_for_node(node)?;
+        let mut origin = process_box_area_request(layout, tree, block, BoxAreaType::Border, false)?.origin;
+        origin.x += inline.border.left;
+        origin.y += inline.border.top;
+        return Some(origin);
+    }
+    Some(process_box_area_request(layout, tree, node, BoxAreaType::Padding, false)?.origin)
+}
+
 pub(crate) fn process_box_area_request(
     layout_thread: &LayoutThread,
     stacking_context_tree: &StackingContextTree,
@@ -1194,6 +1214,7 @@ fn containing_block_for_node<'a>(node: ServoLayoutNode<'a>) -> Option<ServoLayou
 
     #[expect(unsafe_code)]
     while let Some(ancestor) = unsafe { current_ancestor.dangerous_flat_tree_parent() } {
+        current_ancestor = ancestor;
         let Some((ancestor_style, ancestor_flags)) = style_and_flags_for_node(&ancestor) else {
             continue;
         };
@@ -1204,7 +1225,6 @@ fn containing_block_for_node<'a>(node: ServoLayoutNode<'a>) -> Option<ServoLayou
         }
 
         current_position_value = ancestor_style.clone_position();
-        current_ancestor = ancestor;
     }
     None
 }

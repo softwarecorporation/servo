@@ -377,6 +377,7 @@ pub trait Layout {
         range: Option<Range<usize>>,
     ) -> CSSPixelRectVec;
     fn query_client_rect(&self, node: TrustedNodeAddress) -> Rect<i32, CSSPixel>;
+    fn query_mouse_offset_origin(&self, node: TrustedNodeAddress) -> Option<Point2D<Au, CSSPixel>>;
     fn query_current_css_zoom(&self, node: TrustedNodeAddress) -> f32;
     fn query_element_inner_outer_text(&self, node: TrustedNodeAddress) -> String;
     fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse;
