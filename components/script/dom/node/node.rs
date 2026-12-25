@@ -2922,9 +2922,12 @@ impl Node {
             task!(PostConnectionSteps: |cx, static_node_list: SmallVec<[DomRoot<Node>; 4]>| {
                 // Step 12. For each node of staticNodeList, if node is connected, then run the
                 //          post-connection steps with node.
-                for node in static_node_list {
-                    vtable_for(&node).post_connection_steps(cx);
+                for node in &static_node_list {
+                    vtable_for(node).post_connection_steps(cx);
                 }
+                // Run callbacks in tree order, then release roots newest first.
+                // RootCollection searches from the end for each dropped root.
+                static_node_list.into_iter().rev().for_each(drop);
             }),
         );
 
