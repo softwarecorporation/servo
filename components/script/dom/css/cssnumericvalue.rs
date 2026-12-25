@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
@@ -15,16 +15,18 @@ use super::cssmathmin::CSSMathMin;
 use super::cssmathnegate::CSSMathNegate;
 use super::cssmathproduct::CSSMathProduct;
 use super::cssmathsum::CSSMathSum;
+use super::cssmathvalue::CSSMathValue;
 use super::cssnumericarray::CSSNumericArray;
 use super::cssstylevalue::CSSStyleValue;
 use super::cssunitvalue::CSSUnitValue;
-use super::numericalgebra::{Dimensions, Term};
+use super::numericalgebra::{Dimensions, SumValue};
 use crate::dom::bindings::codegen::Bindings::CSSMathInvertBinding::CSSMathInvertMethods;
 use crate::dom::bindings::codegen::Bindings::CSSMathMaxBinding::CSSMathMaxMethods;
 use crate::dom::bindings::codegen::Bindings::CSSMathMinBinding::CSSMathMinMethods;
 use crate::dom::bindings::codegen::Bindings::CSSMathNegateBinding::CSSMathNegateMethods;
 use crate::dom::bindings::codegen::Bindings::CSSMathProductBinding::CSSMathProductMethods;
 use crate::dom::bindings::codegen::Bindings::CSSMathSumBinding::CSSMathSumMethods;
+use crate::dom::bindings::codegen::Bindings::CSSMathValueBinding::CSSMathValueMethods;
 use crate::dom::bindings::codegen::Bindings::CSSNumericValueBinding::{
     CSSNumericType, CSSNumericValueMethods,
 };
@@ -82,7 +84,7 @@ impl Arithmetic {
                     return Ok(invert.Value());
                 }
                 if let Some(unit) = value.downcast::<CSSUnitValue>()
-                    && unit.Unit().0 == "number"
+                    && unit.unit() == "number"
                 {
                     let reciprocal = Finite::new(unit.Value().recip()).ok_or_else(|| {
                         Error::Range(c"CSS divisor has no finite reciprocal".to_owned())
@@ -111,11 +113,11 @@ impl Arithmetic {
     fn simplify(self, values: &[DomRoot<CSSNumericValue>]) -> Option<(f64, String)> {
         let (first, rest) = values.split_first()?;
         let first = first.downcast::<CSSUnitValue>()?;
-        let mut unit = first.Unit().0;
+        let mut unit = first.unit();
         let mut result = *first.Value();
         for value in rest {
             let next = value.downcast::<CSSUnitValue>()?;
-            let next_unit = next.Unit().0;
+            let next_unit = next.unit();
             let number = *next.Value();
             match self {
                 Self::Mul | Self::Div => {
@@ -132,7 +134,7 @@ impl Arithmetic {
                 Self::Max => result = result.max(number),
             }
         }
-        Some((result, unit))
+        Some((result, unit.to_owned()))
     }
 }
 
@@ -279,10 +281,16 @@ impl CSSNumericValue {
             .or_else(|| self.comparison().map(|(_, args)| args))
     }
 
-    fn evaluate(&self) -> Option<Term<'_>> {
+    fn unary_operand(&self) -> Option<&Self> {
+        self.downcast::<CSSMathNegate>()
+            .map(CSSMathNegate::operand)
+            .or_else(|| self.downcast::<CSSMathInvert>().map(CSSMathInvert::operand))
+    }
+
+    fn evaluate(&self, term_limit: usize) -> Option<SumValue<'_>> {
         // Postorder preserves grouping. Cache only for this read: a shared
         // subexpression can occur exponentially often, and its leaves are live.
-        let mut results = HashMap::<*const Self, Term<'_>>::new();
+        let mut results = HashMap::<*const Self, SumValue<'_>>::new();
         let mut stack = vec![(self, false)];
         while let Some((value, visited)) = stack.pop() {
             let key = std::ptr::from_ref(value);
@@ -290,16 +298,8 @@ impl CSSNumericValue {
                 continue;
             }
             let term = if let Some(unit) = value.downcast::<CSSUnitValue>() {
-                Term::unit(unit)
-            } else if let Some(operand) = value
-                .downcast::<CSSMathNegate>()
-                .map(CSSMathNegate::operand)
-                .or_else(|| {
-                    value
-                        .downcast::<CSSMathInvert>()
-                        .map(CSSMathInvert::operand)
-                })
-            {
+                SumValue::unit(unit)
+            } else if let Some(operand) = value.unary_operand() {
                 if !visited {
                     stack.push((value, true));
                     stack.push((operand, false));
@@ -307,7 +307,7 @@ impl CSSNumericValue {
                 }
                 let mut term = results.get(&std::ptr::from_ref(operand))?.clone();
                 if value.is::<CSSMathInvert>() {
-                    term.invert();
+                    term.invert()?;
                 } else {
                     term.negate();
                 }
@@ -332,13 +332,19 @@ impl CSSNumericValue {
                     for term in terms {
                         total.multiply(term?)?;
                     }
+                } else if value.is::<CSSMathSum>() {
+                    for term in terms {
+                        total.add(term?, term_limit)?;
+                    }
                 } else {
+                    // Even a one-argument min/max requires a single term.
+                    if !total.is_single() {
+                        return None;
+                    }
                     let op: fn(f64, f64) -> f64 = if value.is::<CSSMathMin>() {
                         f64::min
-                    } else if value.is::<CSSMathMax>() {
-                        f64::max
                     } else {
-                        |a, b| a + b
+                        f64::max
                     };
                     for term in terms {
                         total.combine_like(term?, op)?;
@@ -432,7 +438,7 @@ impl CSSNumericValue {
         let number = if let Some(unit) = self.downcast::<CSSUnitValue>() {
             unit.milliseconds()
         } else {
-            self.evaluate()
+            self.evaluate(1)
                 .and_then(|term| term.convert("ms").or_else(|| term.convert("number")))
         };
         number.ok_or_else(|| Error::Type(c"Expected a number or time in ms or s".to_owned()))
@@ -464,6 +470,64 @@ impl CSSNumericValueMethods<crate::DomTypeHolder> for CSSNumericValue {
         self.arithmetic(cx, Arithmetic::Max, values)
     }
 
+    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssnumericvalue-equals>
+    fn Equals(&self, values: Vec<CSSNumberish>) -> bool {
+        // Compare structure, not evaluated results. A shared operand may be
+        // paired with different nodes, so remember pairs, not individual nodes.
+        let mut seen = HashSet::new();
+        let mut pending = Vec::new();
+        for value in &values {
+            match value {
+                CSSNumberish::Double(number) => {
+                    let Some(unit) = self.downcast::<CSSUnitValue>() else {
+                        return false;
+                    };
+                    if unit.unit() != "number" || unit.Value() != *number {
+                        return false;
+                    }
+                }
+                CSSNumberish::CSSNumericValue(other) => pending.push((self, &**other)),
+            }
+        }
+        while let Some((left, right)) = pending.pop() {
+            if std::ptr::eq(left, right)
+                || !seen.insert((std::ptr::from_ref(left), std::ptr::from_ref(right)))
+            {
+                continue;
+            }
+            if let Some(a) = left.downcast::<CSSUnitValue>() {
+                let Some(b) = right.downcast::<CSSUnitValue>() else {
+                    return false;
+                };
+                if a.Value() != b.Value() || a.unit() != b.unit() {
+                    return false;
+                }
+                continue;
+            }
+            let (Some(a), Some(b)) = (
+                left.downcast::<CSSMathValue>(),
+                right.downcast::<CSSMathValue>(),
+            ) else {
+                return false;
+            };
+            if a.Operator() != b.Operator() {
+                return false;
+            }
+            if let (Some(a), Some(b)) = (left.unary_operand(), right.unary_operand()) {
+                pending.push((a, b));
+                continue;
+            }
+            let (Some(a), Some(b)) = (left.operands(), right.operands()) else {
+                return false;
+            };
+            if a.len() != b.len() {
+                return false;
+            }
+            pending.extend(a.iter().zip(b).map(|(x, y)| (&**x, &**y)));
+        }
+        true
+    }
+
     /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssnumericvalue-type>
     fn Type(&self) -> CSSNumericType {
         self.dimensions().dictionary()
@@ -475,7 +539,7 @@ impl CSSNumericValueMethods<crate::DomTypeHolder> for CSSNumericValue {
         let number = if let Some(value) = self.downcast::<CSSUnitValue>() {
             value.convert(&target)
         } else {
-            self.evaluate().and_then(|term| term.convert(&target))
+            self.evaluate(1).and_then(|term| term.convert(&target))
         }
         .ok_or_else(|| Error::Type(c"Incompatible CSS units".to_owned()))?;
         Ok(CSSUnitValue::from_valid_unit(
@@ -485,6 +549,35 @@ impl CSSNumericValueMethods<crate::DomTypeHolder> for CSSNumericValue {
             number,
             target,
         ))
+    }
+
+    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssnumericvalue-tosum>
+    fn ToSum(&self, cx: &mut JSContext, units: Vec<USVString>) -> Fallible<DomRoot<CSSMathSum>> {
+        // Validate every name before testing the expression's convertibility.
+        let targets = units
+            .into_iter()
+            .map(|unit| match unit.0.as_str() {
+                "%" => Ok("percent".to_owned()),
+                name => CSSUnitValue::parse_unit(name).ok_or(Error::Syntax(None)),
+            })
+            .collect::<Fallible<Vec<_>>>()?;
+        // More than the supported simple units combined. A common factor
+        // can shift compound maps but cannot reduce their distinct count.
+        const MAX_TERMS: usize = 128;
+        let values = self
+            .evaluate(MAX_TERMS)
+            .and_then(|sum| sum.into_units(targets))
+            .ok_or_else(|| Error::Type(c"Incompatible CSS sum units".to_owned()))?;
+        let global = self.global();
+        let window = global.as_window();
+        let args = values
+            .into_iter()
+            .map(|(unit, n)| {
+                let value = CSSUnitValue::from_valid_unit(cx, window, None, n, unit);
+                CSSNumberish::CSSNumericValue(DomRoot::upcast(value))
+            })
+            .collect();
+        CSSMathSum::Constructor(cx, window, None, args)
     }
 
     /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssnumericvalue-parse>

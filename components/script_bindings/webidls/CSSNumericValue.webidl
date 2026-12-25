@@ -28,7 +28,9 @@ interface CSSNumericValue : CSSStyleValue {
     [Throws] CSSNumericValue div(CSSNumberish... values);
     [Throws] CSSNumericValue min(CSSNumberish... values);
     [Throws] CSSNumericValue max(CSSNumberish... values);
+    boolean equals(CSSNumberish... value);
     [Throws] static CSSNumericValue parse(USVString cssText);
     [Throws] CSSUnitValue to(USVString unit);
+    [Throws] CSSMathSum toSum(USVString... units);
     CSSNumericType type();
 };

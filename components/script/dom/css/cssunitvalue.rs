@@ -99,6 +99,10 @@ impl CSSUnitValue {
         }
     }
 
+    pub(super) fn unit(&self) -> &str {
+        &self.unit
+    }
+
     pub(super) fn canonical_value(&self) -> (&str, f64) {
         let (unit, scale) = Self::canonical(&self.unit);
         (unit, *self.value.get() * scale)
