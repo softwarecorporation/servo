@@ -2469,6 +2469,7 @@ impl Element {
             },
         };
         let value = self.parse_attribute(&qname.ns, &qname.local, value);
+        let nonce = qname.local == local_name!("nonce") && qname.ns == ns!();
         self.push_new_attribute(
             cx,
             qname.local,
@@ -2478,6 +2479,11 @@ impl Element {
             qname.prefix,
             AttributeMutationReason::ByParser,
         );
+        // A repeated html or body tag can supply a new attribute to an already
+        // connected element. There is no second insertion to hide the nonce.
+        if nonce {
+            self.update_nonce_post_connection(cx);
+        }
     }
 
     pub(crate) fn set_attribute(&self, cx: &mut JSContext, name: &LocalName, value: AttrValue) {
