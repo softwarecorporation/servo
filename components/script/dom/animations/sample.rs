@@ -158,7 +158,7 @@ impl SampledEffect {
                 return None;
             }
             match declaration {
-                PropertyDeclaration::Opacity(_) => {},
+                PropertyDeclaration::Opacity(_) | PropertyDeclaration::FlexGrow(_) => {},
                 PropertyDeclaration::Top(inset)
                 | PropertyDeclaration::Right(inset)
                 | PropertyDeclaration::Bottom(inset)
@@ -207,9 +207,6 @@ impl SampledEffect {
         };
         // Accumulate the track's final value onto each endpoint before easing.
         let accumulated = if self.accumulate > 0 {
-            if id == PropertyDeclarationId::Longhand(LonghandId::Transform) {
-                return None;
-            }
             let last = if opacity {
                 frames.iter().rev().take_while(|f| f.computed_offset == 1.0)
                     .find(|f| f.declarations.contains(id))
@@ -230,7 +227,8 @@ impl SampledEffect {
                             count: self.accumulate,
                         },
                     )
-                    .ok(),
+                    .ok()
+                    .and_then(renderable),
                 None => Some(value),
             }
         };
@@ -261,23 +259,23 @@ impl SampledEffect {
         let value = start
             .animate(&end, Procedure::Interpolate { progress })
             .ok()?;
-        match &value {
-            AnimationValue::Opacity(number) if !number.is_finite() => return None,
-            // Servo cannot render unresolved matrix interpolation operations.
-            AnimationValue::Transform(list)
-                if list.0.iter().any(|op| {
-                    matches!(
-                        op,
-                        TransformOperation::InterpolateMatrix { .. }
-                            | TransformOperation::AccumulateMatrix { .. }
-                    )
-                }) =>
-            {
-                return None;
-            },
-            _ => {},
-        }
-        Some(value)
+        renderable(value)
+    }
+}
+
+fn renderable(value: AnimationValue) -> Option<AnimationValue> {
+    match &value {
+        AnimationValue::Opacity(number) if !number.is_finite() => None,
+        // Servo cannot render unresolved matrix interpolation operations.
+        AnimationValue::Transform(list)
+            if list.0.iter().any(|op| {
+                matches!(
+                    op,
+                    TransformOperation::InterpolateMatrix { .. }
+                        | TransformOperation::AccumulateMatrix { .. }
+                )
+            }) => None,
+        _ => Some(value),
     }
 }
 

@@ -1,0 +1,22 @@
+<!doctype html>
+<title>Accumulated samples affect geometry and computed style</title>
+<link rel="help" href="https://drafts.csswg.org/web-animations/#effect-accumulation-section">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  target.style.width = '20px';
+  const animation = target.animate({transform: ['scale(1)', 'scale(2)'], flexGrow: [0, 4]},
+    { duration: 1000, iterations: 4, iterationComposite: 'accumulate' });
+  t.add_cleanup(() => animation.cancel());
+  animation.pause();
+  for (const [time, width, grow] of [[2000, 60, 8], [2500, 70, 10], [500, 30, 2]]) {
+    animation.currentTime = time;
+    assert_equals(target.getBoundingClientRect().width, width);
+    assert_equals(+getComputedStyle(target).flexGrow, grow);
+  }
+}, 'Exact boundaries, midpoints and backward seeks use the sampled iteration');
+</script>
