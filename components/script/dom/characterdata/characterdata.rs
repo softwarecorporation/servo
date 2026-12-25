@@ -411,14 +411,32 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
         self.queue_mutation_record();
         {
             let mut data = self.data.borrow_mut();
-            // An ASCII suffix has the same length in bytes and UTF-16 units,
-            // regardless of the encoding of the untouched prefix.
-            let byte_start = data.text().len() - (length - start);
+            // Walk from the closer end. Only a boundary inside a surrogate
+            // pair needs the full code-unit splice for well-formed strings.
+            let byte_offset = |text: &str, offset: usize| -> Option<usize> {
+                let suffix = length - offset;
+                let from_end = suffix < offset;
+                if text.len() == length || (!from_end && text.as_bytes()[..offset].is_ascii()) {
+                    return Some(offset);
+                }
+                if from_end && text.as_bytes()[text.len() - suffix..].is_ascii() {
+                    return Some(text.len() - suffix);
+                }
+                let mut remaining = offset.min(suffix);
+                let mut chars = text.chars();
+                while remaining > 0 {
+                    let c = if from_end { chars.next_back()? } else { chars.next()? };
+                    remaining = remaining.checked_sub(c.len_utf16())?;
+                }
+                let rest = chars.as_str().len();
+                Some(if from_end { rest } else { text.len() - rest })
+            };
             if let TextData::Utf8(text) = &mut *data
                 && arg.wide_units().is_none()
-                && (text.len() == length || text.get(byte_start..).is_some_and(str::is_ascii))
+                && let Some(byte_start) = byte_offset(text, start)
+                && let Some(byte_end) = byte_offset(text, end)
             {
-                text.replace_range(byte_start..byte_start + removed, &arg.str());
+                text.replace_range(byte_start..byte_end, &arg.str());
             } else {
                 let mut units = data.units();
                 if let Some(replacement) = arg.wide_units() {
