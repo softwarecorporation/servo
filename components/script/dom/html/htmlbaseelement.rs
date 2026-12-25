@@ -139,6 +139,9 @@ impl HTMLBaseElementMethods<crate::DomTypeHolder> for HTMLBaseElement {
 
     // https://html.spec.whatwg.org/multipage/#dom-base-href
     make_setter!(SetHref, "href");
+
+    make_getter!(Target, "target");
+    make_setter!(SetTarget, "target");
 }
 
 impl VirtualMethods for HTMLBaseElement {

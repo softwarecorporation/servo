@@ -11,6 +11,7 @@ use js::rust::HandleObject;
 use pixels::RasterImage;
 use script_bindings::cell::DomRefCell;
 use servo_arc::Arc;
+use style::attr::AttrValue;
 
 use crate::dom::bindings::codegen::Bindings::HTMLObjectElementBinding::HTMLObjectElementMethods;
 use crate::dom::bindings::inheritance::Castable;
@@ -110,6 +111,33 @@ impl HTMLObjectElementMethods<crate::DomTypeHolder> for HTMLObjectElement {
     // https://html.spec.whatwg.org/multipage/#dom-object-usemap
     make_setter!(SetUseMap, "usemap");
 
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+    make_getter!(Archive, "archive");
+    make_setter!(SetArchive, "archive");
+    make_getter!(Code, "code");
+    make_setter!(SetCode, "code");
+    make_bool_getter!(Declare, "declare");
+    make_bool_setter!(SetDeclare, "declare");
+    make_uint_getter!(Hspace, "hspace");
+    make_uint_setter!(SetHspace, "hspace");
+    make_getter!(Standby, "standby");
+    make_setter!(SetStandby, "standby");
+    make_uint_getter!(Vspace, "vspace");
+    make_uint_setter!(SetVspace, "vspace");
+
+    fn CodeBase(&self) -> DOMString {
+        self.upcast::<Element>()
+            .get_url_attribute(&local_name!("codebase"))
+            .into()
+    }
+
+    make_setter!(SetCodeBase, "codebase");
+    make_getter!(CodeType, "codetype");
+    make_setter!(SetCodeType, "codetype");
+    make_getter!(Border, "border");
+    make_setter!(SetBorder, "border");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-fae-form>
     fn GetForm(&self) -> Option<DomRoot<HTMLFormElement>> {
         self.form_owner()
@@ -165,6 +193,16 @@ impl Validatable for HTMLObjectElement {
 impl VirtualMethods for HTMLObjectElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
+    }
+
+    fn parse_plain_attribute(&self, name: &LocalName, value: DOMString) -> AttrValue {
+        match name {
+            &local_name!("hspace") | &local_name!("vspace") => AttrValue::from_u32(value.into(), 0),
+            _ => self
+                .super_type()
+                .unwrap()
+                .parse_plain_attribute(name, value),
+        }
     }
 
     fn attribute_mutated(

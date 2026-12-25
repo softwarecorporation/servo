@@ -349,6 +349,14 @@ impl HTMLVideoElementMethods<crate::DomTypeHolder> for HTMLVideoElement {
     // https://html.spec.whatwg.org/multipage/#dom-video-poster
     make_url_setter!(SetPoster, "poster");
 
+    fn PlaysInline(&self) -> bool {
+        self.upcast::<Element>().has_attribute(&LocalName::from("playsinline"))
+    }
+
+    fn SetPlaysInline(&self, cx: &mut JSContext, value: bool) {
+        self.upcast::<Element>().set_bool_attribute(cx, &LocalName::from("playsinline"), value);
+    }
+
     // For testing purposes only. This is not an event from
     // https://html.spec.whatwg.org/multipage/#dom-video-poster
     event_handler!(postershown, GetOnpostershown, SetOnpostershown);

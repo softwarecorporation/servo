@@ -134,6 +134,11 @@ impl VirtualMethods for HTMLAnchorElement {
 }
 
 impl HTMLAnchorElementMethods<crate::DomTypeHolder> for HTMLAnchorElement {
+    make_getter!(Download, "download");
+    make_setter!(SetDownload, "download");
+    make_getter!(Ping, "ping", USVString);
+    make_url_setter!(SetPing, "ping");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-a-text>
     fn Text(&self) -> DOMString {
         self.upcast::<Node>().GetTextContent().unwrap()

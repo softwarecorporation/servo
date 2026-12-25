@@ -19,6 +19,8 @@ pub(crate) struct HTMLEmbedElement {
 }
 
 impl HTMLEmbedElementMethods<crate::DomTypeHolder> for HTMLEmbedElement {
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
     make_url_getter!(Src, "src");
     make_url_setter!(SetSrc, "src");
     make_getter!(Type, "type");

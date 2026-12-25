@@ -3091,6 +3091,15 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
     // https://html.spec.whatwg.org/multipage/#attr-media-preload
     make_setter!(SetPreload, "preload");
 
+    make_enumerated_getter!(
+        Loading,
+        "loading",
+        "lazy" | "eager",
+        missing => "eager",
+        invalid => "eager"
+    );
+    make_setter!(SetLoading, "loading");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-media-currentsrc>
     fn CurrentSrc(&self) -> USVString {
         USVString(self.current_src.borrow().clone())

@@ -4,6 +4,14 @@
 
 #[macro_export]
 macro_rules! make_getter(
+    ( $attr:ident, $htmlname:tt, USVString ) => (
+        fn $attr(&self) -> USVString {
+            use $crate::dom::bindings::inheritance::Castable;
+            use $crate::dom::element::Element;
+            let element = self.upcast::<Element>();
+            USVString(element.get_attribute_string_value(&html5ever::local_name!($htmlname)).unwrap_or_default())
+        }
+    );
     ( $attr:ident, $htmlname:tt ) => (
         fn $attr(&self) -> DOMString {
             use $crate::dom::bindings::inheritance::Castable;

@@ -222,6 +222,9 @@ impl HTMLMetaElementMethods<crate::DomTypeHolder> for HTMLMetaElement {
     // https://html.spec.whatwg.org/multipage/#dom-meta-content
     make_setter!(SetContent, "content");
 
+    make_getter!(Media, "media");
+    make_setter!(SetMedia, "media");
+
     // https://html.spec.whatwg.org/multipage/#dom-meta-httpequiv
     make_getter!(HttpEquiv, "http-equiv");
     // https://html.spec.whatwg.org/multipage/#dom-meta-httpequiv

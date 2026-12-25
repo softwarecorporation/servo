@@ -990,6 +990,15 @@ impl LayoutDom<'_, HTMLIFrameElement> {
 }
 
 impl HTMLIFrameElementMethods<crate::DomTypeHolder> for HTMLIFrameElement {
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+    make_getter!(Scrolling, "scrolling");
+    make_setter!(SetScrolling, "scrolling");
+    make_getter!(MarginHeight, "marginheight");
+    make_setter!(SetMarginHeight, "marginheight");
+    make_getter!(MarginWidth, "marginwidth");
+    make_setter!(SetMarginWidth, "marginwidth");
+
     // https://html.spec.whatwg.org/multipage/#dom-iframe-src
     make_url_getter!(Src, "src");
 

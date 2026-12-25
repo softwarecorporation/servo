@@ -728,6 +728,29 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
         Ok(())
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-enterkeyhint>
+    fn EnterKeyHint(&self) -> DOMString {
+        let Some(mut keyword) = self.element.get_attribute_string_value(&LocalName::from("enterkeyhint")) else {
+            return DOMString::new();
+        };
+        keyword.make_ascii_lowercase();
+        match keyword.as_str() {
+            "enter" | "done" | "go" | "next" | "previous" | "search" | "send" => keyword.into(),
+            _ => DOMString::new(),
+        }
+    }
+
+    fn SetEnterKeyHint(&self, cx: &mut JSContext, value: DOMString) {
+        self.element.set_string_attribute(cx, &LocalName::from("enterkeyhint"), value);
+    }
+
+    make_enumerated_getter!(
+        InputMode,
+        "inputmode",
+        "none" | "text" | "tel" | "url" | "email" | "numeric" | "decimal" | "search",
+    );
+    make_setter!(cx, SetInputMode, "inputmode");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-iscontenteditable>
     fn IsContentEditable(&self) -> bool {
         // > The isContentEditable IDL attribute, on getting, must return true if the element is either an editing host or editable, and false otherwise.

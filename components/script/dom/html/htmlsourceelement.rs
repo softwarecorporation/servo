@@ -227,7 +227,7 @@ impl HTMLSourceElementMethods<crate::DomTypeHolder> for HTMLSourceElement {
     make_setter!(SetType, "type");
 
     // https://html.spec.whatwg.org/multipage/#dom-source-srcset
-    make_url_getter!(Srcset, "srcset");
+    make_getter!(Srcset, "srcset", USVString);
 
     // https://html.spec.whatwg.org/multipage/#dom-source-srcset
     make_url_setter!(SetSrcset, "srcset");

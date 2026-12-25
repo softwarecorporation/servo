@@ -33,17 +33,17 @@ interface HTMLObjectElement : HTMLElement {
 
 // https://html.spec.whatwg.org/multipage/#HTMLObjectElement-partial
 partial interface HTMLObjectElement {
-  //         attribute DOMString align;
-  //         attribute DOMString archive;
-  //         attribute DOMString code;
-  //         attribute boolean declare;
-  //         attribute unsigned long hspace;
-  //         attribute DOMString standby;
-  //         attribute unsigned long vspace;
-  //         attribute DOMString codeBase;
-  //         attribute DOMString codeType;
+  [CEReactions] attribute DOMString align;
+  [CEReactions] attribute DOMString archive;
+  [CEReactions] attribute DOMString code;
+  [CEReactions] attribute boolean declare;
+  [CEReactions] attribute unsigned long hspace;
+  [CEReactions] attribute DOMString standby;
+  [CEReactions] attribute unsigned long vspace;
+  [CEReactions] attribute DOMString codeBase;
+  [CEReactions] attribute DOMString codeType;
   [CEReactions]
   attribute DOMString useMap;
 
-  //[LegacyNullToEmptyString] attribute DOMString border;
+  [CEReactions] attribute [LegacyNullToEmptyString] DOMString border;
 };

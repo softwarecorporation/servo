@@ -18,7 +18,6 @@ interface HTMLEmbedElement : HTMLElement {
 
 // https://html.spec.whatwg.org/multipage/#HTMLEmbedElement-partial
 partial interface HTMLEmbedElement {
-  // [CEReactions]
-  //         attribute DOMString align;
+  [CEReactions] attribute DOMString align;
   [CEReactions] attribute DOMString name;
 };

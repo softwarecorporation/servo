@@ -31,6 +31,7 @@ interface HTMLImageElement : HTMLElement {
   [CEReactions]
            attribute DOMString referrerPolicy;
   [CEReactions] attribute DOMString loading;
+  [CEReactions] attribute DOMString decoding;
 
   Promise<undefined> decode();
 
@@ -41,8 +42,8 @@ interface HTMLImageElement : HTMLElement {
 partial interface HTMLImageElement {
   [CEReactions]
            attribute DOMString name;
-  // [CEReactions]
-  //          attribute DOMString lowsrc;
+  [CEReactions]
+           attribute USVString lowsrc;
   [CEReactions]
            attribute DOMString align;
   [CEReactions]

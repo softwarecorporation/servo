@@ -1728,8 +1728,8 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
     make_url_setter!(SetSrc, "src");
 
     // https://html.spec.whatwg.org/multipage/#dom-img-srcset
-    make_url_getter!(Srcset, "srcset");
-    // https://html.spec.whatwg.org/multipage/#dom-img-src
+    make_getter!(Srcset, "srcset", USVString);
+    // https://html.spec.whatwg.org/multipage/#dom-img-srcset
     make_url_setter!(SetSrcset, "srcset");
 
     // <https://html.spec.whatwg.org/multipage/#dom-img-sizes>
@@ -1885,6 +1885,16 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
     );
     make_setter!(SetLoading, "loading");
 
+    // <https://html.spec.whatwg.org/multipage/#dom-img-decoding>
+    make_enumerated_getter!(
+        Decoding,
+        "decoding",
+        "async" | "sync" | "auto",
+        missing => "auto",
+        invalid => "auto"
+    );
+    make_setter!(SetDecoding, "decoding");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-img-decode>
     fn Decode(&self, cx: &mut JSContext) -> Rc<Promise> {
         // Step 1. Let promise be a new promise.
@@ -1907,6 +1917,12 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
 
     // https://html.spec.whatwg.org/multipage/#dom-img-name
     make_atomic_setter!(SetName, "name");
+
+    // https://html.spec.whatwg.org/multipage/#dom-img-lowsrc
+    make_url_getter!(Lowsrc, "lowsrc");
+
+    // https://html.spec.whatwg.org/multipage/#dom-img-lowsrc
+    make_url_setter!(SetLowsrc, "lowsrc");
 
     // https://html.spec.whatwg.org/multipage/#dom-img-align
     make_getter!(Align, "align");

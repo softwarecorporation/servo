@@ -6,7 +6,9 @@ use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix};
 use js::rust::HandleObject;
 
+use crate::dom::bindings::codegen::Bindings::HTMLHeadingElementBinding::HTMLHeadingElementMethods;
 use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::Node;
@@ -25,6 +27,11 @@ pub(crate) enum HeadingLevel {
 pub(crate) struct HTMLHeadingElement {
     htmlelement: HTMLElement,
     level: HeadingLevel,
+}
+
+impl HTMLHeadingElementMethods<crate::DomTypeHolder> for HTMLHeadingElement {
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
 }
 
 impl HTMLHeadingElement {

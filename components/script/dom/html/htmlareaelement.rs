@@ -367,6 +367,18 @@ impl VirtualMethods for HTMLAreaElement {
 }
 
 impl HTMLAreaElementMethods<crate::DomTypeHolder> for HTMLAreaElement {
+    make_getter!(Alt, "alt");
+    make_setter!(SetAlt, "alt");
+    make_getter!(Coords, "coords");
+    make_setter!(SetCoords, "coords");
+    make_getter!(Shape, "shape");
+    make_setter!(SetShape, "shape");
+    make_getter!(Download, "download");
+    make_setter!(SetDownload, "download");
+
+    make_getter!(Ping, "ping", USVString);
+    make_url_setter!(SetPing, "ping");
+
     // https://html.spec.whatwg.org/multipage/#attr-hyperlink-target
     make_getter!(Target, "target");
 
