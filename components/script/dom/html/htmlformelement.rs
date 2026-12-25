@@ -1665,7 +1665,7 @@ impl FormSubmitterElement<'_> {
 pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
     fn form_owner(&self) -> Option<DomRoot<HTMLFormElement>>;
 
-    fn set_form_owner(&self, form: Option<&HTMLFormElement>);
+    fn set_form_owner(&self, cx: &mut JSContext, form: Option<&HTMLFormElement>);
 
     fn to_element(&self) -> &Element;
 
@@ -1682,7 +1682,7 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
         let node = elem.upcast::<Node>();
         node.set_flag(NodeFlags::PARSER_ASSOCIATED_FORM_OWNER, true);
         form.add_control(cx, self);
-        self.set_form_owner(Some(form));
+        self.set_form_owner(cx, Some(form));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#reset-the-form-owner>
@@ -1743,7 +1743,7 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
                     None,
                 )
             }
-            self.set_form_owner(new_owner.as_deref());
+            self.set_form_owner(cx, new_owner.as_deref());
         }
     }
 

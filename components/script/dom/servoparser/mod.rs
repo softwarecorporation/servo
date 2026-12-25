@@ -284,7 +284,7 @@ impl ServoParser {
             None,
             None,
             DocumentActivity::Inactive,
-            DocumentSource::FromParser,
+            DocumentSource::FromFragmentParser,
             loader,
             None,
             None,

@@ -412,6 +412,7 @@ pub(crate) struct Document {
     encoding: Cell<&'static Encoding>,
     has_browsing_context: bool,
     is_html_document: bool,
+    is_fragment_parser_document: bool,
     #[no_trace]
     activity: Cell<DocumentActivity>,
     /// <https://html.spec.whatwg.org/multipage/#the-document%27s-address>
@@ -969,6 +970,10 @@ impl Document {
     #[inline]
     pub(crate) fn is_html_document(&self) -> bool {
         self.is_html_document
+    }
+
+    pub(crate) fn is_fragment_parser_document(&self) -> bool {
+        self.is_fragment_parser_document
     }
 
     pub(crate) fn is_xhtml_document(&self) -> bool {
@@ -3799,6 +3804,7 @@ impl Document {
 #[derive(MallocSizeOf, PartialEq)]
 pub(crate) enum DocumentSource {
     FromParser,
+    FromFragmentParser,
     NotFromParser,
 }
 
@@ -3933,7 +3939,7 @@ impl Document {
     ) -> Document {
         let url = url.unwrap_or_else(|| ServoUrl::parse("about:blank").unwrap());
 
-        let (ready_state, domcontentloaded_dispatched) = if source == DocumentSource::FromParser {
+        let (ready_state, domcontentloaded_dispatched) = if source != DocumentSource::NotFromParser {
             (DocumentReadyState::Loading, false)
         } else {
             (DocumentReadyState::Complete, true)
@@ -3993,6 +3999,7 @@ impl Document {
             // https://dom.spec.whatwg.org/#concept-document-encoding
             encoding: Cell::new(encoding),
             is_html_document: is_html_document == IsHTMLDocument::HTMLDocument,
+            is_fragment_parser_document: source == DocumentSource::FromFragmentParser,
             activity: Cell::new(activity),
             tag_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             tagns_map: DomRefCell::new(HashMapTracedValues::new_fx()),

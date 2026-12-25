@@ -1,6 +1,8 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+use std::cell::Cell;
+
 use html5ever::local_name;
 use js::context::JSContext;
 use script_bindings::cell::DomRefCell;
@@ -9,11 +11,13 @@ use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
 use script_bindings::domstring::DOMString;
 use script_bindings::root::DomRoot;
 use stylo_atoms::Atom;
+use stylo_dom::ElementState;
 
 use crate::dom::bindings::codegen::Bindings::NodeBinding::GetRootNodeOptions;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::element::AttributeMutation;
+use crate::dom::document::Document;
 use crate::dom::element::attributes::storage::AttrRef;
+use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::event::{Event, EventBubbles, EventCancelable, EventComposed};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::htmlformelement::{FormControl, HTMLFormElement};
@@ -22,7 +26,7 @@ use crate::dom::htmlinputelement::text_value_widget::TextValueWidget;
 use crate::dom::input_element::input_type::{SpecificInputActivationType, SpecificInputType};
 use crate::dom::input_element::{HTMLInputElement, InputActivationState};
 use crate::dom::iterators::ShadowIncluding;
-use crate::dom::node::{BindContext, Node, UnbindContext};
+use crate::dom::node::{Node, UnbindContext};
 use crate::dom::validation::Validatable;
 use crate::dom::validitystate::ValidationFlags;
 
@@ -30,6 +34,8 @@ use crate::dom::validitystate::ValidationFlags;
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct RadioInputType {
     text_value_widget: DomRefCell<TextValueWidget>,
+    // Computed once per group update, not by rescanning the group for each member.
+    value_missing: Cell<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -37,31 +43,8 @@ pub(crate) struct RadioInputActivation;
 
 impl SpecificInputType for RadioInputType {
     /// <https://html.spec.whatwg.org/multipage/#radio-button-state-(type=radio):suffering-from-being-missing>
-    fn suffers_from_being_missing(&self, input: &HTMLInputElement, _value: &DOMString) -> bool {
-        if input.radio_group_name().is_none() {
-            return false;
-        }
-        let mut is_required = input.Required();
-        let mut is_checked = input.Checked();
-        let root = input
-            .upcast::<Node>()
-            .GetRootNode(&GetRootNodeOptions::empty());
-        let form = input.form_owner();
-        for other in radio_group_iter(
-            input,
-            input.radio_group_name().as_ref(),
-            form.as_deref(),
-            &root,
-        ) {
-            is_required = is_required || other.Required();
-            is_checked = is_checked || other.Checked();
-        }
-        is_required && !is_checked
-    }
-
-    /// <https://html.spec.whatwg.org/multipage/#radio-button-state-(type=radio):signal-a-type-change>
-    fn signal_type_change(&self, cx: &mut JSContext, input: &HTMLInputElement) {
-        radio_group_updated(cx, input, input.radio_group_name().as_ref());
+    fn suffers_from_being_missing(&self, _input: &HTMLInputElement, _value: &DOMString) -> bool {
+        self.value_missing.get()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-input-element:legacy-pre-activation-behavior>
@@ -74,8 +57,8 @@ impl SpecificInputType for RadioInputType {
             .upcast::<Node>()
             .GetRootNode(&GetRootNodeOptions::empty());
         let form_owner = input.form_owner();
-        let checked_member = radio_group_iter(
-            input,
+        let checked_member = radio_group_members(
+            Some(input),
             input.radio_group_name().as_ref(),
             form_owner.as_deref(),
             &root,
@@ -98,18 +81,20 @@ impl SpecificInputType for RadioInputType {
         attr: AttrRef<'_>,
         mutation: AttributeMutation,
     ) {
-        match *attr.local_name() {
-            local_name!("name") => radio_group_updated(
-                cx,
-                input,
-                mutation.new_value(attr).as_ref().map(|name| name.as_atom()),
-            ),
-            _ => {},
+        if *attr.local_name() == local_name!("name") {
+            let old_name = match mutation {
+                AttributeMutation::Set(Some(old), _) => old.as_atom().clone(),
+                AttributeMutation::Removed => attr.value().as_atom().clone(),
+                AttributeMutation::Set(None, _) => return,
+            };
+            if !old_name.is_empty() && input.radio_group_name().as_ref() != Some(&old_name) {
+                input.update_previous_radio_group(
+                    cx,
+                    Some(&old_name),
+                    input.form_owner().as_deref(),
+                );
+            }
         }
-    }
-
-    fn bind_to_tree(&self, cx: &mut JSContext, input: &HTMLInputElement, _context: &BindContext) {
-        radio_group_updated(cx, input, input.radio_group_name().as_ref());
     }
 
     fn unbind_from_tree(
@@ -120,15 +105,14 @@ impl SpecificInputType for RadioInputType {
         context: &UnbindContext,
     ) {
         let root = context.parent.GetRootNode(&GetRootNodeOptions::empty());
-        for r in radio_group_iter(
-            input,
+        update_radio_group(
+            cx,
+            None,
             input.radio_group_name().as_ref(),
             form_owner.as_deref(),
             &root,
-        ) {
-            r.validity_state(cx)
-                .perform_validation_and_update(cx, ValidationFlags::all());
-        }
+        );
+        input.update_radio_group_state(cx);
     }
 }
 
@@ -164,50 +148,106 @@ impl SpecificInputActivationType for RadioInputActivation {
     }
 }
 
-fn radio_group_updated(cx: &mut JSContext, input: &HTMLInputElement, group: Option<&Atom>) {
-    if input.Checked() {
-        broadcast_radio_checked(cx, input, group);
+impl HTMLInputElement {
+    pub(super) fn uncheck_radio_peers(&self) {
+        if !self.Checked() || !matches!(*self.input_type(), InputType::Radio(_)) {
+            return;
+        }
+        let Some(name) = self.radio_group_name() else {
+            return;
+        };
+        let root = self
+            .upcast::<Node>()
+            .GetRootNode(&GetRootNodeOptions::empty());
+        let form = self.form_owner();
+        for peer in radio_group_members(None, Some(&name), form.as_deref(), &root) {
+            if &*peer != self && peer.Checked() {
+                // The caller validates the group once, after selection settles.
+                peer.update_checked_state(false, true);
+            }
+        }
+    }
+
+    pub(super) fn update_radio_group_state(&self, cx: &mut JSContext) {
+        let root = self
+            .upcast::<Node>()
+            .GetRootNode(&GetRootNodeOptions::empty());
+        update_radio_group(
+            cx,
+            Some(self),
+            self.radio_group_name().as_ref(),
+            self.form_owner().as_deref(),
+            &root,
+        );
+    }
+
+    pub(super) fn update_previous_radio_group(
+        &self,
+        cx: &mut JSContext,
+        group: Option<&Atom>,
+        form: Option<&HTMLFormElement>,
+    ) {
+        let root = self
+            .upcast::<Node>()
+            .GetRootNode(&GetRootNodeOptions::empty());
+        update_radio_group(cx, None, group, form, &root);
     }
 }
 
-pub(crate) fn perform_radio_group_validation(
-    cx: &mut JSContext,
-    elem: &HTMLInputElement,
-    group: Option<&Atom>,
-) {
-    let root = elem
-        .upcast::<Node>()
-        .GetRootNode(&GetRootNodeOptions::empty());
-    let form = elem.form_owner();
-    for r in radio_group_iter(elem, group, form.as_deref(), &root) {
-        r.validity_state(cx)
-            .perform_validation_and_update(cx, ValidationFlags::all());
-    }
-}
-
-pub(crate) fn radio_group_iter<'a>(
-    elem: &'a HTMLInputElement,
+fn radio_group_members<'a>(
+    input: Option<&'a HTMLInputElement>,
     group: Option<&'a Atom>,
     form: Option<&'a HTMLFormElement>,
     root: &'a Node,
 ) -> impl Iterator<Item = DomRoot<HTMLInputElement>> + 'a {
-    root.traverse_preorder(ShadowIncluding::No)
+    // Form association may run before the input is in the document name index.
+    let document = root.downcast::<Document>();
+    let indexed = document.zip(group).into_iter().flat_map(|(doc, name)| {
+        (0..doc.elements_by_name_count(name))
+            .filter_map(move |index| doc.nth_element_by_name(index, name))
+    });
+    let unindexed = group
+        .filter(|_| document.is_none())
+        .into_iter()
+        .flat_map(move |_| root.traverse_preorder(ShadowIncluding::No));
+    let peers = indexed
+        .chain(unindexed)
         .filter_map(DomRoot::downcast::<HTMLInputElement>)
-        .filter(move |r| &**r == elem || in_same_group(r, form, group, Some(root)))
+        .filter(move |radio| {
+            Some(&**radio) != input && in_same_group(radio, form, group, Some(root))
+        });
+    input.into_iter().map(DomRoot::from_ref).chain(peers)
 }
 
-pub(crate) fn broadcast_radio_checked(
+fn update_radio_group(
     cx: &mut JSContext,
-    broadcaster: &HTMLInputElement,
+    input: Option<&HTMLInputElement>,
     group: Option<&Atom>,
+    form: Option<&HTMLFormElement>,
+    root: &Node,
 ) {
-    let root = broadcaster
-        .upcast::<Node>()
-        .GetRootNode(&GetRootNodeOptions::empty());
-    let form = broadcaster.form_owner();
-    for r in radio_group_iter(broadcaster, group, form.as_deref(), &root) {
-        if broadcaster != &*r && r.Checked() {
-            r.SetChecked(cx, false);
+    let members = || radio_group_members(input, group, form, root);
+    let mut required = false;
+    let indeterminate = !members().any(|radio| {
+        required |= radio.Required();
+        radio.Checked()
+    });
+    let missing = indeterminate && group.is_some() && required;
+    for radio in members() {
+        radio
+            .upcast::<Element>()
+            .set_state(ElementState::INDETERMINATE, indeterminate);
+        if let InputType::Radio(state) = &*radio.input_type() {
+            state.value_missing.set(missing);
+        }
+        let validity = radio.validity_state(cx);
+        if Some(&*radio) == input
+            || validity
+                .invalid_flags()
+                .contains(ValidationFlags::VALUE_MISSING)
+                != missing
+        {
+            validity.perform_validation_and_update(cx, ValidationFlags::all());
         }
     }
 }
@@ -224,9 +264,9 @@ pub(crate) fn in_same_group(
         return false;
     }
 
-    if !matches!(*other.input_type(), InputType::Radio(_)) ||
-        other.form_owner().as_deref() != owner ||
-        other.radio_group_name().as_ref() != group
+    if !matches!(*other.input_type(), InputType::Radio(_))
+        || other.form_owner().as_deref() != owner
+        || other.radio_group_name().as_ref() != group
     {
         return false;
     }

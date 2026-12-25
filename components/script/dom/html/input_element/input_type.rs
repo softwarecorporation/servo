@@ -339,9 +339,6 @@ pub(crate) trait SpecificInputType {
         "".into()
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#signal-a-type-change>
-    fn signal_type_change(&self, _cx: &mut js::context::JSContext, _input: &HTMLInputElement) {}
-
     fn legacy_pre_activation_behavior(
         &self,
         _cx: &mut JSContext,

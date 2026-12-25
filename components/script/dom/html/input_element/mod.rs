@@ -58,9 +58,6 @@ use crate::dom::html::htmlfieldsetelement::HTMLFieldSetElement;
 use crate::dom::html::htmlformelement::{
     FormControl, FormDatum, FormDatumValue, FormSubmitterElement, HTMLFormElement, SubmittedFrom,
 };
-use crate::dom::htmlinputelement::radio_input_type::{
-    broadcast_radio_checked, perform_radio_group_validation,
-};
 use crate::dom::input_element::input_type::{InputActivationType, InputType, SpecificInputType};
 use crate::dom::input_element::temporal_editor::{TemporalEditor, TemporalKind, TemporalReaction};
 use crate::dom::iterators::ShadowIncluding;
@@ -137,6 +134,8 @@ pub(crate) struct HTMLInputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-input-checked-dirty-flag>
     checked_changed: Cell<bool>,
+    /// The IDL flag survives type changes and is independent of radio group state.
+    indeterminate: Cell<bool>,
     placeholder: DomRefCell<DOMString>,
     size: Cell<u32>,
     maxlength: Cell<i32>,
@@ -228,6 +227,7 @@ impl HTMLInputElement {
             is_textual_or_password: Cell::new(true),
             placeholder: DomRefCell::new(DOMString::new()),
             checked_changed: Cell::new(false),
+            indeterminate: Cell::new(false),
             maxlength: Cell::new(DEFAULT_MAX_LENGTH),
             minlength: Cell::new(DEFAULT_MIN_LENGTH),
             size: Cell::new(DEFAULT_INPUT_SIZE),
@@ -1267,7 +1267,7 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-checked>
     fn SetChecked(&self, cx: &mut JSContext, checked: bool) {
-        self.update_checked_state(cx, checked, true);
+        self.update_checked_state(checked, true);
         self.value_changed(cx);
     }
 
@@ -1584,15 +1584,16 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-indeterminate>
     fn Indeterminate(&self) -> bool {
-        self.upcast::<Element>()
-            .state()
-            .contains(ElementState::INDETERMINATE)
+        self.indeterminate.get()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-indeterminate>
     fn SetIndeterminate(&self, _cx: &mut JSContext, val: bool) {
-        self.upcast::<Element>()
-            .set_state(ElementState::INDETERMINATE, val)
+        self.indeterminate.set(val);
+        if matches!(*self.input_type(), InputType::Checkbox(_)) {
+            self.upcast::<Element>()
+                .set_state(ElementState::INDETERMINATE, val);
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-lfe-labels>
@@ -1859,7 +1860,7 @@ impl HTMLInputElement {
             .filter(|name| !name.is_empty())
     }
 
-    fn update_checked_state(&self, cx: &mut JSContext, checked: bool, dirty: bool) {
+    fn update_checked_state(&self, checked: bool, dirty: bool) {
         self.upcast::<Element>()
             .set_state(ElementState::CHECKED, checked);
 
@@ -1867,10 +1868,9 @@ impl HTMLInputElement {
             self.checked_changed.set(true);
         }
 
-        if matches!(*self.input_type(), InputType::Radio(_)) && checked {
-            broadcast_radio_checked(cx, self, self.radio_group_name().as_ref());
+        if checked {
+            self.uncheck_radio_peers();
         }
-
         self.upcast::<Node>().dirty(NodeDamage::Other);
     }
 
@@ -1902,7 +1902,7 @@ impl HTMLInputElement {
 
         let input_type = &*self.input_type();
         if matches!(input_type, InputType::Radio(_) | InputType::Checkbox(_)) {
-            self.update_checked_state(cx, self.DefaultChecked(), false);
+            self.update_checked_state(self.DefaultChecked(), false);
             self.checked_changed.set(false);
         }
 
@@ -1927,7 +1927,7 @@ impl HTMLInputElement {
         // Step 2. Set value to empty string.
         self.textinput.borrow_mut().set_content(DOMString::from(""));
         // Step 3. Set checkedness based on presence of content attribute.
-        self.update_checked_state(cx, self.DefaultChecked(), false);
+        self.update_checked_state(self.DefaultChecked(), false);
         // Step 4. Empty selected files
         if self.input_type().as_specific().get_files().is_some() {
             let window = self.owner_window();
@@ -2066,7 +2066,7 @@ impl HTMLInputElement {
     fn update_related_validity_states(&self, cx: &mut JSContext) {
         match *self.input_type() {
             InputType::Radio(_) => {
-                perform_radio_group_validation(cx, self, self.radio_group_name().as_ref())
+                self.update_radio_group_state(cx);
             },
             _ => {
                 self.validity_state(cx)
@@ -2220,13 +2220,14 @@ impl VirtualMethods for HTMLInputElement {
                     },
                     AttributeMutation::Removed => false,
                 };
-                self.update_checked_state(cx, checked_state, false);
+                self.update_checked_state(checked_state, false);
             },
             local_name!("size") => {
                 let size = mutation.new_value(attr).map(|value| value.as_uint());
                 self.size.set(size.unwrap_or(DEFAULT_INPUT_SIZE));
             },
             local_name!("type") => {
+                let was_radio = matches!(*self.input_type(), InputType::Radio(_));
                 match mutation {
                     AttributeMutation::Set(..) => {
                         // https://html.spec.whatwg.org/multipage/#input-type-change
@@ -2291,8 +2292,7 @@ impl VirtualMethods for HTMLInputElement {
                         }
 
                         // Step 5
-                        self.input_type().as_specific().signal_type_change(cx, self);
-
+                        self.uncheck_radio_peers();
                         // Step 6
                         let mut textinput = self.textinput.borrow_mut();
                         // A clean value still follows the content attribute, not the
@@ -2328,7 +2328,6 @@ impl VirtualMethods for HTMLInputElement {
                         if matches!(*self.input_type(), InputType::Text(_)) {
                             return;
                         }
-                        self.input_type().as_specific().signal_type_change(cx, self);
                         self.temporal_editor.borrow_mut().take();
                         *self.input_type.borrow_mut() = InputType::new_text();
                         self.is_textual_or_password
@@ -2340,6 +2339,20 @@ impl VirtualMethods for HTMLInputElement {
                     },
                 }
 
+                if was_radio {
+                    self.update_previous_radio_group(
+                        cx,
+                        self.radio_group_name().as_ref(),
+                        self.form_owner().as_deref(),
+                    );
+                }
+                if !matches!(*self.input_type(), InputType::Radio(_)) {
+                    self.upcast::<Element>().set_state(
+                        ElementState::INDETERMINATE,
+                        matches!(*self.input_type(), InputType::Checkbox(_))
+                            && self.Indeterminate(),
+                    );
+                }
                 self.update_placeholder_shown_state();
                 self.input_type()
                     .as_specific()
@@ -2418,6 +2431,9 @@ impl VirtualMethods for HTMLInputElement {
             },
         }
 
+        if *attr.local_name() == local_name!("name") {
+            self.uncheck_radio_peers();
+        }
         self.value_changed(cx);
 
         if could_have_had_embedder_control && !self.may_have_embedder_control() {
@@ -2464,6 +2480,12 @@ impl VirtualMethods for HTMLInputElement {
             .as_specific()
             .bind_to_tree(cx, self, context);
 
+        // The fragment parser's temporary document is not the insertion destination.
+        if self.Checked() && self.upcast::<Node>().is_connected() &&
+            !self.owner_document().is_fragment_parser_document()
+        {
+            self.uncheck_radio_peers();
+        }
         self.value_changed(cx);
     }
 
@@ -2596,12 +2618,11 @@ impl VirtualMethods for HTMLInputElement {
             .set_state(ElementState::CHECKED, self.Checked());
         // The spec does not mention cloning the indeterminate state, but other browsers
         // do it and there are WPT tests expecting cloned nodes to preserve this attribute.
-        elem.upcast::<Element>()
-            .set_state(ElementState::INDETERMINATE, self.Indeterminate());
+        elem.SetIndeterminate(cx, self.Indeterminate());
         elem.textinput
             .borrow_mut()
             .set_content(self.textinput.borrow().get_content());
-        self.value_changed(cx);
+        elem.value_changed(cx);
     }
 }
 
@@ -2610,8 +2631,18 @@ impl FormControl for HTMLInputElement {
         self.form_owner.get()
     }
 
-    fn set_form_owner(&self, form: Option<&HTMLFormElement>) {
+    fn set_form_owner(&self, cx: &mut JSContext, form: Option<&HTMLFormElement>) {
+        let old_owner = self.form_owner();
         self.form_owner.set(form);
+        if matches!(*self.input_type(), InputType::Radio(_)) && old_owner.as_deref() != form {
+            self.update_previous_radio_group(
+                cx,
+                self.radio_group_name().as_ref(),
+                old_owner.as_deref(),
+            );
+            self.uncheck_radio_peers();
+            self.update_radio_group_state(cx);
+        }
     }
 
     fn to_element(&self) -> &Element {

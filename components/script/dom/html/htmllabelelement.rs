@@ -191,7 +191,7 @@ impl FormControl for HTMLLabelElement {
             })
     }
 
-    fn set_form_owner(&self, _: Option<&HTMLFormElement>) {
+    fn set_form_owner(&self, _: &mut js::context::JSContext, _: Option<&HTMLFormElement>) {
         // Label is a special case for form owner, it reflects its control's
         // form owner. Therefore it doesn't hold form owner itself.
     }

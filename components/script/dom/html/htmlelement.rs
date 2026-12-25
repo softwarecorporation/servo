@@ -1513,7 +1513,7 @@ impl FormControl for HTMLElement {
             .and_then(|e| e.form_owner())
     }
 
-    fn set_form_owner(&self, form: Option<&HTMLFormElement>) {
+    fn set_form_owner(&self, _: &mut JSContext, form: Option<&HTMLFormElement>) {
         debug_assert!(self.is_form_associated_custom_element());
         self.element
             .ensure_element_internals(CanGc::deprecated_note())
