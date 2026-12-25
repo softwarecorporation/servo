@@ -2576,6 +2576,15 @@ impl Window {
         fonts.prepare_for_layout(self.font_context());
         let style_query = reflow_goal == ReflowGoal::LayoutQuery(QueryMsg::StyleQuery);
         let restyle_reason = document.restyle_reason();
+        // Only queries can finish without submitting a request. Scroll updates
+        // still have to reach layout even when all trees are current.
+        if restyle_reason.is_empty() &&
+            matches!(reflow_goal, ReflowGoal::LayoutQuery(_)) &&
+            self.layout.borrow().layout_is_current(&reflow_goal)
+        {
+            fonts.load_requested_faces(cx, self.font_context());
+            return Default::default();
+        }
         if style_query && restyle_reason.contains(RestyleReason::LayoutPending) &&
             (RestyleReason::LayoutPending | RestyleReason::DOMChanged).contains(restyle_reason)
         {

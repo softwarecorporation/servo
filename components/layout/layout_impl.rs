@@ -825,6 +825,26 @@ impl Layout for LayoutThread {
     fn set_needs_accessibility_update(&self) {
         self.needs_accessibility_update.set(true);
     }
+
+    fn layout_is_current(&self, goal: &ReflowGoal) -> bool {
+        if self.fragment_tree.borrow().is_none() || self.needs_accessibility_update() {
+            return false;
+        }
+
+        let necessary_phases = ReflowPhases::necessary(goal);
+        if necessary_phases.is_empty() {
+            return true;
+        }
+        if necessary_phases == ReflowPhases::StackingContextTreeConstruction {
+            return self.stacking_context_tree.borrow().is_some() &&
+                !self.need_new_stacking_context_tree.get();
+        }
+        assert_eq!(
+            necessary_phases,
+            ReflowPhases::StackingContextTreeConstruction | ReflowPhases::DisplayListConstruction
+        );
+        !self.need_new_display_list.get()
+    }
 }
 
 impl LayoutThread {
@@ -971,46 +991,6 @@ impl LayoutThread {
         );
     }
 
-    /// In some cases, if a restyle isn't necessary we can skip doing any work for layout
-    /// entirely. This check allows us to return early from layout without doing any work
-    /// at all.
-    fn can_skip_reflow_request_entirely(&self, reflow_request: &ReflowRequest) -> bool {
-        // If a restyle is necessary, restyle and reflow is a necessity.
-        if reflow_request.restyle.is_some() {
-            return false;
-        }
-        // We always need to at least build a fragment tree.
-        if self.fragment_tree.borrow().is_none() {
-            return false;
-        }
-        // If accessibility was just activated, we need reflow to build the accessibility tree.
-        if self.needs_accessibility_update() {
-            return false;
-        }
-
-        // If we have a fragment tree and it's up-to-date and this reflow
-        // doesn't need more reflow results, we can skip the rest of layout.
-        let necessary_phases = ReflowPhases::necessary(&reflow_request.reflow_goal);
-        if necessary_phases.is_empty() {
-            return true;
-        }
-
-        // If only the stacking context tree is required, and it's up-to-date,
-        // layout is unnecessary, otherwise a layout is necessary.
-        if necessary_phases == ReflowPhases::StackingContextTreeConstruction {
-            return self.stacking_context_tree.borrow().is_some() &&
-                !self.need_new_stacking_context_tree.get();
-        }
-
-        // Otherwise, the only interesting thing is whether the current display
-        // list is up-to-date.
-        assert_eq!(
-            necessary_phases,
-            ReflowPhases::StackingContextTreeConstruction | ReflowPhases::DisplayListConstruction
-        );
-        !self.need_new_display_list.get()
-    }
-
     fn maybe_print_reflow_event(&self, reflow_request: &ReflowRequest) {
         if !self
             .debug
@@ -1080,7 +1060,7 @@ impl LayoutThread {
     fn handle_reflow(&mut self, mut reflow_request: ReflowRequest) -> Option<ReflowResult> {
         self.maybe_print_reflow_event(&reflow_request);
 
-        if self.can_skip_reflow_request_entirely(&reflow_request) {
+        if reflow_request.restyle.is_none() && self.layout_is_current(&reflow_request.reflow_goal) {
             // We can skip layout, but we might need to update a scroll node.
             return self
                 .handle_update_scroll_node_request(&reflow_request)

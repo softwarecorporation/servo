@@ -314,6 +314,9 @@ pub trait Layout {
     /// Removes an image from the Layout image resolver cache.
     fn remove_cached_image(&mut self, image_url: &ServoUrl);
 
+    /// Whether the existing layout trees suffice for this goal if no restyle is pending.
+    fn layout_is_current(&self, goal: &ReflowGoal) -> bool;
+
     /// Requests a reflow.
     fn reflow(&mut self, reflow_request: ReflowRequest) -> Option<ReflowResult>;
 
