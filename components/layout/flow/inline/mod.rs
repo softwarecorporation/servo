@@ -1818,9 +1818,12 @@ impl InlineFormattingContextLayout<'_> {
                 block: self.current_line_segment.max_block_size.resolve(),
             });
             assert!(!will_break);
+            // The first unbreakable segment can span the entire line. Reuse its buffer.
+            self.current_line.line_items = segment_items;
+        } else {
+            self.current_line.line_items.extend(segment_items);
         }
 
-        self.current_line.line_items.extend(segment_items);
         self.current_line.has_content |= self.current_line_segment.has_content;
         self.current_line.has_inline_pbm |= self.current_line_segment.has_inline_pbm;
 
