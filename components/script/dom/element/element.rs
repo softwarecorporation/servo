@@ -5220,6 +5220,28 @@ impl VirtualMethods for Element {
         }
 
         let flags = self.get_selector_flags();
+        // :empty can occur to the left of + or ~, including in :not(). The
+        // sibling flag lives on the parent; a shadow root can't carry it.
+        if flags.contains(ElementSelectorFlags::HAS_EMPTY_SELECTOR) &&
+            self.node.is_connected() &&
+            let Some(next) = self.node.get_next_sibling_unrooted(cx.no_gc()) &&
+            self.node.GetParentElement().is_none_or(|parent| {
+                parent
+                    .get_selector_flags()
+                    .contains(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS)
+            })
+        {
+            let document = self.node.owner_doc();
+            for sibling in next.inclusively_following_siblings_unrooted(cx.no_gc()) {
+                if let Some(element) = sibling.downcast::<Element>() {
+                    // The subject can be below the sibling, as in :empty + div > b.
+                    document
+                        .ensure_pending_restyle(element)
+                        .hint
+                        .insert(RestyleHint::restyle_subtree());
+                }
+            }
+        }
         if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR) {
             // All children of this node need to be restyled when any child changes.
             self.upcast::<Node>().dirty(NodeDamage::Other);
