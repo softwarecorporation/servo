@@ -261,7 +261,7 @@ impl TreeWalkerMethods<crate::DomTypeHolder> for TreeWalker {
             // "2. If a node is following node and is not following root,
             //     set node to the first such node."
             // "Otherwise, return null."
-            match self.first_following_node_not_following_root(&node) {
+            match self.first_following_node_not_following_root(node) {
                 None => return Ok(None),
                 Some(n) => {
                     node = n;
@@ -425,25 +425,15 @@ impl TreeWalker {
     }
 
     /// <https://dom.spec.whatwg.org/#concept-tree-following>
-    fn first_following_node_not_following_root(&self, node: &Node) -> Option<DomRoot<Node>> {
-        // "An object A is following an object B if A and B are in the same tree
-        //  and A comes after B in tree order."
-        match node.GetNextSibling() {
-            None => {
-                let mut candidate = DomRoot::from_ref(node);
-                while !self.is_root_node(&candidate) && candidate.GetNextSibling().is_none() {
-                    // This can return None if the user set the current node to somewhere
-                    // outside of the tree rooted at the original root.
-                    candidate = candidate.GetParentNode()?;
-                }
-                if self.is_root_node(&candidate) {
-                    None
-                } else {
-                    candidate.GetNextSibling()
-                }
-            },
-            it => it,
+    fn first_following_node_not_following_root(&self, mut node: DomRoot<Node>) -> Option<DomRoot<Node>> {
+        while !self.is_root_node(&node) {
+            if let Some(sibling) = node.GetNextSibling() {
+                return Some(sibling);
+            }
+            // Script may have moved currentNode outside the original tree.
+            node = node.GetParentNode()?;
         }
+        None
     }
 
     /// <https://dom.spec.whatwg.org/#concept-node-filter>
