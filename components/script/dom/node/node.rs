@@ -1588,10 +1588,19 @@ impl Node {
             slot_element.signal_a_slot_change();
         }
 
+        // Finish the live range pre-remove steps before adjusting insertion
+        // offsets, even on a same-parent move. The slot walk covers exactly
+        // the inclusive descendants whose boundaries move to old_parent.
+        let mut has_slot_descendant = false;
+        for descendant in node.traverse_preorder_non_rooting(cx.no_gc(), ShadowIncluding::No) {
+            if !descendant.ranges_is_empty() {
+                descendant
+                    .ranges()
+                    .drain_to_parent(&old_parent, context.index(), &descendant);
+            }
+            has_slot_descendant |= descendant.is::<HTMLSlotElement>();
+        }
         // Step 16. If node has an inclusive descendant that is a slot:
-        let has_slot_descendant = node
-            .traverse_preorder_non_rooting(cx.no_gc(), ShadowIncluding::No)
-            .any(|element| element.is::<HTMLSlotElement>());
         if has_slot_descendant {
             // Step 16.1. Run assign slottables for a tree with oldParent’s root.
             old_parent
@@ -1603,7 +1612,9 @@ impl Node {
         }
 
         // Step 17. If child is non-null:
-        if let Some(child) = child {
+        if let Some(child) = child &&
+            !new_parent.ranges_is_empty()
+        {
             // Step 17.1. For each live range whose start node is newParent and start offset is
             // greater than child’s index: increase its start offset by 1.
             // Step 17.2. For each live range whose end node is newParent and end offset is greater
@@ -4612,18 +4623,6 @@ impl VirtualMethods for Node {
     fn moving_steps(&self, cx: &mut JSContext, context: &MoveContext) {
         if let Some(super_type) = self.super_type() {
             super_type.moving_steps(cx, context);
-        }
-
-        // Ranges should only drain to the parent from inclusive non-shadow
-        // including descendants. If we're in a shadow tree at this point then the
-        // unbind operation happened further up in the tree and we should not
-        // drain any ranges.
-        if let Some(old_parent) = context.old_parent &&
-            !self.is_in_a_shadow_tree() &&
-            !self.ranges_is_empty()
-        {
-            self.ranges()
-                .drain_to_parent(old_parent, context.index(), self);
         }
 
         self.owner_doc().content_and_heritage_changed(self);
