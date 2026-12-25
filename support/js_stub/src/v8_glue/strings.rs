@@ -206,16 +206,16 @@ mod tests {
             take_setter_string(unsafe { HandleValue::from_raw(&raw const *value) })
         };
         with_return_slot(outer.as_mut_ptr(), || {
-            set_setter_string(CallbackString::Utf8("é\0".into()));
-            assert!(take(&outer[3]).is_none());
+            set_setter_string(1, CallbackString::Utf8("é\0".into()));
+            assert!(take(&outer[2]).is_none());
             with_return_slot(inner.as_mut_ptr(), || {
                 assert!(take(&inner[2]).is_none());
-                set_setter_string(CallbackString::Utf16(vec![0xd800]));
-                assert!(take(&outer[2]).is_none());
+                set_setter_string(0, CallbackString::Utf16(vec![0xd800]));
+                assert!(take(&outer[3]).is_none());
                 assert!(matches!(take(&inner[2]), Some(CallbackString::Utf16(s)) if s == [0xd800]));
             });
-            assert!(matches!(take(&outer[2]), Some(CallbackString::Utf8(s)) if s == "é\0"));
-            assert!(take(&outer[2]).is_none());
+            assert!(matches!(take(&outer[3]), Some(CallbackString::Utf8(s)) if s == "é\0"));
+            assert!(take(&outer[3]).is_none());
         });
     }
 

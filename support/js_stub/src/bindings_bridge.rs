@@ -383,9 +383,9 @@ fn binding_callback(
     // calls can enter another realm before the outer callback returns.
     let previous = ACTIVE_BINDING.replace((callee, info));
     // SAFETY: generated binding metadata is static, or null for plain callbacks.
-    let string_setter = unsafe { info.as_ref() }
-        .is_some_and(|info| info.__bindgen_anon_1.dom_string_setter);
-    invoke_native(scope, args, rv, op, callee, None, string_setter);
+    let string_argument = unsafe { info.as_ref() }
+        .and_then(|info| info.__bindgen_anon_1.dom_string_argument);
+    invoke_native(scope, args, rv, op, callee, None, string_argument);
     ACTIVE_BINDING.set(previous);
 }
 
@@ -609,7 +609,7 @@ fn native_callback<const HTML_TRAP: bool>(
         ];
         dispatch_native(scope, rv, construct.expect("HTML constructor"), &mut vp, true, None);
     } else {
-        invoke_native(scope, args, rv, op, callee, construct, false);
+        invoke_native(scope, args, rv, op, callee, construct, None);
     }
 }
 
@@ -620,7 +620,7 @@ fn invoke_native(
     op: Native,
     callee: *mut jsapi::JSObject,
     construct: Option<Native>,
-    string_setter: bool,
+    string_argument: Option<u8>,
 ) {
     let constructing = args.is_construct_call();
     let receiver = if constructing {
@@ -646,25 +646,25 @@ fn invoke_native(
     };
     vp[0] = jsapi::JSVal::from_object(callee);
     vp[1] = receiver;
-    // Only a generated DOMString setter consumes this argument as an owned
-    // string. Other callbacks can retain a copy of their JSVal after returning.
-    let setter_value = if string_setter && argc > 0 {
-        v8::Local::<v8::String>::try_from(args.get(0))
-            .ok()
-            .map(|s| {
-                if s.contains_only_onebyte() {
+    // Only generated conversions that consume this exact slot as an owned
+    // DOMString can bypass interning. All other JSVals can escape the call.
+    let mut setter_value = None;
+    for i in 0..argc {
+        let value = args.get(i as i32);
+        if string_argument.map(usize::from) == Some(i) {
+            if let Ok(s) = v8::Local::<v8::String>::try_from(value) {
+                let owned = if s.contains_only_onebyte() {
                     v8_glue::CallbackString::Utf8(s.to_rust_string_lossy(scope))
                 } else {
                     let mut units = vec![0; s.length()];
                     s.write_v2(scope, 0, &mut units, v8::WriteFlags::empty());
                     v8_glue::CallbackString::Utf16(units)
-                }
-            })
-    } else {
-        None
-    };
-    for i in usize::from(setter_value.is_some())..argc {
-        vp[2 + i] = v8_to_jsval(scope, args.get(i as i32));
+                };
+                setter_value = Some((i as u8, owned));
+                continue;
+            }
+        }
+        vp[2 + i] = v8_to_jsval(scope, value);
     }
     let op = if constructing {
         vp[2 + argc] = v8_to_jsval(scope, args.new_target());
@@ -681,7 +681,7 @@ fn dispatch_native(
     op: Native,
     vp: &mut [jsapi::JSVal],
     constructing: bool,
-    setter_value: Option<v8_glue::CallbackString>,
+    setter_value: Option<(u8, v8_glue::CallbackString)>,
 ) {
     let argc = vp.len() - 2 - usize::from(constructing);
     let previous = CONSTRUCTING.with(|slot| {
@@ -692,8 +692,8 @@ fn dispatch_native(
         })
     });
     v8_glue::with_return_slot(vp.as_mut_ptr(), || {
-        if let Some(value) = setter_value {
-            v8_glue::set_setter_string(value);
+        if let Some((index, value)) = setter_value {
+            v8_glue::set_setter_string(index, value);
         }
         let ok = v8_glue::in_caller_scope(scope, || {
             // SAFETY: `vp` follows the native call layout and stays live for the call.

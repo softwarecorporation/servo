@@ -4932,12 +4932,25 @@ class CGMemberJITInfo(CGThing):
                             and not self.member.type.nullable()
                             and not any(self.member.getExtendedAttribute(key) for key in
                                         ("PutForwards", "Replaceable", "LegacyLenientSetter")))
+            stringArgument = "Some(0)" if stringSetter else "None"
+            # A required (interface or DOMString) union tests objects, then
+            # converts the original slot to DOMString. No overload, default,
+            # nullable branch or other primitive may inspect the placeholder.
+            if opType == "Method" and len(self.member.signatures()) == 1:
+                parameters = self.member.signatures()[0][1]
+                if parameters and not parameters[-1].optional and not parameters[-1].variadic:
+                    t = parameters[-1].type
+                    if t.isUnion() and not t.nullable() and not t.unroll().hasNullableType:
+                        members = t.unroll().flatMemberTypes
+                        if (any(m.isDOMString() for m in members)
+                                and all(m.isDOMString() or m.isInterface() for m in members)):
+                            stringArgument = f"Some({len(parameters) - 1})"
             initializer = fill(
                 """
                 JSJitInfo {
                     __bindgen_anon_1: JSJitInfo__bindgen_ty_1 {
                         ${opKind}: ${opValue},
-                        dom_string_setter: ${stringSetter},
+                        dom_string_argument: ${stringArgument},
                         ..Default::default()
                     },
                     __bindgen_anon_2: JSJitInfo__bindgen_ty_2 {
@@ -4962,7 +4975,7 @@ class CGMemberJITInfo(CGThing):
                 }
                 """,
                 opValue=f"Some({CGDictionary.makeMemberName(opName)}::<D>)",
-                stringSetter=toStringBool(stringSetter),
+                stringArgument=stringArgument,
                 name=self.descriptor.name,
                 depth=str(self.descriptor.interface.inheritanceDepth()),
                 opType=opType,

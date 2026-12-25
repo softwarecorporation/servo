@@ -1870,7 +1870,7 @@ pub mod jsapi {
 
     #[repr(C)]
     pub struct JSJitInfo__bindgen_ty_1 {
-        pub dom_string_setter: bool,
+        pub dom_string_argument: Option<u8>,
         pub method: Option<
             for<'a> unsafe extern "C" fn(
                 *mut JSContext,
@@ -1916,7 +1916,7 @@ pub mod jsapi {
     impl Default for JSJitInfo__bindgen_ty_1 {
         fn default() -> Self {
             JSJitInfo__bindgen_ty_1 {
-                dom_string_setter: false,
+                dom_string_argument: None,
                 method: None,
                 getter: None,
                 setter: None,

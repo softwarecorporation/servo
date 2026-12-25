@@ -261,13 +261,14 @@ pub enum CallbackString {
 struct ReturnSlot {
     ptr: *mut jsapi::JSVal,
     rooted_object: bool,
+    string_argument: u8,
     // Sticky through callback exit, even if a conversion consumes the string.
     touched_strings: bool,
 }
 
 impl ReturnSlot {
     const fn new(ptr: *mut jsapi::JSVal) -> Self {
-        Self { ptr, rooted_object: false, touched_strings: false }
+        Self { ptr, rooted_object: false, string_argument: 0, touched_strings: false }
     }
 }
 
@@ -313,14 +314,15 @@ pub(crate) fn with_return_slot<R>(slot: *mut jsapi::JSVal, f: impl FnOnce() -> R
     f()
 }
 
-pub(crate) fn set_setter_string(value: CallbackString) {
-    RETURN_SLOT.set(ReturnSlot { touched_strings: true, ..RETURN_SLOT.get() });
+pub(crate) fn set_setter_string(index: u8, value: CallbackString) {
+    RETURN_SLOT.set(ReturnSlot { string_argument: index, touched_strings: true, ..RETURN_SLOT.get() });
     SETTER_STRING.set(Some(value));
 }
 
 pub fn take_setter_string(value: jsapi::HandleValue) -> Option<CallbackString> {
-    let slot = RETURN_SLOT.get().ptr;
-    if !slot.is_null() && slot.wrapping_add(2).cast_const() == value.ptr {
+    let slot = RETURN_SLOT.get();
+    let offset = 2 + usize::from(slot.string_argument);
+    if !slot.ptr.is_null() && slot.ptr.wrapping_add(offset).cast_const() == value.ptr {
         return SETTER_STRING.take();
     }
     None
