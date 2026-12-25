@@ -30,4 +30,27 @@ promise_test(async t => {
     assert_approx_equals(+getComputedStyle(target, '::before').opacity, (23 + i) / 32, 0.001);
   }
 }, 'Only covered effects fire removal events and surviving samples stay in composite order');
+
+promise_test(async t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  const effects = [0.25, 0.5, 0.75].map(opacity => {
+    const a = target.animate({opacity: [0, opacity]}, {duration: 100, fill: 'both'});
+    a.finish();
+    return a;
+  });
+  t.add_cleanup(() => effects.forEach(a => a.cancel()));
+  const [first, second, last] = effects;
+  const seen = [];
+  first.onremove = () => {
+    seen.push(...target.getAnimations());
+    first.persist();
+    last.cancel();
+  };
+  await new Promise(requestAnimationFrame);
+  assert_array_equals(seen, [last]);
+  assert_equals(second.replaceState, 'removed');
+  assert_array_equals(target.getAnimations(), [first]);
+  assert_equals(getComputedStyle(target).opacity, '0.25');
+}, 'Removal listeners see the whole batch retired and can restore a removed effect');
 </script>

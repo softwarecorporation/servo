@@ -408,10 +408,11 @@ impl Element {
         use crate::dom::bindings::codegen::Bindings::AnimationBinding::{AnimationPlayState, AnimationReplaceState};
         use style::properties::LonghandIdSet;
 
-        let data = self.rare_data();
-        let Some(data) = data.as_ref().and_then(|d| d.animation_data.as_ref()) else { return };
+        let rare = self.rare_data();
+        let Some(data) = rare.as_ref().and_then(|d| d.animation_data.as_ref()) else { return };
         data.logical_overlap.set(false);
         if data.animations.len() < 2 { return; }
+        let start = removed.len();
         let mut covered = rustc_hash::FxHashMap::default();
         let writing_mode = LazyCell::new(|| self.style().map(|style| style.writing_mode));
         for animation in data.animations.iter().rev() {
@@ -439,6 +440,35 @@ impl Element {
                 later.insert(property);
             }
         }
+        drop(rare);
+        let replaced = &removed[start..];
+        if replaced.is_empty() {
+            return;
+        }
+
+        // Coverage was collected newest first. Compact both ordered lists once,
+        // including when persisted effects are interleaved with removed ones.
+        let mut rare = self.rare_data_mut();
+        let data = rare.as_mut().unwrap().animation_data.as_mut().unwrap();
+        let mut orders = replaced.iter().rev().map(|a| a.order()).peekable();
+        data.animations.retain(|a| orders.next_if_eq(&a.order()).is_none());
+        let mut orders = replaced.iter().rev().map(|a| a.order()).peekable();
+        let mut affects_pseudo = false;
+        let before = data.samples.len();
+        data.samples.retain(|sample| {
+            while orders.next_if(|order| *order < sample.order).is_some() {}
+            let remove = orders.next_if_eq(&sample.order).is_some();
+            affects_pseudo |= remove && sample.pseudo.is_some();
+            !remove
+        });
+        if before == data.samples.len() {
+            return;
+        }
+        if affects_pseudo {
+            *data.animated_pseudos.borrow_mut() = Default::default();
+        }
+        drop(rare);
+        self.dirty_animation_style(affects_pseudo);
     }
 
     pub(crate) fn animations_in_tree(
@@ -487,6 +517,10 @@ impl Element {
             owner.animation_data = None;
         }
         drop(rare);
+        self.dirty_animation_style(affects_pseudo);
+    }
+
+    fn dirty_animation_style(&self, affects_pseudo: bool) {
         // Stylo compares underlying styles, so it cannot see the layout overlay change
         // (including the removal of the last sample from an old target).
         self.node.dirty(if affects_pseudo {

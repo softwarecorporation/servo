@@ -144,7 +144,6 @@ impl Animation {
 
     pub(crate) fn remove_replaced(&self) {
         self.replace_state.set(AnimationReplaceState::Removed);
-        self.publish(None);
         self.queue_playback_event("remove".into());
     }
 
