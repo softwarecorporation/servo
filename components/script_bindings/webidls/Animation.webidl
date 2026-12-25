@@ -30,8 +30,7 @@ interface Animation : EventTarget {
   undefined updatePlaybackRate(double playbackRate);
   [Throws] undefined reverse();
   undefined persist();
-  // [CEReactions]
-  // undefined commitStyles();
+  [CEReactions, Throws] undefined commitStyles();
 };
 
 enum AnimationPlayState { "idle", "running", "paused", "finished" };

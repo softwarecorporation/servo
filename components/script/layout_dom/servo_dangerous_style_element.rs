@@ -79,6 +79,34 @@ impl<'dom> ServoDangerousStyleElement<'dom> {
         DomRoot::from_ref(unsafe { self.element.as_ref() })
     }
 
+    /// Compute through the committed effect, excluding all later animations.
+    pub(crate) fn commit_declarations(
+        &self,
+        context: &SharedStyleContext,
+        effect: &crate::dom::animations::sample::SampledEffect,
+    ) -> Vec<style::properties::PropertyDeclaration> {
+        use style::properties::PropertyDeclarationId;
+        let parent = self.inheritance_parent();
+        let data = parent.as_ref().and_then(|p| p.borrow_data());
+        let style = data.as_ref().and_then(|d| d.styles.primary.as_deref());
+        let base = self.underlying_style(context, style);
+        let inherited = style.unwrap_or_else(|| context.stylist.device().default_computed_values());
+        let mut values = context.animations.sets.read()
+            .get(&AnimationSetKey::new_for_non_pseudo(self.as_node().opaque()))
+            .and_then(|set| set.get_value_map_for_active_animations(context.current_time_for_animations))
+            .unwrap_or_default();
+        for sample in self.element.animation_samples().iter()
+            .take_while(|s| s.order < effect.order).filter(|s| s.pseudo.is_none())
+            .chain(std::iter::once(effect))
+        {
+            sample.apply(context, inherited, &mut values, &|| &base);
+        }
+        effect.frames.properties.iter().filter_map(|id| {
+            let value = values.get(&PropertyDeclarationId::Longhand(id).to_owned())?;
+            Some(value.uncompute().to_physical(base.writing_mode))
+        }).collect()
+    }
+
     fn sampled_rule(
         &self,
         context: &SharedStyleContext,

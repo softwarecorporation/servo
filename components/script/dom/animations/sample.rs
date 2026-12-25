@@ -34,7 +34,7 @@ use crate::dom::animations::keyframeeffect::keyframe_input::{Composite, Keyframe
 pub(crate) struct Keyframes {
     pub(super) entries: Vec<Keyframe>,
     #[ignore_malloc_size_of = "Inline bitset"]
-    pub(super) properties: LonghandIdSet,
+    pub(crate) properties: LonghandIdSet,
     needs_target_style: bool,
 }
 
@@ -82,7 +82,7 @@ const _: fn() = || {
 };
 
 impl SampledEffect {
-    fn apply<'a>(
+    pub(crate) fn apply<'a>(
         &self,
         shared: &SharedStyleContext,
         parent: &ComputedValues,

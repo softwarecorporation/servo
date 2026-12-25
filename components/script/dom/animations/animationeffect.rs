@@ -231,6 +231,15 @@ impl AnimationEffect {
         self.timing.borrow().sample(time, backwards)
     }
 
+    pub(super) fn commit_progress(&self, time: f64, backwards: bool) -> Option<(f64, f64)> {
+        let mut timing = self.timing.borrow().clone();
+        // Only the exact active boundaries are inclusive for commitStyles.
+        if time == *timing.delay || time == *timing.delay + timing.active_duration() {
+            timing.fill = FillMode::Both;
+        }
+        timing.sample(time, backwards)
+    }
+
     pub(crate) fn set_timing(&self, window: &Window, input: EffectTiming) -> ErrorResult {
         let timing = Timing::from_dictionary(input, window)?;
         *self.timing.borrow_mut() = timing;

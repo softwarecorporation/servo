@@ -66,6 +66,23 @@ pub(crate) enum CSSStyleOwner {
 }
 
 impl Element {
+    pub(crate) fn commit_declarations(&self, cx: &mut JSContext, declarations: Vec<style::properties::PropertyDeclaration>) {
+        if declarations.is_empty() {
+            return;
+        }
+        CSSStyleOwner::Element(Dom::from_ref(self)).mutate_associated_block(cx, |block, changed| {
+            *changed = false;
+            for declaration in declarations {
+                let mut source = SourcePropertyDeclaration::with_one(declaration);
+                let mut updates = Default::default();
+                if block.prepare_for_update(&source, Importance::Normal, &mut updates) {
+                    block.update(source.drain(), Importance::Normal, &mut updates);
+                    *changed = true;
+                }
+            }
+        });
+    }
+
     /// Resize a UA shadow fill without reparsing its background and height.
     pub(crate) fn set_fill_width(&self, cx: &mut JSContext, fraction: f64) {
         use style::properties::PropertyDeclaration;

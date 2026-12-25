@@ -393,6 +393,14 @@ pub trait Layout {
         node: Option<TrustedNodeAddress>,
         flags: ScrollContainerQueryFlags,
     ) -> Option<ScrollContainerResponse>;
+    /// Sample an effect stack without installing it in the live cascade.
+    fn with_animation_context(
+        &self,
+        node: TrustedNodeAddress,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+        query: &mut dyn FnMut(&style::context::SharedStyleContext),
+    );
     fn query_computed_style(
         &self,
         node: TrustedNodeAddress,

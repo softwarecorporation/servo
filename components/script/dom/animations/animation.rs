@@ -506,6 +506,45 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         self.replace_state.get()
     }
 
+    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-commitstyles>
+    fn CommitStyles(&self, cx: &mut JSContext) -> ErrorResult {
+        use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::KeyframeEffectMethods;
+        use crate::dom::bindings::root::{Dom, ToLayout};
+        use crate::dom::node::{Node, NodeTraits};
+        use crate::dom::types::{HTMLElement, KeyframeEffect, SVGElement};
+        use crate::layout_dom::ServoDangerousStyleElement;
+
+        let Some(effect) = self.associated_effect.get() else { return Ok(()) };
+        let Some(frames) = effect.downcast::<KeyframeEffect>() else { return Ok(()) };
+        let Some(target) = frames.GetTarget() else { return Ok(()) };
+        if frames.pseudo().is_some() || !(target.is::<HTMLElement>() || target.is::<SVGElement>()) {
+            return Err(Error::NoModificationAllowed(None));
+        }
+        let node = target.upcast::<Node>();
+        if !node.is_connected_with_browsing_context() || !target.has_css_layout_box() {
+            return Err(Error::InvalidState(None));
+        }
+        let Some(sample) = self.local_time()
+            .and_then(|t| effect.commit_progress(t, self.effective_rate() < 0.))
+            .and_then(|p| frames.sample(self.order, p)) else { return Ok(()) };
+        let document = node.owner_doc();
+        let mut declarations = Vec::new();
+        let traced = Dom::from_ref(&*target);
+        target.owner_window().layout().with_animation_context(
+            node.to_trusted_node_address(),
+            document.animations().sets.clone(),
+            document.current_animation_timeline_value(),
+            &mut |context| {
+                // SAFETY: target is rooted throughout the synchronous layout query.
+                #[expect(unsafe_code)]
+                let element: crate::dom::bindings::root::LayoutDom<'_, crate::dom::types::Element> = unsafe { traced.to_layout() };
+                declarations = ServoDangerousStyleElement::from(element).commit_declarations(context, &sample);
+            },
+        );
+        target.commit_declarations(cx, declarations);
+        Ok(())
+    }
+
     fn Persist(&self) {
         if self.replace_state.replace(AnimationReplaceState::Persisted) == AnimationReplaceState::Removed {
             self.publish(self.local_time());

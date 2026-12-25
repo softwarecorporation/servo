@@ -578,6 +578,16 @@ impl Layout for LayoutThread {
         })
     }
 
+    fn with_animation_context(
+        &self,
+        node: TrustedNodeAddress,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+        query: &mut dyn FnMut(&SharedStyleContext),
+    ) {
+        self.with_style_context(node, animations, animation_timeline_value, |context, _| query(context))
+    }
+
     fn query_computed_style(
         &self,
         node: TrustedNodeAddress,

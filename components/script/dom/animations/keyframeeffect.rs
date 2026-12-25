@@ -72,22 +72,26 @@ impl KeyframeEffect {
             return;
         }
         if let Some(target) = self.target_element.get() {
-            let frames = self.keyframes.borrow();
-            let sample = progress
-                .filter(|_| !frames.properties.is_empty())
-                .map(|(iteration, progress)| super::sample::SampledEffect {
-                    order,
-                    pseudo,
-                    progress,
-                    accumulate: match self.iteration_composite.get() {
-                        IterationCompositeOperation::Replace => 0,
-                        IterationCompositeOperation::Accumulate => iteration as u64,
-                    },
-                    replace: self.composite.get() == CompositeOperation::Replace,
-                    frames: frames.clone(),
-                });
-            target.publish_sample(order, sample);
+            target.publish_sample(order, progress.and_then(|p| self.sample(order, p)));
         }
+    }
+
+    pub(super) fn sample(&self, order: u64, (iteration, progress): (f64, f64)) -> Option<super::sample::SampledEffect> {
+        let frames = self.keyframes.borrow();
+        if frames.properties.is_empty() {
+            return None;
+        }
+        Some(super::sample::SampledEffect {
+            order,
+            pseudo: self.pseudo(),
+            progress,
+            accumulate: match self.iteration_composite.get() {
+                IterationCompositeOperation::Replace => 0,
+                IterationCompositeOperation::Accumulate => iteration as u64,
+            },
+            replace: self.composite.get() == CompositeOperation::Replace,
+            frames: frames.clone(),
+        })
     }
 
     pub(crate) fn new_inherited(window: &Window) -> Self {
