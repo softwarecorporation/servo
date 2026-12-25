@@ -21,7 +21,9 @@ use smallvec::SmallVec;
 use style::properties::CSSWideKeyword;
 use style::properties::shorthands::font;
 use style::stylesheets::{CssRuleType, UrlExtraData};
-use style::values::computed::font::{FontFamilyNameSyntax, FontStyle, FontWeight, SingleFontFamily};
+use style::values::computed::font::{
+    FontFamilyNameSyntax, FontStretch, FontStyle, FontWeight, SingleFontFamily,
+};
 use style::values::specified::font::{self as specified, FontFamily, SpecifiedFontStyle};
 use style_traits::ParsingMode;
 
@@ -45,6 +47,14 @@ use crate::dom::promise::{Promise, wait_for_all_promise};
 use crate::dom::window::Window;
 use crate::realms::enter_auto_realm;
 
+#[derive(MallocSizeOf)]
+struct FontQuery {
+    families: SmallVec<[LowercaseFontFamilyName; 1]>,
+    stretch: FontStretch,
+    style: FontStyle,
+    weight: FontWeight,
+}
+
 /// <https://drafts.csswg.org/css-font-loading/#FontFaceSet-interface>
 #[dom_struct]
 pub(crate) struct FontFaceSet {
@@ -59,6 +69,8 @@ pub(crate) struct FontFaceSet {
     set_entries: DomRefCell<Vec<Dom<FontFace>>>,
     #[no_trace = "Only family names and positions in set_entries"]
     families: RefCell<Option<HashMap<LowercaseFontFamilyName, SmallVec<[usize; 1]>>>>,
+    #[no_trace = "Parsed shorthand only; matches and status are always read live"]
+    last_query: RefCell<Option<Box<(String, FontQuery)>>>,
 }
 
 impl FontFaceSet {
@@ -70,6 +82,7 @@ impl FontFaceSet {
             loading_batch: Default::default(),
             set_entries: Default::default(),
             families: Default::default(),
+            last_query: Default::default(),
         }
     }
 
@@ -183,12 +196,7 @@ impl FontFaceSet {
         face.attach(self);
     }
 
-    /// Matches script-added faces. CSS-connected faces are not in set_entries yet.
-    fn matching_faces(
-        &self,
-        font: &DOMString,
-        text: &DOMString,
-    ) -> Fallible<Vec<DomRoot<FontFace>>> {
+    fn parse_query(&self, font: &str) -> Fallible<FontQuery> {
         let global = self.global();
         let url_data = UrlExtraData(global.api_base_url().get_arc());
         let context = parser_context_for_anonymous_content(
@@ -196,20 +204,23 @@ impl FontFaceSet {
             ParsingMode::DEFAULT,
             &url_data,
         );
-        let font = font.str();
-        let mut input = ParserInput::new(&font);
+        let mut input = ParserInput::new(font);
         let parsed = Parser::new(&mut input)
             .parse_entirely(|input| font::parse_value(&context, input))
             .map_err(|_| Error::Syntax(None))?;
         let FontFamily::Values(families) = parsed.font_family;
         // Stylo's family parser predates newer CSS-wide keywords such as revert-layer.
+        let mut names = SmallVec::new();
         for family in families.iter() {
-            if let SingleFontFamily::FamilyName(name) = family &&
-                name.syntax == FontFamilyNameSyntax::Identifiers &&
+            let SingleFontFamily::FamilyName(name) = family else {
+                continue;
+            };
+            if name.syntax == FontFamilyNameSyntax::Identifiers &&
                 CSSWideKeyword::from_ident(&name.name).is_ok()
             {
                 return Err(Error::Syntax(None));
             }
+            names.push(LowercaseFontFamilyName::from(name.name.clone()));
         }
 
         let specified::FontStretch::Keyword(stretch) = parsed.font_stretch else {
@@ -231,10 +242,45 @@ impl FontFaceSet {
             specified::FontWeight::Lighter => FontWeight::normal().lighter(),
             specified::FontWeight::System(_) => return Err(Error::Syntax(None)),
         };
+        Ok(FontQuery {
+            families: names,
+            stretch,
+            style,
+            weight,
+        })
+    }
+
+    fn matching_faces(
+        &self,
+        font: &DOMString,
+        text: &DOMString,
+    ) -> Fallible<Vec<DomRoot<FontFace>>> {
+        let font = font.str();
+        let mut cache = self.last_query.borrow_mut();
+        if let Some((key, query)) = cache.as_deref() &&
+            key == font.as_ref()
+        {
+            return Ok(self.match_query(query, text));
+        }
+        let parsed = self.parse_query(&font)?;
+        let matches = self.match_query(&parsed, text);
+        // Exclude functions, escapes and preference-dependent keywords (system-ui, revert-rule).
+        if font.len() <= 256 && !font.contains(['(', '\\', '-']) {
+            if let Some((key, query)) = cache.as_deref_mut() {
+                font.as_ref().clone_into(key);
+                *query = parsed;
+            } else {
+                *cache = Some(Box::new((font.to_string(), parsed)));
+            }
+        }
+        Ok(matches)
+    }
+
+    fn match_query(&self, query: &FontQuery, text: &DOMString) -> Vec<DomRoot<FontFace>> {
         let entries = self.set_entries.borrow();
         let mut matches: Vec<DomRoot<FontFace>> = Vec::new();
         if entries.is_empty() || text.is_empty() {
-            return Ok(matches);
+            return matches;
         }
         let mut index = self.families.borrow_mut();
         let index = index.get_or_insert_with(|| {
@@ -246,13 +292,8 @@ impl FontFaceSet {
             }
             by_family
         });
-        for family in families.iter() {
-            let SingleFontFamily::FamilyName(requested) = family else {
-                // Generic families cannot match a script-added FontFace.
-                continue;
-            };
-            let requested = LowercaseFontFamilyName::from(requested.name.clone());
-            let Some(positions) = index.get(&requested) else {
+        for requested in &query.families {
+            let Some(positions) = index.get(requested) else {
                 continue;
             };
             let start = matches.len();
@@ -262,9 +303,9 @@ impl FontFaceSet {
                 let descriptor = face.matching_descriptor();
                 // Select the family variant before filtering its unicode ranges.
                 let distance = (
-                    stretch.match_distance(&descriptor.stretch),
-                    style.match_distance(&descriptor.style),
-                    weight.match_distance(&descriptor.weight),
+                    query.stretch.match_distance(&descriptor.stretch),
+                    query.style.match_distance(&descriptor.style),
+                    query.weight.match_distance(&descriptor.weight),
                 );
                 if distance < best {
                     matches.truncate(start);
@@ -278,7 +319,7 @@ impl FontFaceSet {
                 }
             }
         }
-        Ok(matches)
+        matches
     }
 
     /// Removes a face from the set's set entries.
