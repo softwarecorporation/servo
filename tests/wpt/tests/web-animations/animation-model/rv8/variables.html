@@ -1,0 +1,49 @@
+<!doctype html>
+<title>Animation tracks retain custom property names and target-relative values</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const el = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => el.remove());
+  el.style.cssText = '--X: 1px; --x: 2px; margin-left: var(--X); margin-right: var(--x)';
+  const a = el.animate({'--X': ['3px','7px'], '--x': ['11px','13px']}, 1000);
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  const style = getComputedStyle(el);
+  for (const [time, left, right] of [[499,3,11],[500,7,13],[250,3,11]]) {
+    a.currentTime = time;
+    assert_equals(style.marginLeft, left + 'px');
+    assert_equals(style.marginRight, right + 'px');
+  }
+  a.commitStyles();
+  a.cancel();
+  assert_equals(el.style.getPropertyValue('--X').trim(), '3px');
+  assert_equals(el.style.getPropertyValue('--x').trim(), '11px');
+}, 'Unregistered properties are case-sensitive and switch discretely at the midpoint');
+
+test(t => {
+  const el = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => el.remove());
+  el.style.cssText = 'direction:rtl; --o:0.6; margin-left:1px; margin-right:2px';
+  const a = el.animate({marginInlineStart:['10px','30px'], opacity:['0','var(--o)']}, 1000);
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  a.currentTime = 500;
+  const style = getComputedStyle(el);
+  assert_equals(style.marginRight, '20px');
+  assert_equals(style.opacity, '0.3');
+  el.style.direction = 'ltr';
+  el.style.setProperty('--o', '0.8');
+  assert_equals(style.marginLeft, '20px');
+  assert_equals(style.marginRight, '2px');
+  assert_equals(style.opacity, '0.4');
+  a.commitStyles();
+  a.cancel();
+  el.style.direction = 'rtl';
+  el.style.setProperty('--o', '1');
+  assert_equals(el.style.marginLeft, '20px');
+  assert_equals(el.style.opacity, '0.4');
+}, 'A paused effect follows direction and variable changes until committed');
+</script>

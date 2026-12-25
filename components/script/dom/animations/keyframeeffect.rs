@@ -58,8 +58,8 @@ pub(crate) struct KeyframeEffect {
 }
 
 impl KeyframeEffect {
-    pub(crate) fn properties(&self) -> style::properties::LonghandIdSet {
-        self.keyframes.borrow().properties.clone()
+    pub(crate) fn frames(&self) -> std::sync::Arc<super::sample::Keyframes> {
+        self.keyframes.borrow().clone()
     }
 
     pub(crate) fn pseudo(&self) -> Option<PseudoElement> {
@@ -78,7 +78,7 @@ impl KeyframeEffect {
 
     pub(super) fn sample(&self, order: u64, (iteration, progress): (f64, f64)) -> Option<super::sample::SampledEffect> {
         let frames = self.keyframes.borrow();
-        if frames.properties.is_empty() {
+        if frames.properties.is_empty() && frames.custom.is_empty() {
             return None;
         }
         Some(super::sample::SampledEffect {

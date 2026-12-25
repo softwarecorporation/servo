@@ -101,9 +101,12 @@ impl<'dom> ServoDangerousStyleElement<'dom> {
         {
             sample.apply(context, inherited, &mut values, &|| &base);
         }
-        effect.frames.properties.iter().filter_map(|id| {
-            let value = values.get(&PropertyDeclarationId::Longhand(id).to_owned())?;
-            Some(value.uncompute().to_physical(base.writing_mode))
+        effect.frames.ids().filter_map(|id| {
+            let property = match id {
+                PropertyDeclarationId::Longhand(property) => PropertyDeclarationId::Longhand(property.to_physical(base.writing_mode)),
+                _ => id,
+            };
+            Some(values.get(&property.to_owned())?.uncompute())
         }).collect()
     }
 

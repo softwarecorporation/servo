@@ -421,7 +421,8 @@ impl Element {
             }
             let Some(effect) = animation.GetEffect() else { continue };
             let Some(frames) = effect.downcast::<KeyframeEffect>() else { continue };
-            let mut properties = frames.properties();
+            let keys = frames.frames();
+            let mut properties = keys.properties.clone();
             if properties.iter().any(|id| id.is_logical()) {
                 data.logical_overlap.set(true);
                 if let Some(mode) = *writing_mode {
@@ -432,10 +433,13 @@ impl Element {
                     }
                 }
             }
-            let later = covered.entry(frames.pseudo()).or_insert_with(LonghandIdSet::new);
-            if !properties.is_empty() && later.contains_all(&properties) && animation.ReplaceState() == AnimationReplaceState::Active {
+            let (later, names) = covered.entry(frames.pseudo())
+                .or_insert_with(|| (LonghandIdSet::new(), rustc_hash::FxHashSet::default()));
+            if (!properties.is_empty() || !keys.custom.is_empty()) && later.contains_all(&properties) &&
+                keys.custom.iter().all(|name| names.contains(name)) && animation.ReplaceState() == AnimationReplaceState::Active {
                 removed.push(animation.as_rooted());
             }
+            names.extend(keys.custom.iter().cloned());
             for property in properties.iter() {
                 later.insert(property);
             }

@@ -35,25 +35,37 @@ pub(crate) struct Keyframes {
     pub(super) entries: Vec<Keyframe>,
     #[ignore_malloc_size_of = "Inline bitset"]
     pub(crate) properties: LonghandIdSet,
+    pub(crate) custom: Vec<style::custom_properties::Name>,
     sparse_tracks: Vec<Vec<usize>>,
     needs_target_style: bool,
 }
 
 impl Keyframes {
+    pub(crate) fn ids(&self) -> impl Iterator<Item = PropertyDeclarationId<'_>> {
+        self.properties.iter().map(PropertyDeclarationId::Longhand)
+            .chain(self.custom.iter().map(PropertyDeclarationId::Custom))
+    }
+
     pub(super) fn new(entries: Vec<Keyframe>) -> Self {
         let mut properties = LonghandIdSet::new();
+        let mut custom = rustc_hash::FxHashSet::default();
         let mut needs_target_style = false;
         let mut counts = std::collections::HashMap::new();
         for frame in &entries {
             for declaration in frame.declarations.declarations() {
                 if let PropertyDeclarationId::Longhand(id) = declaration.id() {
                     properties.insert(id);
+                    needs_target_style |= id.is_logical();
                     if entries.len() >= 32 {
                         *counts.entry(id).or_insert(0usize) += 1;
                     }
+                } else if let PropertyDeclarationId::Custom(name) = declaration.id() {
+                    custom.insert(name.clone());
+                    needs_target_style = true;
                 }
                 needs_target_style |= match declaration {
-                    PropertyDeclaration::LineHeight(_) => true,
+                    PropertyDeclaration::LineHeight(_) | PropertyDeclaration::WithVariables(_) |
+                    PropertyDeclaration::Translate(_) => true,
                     PropertyDeclaration::Width(Size::LengthPercentage(value)) |
                     PropertyDeclaration::Height(Size::LengthPercentage(value)) => !independent(&value.0),
                     PropertyDeclaration::BoxShadow(list) => list.0.iter().any(|shadow| {
@@ -86,7 +98,7 @@ impl Keyframes {
                 }
             }
         }
-        Self { entries, properties, sparse_tracks, needs_target_style }
+        Self { entries, properties, custom: custom.into_iter().collect(), sparse_tracks, needs_target_style }
     }
 }
 
@@ -139,14 +151,17 @@ impl SampledEffect {
             ContainerSizeQuery::none(),
         );
         let split = self.frames.entries.partition_point(|frame| frame.computed_offset <= self.progress);
-        for (slot, property) in self.frames.properties.iter().enumerate() {
-            let id = PropertyDeclarationId::Longhand(property);
+        for (slot, id) in self.frames.ids().enumerate() {
+            let physical = match id {
+                PropertyDeclarationId::Longhand(property) => PropertyDeclarationId::Longhand(property.to_physical(base.writing_mode)),
+                _ => id,
+            };
             // Both endpoints see the same lower stack, never the previous tick.
-            let underlying = || values.get(&id.to_owned()).cloned()
-                .or_else(|| AnimationValue::from_computed_values(id, base_style()));
+            let underlying = || values.get(&physical.to_owned()).cloned()
+                .or_else(|| AnimationValue::from_computed_values(physical, base_style()));
             let track = self.frames.sparse_tracks.get(slot).map(Vec::as_slice).unwrap_or_default();
             if let Some(value) = self.sample(id, split, track, &mut context, parent, initial, underlying) {
-                values.insert(id.to_owned(), value);
+                values.insert(physical.to_owned(), value);
             }
         }
     }
@@ -174,11 +189,16 @@ impl SampledEffect {
         // A missing boundary is a neutral additive keyframe with linear easing.
         let opacity = id == PropertyDeclarationId::Longhand(LonghandId::Opacity);
         let list = matches!(id, PropertyDeclarationId::Longhand(LonghandId::Filter | LonghandId::BoxShadow));
-        let geometry = matches!(id, PropertyDeclarationId::Longhand(
+        let physical = match id {
+            PropertyDeclarationId::Longhand(property) => PropertyDeclarationId::Longhand(property.to_physical(context.builder.writing_mode)),
+            _ => id,
+        };
+        let geometry = matches!(physical, PropertyDeclarationId::Longhand(
             LonghandId::Width | LonghandId::Height | LonghandId::Transform |
+            LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale |
             LonghandId::MarginTop | LonghandId::MarginBottom | LonghandId::MarginLeft | LonghandId::MarginRight
         ));
-        let neutral = opacity || list || geometry;
+        let neutral = opacity || list || geometry || matches!(id, PropertyDeclarationId::Custom(_));
         let (from, to) = if self.progress >= 1.0 {
             let last = left.next()?;
             if last.computed_offset != 1.0 {
@@ -220,6 +240,9 @@ impl SampledEffect {
             match declaration {
                 PropertyDeclaration::CSSWideKeyword(keyword) if (list || geometry) && matches!(keyword.keyword,
                     CSSWideKeyword::Initial | CSSWideKeyword::Inherit | CSSWideKeyword::Unset) => {},
+                PropertyDeclaration::WithVariables(_) if opacity => {},
+                PropertyDeclaration::Custom(_) => {},
+                PropertyDeclaration::Translate(_) | PropertyDeclaration::Rotate(_) | PropertyDeclaration::Scale(_) |
                 PropertyDeclaration::Opacity(_) | PropertyDeclaration::FlexGrow(_) |
                 PropertyDeclaration::AlignContent(_) => {},
                 PropertyDeclaration::Clip(clip) => {
@@ -252,6 +275,10 @@ impl SampledEffect {
                     }
                 },
                 PropertyDeclaration::MarginTop(margin)
+                | PropertyDeclaration::MarginInlineStart(margin)
+                | PropertyDeclaration::MarginInlineEnd(margin)
+                | PropertyDeclaration::MarginBlockStart(margin)
+                | PropertyDeclaration::MarginBlockEnd(margin)
                 | PropertyDeclaration::MarginRight(margin)
                 | PropertyDeclaration::MarginBottom(margin)
                 | PropertyDeclaration::MarginLeft(margin) => {
@@ -287,7 +314,7 @@ impl SampledEffect {
                 return number.is_finite().then_some(AnimationValue::Opacity(number));
             }
             // Stylo requires matching variants when calling Animate::animate.
-            (value.id() == id).then_some(value)
+            (value.id() == physical).then_some(value)
         };
         // Accumulate the track's final value onto each endpoint before easing.
         let accumulated = if self.accumulate > 0 {
@@ -342,7 +369,7 @@ impl SampledEffect {
         }
         match start.animate(&end, Procedure::Interpolate { progress }) {
             Ok(value) => renderable(value),
-            Err(()) if list || matches!(start, AnimationValue::LineHeight(_) | AnimationValue::Width(_) | AnimationValue::Height(_)) => Some(if progress < 0.5 { start } else { end }),
+            Err(()) if list || matches!(start, AnimationValue::Custom(_) | AnimationValue::LineHeight(_) | AnimationValue::Width(_) | AnimationValue::Height(_)) => Some(if progress < 0.5 { start } else { end }),
             Err(()) => None,
         }
     }
