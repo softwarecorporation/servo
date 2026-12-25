@@ -14,7 +14,6 @@ use servo_arc::Arc;
 use style::media_queries::MediaList as StyleMediaList;
 use style::stylesheets::{Stylesheet, StylesheetInDocument, UrlExtraData};
 
-use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::csp::{CspReporting, InlineCheckType};
@@ -98,6 +97,8 @@ impl StyleBlock {
         // and the style element's child text content, then return. [CSP]
         let doc = element.owner_document();
         let global = &element.owner_global();
+        let data = node.child_text_content();
+        let text = data.str();
         if global
             .get_csp_list()
             .should_elements_inline_type_behavior_be_blocked(
@@ -105,7 +106,7 @@ impl StyleBlock {
                 global,
                 element,
                 InlineCheckType::Style,
-                &node.child_text_content().str(),
+                &text,
                 doc.get_current_parser_line(),
             )
         {
@@ -113,9 +114,6 @@ impl StyleBlock {
         }
 
         // Step 6. Create a CSS style sheet with the following properties:
-        let data = node
-            .GetTextContent()
-            .expect("Element.textContent must be a string");
         let shared_lock = node.owner_doc().style_shared_author_lock().clone();
         let media = element.get_string_attribute(&local_name!("media"));
         let mq = Arc::new(shared_lock.wrap(MediaList::parse_media_list(
@@ -128,7 +126,7 @@ impl StyleBlock {
         // stylo's `CascadeDataCache` can now be significantly improved. When shared `StylesheetContents`
         // is modified, copy-on-write will occur, see `CSSStyleSheet::will_modify`.
         let (cache_key, contents) = StylesheetContentsCache::get_or_insert_with(
-            &data.str(),
+            &text,
             &shared_lock,
             UrlExtraData(doc.base_url().get_arc()),
             doc.quirks_mode(),
