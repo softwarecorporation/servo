@@ -54,6 +54,8 @@ impl Keyframes {
                 }
                 needs_target_style |= match declaration {
                     PropertyDeclaration::LineHeight(_) => true,
+                    PropertyDeclaration::Width(Size::LengthPercentage(value)) |
+                    PropertyDeclaration::Height(Size::LengthPercentage(value)) => !independent(&value.0),
                     PropertyDeclaration::BoxShadow(list) => list.0.iter().any(|shadow| {
                         !independent_shadow(&shadow.base) || shadow.spread.as_ref().is_some_and(|v| !absolute(v))
                     }),
@@ -236,10 +238,8 @@ impl SampledEffect {
                 PropertyDeclaration::Color(ColorPropertyValue(Color::Absolute(_))) |
                 PropertyDeclaration::BackgroundColor(Color::Absolute(_)) => {},
                 PropertyDeclaration::LineHeight(_) |
-                PropertyDeclaration::Width(Size::MinContent | Size::MaxContent | Size::FitContent | Size::Auto) |
-                PropertyDeclaration::Height(Size::MinContent | Size::MaxContent | Size::FitContent | Size::Auto) => {},
-                PropertyDeclaration::Width(Size::LengthPercentage(value)) |
-                PropertyDeclaration::Height(Size::LengthPercentage(value)) if independent(&value.0) => {},
+                PropertyDeclaration::Width(Size::MinContent | Size::MaxContent | Size::FitContent | Size::Auto | Size::Stretch | Size::LengthPercentage(_)) |
+                PropertyDeclaration::Height(Size::MinContent | Size::MaxContent | Size::FitContent | Size::Auto | Size::Stretch | Size::LengthPercentage(_)) => {},
                 PropertyDeclaration::Top(inset)
                 | PropertyDeclaration::Right(inset)
                 | PropertyDeclaration::Bottom(inset)
@@ -331,13 +331,13 @@ impl SampledEffect {
             return if progress == 1.0 { endpoint(to) } else { None };
         };
         // Lists interpolate even at endpoints to pad missing items with identities.
-        if !list && progress == 0.0 {
+        if !list && progress == 0.0 && !matches!(&start, AnimationValue::Transform(t) if t.0.is_empty()) {
             return Some(start);
         }
         let Some(end) = endpoint(to) else {
             return (progress == 0.0).then_some(start);
         };
-        if !list && progress == 1.0 {
+        if !list && progress == 1.0 && !matches!(&end, AnimationValue::Transform(t) if t.0.is_empty()) {
             return Some(end);
         }
         match start.animate(&end, Procedure::Interpolate { progress }) {
