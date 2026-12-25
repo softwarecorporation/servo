@@ -48,15 +48,11 @@ impl PageTransitionEvent {
         )
     }
 
-    pub(crate) fn new(
-        cx: &mut JSContext,
-        window: &Window,
-        type_: Atom,
-        bubbles: bool,
-        cancelable: bool,
-        persisted: bool,
-    ) -> DomRoot<PageTransitionEvent> {
-        Self::new_with_proto(cx, window, None, type_, bubbles, cancelable, persisted)
+    /// <https://html.spec.whatwg.org/multipage/#fire-a-page-transition-event>
+    pub(crate) fn fire(cx: &mut JSContext, window: &Window, type_: Atom, persisted: bool) {
+        let event = Self::new_with_proto(cx, window, None, type_, true, true, persisted);
+        event.event.set_trusted(true);
+        window.dispatch_event_with_target_override(cx, &event.event);
     }
 
     fn new_with_proto(

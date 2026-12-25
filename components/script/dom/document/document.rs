@@ -1024,17 +1024,7 @@ impl Document {
                 document.update_visibility_state(cx, DocumentVisibilityState::Visible);
                 // Step 4.6.4 Fire a page transition event named pageshow at document's relevant
                 // global object with true.
-                let event = PageTransitionEvent::new(
-                    cx,
-                    window,
-                    atom!("pageshow"),
-                    false, // bubbles
-                    false, // cancelable
-                    true, // persisted
-                );
-                let event = event.upcast::<Event>();
-                event.set_trusted(true);
-                window.dispatch_event_with_target_override(cx, event);
+                PageTransitionEvent::fire(cx, window, atom!("pageshow"), true);
             }))
     }
 
@@ -2206,17 +2196,7 @@ impl Document {
             self.page_showing.set(false);
             // Fire a page transition event named pagehide at oldDocument's relevant global object with oldDocument's
             // salvageable state.
-            let event = PageTransitionEvent::new(
-                cx,
-                &self.window,
-                atom!("pagehide"),
-                false,                  // bubbles
-                false,                  // cancelable
-                self.salvageable.get(), // persisted
-            );
-            let event = event.upcast::<Event>();
-            event.set_trusted(true);
-            self.window.dispatch_event_with_target_override(cx, event);
+            PageTransitionEvent::fire(cx, &self.window, atom!("pagehide"), self.salvageable.get());
             // Step 6 Update the visibility state of oldDocument to "hidden".
             self.update_visibility_state(cx, DocumentVisibilityState::Hidden);
         }
@@ -2407,17 +2387,7 @@ impl Document {
                 document.page_showing.set(true);
 
                 // Step 9.11. Fire a page transition event named pageshow at window with false.
-                let page_show_event = PageTransitionEvent::new(
-                    cx,
-                    window,
-                    atom!("pageshow"),
-                    false, // bubbles
-                    false, // cancelable
-                    false, // persisted
-                );
-                let page_show_event = page_show_event.upcast::<Event>();
-                page_show_event.set_trusted(true);
-                page_show_event.fire(cx, window.upcast());
+                PageTransitionEvent::fire(cx, window, atom!("pageshow"), false);
 
                 // Step 9.12. Completely finish loading the Document.
                 document.completely_finish_loading();
