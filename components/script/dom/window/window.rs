@@ -3039,7 +3039,9 @@ impl Window {
         };
         let parent = frame.owner_window();
         parent.sync_iframe_viewport_for_style();
-        parent.layout_reflow(QueryMsg::InnerWindowDimensionsQuery);
+        if parent.Document().restyle_reason().needs_restyle() {
+            parent.layout_reflow(QueryMsg::InnerWindowDimensionsQuery);
+        }
         if let Some(mut resize) = self.unhandled_resize_event.get() &&
             self.apply_layout_viewport_size(resize.target)
         {
