@@ -39,8 +39,6 @@ use crate::dom::bindings::codegen::Bindings::HTMLInputElementBinding::HTMLInputE
 use crate::dom::bindings::codegen::Bindings::HTMLOrSVGElementBinding::FocusOptions;
 use crate::dom::bindings::codegen::Bindings::HTMLTextAreaElementBinding::HTMLTextAreaElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeConstants, NodeMethods};
-use crate::dom::bindings::codegen::Bindings::NodeListBinding::NodeListMethods;
-use crate::dom::bindings::codegen::Bindings::RadioNodeListBinding::RadioNodeListMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::RadioNodeListOrElement;
 use crate::dom::bindings::error::{Error, Fallible};
@@ -50,6 +48,7 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomOnceCell, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::{HashMapTracedValues, NoTrace};
+use crate::dom::bindings::weakref::DOMTracker;
 use crate::dom::blob::Blob;
 use crate::dom::customelementregistry::CallbackReaction;
 use crate::dom::document::Document;
@@ -97,6 +96,7 @@ pub(crate) struct HTMLFormElement {
     constructing_entry_list: Cell<bool>,
     elements: DomOnceCell<HTMLFormControlsCollection>,
     controls: DomRefCell<Vec<Dom<Element>>>,
+    radio_lists: DOMTracker<RadioNodeList>,
 
     /// It is safe to use FxBuildHasher here as `Atom` is in the string_cache.
     #[expect(clippy::type_complexity)]
@@ -134,6 +134,7 @@ impl HTMLFormElement {
             constructing_entry_list: Cell::new(false),
             elements: Default::default(),
             controls: DomRefCell::new(Vec::new()),
+            radio_lists: DOMTracker::new(),
             past_names_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             current_name_generation: Cell::new(0),
             firing_submission_events: Cell::new(false),
@@ -186,6 +187,43 @@ impl HTMLFormElement {
             }
         }
         false
+    }
+
+    pub(crate) fn named_candidates(
+        &self,
+        cx: &mut JSContext,
+        mode: RadioListMode,
+        name: &Atom,
+    ) -> Option<RadioNodeListOrElement> {
+        {
+            let controls = self.controls.borrow();
+            let mut matches = controls
+                .iter()
+                .filter(|child| Self::filter_for_radio_list(mode, child, name));
+            let first = matches.next()?;
+            if matches.next().is_none() {
+                return Some(RadioNodeListOrElement::Element(DomRoot::from_ref(first)));
+            }
+        }
+
+        let mut existing = None;
+        self.radio_lists.for_each(|list| {
+            if list.upcast::<NodeList>().as_radio_list().matches(mode, name) {
+                existing = Some(list);
+            }
+        });
+        let list = existing.unwrap_or_else(|| {
+            let window = self.owner_window();
+            let list = match mode {
+                RadioListMode::ControlsExceptImageInputs => {
+                    RadioNodeList::new_controls_except_image_inputs(cx, &window, self, name)
+                },
+                RadioListMode::Images => RadioNodeList::new_images(cx, &window, self, name),
+            };
+            self.radio_lists.track(&list);
+            list
+        });
+        Some(RadioNodeListOrElement::RadioNodeList(list))
     }
 
     pub(crate) fn nth_for_radio_list(
@@ -447,55 +485,23 @@ impl HTMLFormElementMethods<crate::DomTypeHolder> for HTMLFormElement {
 
     /// <https://html.spec.whatwg.org/multipage/#the-form-element%3Adetermine-the-value-of-a-named-property>
     fn NamedGetter(&self, cx: &mut JSContext, name: DOMString) -> Option<RadioNodeListOrElement> {
-        let window = self.owner_window();
-
         let name = Atom::from(name);
-
-        // Step 1
-        let mut candidates =
-            RadioNodeList::new_controls_except_image_inputs(cx, &window, self, &name);
-        let mut candidates_length = candidates.Length(cx);
-
-        // Step 2
-        if candidates_length == 0 {
-            candidates = RadioNodeList::new_images(cx, &window, self, &name);
-            candidates_length = candidates.Length(cx);
+        let Some(result) = self
+            .named_candidates(cx, RadioListMode::ControlsExceptImageInputs, &name)
+            .or_else(|| self.named_candidates(cx, RadioListMode::Images, &name))
+        else {
+            return self.past_names_map.borrow().get(&name).map(|(element, _)| {
+                RadioNodeListOrElement::Element(DomRoot::from_ref(element))
+            });
+        };
+        if let RadioNodeListOrElement::Element(element) = &result {
+            let generation = self.current_name_generation.get() + 1;
+            self.past_names_map
+                .borrow_mut()
+                .insert(name, (Dom::from_ref(element), NoTrace(generation)));
+            self.current_name_generation.set(generation);
         }
-
-        let mut past_names_map = self.past_names_map.borrow_mut();
-
-        // Step 3
-        if candidates_length == 0 {
-            if past_names_map.contains_key(&name) {
-                return Some(RadioNodeListOrElement::Element(DomRoot::from_ref(
-                    &*past_names_map.get(&name).unwrap().0,
-                )));
-            }
-            return None;
-        }
-
-        // Step 4
-        if candidates_length > 1 {
-            return Some(RadioNodeListOrElement::RadioNodeList(candidates));
-        }
-
-        // Step 5
-        // candidates_length is 1, so we can unwrap item 0
-        let element_node = candidates.upcast::<NodeList>().Item(0).unwrap();
-        past_names_map.insert(
-            name,
-            (
-                Dom::from_ref(element_node.downcast::<Element>().unwrap()),
-                NoTrace(self.current_name_generation.get() + 1),
-            ),
-        );
-        self.current_name_generation
-            .set(self.current_name_generation.get() + 1);
-
-        // Step 6
-        Some(RadioNodeListOrElement::Element(DomRoot::from_ref(
-            element_node.downcast::<Element>().unwrap(),
-        )))
+        Some(result)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-a-rel>

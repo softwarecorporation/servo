@@ -270,7 +270,7 @@ impl LabelsList {
 // so a radio list can cache and cache-invalidate its contents
 // just by hooking into what the form already knows without a
 // separate mutation observer. FIXME #25482
-#[derive(Clone, Copy, JSTraceable, MallocSizeOf)]
+#[derive(Clone, Copy, PartialEq, JSTraceable, MallocSizeOf)]
 pub(crate) enum RadioListMode {
     ControlsExceptImageInputs,
     Images,
@@ -292,6 +292,10 @@ impl RadioList {
             mode,
             name,
         }
+    }
+
+    pub(crate) fn matches(&self, mode: RadioListMode, name: &Atom) -> bool {
+        self.mode == mode && self.name == *name
     }
 
     pub(crate) fn len(&self) -> u32 {

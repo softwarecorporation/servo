@@ -12,14 +12,13 @@ use crate::dom::bindings::codegen::Bindings::HTMLFormControlsCollectionBinding::
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
 use crate::dom::bindings::codegen::UnionTypes::RadioNodeListOrElement;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::element::Element;
 use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
 use crate::dom::html::htmlformelement::HTMLFormElement;
 use crate::dom::node::Node;
-use crate::dom::radionodelist::RadioNodeList;
+use crate::dom::nodelist::RadioListMode;
 use crate::dom::window::Window;
 
 #[dom_struct]
@@ -71,42 +70,11 @@ impl HTMLFormControlsCollectionMethods<crate::DomTypeHolder> for HTMLFormControl
             return None;
         }
 
-        let name = Atom::from(name);
-        {
-            let mut filter_map = self
-                .collection
-                .elements_iter(cx.no_gc())
-                .filter_map(|elem| {
-                    if elem.get_name().is_some_and(|n| n == name) ||
-                        elem.get_id().is_some_and(|i| i == name)
-                    {
-                        Some(elem)
-                    } else {
-                        None
-                    }
-                })
-                .peekable();
-
-            // This if is more complicated because of lifetimes.
-            // Step 2
-            if filter_map.peek().is_none() {
-                return None;
-            } else {
-                let elem = filter_map.next().unwrap();
-                if filter_map.peek().is_none() {
-                    return Some(RadioNodeListOrElement::Element(elem.as_rooted()));
-                }
-            }
-        }
-        // Step 4-5
-        let global = self.global();
-        let window = global.as_window();
-        // There is only one way to get an HTMLCollection,
-        // specifically HTMLFormElement::Elements(),
-        // and the collection filter excludes image inputs.
-        Some(RadioNodeListOrElement::RadioNodeList(
-            RadioNodeList::new_controls_except_image_inputs(cx, window, &self.form, &name),
-        ))
+        self.form.named_candidates(
+            cx,
+            RadioListMode::ControlsExceptImageInputs,
+            &Atom::from(name),
+        )
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-htmlformcontrolscollection-nameditem>
