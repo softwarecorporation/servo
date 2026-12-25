@@ -11,7 +11,7 @@ use style::context::SharedStyleContext;
 use style::dom::AttributeTracker;
 use style::properties::animated_properties::{AnimationValue, AnimationValueMap};
 use style::properties::{
-    ComputedValues, LonghandId, PropertyDeclaration, PropertyDeclarationBlock,
+    ComputedValues, LonghandIdSet, PropertyDeclaration, PropertyDeclarationBlock,
     PropertyDeclarationId, StyleBuilder,
 };
 use style::rule_cache::RuleCacheConditions;
@@ -26,6 +26,27 @@ use style::values::specified::{Inset, LengthPercentage, Margin};
 
 use crate::dom::animations::keyframeeffect::keyframe_input::{Composite, Keyframe};
 
+#[derive(Default, MallocSizeOf)]
+pub(crate) struct Keyframes {
+    pub(super) entries: Vec<Keyframe>,
+    #[ignore_malloc_size_of = "Inline bitset"]
+    pub(super) properties: LonghandIdSet,
+}
+
+impl Keyframes {
+    pub(super) fn new(entries: Vec<Keyframe>) -> Self {
+        let mut properties = LonghandIdSet::new();
+        for frame in &entries {
+            for declaration in frame.declarations.declarations() {
+                if let PropertyDeclarationId::Longhand(id) = declaration.id() {
+                    properties.insert(id);
+                }
+            }
+        }
+        Self { entries, properties }
+    }
+}
+
 /// Publish active or filling effects in composite order, with effect-level
 /// direction and easing already applied. Share the same slice across ticks.
 #[derive(Clone, MallocSizeOf)]
@@ -33,7 +54,7 @@ pub(crate) struct SampledEffect {
     pub(crate) order: u64,
     pub(crate) pseudo: Option<PseudoElement>,
     #[conditional_malloc_size_of]
-    pub(crate) frames: Arc<Vec<Keyframe>>,
+    pub(crate) frames: Arc<Keyframes>,
     pub(crate) progress: f64,
     pub(crate) accumulate: u64,
     pub(crate) replace: bool,
@@ -69,20 +90,10 @@ impl SampledEffect {
             &mut conditions,
             ContainerSizeQuery::none(),
         );
-        for property in [
-            LonghandId::Opacity,
-            LonghandId::Transform,
-            LonghandId::Top,
-            LonghandId::Right,
-            LonghandId::Bottom,
-            LonghandId::Left,
-            LonghandId::MarginTop,
-            LonghandId::MarginRight,
-            LonghandId::MarginBottom,
-            LonghandId::MarginLeft,
-        ] {
+        let split = self.frames.entries.partition_point(|frame| frame.computed_offset <= self.progress);
+        for property in self.frames.properties.iter() {
             let id = PropertyDeclarationId::Longhand(property);
-            if let Some(value) = self.sample(id, &mut context, parent, initial) {
+            if let Some(value) = self.sample(id, split, &mut context, parent, initial) {
                 values.insert(id.to_owned(), value);
             }
         }
@@ -91,42 +102,30 @@ impl SampledEffect {
     fn sample(
         &self,
         id: PropertyDeclarationId,
+        split: usize,
         context: &mut Context,
         parent: &ComputedValues,
         initial: &ComputedValues,
     ) -> Option<AnimationValue> {
         // Find neighbors in this property's track, not the union of offsets.
         // At a repeated offset the last declaration starts the outgoing interval.
-        let mut previous = None;
-        let mut next = None;
-        for frame in self.frames.iter() {
-            let Some((declaration, _)) = frame.declarations.get(id) else {
-                continue;
-            };
-            // A unique final endpoint still uses the preceding segment's
-            // easing (linear() need not map 1 to 1). Repeated final offsets
-            // instead select the very last value.
-            if self.progress >= 1.0 && frame.computed_offset == 1.0 {
-                if next.is_some() || previous.is_none() {
-                    previous = Some((frame, declaration));
-                }
-                next = Some((frame, declaration));
-                continue;
-            }
-            // An overshooting easing extrapolates the edge interval. Keep the
-            // original progress as input to the keyframe's own timing function.
-            if self.progress < 0.0 && frame.computed_offset == 0.0 && previous.is_none() {
-                previous = Some((frame, declaration));
-                continue;
-            }
-            if frame.computed_offset > self.progress {
-                next = Some((frame, declaration));
-                break;
-            }
-            previous = Some((frame, declaration));
-        }
-        let (from, start) = previous?;
-        let (to, end) = next?;
+        let frames = &self.frames.entries;
+        let mut left = frames[..split].iter().rev().filter(|f| f.declarations.contains(id));
+        let mut right = frames[split..].iter().filter(|f| f.declarations.contains(id));
+        let (from, to) = if self.progress >= 1.0 {
+            let last = left.next()?;
+            if last.computed_offset != 1.0 { return None; }
+            let prior = left.next().filter(|f| f.computed_offset != 1.0).unwrap_or(last);
+            (prior, last)
+        } else if self.progress < 0.0 {
+            let first = right.next()?;
+            if first.computed_offset != 0.0 { return None; }
+            (first, right.next()?)
+        } else {
+            (left.next()?, right.next()?)
+        };
+        let (start, _) = from.declarations.get(id)?;
+        let (end, _) = to.declarations.get(id)?;
         let mut endpoint = |frame: &Keyframe, declaration: &PropertyDeclaration| {
             if !matches!(frame.composite, Composite::Replace)
                 && !(self.replace && matches!(frame.composite, Composite::Auto))
@@ -182,7 +181,7 @@ impl SampledEffect {
         };
         // Accumulate the track's final value onto each endpoint before easing.
         let accumulated = if self.accumulate > 0 {
-            let last = self.frames.last()?;
+            let last = self.frames.entries.last()?;
             let (declaration, _) = last.declarations.get(id)?;
             if matches!(declaration, PropertyDeclaration::Transform(_)) {
                 return None;

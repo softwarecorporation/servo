@@ -54,7 +54,7 @@ pub(crate) struct KeyframeEffect {
 
     #[no_trace]
     #[ignore_malloc_size_of = "Shared with sampled effects"]
-    keyframes: DomRefCell<std::sync::Arc<Vec<keyframe_input::Keyframe>>>,
+    keyframes: DomRefCell<std::sync::Arc<super::sample::Keyframes>>,
 }
 
 impl KeyframeEffect {
@@ -70,7 +70,7 @@ impl KeyframeEffect {
         if let Some(target) = self.target_element.get() {
             let frames = self.keyframes.borrow();
             let sample = progress
-                .filter(|_| !frames.is_empty())
+                .filter(|_| !frames.properties.is_empty())
                 .map(|(iteration, progress)| super::sample::SampledEffect {
                     order,
                     pseudo,
@@ -239,7 +239,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
     ) -> ErrorResult {
         use keyframe_input::Composite;
 
-        for frame in self.keyframes.borrow().iter() {
+        for frame in &self.keyframes.borrow().entries {
             let object = js_new_object();
             result.push(Heap::boxed(object));
             let define = |name: &str, value| {
@@ -268,7 +268,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
     fn SetKeyframes(&self, cx: &mut JSContext, keyframes: *mut JSObject) -> ErrorResult {
         // Getters can re-enter setKeyframes. Borrow only after all conversions succeed.
         let frames = keyframe_input::process(cx, &self.window, keyframes)?;
-        *self.keyframes.borrow_mut() = std::sync::Arc::new(frames);
+        *self.keyframes.borrow_mut() = std::sync::Arc::new(super::sample::Keyframes::new(frames));
         if let Some(animation) = self.animationeffect.animation().get() {
             animation.schedule();
         }
