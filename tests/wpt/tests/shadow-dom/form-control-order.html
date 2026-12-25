@@ -1,0 +1,25 @@
+<!doctype html>
+<title>Form controls in separate branches of a shadow tree</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/forms.html#dom-form-elements">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  const root = host.attachShadow({mode:'closed'});
+  root.innerHTML = '<form id="f"></form><div><input form="f"></div><textarea form="f"></textarea>';
+  const form = root.firstChild;
+  const input = root.querySelector('input');
+  const textarea = root.lastChild;
+  assert_array_equals(Array.from(form.elements), [input, textarea]);
+  root.prepend(textarea);
+  assert_array_equals(Array.from(form.elements), [textarea, input]);
+  form.id = 'new';
+  assert_equals(form.elements.length, 0);
+  input.setAttribute('form', 'new');
+  textarea.setAttribute('form', 'new');
+  assert_array_equals(Array.from(form.elements), [textarea, input]);
+}, 'Associated controls follow shadow tree order across moves and form ID changes');
+</script>

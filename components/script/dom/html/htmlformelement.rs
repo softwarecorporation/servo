@@ -38,7 +38,7 @@ use crate::dom::bindings::codegen::Bindings::HTMLFormElementBinding::HTMLFormEle
 use crate::dom::bindings::codegen::Bindings::HTMLInputElementBinding::HTMLInputElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLOrSVGElementBinding::FocusOptions;
 use crate::dom::bindings::codegen::Bindings::HTMLTextAreaElementBinding::HTMLTextAreaElementMethods;
-use crate::dom::bindings::codegen::Bindings::NodeBinding::{NodeConstants, NodeMethods};
+use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeConstants, NodeMethods};
 use crate::dom::bindings::codegen::Bindings::NodeListBinding::NodeListMethods;
 use crate::dom::bindings::codegen::Bindings::RadioNodeListBinding::RadioNodeListMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
@@ -1408,8 +1408,6 @@ impl HTMLFormElement {
 
     fn add_control<T: ?Sized + FormControl>(&self, cx: &mut JSContext, control: &T) {
         {
-            let root = self.upcast::<Element>().root_element();
-            let root = root.upcast::<Node>();
             let mut controls = self.controls.borrow_mut();
 
             // https://html.spec.whatwg.org/multipage/#create-an-element-for-the-token
@@ -1419,7 +1417,10 @@ impl HTMLFormElement {
             // the tree can't be compared to anything in the DOM tree.
             let control_element = control.to_element();
             if control_element.upcast::<Node>().has_parent() {
-                controls.insert_pre_order(control_element, root);
+                // A shadow tree can have several top-level elements, including siblings
+                // of the form associated by ID. Only the tree root contains them all.
+                let root = self.upcast::<Node>().GetRootNode(&GetRootNodeOptions::empty());
+                controls.insert_pre_order(control_element, &root);
             } else {
                 controls.push(Dom::from_ref(control_element));
             }
