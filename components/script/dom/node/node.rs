@@ -79,7 +79,7 @@ use crate::dom::bindings::root::{
     Dom, DomRoot, DomSlice, LayoutDom, MutNullableDom, ToLayout, UnrootedDom,
 };
 use crate::dom::bindings::str::{DOMString, USVString};
-use crate::dom::characterdata::{CharacterData, TextData};
+use crate::dom::characterdata::{CharacterData, TextBuffer};
 use crate::dom::context::{BindContext, IsShadowTree, MoveContext, UnbindContext};
 use crate::dom::css::cssstylesheet::CSSStyleSheet;
 use crate::dom::css::stylesheetlist::StyleSheetListOwner;
@@ -3330,7 +3330,7 @@ impl Node {
     pub(crate) fn collect_text_contents<T: Iterator<Item = DomRoot<Node>>>(
         iterator: T,
     ) -> DOMString {
-        let mut content = TextData::default();
+        let mut content = TextBuffer::default();
         for node in iterator {
             if let Some(text) = node.downcast::<Text>() {
                 text.upcast::<CharacterData>().append_to(&mut content);

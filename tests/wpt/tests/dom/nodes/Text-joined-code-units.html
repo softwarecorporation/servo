@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Joining text across UTF-16 boundaries</title>
+<link rel=help href="https://dom.spec.whatwg.org/#dom-text-wholetext">
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<script>
+for (const parts of [
+  ['a\ud83d', '\ude00', 'b'],
+  ['a', '\udc00', '日', '\ud800', 'b'],
+  ['a😀', '', '\ufffd', '😀b'],
+  ['a\ud800', '\ud800', '\udc00', '\udc00b'],
+]) {
+  test(() => {
+    const parent = document.createDocumentFragment();
+    for (const part of parts) parent.appendChild(new Text(part));
+    const expected = parts.join('');
+    assert_equals(parent.textContent, expected);
+    assert_equals(parent.childNodes[1].wholeText, expected);
+    const range = document.createRange();
+    range.setStart(parent.firstChild, 1);
+    range.setEnd(parent.lastChild, parent.lastChild.length - 1);
+    assert_equals(range.toString(), expected.slice(1, -1));
+    parent.normalize();
+    assert_equals(parent.firstChild.data, expected);
+    assert_equals(range.toString(), expected.slice(1, -1));
+  }, `Read text across ${JSON.stringify(parts)} before and after normalization`);
+}
+</script>

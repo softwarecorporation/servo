@@ -31,7 +31,7 @@ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::JSTraceable;
 use crate::dom::bindings::weakref::{WeakRef, WeakRefVec};
-use crate::dom::characterdata::{CharacterData, TextData};
+use crate::dom::characterdata::{CharacterData, TextBuffer};
 use crate::dom::document::Document;
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::domrect::DOMRect;
@@ -1224,7 +1224,7 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         let end_node = self.end_container();
 
         // Step 1. Let string be the empty string.
-        let mut s = TextData::default();
+        let mut s = TextBuffer::default();
 
         if let Some(text_node) = start_node.downcast::<Text>() {
             let char_data = text_node.upcast::<CharacterData>();
@@ -1240,10 +1240,11 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
 
             // Step 3. If this’s start node is a Text node, then append the substring of
             // that node’s data from this’s start offset until the end to string.
-            s = char_data
-                .SubstringData(self.start_offset(), char_data.Length() - self.start_offset())
-                .unwrap()
-                .into();
+            s.append_substring(
+                char_data
+                    .SubstringData(self.start_offset(), char_data.Length() - self.start_offset())
+                    .unwrap(),
+            );
         }
 
         // Step 4. Append the concatenation of the data of all Text nodes that are contained in this,
@@ -1257,7 +1258,7 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         if let Some(text_node) = end_node.downcast::<Text>() {
             let char_data = text_node.upcast::<CharacterData>();
             let end = char_data.SubstringData(0, self.end_offset()).unwrap();
-            s.append(&end.into());
+            s.append_substring(end);
         }
 
         // Step 6. Return string.

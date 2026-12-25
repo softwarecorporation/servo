@@ -39,20 +39,63 @@ pub(crate) struct CharacterData {
 
 /// Layout borrows UTF-8. Keep the original units only when that view is lossy.
 #[derive(JSTraceable, MallocSizeOf, PartialEq)]
-pub(crate) enum TextData {
+enum TextData {
     Utf8(String),
     Unpaired(Box<UnpairedText>),
 }
 
 #[derive(JSTraceable, MallocSizeOf, PartialEq)]
-pub(crate) struct UnpairedText {
+struct UnpairedText {
     text: String,
     units: Vec<u16>,
 }
 
-impl Default for TextData {
+/// Unlike a live Text node, a read result needs no lossy layout view. Switch
+/// to code units once, even if a later sibling completes a surrogate pair.
+pub(crate) enum TextBuffer {
+    Utf8(String),
+    Wide(Vec<u16>),
+}
+
+impl Default for TextBuffer {
     fn default() -> Self {
         Self::Utf8(String::new())
+    }
+}
+
+impl TextBuffer {
+    fn push_str(&mut self, text: &str) {
+        match self {
+            Self::Utf8(s) => s.push_str(text),
+            Self::Wide(units) => units.extend(text.encode_utf16()),
+        }
+    }
+
+    fn push_units(&mut self, tail: &[u16]) {
+        match self {
+            Self::Wide(units) => units.extend_from_slice(tail),
+            Self::Utf8(s) => {
+                let mut units = Vec::with_capacity(s.len() + tail.len());
+                units.extend(s.encode_utf16());
+                units.extend_from_slice(tail);
+                *self = Self::Wide(units);
+            },
+        }
+    }
+
+    pub(crate) fn append_substring(&mut self, value: DOMString) {
+        if let Some(units) = value.wide_units() {
+            self.push_units(&units);
+        } else {
+            self.push_str(&value.str());
+        }
+    }
+
+    pub(crate) fn into_dom_string(self) -> DOMString {
+        match self {
+            Self::Wide(units) => DOMString::from_owned_units(units),
+            Self::Utf8(text) => text.into(),
+        }
     }
 }
 
@@ -100,7 +143,7 @@ impl TextData {
         }
     }
 
-    pub(crate) fn append(&mut self, other: &Self) {
+    fn append(&mut self, other: &Self) {
         if let Self::Unpaired(tail) = other {
             // A leading low surrogate can complete a pair across the boundary.
             let mut units = self.units();
@@ -108,13 +151,6 @@ impl TextData {
             *self = Self::from_units(Cow::Owned(units));
         } else {
             self.push_str(other.text());
-        }
-    }
-
-    pub(crate) fn into_dom_string(self) -> DOMString {
-        match self {
-            Self::Unpaired(data) => DOMString::from_owned_units(data.units),
-            Self::Utf8(text) => text.into(),
         }
     }
 }
@@ -190,13 +226,16 @@ impl CharacterData {
         *self.data.borrow() == *other.data.borrow()
     }
 
-    pub(crate) fn append_to(&self, content: &mut TextData) {
-        content.append(&self.data.borrow());
+    pub(crate) fn append_to(&self, content: &mut TextBuffer) {
+        match &*self.data.borrow() {
+            TextData::Utf8(text) => content.push_str(text),
+            TextData::Unpaired(data) => content.push_units(&data.units),
+        }
     }
 
     pub(crate) fn append_sibling(&self, cx: &mut JSContext, sibling: &Self) {
         self.queue_mutation_record();
-        sibling.append_to(&mut self.data.borrow_mut());
+        self.data.borrow_mut().append(&sibling.data.borrow());
         self.content_changed(cx, None);
     }
 
