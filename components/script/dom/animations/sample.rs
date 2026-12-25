@@ -140,6 +140,11 @@ impl SampledEffect {
         // A missing boundary is a neutral additive keyframe with linear easing.
         let opacity = id == PropertyDeclarationId::Longhand(LonghandId::Opacity);
         let list = matches!(id, PropertyDeclarationId::Longhand(LonghandId::Filter | LonghandId::BoxShadow));
+        let geometry = matches!(id, PropertyDeclarationId::Longhand(
+            LonghandId::Width | LonghandId::Height | LonghandId::Transform |
+            LonghandId::MarginTop | LonghandId::MarginBottom | LonghandId::MarginLeft | LonghandId::MarginRight
+        ));
+        let neutral = opacity || list || geometry;
         let (from, to) = if self.progress >= 1.0 {
             let last = left.next()?;
             if last.computed_offset != 1.0 {
@@ -147,7 +152,7 @@ impl SampledEffect {
             } else {
                 let prior = match left.next() {
                     Some(frame) if frame.computed_offset == 1.0 => Some(last),
-                    None if !opacity && !list => Some(last),
+                    None if !neutral => Some(last),
                     frame => frame,
                 };
                 (prior, Some(last))
@@ -162,7 +167,7 @@ impl SampledEffect {
         } else {
             (left.next(), right.next())
         };
-        if !opacity && !list && (from.is_none() || to.is_none()) {
+        if !neutral && (from.is_none() || to.is_none()) {
             return None;
         }
         let mut endpoint = |frame: Option<&Keyframe>| {
@@ -179,7 +184,7 @@ impl SampledEffect {
                 return None;
             }
             match declaration {
-                PropertyDeclaration::CSSWideKeyword(keyword) if list && matches!(keyword.keyword,
+                PropertyDeclaration::CSSWideKeyword(keyword) if (list || geometry) && matches!(keyword.keyword,
                     CSSWideKeyword::Initial | CSSWideKeyword::Inherit | CSSWideKeyword::Unset) => {},
                 PropertyDeclaration::Opacity(_) | PropertyDeclaration::FlexGrow(_) |
                 PropertyDeclaration::AlignContent(_) => {},
@@ -254,7 +259,7 @@ impl SampledEffect {
         };
         // Accumulate the track's final value onto each endpoint before easing.
         let accumulated = if self.accumulate > 0 {
-            let last = if opacity || list {
+            let last = if neutral {
                 frames.iter().rev().take_while(|f| f.computed_offset == 1.0)
                     .find(|f| f.declarations.contains(id))
             } else {
