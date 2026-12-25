@@ -2,7 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use html5ever::local_name;
+use encoding_rs::Encoding;
+use html5ever::{local_name, ns};
 use js::context::JSContext;
 use script_bindings::cell::DomRefCell;
 use servo_url::ServoUrl;
@@ -14,8 +15,29 @@ use crate::dom::element::Element;
 use crate::dom::node::NodeTraits;
 use crate::dom::urlhelper::UrlHelper;
 
+#[derive(Default, MallocSizeOf)]
+pub(crate) struct HyperlinkUrl {
+    parsed: DomRefCell<Option<ServoUrl>>,
+    context: DomRefCell<Option<(ServoUrl, &'static Encoding)>>,
+}
+
+impl HyperlinkUrl {
+    pub(crate) fn invalidate(&self) {
+        self.context.borrow_mut().take();
+        // Component setters still hold the updated URL while writing href.
+        // Direct attribute changes can release the previous URL immediately.
+        if let Ok(mut parsed) = self.parsed.try_borrow_mut() {
+            parsed.take();
+        }
+    }
+}
+
 pub(crate) trait HyperlinkElement {
-    fn get_url(&self) -> &DomRefCell<Option<ServoUrl>>;
+    fn hyperlink_url(&self) -> &HyperlinkUrl;
+
+    fn get_url(&self) -> &DomRefCell<Option<ServoUrl>> {
+        &self.hyperlink_url().parsed
+    }
 }
 
 /// <https://html.spec.whatwg.org/multipage/#htmlhyperlinkelementutils>
@@ -40,7 +62,6 @@ pub(crate) trait HyperlinkElementTraits {
     fn get_search(&self) -> USVString;
     fn set_search(&self, cx: &mut JSContext, value: USVString);
     fn get_username(&self) -> USVString;
-    fn set_url(&self);
     fn set_username(&self, cx: &mut JSContext, value: USVString);
     fn update_href(&self, cx: &mut JSContext, url: &ServoUrl);
     fn reinitialize_url(&self);
@@ -201,8 +222,6 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable + NodeTraits> Hyperli
     fn set_href(&self, cx: &mut JSContext, value: USVString) {
         self.upcast::<Element>()
             .set_string_attribute(cx, &local_name!("href"), value.into());
-
-        self.set_url();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-origin>
@@ -415,32 +434,6 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable + NodeTraits> Hyperli
         }
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#concept-hyperlink-url-set>
-    fn set_url(&self) {
-        // Step 1. Set this element's url to null.
-        *self.get_url().borrow_mut() = None;
-
-        let attribute = self
-            .upcast::<Element>()
-            .get_attribute_string_value(&local_name!("href"));
-
-        // Step 2. If this element's href content attribute is absent, then return.
-        let Some(attribute) = attribute else {
-            return;
-        };
-
-        let document = self.owner_document();
-
-        // Step 3. Let url be the result of encoding-parsing a URL given this element's href content
-        // attribute's value, relative to this element's node document.
-        let url = document.encoding_parse_a_url(&attribute);
-
-        // Step 4. If url is not failure, then set this element's url to url.
-        if let Ok(url) = url {
-            *self.get_url().borrow_mut() = Some(url);
-        }
-    }
-
     /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-username>
     fn set_username(&self, cx: &mut JSContext, value: USVString) {
         // Step 1. Reinitialize url.
@@ -473,14 +466,24 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable + NodeTraits> Hyperli
 
     /// <https://html.spec.whatwg.org/multipage/#reinitialise-url>
     fn reinitialize_url(&self) {
-        // Step 1. If the element's url is non-null, its scheme is "blob", and it has an opaque
-        // path, then terminate these steps.
-        match *self.get_url().borrow() {
-            Some(ref url) if url.scheme() == "blob" && url.cannot_be_a_base() => return,
-            _ => (),
+        let cache = self.hyperlink_url();
+        let document = self.owner_document();
+        let base = document.base_url();
+        let encoding = document.encoding();
+        if let Some((old_base, old_encoding)) = cache.context.borrow().as_ref() {
+            if (*old_base == base && *old_encoding == encoding) ||
+                cache.parsed.borrow().as_ref().is_some_and(|url| {
+                    url.scheme() == "blob" && url.cannot_be_a_base()
+                })
+            {
+                return;
+            }
         }
 
-        // Step 2. Set the url.
-        self.set_url();
+        let parsed = self.upcast::<Element>().with_attribute(&ns!(), &local_name!("href"), |attr| {
+            document.encoding_parse_a_url(&attr.value()).ok()
+        });
+        *cache.parsed.borrow_mut() = parsed.flatten();
+        *cache.context.borrow_mut() = Some((base, encoding));
     }
 }

@@ -9,11 +9,9 @@ use std::{f32, str};
 use cssparser::match_ignore_ascii_case;
 use dom_struct::dom_struct;
 use euclid::default::Point2D;
-use html5ever::{LocalName, Prefix, local_name};
+use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::JSContext;
 use js::rust::HandleObject;
-use script_bindings::cell::DomRefCell;
-use servo_url::ServoUrl;
 use style::attr::AttrValue;
 use stylo_atoms::Atom;
 use stylo_dom::ElementState;
@@ -30,7 +28,7 @@ use crate::dom::element::{AttributeMutation, Element, reflect_referrer_policy_at
 use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmlelement::HTMLElement;
-use crate::dom::html::htmlhyperlinkelementutils::{HyperlinkElement, HyperlinkElementTraits};
+use crate::dom::html::htmlhyperlinkelementutils::{HyperlinkElement, HyperlinkElementTraits, HyperlinkUrl};
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::links::{LinkRelations, follow_hyperlink};
@@ -269,7 +267,7 @@ pub(crate) struct HTMLAreaElement {
     #[no_trace]
     relations: Cell<LinkRelations>,
     #[no_trace]
-    url: DomRefCell<Option<ServoUrl>>,
+    url: HyperlinkUrl,
 }
 
 impl HTMLAreaElement {
@@ -282,7 +280,7 @@ impl HTMLAreaElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
             rel_list: Default::default(),
             relations: Cell::new(LinkRelations::empty()),
-            url: DomRefCell::new(None),
+            url: HyperlinkUrl::default(),
         }
     }
 
@@ -323,7 +321,7 @@ impl HTMLAreaElement {
 }
 
 impl HyperlinkElement for HTMLAreaElement {
-    fn get_url(&self) -> &DomRefCell<Option<ServoUrl>> {
+    fn hyperlink_url(&self) -> &HyperlinkUrl {
         &self.url
     }
 }
@@ -354,9 +352,11 @@ impl VirtualMethods for HTMLAreaElement {
             .attribute_mutated(cx, attr, mutation);
 
         match *attr.local_name() {
-            local_name!("href") => self
-                .upcast::<Element>()
-                .set_state(ElementState::UNVISITED, !mutation.is_removal()),
+            local_name!("href") if *attr.namespace() == ns!() => {
+                self.url.invalidate();
+                self.upcast::<Element>()
+                    .set_state(ElementState::UNVISITED, !mutation.is_removal());
+            },
             local_name!("rel") | local_name!("rev") => {
                 self.relations
                     .set(LinkRelations::for_element(self.upcast()));
