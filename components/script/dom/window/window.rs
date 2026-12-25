@@ -2400,6 +2400,7 @@ impl Window {
 
     pub(crate) fn clear_js_runtime(&self) {
         crate::dom::bindings::utils::isolate_window(self.as_global_scope());
+        js::v8_glue::retire_host_world(self.reflector().get_jsobject().get());
         self.as_global_scope()
             .remove_web_messaging_and_dedicated_workers_infra();
 

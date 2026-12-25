@@ -1177,6 +1177,24 @@ thread_local! {
     /// variables of the host, which page script has no way to reach.
     static HOST_WORLDS: RefCell<HashMap<usize, (v8::Global<v8::Object>, v8::Global<v8::Object>)>> =
         RefCell::new(HashMap::new());
+    // A callback in a surviving realm may still use an escaped host receiver.
+    static RETIRED_HOST_RECEIVERS: RefCell<Vec<(usize, v8::Weak<v8::Object>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Only after the pipeline leaves ScriptThread's documents map: the embedder
+/// can no longer evaluate host scripts there. History suspension is not exit.
+pub fn retire_host_world(page: *mut jsapi::JSObject) {
+    let Some((scope, window)) = HOST_WORLDS.with_borrow_mut(|worlds| worlds.remove(&(page as usize))) else {
+        return;
+    };
+    with_scope(|hs| {
+        RETIRED_HOST_RECEIVERS.with_borrow_mut(|receivers| {
+            receivers.retain(|(_, receiver)| !receiver.is_empty());
+            receivers.push((page as usize, v8::Weak::new(hs, &scope)));
+            receivers.push((page as usize, v8::Weak::new(hs, &window)));
+        });
+    });
 }
 
 /// The scope a script of the host of `page` runs inside, and the window of
@@ -1230,12 +1248,17 @@ pub(crate) fn host_window_page(
                     || v8::Local::new(scope, window) == object
             })
             .map(|(page, _)| *page)
+    }).or_else(|| {
+        RETIRED_HOST_RECEIVERS.with_borrow(|receivers| {
+            receivers.iter().find_map(|(page, receiver)| (receiver == &object).then_some(*page))
+        })
     })
 }
 
 /// Whether any world of the host has been made.
 pub(crate) fn has_host_world() -> bool {
-    HOST_WORLDS.with(|worlds| !worlds.borrow().is_empty())
+    HOST_WORLDS.with(|worlds| !worlds.borrow().is_empty()) ||
+        RETIRED_HOST_RECEIVERS.with_borrow(|receivers| !receivers.is_empty())
 }
 
 /// A realm: the V8 context its scripts run in, the prototypes its objects
@@ -4361,6 +4384,33 @@ mod tests {
         let proxy = new_proxy_object(std::ptr::null_mut(), std::ptr::null(), window, false);
 
         assert_eq!(get_non_ccw_object_global(proxy), window);
+    }
+
+    #[test]
+    fn retired_host_world_releases_only_unreachable_receivers() {
+        let page = create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        assert!(set_property(page, "window", jsapi::JSVal::from_object(page)));
+        let (weak, escaped) = with_scope(|hs| {
+            let (_, window) = host_world(hs, page).unwrap();
+            (v8::Weak::new(hs, window), v8::Global::new(hs, window))
+        });
+        let other = create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        assert!(set_property(other, "window", jsapi::JSVal::from_object(other)));
+        let live = with_scope(|hs| {
+            let (_, window) = host_world(hs, other).unwrap();
+            v8::Weak::new(hs, window)
+        });
+        retire_host_world(page);
+        retire_host_world(page);
+        collect_garbage();
+        with_scope(|hs| {
+            let receiver = v8::Local::new(hs, &escaped);
+            assert_eq!(host_window_page(hs, receiver), Some(page as usize));
+        });
+        drop(escaped);
+        collect_garbage();
+        assert!(weak.is_empty());
+        assert!(!live.is_empty());
     }
 
     #[test]
