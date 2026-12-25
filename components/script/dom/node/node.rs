@@ -1476,7 +1476,7 @@ impl Node {
             .expect("old_parent should always be initialized");
 
         // Step 9. Run the live range pre-remove steps, given node.
-        let cached_index = Node::live_range_pre_remove_steps(node, &old_parent);
+        let cached_index = Node::live_range_pre_remove_steps(node, &old_parent, None);
 
         // Step 10.
         node.notify_iterators_before_removal(cx);
@@ -1831,7 +1831,7 @@ impl Node {
 
     pub(crate) fn remove_self(&self, cx: &mut JSContext) {
         if let Some(ref parent) = self.GetParentNode() {
-            Node::remove(cx, self, parent, SuppressObserver::Unsuppressed);
+            Node::remove(cx, self, parent, None, SuppressObserver::Unsuppressed);
         }
     }
 
@@ -2692,7 +2692,7 @@ impl Node {
         if let NodeTypeId::DocumentFragment(_) = node.type_id() {
             // Step 4.1. Remove its children with the suppress observers flag set.
             for kid in new_nodes {
-                Node::remove(cx, kid, node, SuppressObserver::Suppressed);
+                Node::remove(cx, kid, node, None, SuppressObserver::Suppressed);
             }
             vtable_for(node).children_changed(cx, &ChildrenMutation::replace_all(new_nodes, &[]));
 
@@ -2889,7 +2889,7 @@ impl Node {
 
         // Step 5. Remove all parent’s children, in tree order, with suppressObservers set to true.
         for child in &*removed_nodes {
-            Node::remove(cx, child, parent, SuppressObserver::Suppressed);
+            Node::remove(cx, child, parent, None, SuppressObserver::Suppressed);
         }
 
         // Step 6. If node is non-null, then insert node into parent before null with suppressObservers set to true.
@@ -2940,7 +2940,7 @@ impl Node {
         }
 
         // Step 2.
-        Node::remove(cx, child, parent, SuppressObserver::Unsuppressed);
+        Node::remove(cx, child, parent, None, SuppressObserver::Unsuppressed);
 
         // Step 3.
         Ok(DomRoot::from_ref(child))
@@ -2951,6 +2951,7 @@ impl Node {
         cx: &mut JSContext,
         node: &Node,
         parent: &Node,
+        known_index: Option<u32>,
         suppress_observers: SuppressObserver,
     ) {
         parent.owner_doc().add_script_and_layout_blocker();
@@ -2965,7 +2966,7 @@ impl Node {
 
         // Step 3. Run the live range pre-remove steps.
         // https://dom.spec.whatwg.org/#live-range-pre-remove-steps
-        let cached_index = Node::live_range_pre_remove_steps(node, parent);
+        let cached_index = Node::live_range_pre_remove_steps(node, parent, known_index);
 
         // Step 4.
         node.notify_iterators_before_removal(cx);
@@ -3068,9 +3069,9 @@ impl Node {
     }
 
     /// <https://dom.spec.whatwg.org/#live-range-pre-remove-steps>
-    fn live_range_pre_remove_steps(node: &Node, parent: &Node) -> Option<u32> {
+    fn live_range_pre_remove_steps(node: &Node, parent: &Node, known_index: Option<u32>) -> Option<u32> {
         if parent.ranges_is_empty() {
-            return None;
+            return known_index;
         }
 
         // Step 1. Let parent be node’s parent.
@@ -3078,7 +3079,7 @@ impl Node {
         // NOTE: We already have the parent.
 
         // Step 3. Let index be node’s index.
-        let index = node.index();
+        let index = known_index.unwrap_or_else(|| node.index());
 
         // Steps 4-5 are handled in Node::unbind_from_tree.
 
@@ -3982,7 +3983,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
         //     2. Remove child with the suppress observers flag set.
         let removed_child = if node != child {
             // Step 11.
-            Node::remove(cx, child, self, SuppressObserver::Suppressed);
+            Node::remove(cx, child, self, None, SuppressObserver::Suppressed);
             Some(child)
         } else {
             None
@@ -4053,7 +4054,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                 let cdata = text.upcast::<CharacterData>();
                 let mut length = cdata.Length();
                 if length == 0 {
-                    Node::remove(cx, &node, self, SuppressObserver::Unsuppressed);
+                    Node::remove(cx, &node, self, Some(index), SuppressObserver::Unsuppressed);
                     continue;
                 }
                 let original_length = length;
@@ -4073,7 +4074,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                         length += added;
                         cdata.append_sibling(cx, sibling_cdata, length);
                     }
-                    Node::remove(cx, &sibling, self, SuppressObserver::Unsuppressed);
+                    Node::remove(cx, &sibling, self, Some(index + 1), SuppressObserver::Unsuppressed);
                 }
                 if length != original_length {
                     cdata.finish_append();
