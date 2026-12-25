@@ -841,12 +841,14 @@ fn decode_static_image(
         dynamic_image.apply_orientation(orientation);
     }
 
+    // Expanding RGB or grayscale to RGBA supplies opaque alpha for every pixel.
+    let has_alpha = dynamic_image.has_alpha();
     let mut rgba = dynamic_image.into_rgba8();
 
     // Store pre-multiplied data as that prevents having to do conversions of the data at later
     // times. This does cause an issue with some canvas APIs. See:
     // https://github.com/servo/servo/issues/40257
-    let is_opaque = rgba8_premultiply_inplace(&mut rgba);
+    let is_opaque = !has_alpha || rgba8_premultiply_inplace(&mut rgba);
 
     let frame = ImageFrame {
         delay: None,

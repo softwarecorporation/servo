@@ -338,9 +338,16 @@ enum ImageBytes {
 }
 
 impl ImageBytes {
-    fn extend_from_slice(&mut self, data: &[u8]) {
+    fn push_chunk(&mut self, data: Vec<u8>) {
         match *self {
-            ImageBytes::InProgress(ref mut bytes) => bytes.extend_from_slice(data),
+            ImageBytes::InProgress(ref mut bytes) => {
+                // Reuse the first chunk without retaining spare network buffer capacity.
+                if bytes.is_empty() && data.len() == data.capacity() {
+                    *bytes = data;
+                } else {
+                    bytes.extend_from_slice(&data);
+                }
+            },
             ImageBytes::Complete(_) => panic!("attempted modification of complete image bytes"),
         }
     }
@@ -1228,7 +1235,7 @@ impl ImageCache for ImageCacheImpl {
                 debug!("Got some data for {:?}", id);
                 let mut store = self.store.lock();
                 if let Some(pending_load) = store.pending_loads.get_by_key_mut(&id) {
-                    pending_load.bytes.extend_from_slice(&data);
+                    pending_load.bytes.push_chunk(data.0);
 
                     // jmr0 TODO: possibly move to another task?
                     if pending_load.metadata.is_none() {
