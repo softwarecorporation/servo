@@ -2803,16 +2803,17 @@ impl Element {
         if !self.upcast::<Node>().is_connected_with_browsing_context() {
             return;
         }
-        let global = self.owner_global();
-        // Step 1: Let CSP list be element's shadow-including root's policy container's CSP list.
-        let csp_list = match global.get_csp_list() {
-            None => return,
-            Some(csp_list) => csp_list,
-        };
-        // Step 2: If CSP list contains a header-delivered Content Security Policy,
-        // and element has a nonce content attribute whose value is not the empty string, then:
-        if !csp_list.contains_a_header_delivered_content_security_policy() ||
-            self.get_string_attribute(&local_name!("nonce")).is_empty()
+        // Steps 1–2. Check the live attribute here: an earlier connection callback
+        // can change it. Borrow the policy only until the test, before mutating attributes.
+        if !self
+            .with_attribute(&ns!(), &local_name!("nonce"), |attr| !attr.value().is_empty())
+            .unwrap_or(false) ||
+            !self
+                .owner_window()
+                .Document()
+                .get_csp_list()
+                .as_ref()
+                .is_some_and(|list| list.contains_a_header_delivered_content_security_policy())
         {
             return;
         }
