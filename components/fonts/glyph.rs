@@ -620,6 +620,50 @@ impl ShapedTextSlice {
     pub fn glyphs(&self) -> impl DoubleEndedIterator<Item = GlyphInfo<'_>> + use<'_> {
         self.shaped_text.glyph_slice(self.glyph_range.clone())
     }
+
+    /// Split an oversized word in logical order, retaining the original shaping.
+    /// Consume at least one full cluster even when the line has no available width.
+    pub fn emergency_wrap(
+        &self,
+        mut available: Au,
+        width: Au,
+    ) -> impl Iterator<Item = Arc<Self>> + '_ {
+        let rtl = self.shaped_text.is_rtl;
+        let mut slicer = ShapedTextSlicer {
+            current_glyph_offset: if rtl {
+                self.glyph_range.end
+            } else {
+                self.glyph_range.start
+            },
+            shaped_text: self.shaped_text.clone(),
+        };
+        let mut glyphs = if rtl {
+            Either::Left(self.glyphs().rev())
+        } else {
+            Either::Right(self.glyphs())
+        }
+        .peekable();
+        std::iter::from_fn(move || {
+            let mut advance = Au::zero();
+            let mut characters = 0;
+            while let Some(first) = glyphs.peek().copied() {
+                if advance + first.advance() > available {
+                    if characters > 0 {
+                        break;
+                    }
+                    available = width;
+                }
+                glyphs.next();
+                characters += first.character_count();
+                advance += first.advance();
+                while let Some(extra) = glyphs.next_if(|glyph| glyph.character_count() == 0) {
+                    advance += extra.advance();
+                }
+            }
+            available = width;
+            (characters > 0).then(|| slicer.slice_for_character_count(characters, false, false))
+        })
+    }
 }
 
 /// A data structure used to efficiently slice up a [`ShapedText`] into [`ShapedTextSlice`]s.

@@ -239,30 +239,42 @@ impl TextRunSegment {
 
         let mut character_range_start = self.character_range.start;
         for (run_index, run) in self.runs.iter().enumerate() {
-            let new_character_range_end = character_range_start + run.character_count();
-            let offsets = ifc
-                .ifc
-                .shared_selection
-                .clone()
-                .map(|shared_selection| TextRunOffsets {
-                    shared_selection,
-                    character_range: character_range_start..new_character_range_end,
-                });
-
             // Break before each unbreakable run in this TextRun, except the first unless the
             // linebreaker was set to break before the first run.
             if run_index != 0 || soft_wrap_policy == SegmentStartSoftWrapPolicy::Force {
                 ifc.process_soft_wrap_opportunity();
             }
 
-            ifc.push_glyph_store_to_unbreakable_segment(
-                run.clone(),
-                text_run,
-                &self.info,
-                character_range_start,
-                offsets,
-            );
-            character_range_start = new_character_range_end;
+            let mut push = |ifc: &mut InlineFormattingContextLayout, slice: Arc<ShapedTextSlice>| {
+                let end = character_range_start + slice.character_count();
+                let offsets = ifc.ifc.shared_selection.clone().map(|shared_selection| TextRunOffsets {
+                    shared_selection,
+                    character_range: character_range_start..end,
+                });
+                ifc.push_glyph_store_to_unbreakable_segment(
+                    slice, text_run, &self.info, character_range_start, offsets,
+                );
+                character_range_start = end;
+            };
+            // Prefer moving the whole word to a fresh line. Only split words
+            // that cannot fit there, without changing intrinsic break-word sizes.
+            let width = ifc.containing_block().size.inline;
+            let prefix = ifc.current_line_segment.inline_size;
+            if run.total_advance() > width - prefix && !run.is_whitespace() &&
+                ifc.text_wrap_mode == super::TextWrapMode::Wrap &&
+                matches!(text_run.inline_styles.style.borrow().get_inherited_text().overflow_wrap,
+                    OverflowWrap::BreakWord | OverflowWrap::Anywhere)
+            {
+                // The word can start in a previous inline with different styling.
+                for (index, part) in run.emergency_wrap(width - prefix, width).enumerate() {
+                    if index > 0 || (prefix > Au::zero() && part.total_advance() > width - prefix) {
+                        ifc.process_soft_wrap_opportunity();
+                    }
+                    push(ifc, part);
+                }
+            } else {
+                push(ifc, run.clone());
+            }
         }
     }
 

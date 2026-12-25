@@ -1451,12 +1451,12 @@ impl<'dom> LayoutDom<'dom, Element> {
         if let Some(cols) = cols {
             let cols = cols as i32;
             if cols > 0 {
-                // TODO(mttr) ServoCharacterWidth uses the size math for <input type="text">, but
-                // the math for <textarea> is a little different since we need to take
-                // scrollbar size into consideration (but we don't have a scrollbar yet!)
-                //
+                // TODO: Include the inline scrollbar allowance.
                 // https://html.spec.whatwg.org/multipage/#textarea-effective-width
-                let value = specified::NoCalcLength::from_servo_character_width(cols);
+                let value = specified::NoCalcLength::new(
+                    specified::LengthUnit::Ch,
+                    cols as CSSFloat,
+                );
                 push(PropertyDeclaration::Width(
                     specified::Size::LengthPercentage(NonNegative(
                         specified::LengthPercentage::Length(value),
