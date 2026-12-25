@@ -116,7 +116,8 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::{
 use crate::dom::bindings::codegen::Bindings::XPathEvaluatorBinding::XPathEvaluatorMethods;
 use crate::dom::bindings::codegen::Bindings::XPathNSResolverBinding::XPathNSResolver;
 use crate::dom::bindings::codegen::UnionTypes::{
-    BooleanOrImportNodeOptions, NodeOrString, StringOrElementCreationOptions, TrustedHTMLOrString,
+    BooleanOrImportNodeOptions, HTMLScriptElementOrSVGScriptElement, NodeOrString,
+    StringOrElementCreationOptions, TrustedHTMLOrString,
 };
 use crate::dom::bindings::domname::{
     self, is_valid_attribute_local_name, is_valid_element_local_name, namespace_from_domstring,
@@ -165,6 +166,7 @@ use crate::dom::execcommand::basecommand::{CommandName, DefaultSingleLineContain
 use crate::dom::execcommand::execcommands::DocumentExecCommandSupport;
 use crate::dom::focusevent::FocusEvent;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::globalscope::script_execution::{ClassicScript, RethrowErrors};
 use crate::dom::hashchangeevent::HashChangeEvent;
 use crate::dom::history::History;
 use crate::dom::html::htmlallcollection::HTMLAllCollection;
@@ -459,11 +461,11 @@ pub(crate) struct Document {
     /// TODO(43149): Remove when document replacement is implemented
     domcontentloaded_dispatched: Cell<bool>,
     /// The script element that is currently executing.
-    current_script: MutNullableDom<HTMLScriptElement>,
+    current_script: MutNullableDom<Element>,
     #[no_trace]
     current_the_end_loading_phase: Cell<TheEndLoadingPhase>,
     /// <https://html.spec.whatwg.org/multipage/#pending-parsing-blocking-script>
-    pending_parsing_blocking_script: DomRefCell<Option<PendingScript>>,
+    pending_parsing_blocking_script: DomRefCell<Option<PendingScript<Element>>>,
     /// <https://html.spec.whatwg.org/multipage/#script-blocking-style-sheet-set>
     /// > A Document has a script-blocking style sheet set, which is an ordered set, initially empty.
     script_blocking_stylesheet_set: DomRefCell<IndexSet<StylesheetContextId>>,
@@ -1674,8 +1676,21 @@ impl Document {
         }
     }
 
-    pub(crate) fn set_current_script(&self, script: Option<&HTMLScriptElement>) {
-        self.current_script.set(script);
+    pub(crate) fn clear_current_script(&self) {
+        self.current_script.set(None);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#execute-the-script-element>
+    pub(crate) fn run_classic_script_for_element(
+        &self,
+        cx: &mut JSContext,
+        element: &Element,
+        script: ClassicScript,
+    ) {
+        let previous = self.current_script.get();
+        self.current_script.set((!element.upcast::<Node>().is_in_a_shadow_tree()).then_some(element));
+        _ = self.owner_global().run_a_classic_script(cx, script, RethrowErrors::No);
+        self.current_script.set(previous.as_deref());
     }
 
     /// <https://html.spec.whatwg.org/multipage/#has-a-style-sheet-that-is-blocking-scripts>
@@ -2441,7 +2456,7 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/#pending-parsing-blocking-script
     pub(crate) fn set_pending_parsing_blocking_script(
         &self,
-        script: &HTMLScriptElement,
+        script: &Element,
         load: Option<ScriptResult>,
     ) {
         assert!(!self.has_pending_parsing_blocking_script());
@@ -2464,7 +2479,7 @@ impl Document {
         {
             let mut blocking_script = self.pending_parsing_blocking_script.borrow_mut();
             let entry = blocking_script.as_mut().unwrap();
-            assert!(&*entry.element == element);
+            assert!(&*entry.element == element.upcast::<Element>());
             entry.loaded(result);
         }
         self.process_pending_parsing_blocking_script(cx);
@@ -6234,8 +6249,13 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-currentscript>
-    fn GetCurrentScript(&self) -> Option<DomRoot<HTMLScriptElement>> {
-        self.current_script.get()
+    fn GetCurrentScript(&self) -> Option<HTMLScriptElementOrSVGScriptElement> {
+        let element = self.current_script.get()?;
+        if let Some(html) = element.downcast::<HTMLScriptElement>() {
+            Some(HTMLScriptElementOrSVGScriptElement::HTMLScriptElement(DomRoot::from_ref(html)))
+        } else {
+            DomRoot::downcast(element).map(HTMLScriptElementOrSVGScriptElement::SVGScriptElement)
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-body>
@@ -7241,7 +7261,7 @@ impl AnimationFrameCallback {
 #[derive(Default, JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct PendingInOrderScriptVec {
-    scripts: DomRefCell<VecDeque<PendingScript>>,
+    scripts: DomRefCell<VecDeque<PendingScript<HTMLScriptElement>>>,
 }
 
 impl PendingInOrderScriptVec {
@@ -7278,21 +7298,18 @@ impl PendingInOrderScriptVec {
 
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
-struct PendingScript {
-    element: Dom<HTMLScriptElement>,
+struct PendingScript<T: Castable> {
+    element: Dom<T>,
     // TODO(sagudev): could this be all no_trace?
     load: Option<ScriptResult>,
 }
 
-impl PendingScript {
-    fn new(element: &HTMLScriptElement) -> Self {
-        Self {
-            element: Dom::from_ref(element),
-            load: None,
-        }
+impl<T: Castable> PendingScript<T> {
+    fn new(element: &T) -> Self {
+        Self::new_with_load(element, None)
     }
 
-    fn new_with_load(element: &HTMLScriptElement, load: Option<ScriptResult>) -> Self {
+    fn new_with_load(element: &T, load: Option<ScriptResult>) -> Self {
         Self {
             element: Dom::from_ref(element),
             load,
@@ -7304,7 +7321,7 @@ impl PendingScript {
         self.load = Some(result);
     }
 
-    fn take_result(&mut self) -> Option<(DomRoot<HTMLScriptElement>, ScriptResult)> {
+    fn take_result(&mut self) -> Option<(DomRoot<T>, ScriptResult)> {
         self.load
             .take()
             .map(|result| (DomRoot::from_ref(&*self.element), result))

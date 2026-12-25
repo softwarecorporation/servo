@@ -28,7 +28,6 @@ use stylo_atoms::Atom;
 
 use crate::document_loader::{LoadBlocker, LoadType};
 use crate::dom::bindings::codegen::Bindings::DOMTokenListBinding::DOMTokenListMethods;
-use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLScriptElementBinding::HTMLScriptElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::UnionTypes::{
@@ -51,7 +50,7 @@ use crate::dom::element::{
 };
 use crate::dom::event::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::globalscope::script_execution::{ClassicScript, ErrorReporting, RethrowErrors};
+use crate::dom::globalscope::script_execution::{ClassicScript, ErrorReporting};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{ChildrenMutation, CloneChildrenFlag, Node, NodeTraits, UnbindContext};
@@ -874,7 +873,7 @@ impl HTMLScriptElement {
                         doc.has_a_stylesheet_that_is_blocking_scripts()
                     {
                         // Step 34.2: classic, has no src, was parser-inserted, is blocked on stylesheet.
-                        doc.set_pending_parsing_blocking_script(self, Some(result));
+                        doc.set_pending_parsing_blocking_script(element, Some(result));
                     } else {
                         // Step 34.3: otherwise.
                         self.execute(cx, result);
@@ -944,7 +943,7 @@ impl HTMLScriptElement {
         match kind {
             ExternalScriptKind::Deferred => delayed_document.add_deferred_script(self),
             ExternalScriptKind::ParsingBlocking => {
-                delayed_document.set_pending_parsing_blocking_script(self, None);
+                delayed_document.set_pending_parsing_blocking_script(self.upcast(), None);
             },
             ExternalScriptKind::AsapInOrder => delayed_document.push_asap_in_order_script(self),
             ExternalScriptKind::Asap => delayed_document.add_asap_script(self),
@@ -993,28 +992,11 @@ impl HTMLScriptElement {
 
         match script {
             Script::Classic(script) => {
-                // Step 6."classic".1. Let oldCurrentScript be the value to which document's currentScript object was most recently set.
-                let old_script = document.GetCurrentScript();
-
-                // Step 6."classic".2. If el's root is not a shadow root,
-                // then set document's currentScript attribute to el. Otherwise, set it to null.
-                if self.upcast::<Node>().is_in_a_shadow_tree() {
-                    document.set_current_script(None)
-                } else {
-                    document.set_current_script(Some(self))
-                }
-
-                // Step 6."classic".3. Run the classic script given by el's result.
-                _ = self
-                    .owner_global()
-                    .run_a_classic_script(cx, script, RethrowErrors::No);
-
-                // Step 6."classic".4. Set document's currentScript attribute to oldCurrentScript.
-                document.set_current_script(old_script.as_deref());
+                document.run_classic_script_for_element(cx, self.upcast(), script);
             },
             Script::Module(module_tree) => {
                 // TODO Step 6."module".1. Assert: document's currentScript attribute is null.
-                document.set_current_script(None);
+                document.clear_current_script();
 
                 // Step 6."module".2. Run the module script given by el's result.
                 self.owner_global()

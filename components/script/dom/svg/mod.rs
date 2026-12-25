@@ -6,5 +6,6 @@ pub(crate) mod svgaelement;
 pub(crate) mod svgelement;
 pub(crate) mod svggraphicselement;
 pub(crate) mod svgimageelement;
+pub(crate) mod svgscriptelement;
 pub(crate) mod svgstyleelement;
 pub(crate) mod svgsvgelement;

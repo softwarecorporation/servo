@@ -89,6 +89,7 @@ use crate::dom::reporting::reportingendpoint::ReportingEndpoint;
 use crate::dom::security::csp::CspReporting;
 use crate::dom::security::xframeoptions::check_a_navigation_response_adherence_to_x_frame_options;
 use crate::dom::shadowroot::IsUserAgentWidget;
+use crate::dom::svg::svgscriptelement::SVGScriptElement;
 use crate::dom::text::Text;
 use crate::dom::types::{HTMLElement, HTMLMediaElement, HTMLOptionElement};
 use crate::navigation::determine_the_origin;
@@ -407,7 +408,7 @@ impl ServoParser {
     pub(crate) fn resume_with_pending_parsing_blocking_script(
         &self,
         cx: &mut JSContext,
-        script: &HTMLScriptElement,
+        script: &Element,
         result: ScriptResult,
     ) {
         assert!(self.suspended.get());
@@ -422,7 +423,11 @@ impl ServoParser {
         assert_eq!(script_nesting_level, 0);
 
         self.script_nesting_level.set(script_nesting_level + 1);
-        script.execute(cx, result);
+        if let Some(html) = script.downcast::<HTMLScriptElement>() {
+            html.execute(cx, result);
+        } else if let Some(svg) = script.downcast::<SVGScriptElement>() {
+            svg.execute(cx, result);
+        }
         self.script_nesting_level.set(script_nesting_level);
 
         if !self.suspended.get() && !self.aborted.get() {
@@ -719,7 +724,7 @@ impl ServoParser {
 
     fn tokenize<F>(&self, cx: &mut JSContext, feed: F)
     where
-        F: Fn(&mut JSContext, &Tokenizer) -> TokenizerResult<DomRoot<HTMLScriptElement>>,
+        F: Fn(&mut JSContext, &Tokenizer) -> TokenizerResult<DomRoot<Element>>,
     {
         loop {
             assert!(!self.suspended.get());
@@ -745,10 +750,14 @@ impl ServoParser {
             let script_nesting_level = self.script_nesting_level.get();
 
             self.script_nesting_level.set(script_nesting_level + 1);
-            script.set_initial_script_text();
-            let introduction_type_override =
-                (script_nesting_level > 0).then_some(IntroductionType::INJECTED_SCRIPT);
-            script.prepare(cx, introduction_type_override);
+            if let Some(html) = script.downcast::<HTMLScriptElement>() {
+                html.set_initial_script_text();
+                let introduction_type_override =
+                    (script_nesting_level > 0).then_some(IntroductionType::INJECTED_SCRIPT);
+                html.prepare(cx, introduction_type_override);
+            } else if let Some(svg) = script.downcast::<SVGScriptElement>() {
+                svg.prepare(cx, &self.document);
+            }
             self.script_nesting_level.set(script_nesting_level);
 
             if self.document.has_pending_parsing_blocking_script() {
@@ -834,7 +843,7 @@ impl Tokenizer {
         input: &BufferQueue,
         profiler_chan: ProfilerChan,
         profiler_metadata: TimerMetadata,
-    ) -> TokenizerResult<DomRoot<HTMLScriptElement>> {
+    ) -> TokenizerResult<DomRoot<Element>> {
         match *self {
             Tokenizer::Html(ref tokenizer) => time_profile!(
                 ProfilerCategory::ScriptParseHTML,

@@ -5,6 +5,8 @@
 // https://svgwg.org/svg2-draft/linking.html#InterfaceSVGAElement
 [Exposed=Window]
 interface SVGAElement : SVGGraphicsElement {
+  attribute DOMString hreflang;
+  attribute DOMString type;
   attribute DOMString rel;
   [SameObject, PutForwards=value] readonly attribute DOMTokenList relList;
 };

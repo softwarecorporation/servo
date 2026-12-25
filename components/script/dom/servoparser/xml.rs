@@ -16,9 +16,11 @@ use xml5ever::tree_builder::XmlTreeBuilder;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::document::Document;
+use crate::dom::element::Element;
 use crate::dom::html::htmlscriptelement::HTMLScriptElement;
 use crate::dom::node::Node;
 use crate::dom::servoparser::{ParsingAlgorithm, Sink};
+use crate::dom::svg::svgscriptelement::SVGScriptElement;
 
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
@@ -47,14 +49,15 @@ impl Tokenizer {
         Tokenizer { inner: tok }
     }
 
-    pub(crate) fn feed(&self, input: &BufferQueue) -> TokenizerResult<DomRoot<HTMLScriptElement>> {
+    pub(crate) fn feed(&self, input: &BufferQueue) -> TokenizerResult<DomRoot<Element>> {
         loop {
             match self.inner.run(input) {
                 TokenizerResult::Done => return TokenizerResult::Done,
                 TokenizerResult::Script(handle) => {
-                    // Apparently the parser can sometimes create <script> elements without a namespace, resulting
-                    // in them not being HTMLScriptElements.
-                    if let Some(script) = handle.downcast::<HTMLScriptElement>() {
+                    // XML5ever yields every local name 'script', regardless of namespace.
+                    if let Some(script) = handle.downcast::<Element>() &&
+                        (script.is::<HTMLScriptElement>() || script.is::<SVGScriptElement>())
+                    {
                         return TokenizerResult::Script(DomRoot::from_ref(script));
                     }
                 },

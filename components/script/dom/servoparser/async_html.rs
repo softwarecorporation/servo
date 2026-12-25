@@ -298,7 +298,7 @@ impl Tokenizer {
         &self,
         input: &BufferQueue,
         cx: &mut js::context::JSContext,
-    ) -> TokenizerResult<DomRoot<HTMLScriptElement>> {
+    ) -> TokenizerResult<DomRoot<Element>> {
         let mut send_tendrils = VecDeque::new();
         while let Some(str) = input.pop_front() {
             send_tendrils.push_back(SendTendril::from(str));

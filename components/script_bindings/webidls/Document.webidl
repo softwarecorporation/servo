@@ -128,7 +128,7 @@ partial /*sealed*/ interface Document {
   [SameObject]
   readonly attribute HTMLCollection scripts;
   NodeList getElementsByName(DOMString elementName);
-  readonly attribute HTMLScriptElement? currentScript;
+  readonly attribute (HTMLScriptElement or SVGScriptElement)? currentScript;
 
   // dynamic markup insertion
   [CEReactions, Throws]

@@ -71,6 +71,11 @@ impl VirtualMethods for SVGAElement {
 }
 
 impl SVGAElementMethods<crate::DomTypeHolder> for SVGAElement {
+    make_getter!(Hreflang, "hreflang");
+    make_setter!(SetHreflang, "hreflang");
+    make_getter!(Type, "type");
+    make_setter!(SetType, "type");
+
     // https://svgwg.org/svg2-draft/linking.html#__svg__SVGAElement__rel
     make_getter!(Rel, "rel");
 
