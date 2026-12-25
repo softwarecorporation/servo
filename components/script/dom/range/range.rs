@@ -1319,16 +1319,7 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
 
         let client_rects = self
             .client_rects()
-            .map(|rect| {
-                DOMRect::new(
-                    cx,
-                    window.upcast(),
-                    rect.origin.x.to_f64_px(),
-                    rect.origin.y.to_f64_px(),
-                    rect.size.width.to_f64_px(),
-                    rect.size.height.to_f64_px(),
-                )
-            })
+            .map(|rect| DOMRect::from_layout(cx, window.upcast(), rect))
             .collect();
 
         DOMRectList::new(cx, &window, client_rects)
@@ -1362,14 +1353,7 @@ impl Range {
             })
             .unwrap_or_else(Rect::zero);
 
-        DOMRect::new(
-            cx,
-            window.upcast(),
-            bounding_rect.origin.x.to_f64_px(),
-            bounding_rect.origin.y.to_f64_px(),
-            bounding_rect.size.width.to_f64_px(),
-            bounding_rect.size.height.to_f64_px(),
-        )
+        DOMRect::from_layout(cx, window.upcast(), bounding_rect)
     }
 }
 

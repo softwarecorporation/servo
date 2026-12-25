@@ -2,7 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use app_units::{AU_PER_PX, Au};
 use dom_struct::dom_struct;
+use euclid::Rect;
 use js::context::JSContext;
 use js::rust::HandleObject;
 use rustc_hash::FxHashMap;
@@ -11,6 +13,7 @@ use script_bindings::reflector::{
 };
 use servo_base::id::{DomRectId, DomRectIndex};
 use servo_constellation_traits::DomRect;
+use style_traits::CSSPixel;
 
 use crate::dom::bindings::codegen::Bindings::DOMRectBinding::DOMRectMethods;
 use crate::dom::bindings::codegen::Bindings::DOMRectReadOnlyBinding::{
@@ -29,6 +32,26 @@ pub(crate) struct DOMRect {
 }
 
 impl DOMRect {
+    pub(crate) fn from_layout(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        rect: Rect<Au, CSSPixel>,
+    ) -> DomRoot<Self> {
+        // A sixtieth of a pixel is not exactly representable. Project both edges
+        // onto the same binary grid so adjacent rectangles share an exact edge.
+        // 26 fractional bits leave room for the sum of two full-range Au values.
+        fn axis(origin: Au, size: Au) -> (f64, f64) {
+            const SCALE: f64 = (1 << 26) as f64;
+            let edge = |units: f64| (units * SCALE / f64::from(AU_PER_PX)).round() / SCALE;
+            let start = edge(f64::from(origin.0));
+            let end = edge(f64::from(origin.0) + f64::from(size.0));
+            (start, end - start)
+        }
+        let (x, width) = axis(rect.origin.x, rect.size.width);
+        let (y, height) = axis(rect.origin.y, rect.size.height);
+        Self::new(cx, global, x, y, width, height)
+    }
+
     fn new_inherited(x: f64, y: f64, width: f64, height: f64) -> DOMRect {
         DOMRect {
             rect: DOMRectReadOnly::new_inherited(x, y, width, height),

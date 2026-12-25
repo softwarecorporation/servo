@@ -89,4 +89,21 @@ test(t => {
     check(3, 5);
   }
 }, 'Adjacent text ranges track mutations after space collapse and uppercase expansion');
+
+test(t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  host.style.cssText = 'position:absolute;top:8px;width:100px';
+  host.innerHTML = '<div></div><div style="display:contents"><div style="height:30px"></div><div style="height:30px"></div></div><div></div>';
+  const [before, contents, after] = host.children;
+  const range = document.createRange();
+  range.selectNodeContents(contents);
+  for (const height of [18.1, 18.15, 18.4, 18.65]) {
+    before.style.height = height + 'px';
+    const gap = after.getBoundingClientRect().top - before.getBoundingClientRect().bottom;
+    assert_equals(gap, 60, `gap after ${height}px`);
+    assert_equals(range.getBoundingClientRect().height, gap);
+    assert_equals(range.getClientRects()[0].top, before.getClientRects()[0].bottom);
+  }
+}, 'Fractional spacer heights preserve shared edges and integral Range sizes');
 </script>
