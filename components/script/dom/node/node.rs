@@ -60,6 +60,7 @@ use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterData
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLCollectionBinding::HTMLCollectionMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
+use crate::dom::bindings::codegen::Bindings::HTMLSlotElementBinding::HTMLSlotElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{
     GetRootNodeOptions, NodeConstants, NodeMethods,
 };
@@ -2899,9 +2900,20 @@ impl Node {
             .any(|elem| elem.is::<HTMLSlotElement>());
         if has_slot_descendant {
             // Step 10.1 Run assign slottables for a tree with parent’s root.
-            parent
-                .GetRootNode(&GetRootNodeOptions::empty())
-                .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+            let root = parent.GetRootNode(&GetRootNodeOptions::empty());
+            if !node.HasChildNodes() &&
+                let Some(slot) = node.downcast::<HTMLSlotElement>() &&
+                let Some(shadow) = root.downcast::<ShadowRoot>() &&
+                shadow.SlotAssignment() == SlotAssignmentMode::Named
+            {
+                // A leaf slot can only transfer its children to the next slot of
+                // the same name. Reassign them before clearing the detached slot.
+                if slot.has_assigned_nodes() && let Some(next) = shadow.slot_for_name(&slot.Name()) {
+                    next.assign_slottables(cx);
+                }
+            } else {
+                root.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+            }
 
             // Step 10.2 Run assign slottables for a tree with node.
             node.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Force);
