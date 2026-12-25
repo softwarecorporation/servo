@@ -37,6 +37,7 @@ impl Tokenizer {
             document: Dom::from_ref(document),
             current_line: Cell::new(1),
             script: Default::default(),
+            svg_script_probe: super::html::SvgScriptProbe::new(),
             pending_svg_styles: None,
             parsing_algorithm: ParsingAlgorithm::Normal,
             registry_state: Default::default(),

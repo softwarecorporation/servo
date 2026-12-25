@@ -18,11 +18,13 @@ use crate::dom::domtokenlist::DOMTokenList;
 use crate::dom::element::Element;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::VirtualMethods;
+use crate::dom::svg::svganimatedstring::SVGAnimatedString;
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 
 #[dom_struct]
 pub(crate) struct SVGAElement {
     svggraphicselement: SVGGraphicsElement,
+    href: MutNullableDom<SVGAnimatedString>,
     rel_list: MutNullableDom<DOMTokenList>,
 }
 
@@ -34,6 +36,7 @@ impl SVGAElement {
     ) -> SVGAElement {
         SVGAElement {
             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
+            href: Default::default(),
             rel_list: Default::default(),
         }
     }
@@ -71,6 +74,10 @@ impl VirtualMethods for SVGAElement {
 }
 
 impl SVGAElementMethods<crate::DomTypeHolder> for SVGAElement {
+    fn Href(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedString> {
+        self.href.or_init(|| SVGAnimatedString::new(cx, self.upcast()))
+    }
+
     make_getter!(Hreflang, "hreflang");
     make_setter!(SetHreflang, "hreflang");
     make_getter!(Type, "type");

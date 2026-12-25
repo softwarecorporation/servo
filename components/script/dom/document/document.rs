@@ -477,7 +477,7 @@ pub(crate) struct Document {
     /// <https://html.spec.whatwg.org/multipage/#list-of-scripts-that-will-execute-in-order-as-soon-as-possible>
     asap_in_order_scripts_list: PendingInOrderScriptVec,
     /// <https://html.spec.whatwg.org/multipage/#set-of-scripts-that-will-execute-as-soon-as-possible>
-    asap_scripts_set: DomRefCell<Vec<Dom<HTMLScriptElement>>>,
+    asap_scripts_set: DomRefCell<Vec<Dom<Element>>>,
     /// <https://html.spec.whatwg.org/multipage/#animation-frame-callback-identifier>
     /// Current identifier of animation frame callback
     animation_frame_ident: Cell<u32>,
@@ -2472,14 +2472,16 @@ impl Document {
     /// <https://html.spec.whatwg.org/multipage/#prepare-a-script> step 22.d.
     pub(crate) fn pending_parsing_blocking_script_loaded(
         &self,
-        element: &HTMLScriptElement,
+        element: &Element,
         result: ScriptResult,
         cx: &mut JSContext,
     ) {
         {
             let mut blocking_script = self.pending_parsing_blocking_script.borrow_mut();
-            let entry = blocking_script.as_mut().unwrap();
-            assert!(&*entry.element == element.upcast::<Element>());
+            // A document replacement can discard the pending script before fetch completes.
+            let Some(entry) = blocking_script.as_mut().filter(|entry| &*entry.element == element) else {
+                return;
+            };
             entry.loaded(result);
         }
         self.process_pending_parsing_blocking_script(cx);
@@ -2503,7 +2505,7 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/#set-of-scripts-that-will-execute-as-soon-as-possible
-    pub(crate) fn add_asap_script(&self, script: &HTMLScriptElement) {
+    pub(crate) fn add_asap_script(&self, script: &Element) {
         self.asap_scripts_set
             .borrow_mut()
             .push(Dom::from_ref(script));
@@ -2514,18 +2516,17 @@ impl Document {
     pub(crate) fn asap_script_loaded(
         &self,
         cx: &mut JSContext,
-        element: &HTMLScriptElement,
+        element: &Element,
         result: ScriptResult,
     ) {
         {
             let mut scripts = self.asap_scripts_set.borrow_mut();
-            let idx = scripts
-                .iter()
-                .position(|entry| &**entry == element)
-                .unwrap();
+            let Some(idx) = scripts.iter().position(|entry| &**entry == element) else {
+                return;
+            };
             scripts.swap_remove(idx);
         }
-        element.execute(cx, result);
+        element.execute_script(cx, result);
         self.wait_until_asap_scripts_have_executed();
     }
 

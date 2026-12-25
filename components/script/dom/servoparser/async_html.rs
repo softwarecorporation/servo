@@ -14,7 +14,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::tendril::fmt::UTF8;
 use html5ever::tendril::{SendTendril, StrTendril, Tendril};
-use html5ever::tokenizer::{Tokenizer as HtmlTokenizer, TokenizerOpts};
+use html5ever::tokenizer::{EndTag, StartTag, Tokenizer as HtmlTokenizer, TokenizerOpts};
 use html5ever::tree_builder::{
     ElementFlags, NodeOrText as HtmlNodeOrText, QuirksMode, TreeBuilder, TreeBuilderOpts, TreeSink,
 };
@@ -40,6 +40,7 @@ use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::vtable_for;
 use crate::dom::processinginstruction::ProcessingInstruction;
+use crate::dom::servoparser::html::{SvgScriptAdapter, SvgScriptProbe, SvgScriptSink};
 use crate::dom::servoparser::{
     ElementAttribute, ParsingAlgorithm, attach_declarative_shadow_inner, create_element_for_token,
 };
@@ -676,9 +677,12 @@ fn run(
             ..Default::default()
         };
 
-        HtmlTokenizer::new(tree_builder, tok_options)
+        HtmlTokenizer::new(SvgScriptAdapter(tree_builder), tok_options)
     } else {
-        HtmlTokenizer::new(TreeBuilder::new(sink, options), Default::default())
+        HtmlTokenizer::new(
+            SvgScriptAdapter(TreeBuilder::new(sink, options)),
+            Default::default(),
+        )
     };
 
     loop {
@@ -689,7 +693,7 @@ fn run(
             ToParserThreadMsg::Feed { input } => {
                 let input = create_buffer_queue(input);
                 let res = html_tokenizer.feed(&input);
-                finish_svg_styles(&html_tokenizer.sink);
+                finish_svg_styles(&html_tokenizer.sink.0);
 
                 // Gather changes to 'input' and place them in 'updated_input',
                 // which will be sent to the main thread to update feed method's 'input'
@@ -717,7 +721,7 @@ fn run(
             },
             ToParserThreadMsg::End => {
                 html_tokenizer.end();
-                finish_svg_styles(&html_tokenizer.sink);
+                finish_svg_styles(&html_tokenizer.sink.0);
                 sender.send(FromParserThreadMsg::End).unwrap();
                 break;
             },
@@ -745,6 +749,7 @@ struct ParseNodeData {
 
 pub(crate) struct Sink {
     current_line: Cell<u64>,
+    svg_script_probe: SvgScriptProbe<ParseNode>,
     pending_svg_styles: RefCell<Vec<ParseNode>>,
     parse_node_data: RefCell<FxHashMap<ParseNodeId, ParseNodeData>>,
     next_parse_node_id: Cell<ParseNodeId>,
@@ -757,6 +762,7 @@ impl Sink {
     fn new(sender: Sender<FromParserThreadMsg>, allow_declarative_shadow_roots: bool) -> Sink {
         let sink = Sink {
             current_line: Cell::new(1),
+            svg_script_probe: SvgScriptProbe::new(),
             pending_svg_styles: Default::default(),
             parse_node_data: RefCell::new(FxHashMap::default()),
             next_parse_node_id: Cell::new(1),
@@ -806,6 +812,12 @@ impl Sink {
     }
 }
 
+impl SvgScriptSink for Sink {
+    fn svg_script_probe(&self) -> &SvgScriptProbe<ParseNode> {
+        &self.svg_script_probe
+    }
+}
+
 impl TreeSink for Sink {
     type Output = Self;
     fn finish(self) -> Self {
@@ -843,11 +855,13 @@ impl TreeSink for Sink {
     }
 
     fn elem_name<'a>(&self, target: &'a Self::Handle) -> ExpandedName<'a> {
-        target
+        let name = target
             .qual_name
             .as_ref()
             .expect("Expected qual name of node!")
-            .expanded()
+            .expanded();
+        self.svg_script_probe.observe(EndTag, name, target);
+        name
     }
 
     fn create_element(
@@ -858,6 +872,7 @@ impl TreeSink for Sink {
     ) -> Self::Handle {
         let mut node = self.new_parse_node();
         node.qual_name = Some(name.clone());
+        self.svg_script_probe.observe(StartTag, name.expanded(), &node);
         if name.local == local_name!("style") && name.ns == ns!(svg) {
             self.pending_svg_styles.borrow_mut().push(node.clone());
         }

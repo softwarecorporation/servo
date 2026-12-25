@@ -53,6 +53,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::globalscope::script_execution::{ClassicScript, ErrorReporting};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::virtualmethods::VirtualMethods;
+use crate::dom::svg::svgscriptelement::SVGScriptElement;
 use crate::dom::node::{ChildrenMutation, CloneChildrenFlag, Node, NodeTraits, UnbindContext};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::trustedtypes::trustedscript::TrustedScript;
@@ -237,7 +238,7 @@ fn finish_fetching_a_script(
     match script_kind {
         ExternalScriptKind::Asap => {
             let document = elem.preparation_time_document.get().unwrap();
-            document.asap_script_loaded(cx, elem, load)
+            document.asap_script_loaded(cx, elem.upcast(), load)
         },
         ExternalScriptKind::AsapInOrder => {
             let document = elem.preparation_time_document.get().unwrap();
@@ -249,7 +250,7 @@ fn finish_fetching_a_script(
         },
         ExternalScriptKind::ParsingBlocking => {
             let document = elem.parser_document.as_rooted();
-            document.pending_parsing_blocking_script_loaded(elem, load, cx);
+            document.pending_parsing_blocking_script_loaded(elem.upcast(), load, cx);
         },
     }
 
@@ -270,7 +271,7 @@ pub(crate) enum Script {
 /// The context required for asynchronously loading an external script source.
 struct ClassicContext {
     /// The element that initiated the request.
-    elem: Trusted<HTMLScriptElement>,
+    elem: Trusted<Element>,
     /// The kind of external script.
     kind: ExternalScriptKind,
     /// The (fallback) character encoding argument to the "fetch a classic
@@ -288,6 +289,28 @@ struct ClassicContext {
     fetch_options: ScriptFetchOptions,
     /// Used to set muted errors flag of classic scripts
     response_was_cors_cross_origin: bool,
+}
+
+impl Element {
+    pub(crate) fn execute_script(&self, cx: &mut JSContext, result: ScriptResult) {
+        if let Some(html) = self.downcast::<HTMLScriptElement>() {
+            html.execute(cx, result);
+        } else if let Some(svg) = self.downcast::<SVGScriptElement>() {
+            svg.execute(cx, result);
+        }
+    }
+}
+
+impl ClassicContext {
+    fn finish(&self, cx: &mut JSContext, result: ScriptResult) {
+        let element = self.elem.root();
+        if let Some(html) = element.downcast::<HTMLScriptElement>() {
+            *html.result.borrow_mut() = Some(result);
+            finish_fetching_a_script(html, self.kind, cx);
+        } else if let Some(svg) = element.downcast::<SVGScriptElement>() {
+            svg.finish_fetch(cx, self.kind, result);
+        }
+    }
 }
 
 impl FetchResponseListener for ClassicContext {
@@ -359,8 +382,7 @@ impl FetchResponseListener for ClassicContext {
             (Err(error), _) | (_, Err(error)) => {
                 error!("Fetching classic script failed {:?} ({})", error, self.url);
                 // Step 6, response is an error.
-                *elem.result.borrow_mut() = Some(Err(()));
-                finish_fetching_a_script(&elem, self.kind, cx);
+                self.finish(cx, Err(()));
                 return;
             },
             _ => {},
@@ -433,8 +455,7 @@ impl FetchResponseListener for ClassicContext {
                 .is_null());
             }
         } else {*/
-        *elem.result.borrow_mut() = Some(Ok(Script::Classic(script)));
-        finish_fetching_a_script(&elem, self.kind, cx);
+        self.finish(cx, Ok(Script::Classic(script)));
         // }
     }
 
@@ -452,13 +473,7 @@ impl FetchResponseListener for ClassicContext {
 
 impl ResourceTimingListener for ClassicContext {
     fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
-        let initiator_type = InitiatorType::LocalName(
-            self.elem
-                .root()
-                .upcast::<Element>()
-                .local_name()
-                .to_string(),
-        );
+        let initiator_type = InitiatorType::LocalName(self.elem.root().local_name().to_string());
         (initiator_type, self.url.clone())
     }
 
@@ -494,8 +509,8 @@ pub(crate) fn script_fetch_request(
 }
 
 /// <https://html.spec.whatwg.org/multipage/#fetch-a-classic-script>
-fn fetch_a_classic_script(
-    script: &HTMLScriptElement,
+pub(crate) fn fetch_a_classic_script(
+    script: &Element,
     kind: ExternalScriptKind,
     url: ServoUrl,
     cors_setting: Option<CorsSettings>,
@@ -814,7 +829,7 @@ impl HTMLScriptElement {
             match script_type {
                 ScriptType::Classic => {
                     // Step 31.11. Fetch a classic script.
-                    fetch_a_classic_script(self, kind, url, cors_setting, options, encoding);
+                    fetch_a_classic_script(element, kind, url, cors_setting, options, encoding);
                 },
                 ScriptType::Module => {
                     // If el does not have an integrity attribute, then set options's integrity metadata to
@@ -946,7 +961,7 @@ impl HTMLScriptElement {
                 delayed_document.set_pending_parsing_blocking_script(self.upcast(), None);
             },
             ExternalScriptKind::AsapInOrder => delayed_document.push_asap_in_order_script(self),
-            ExternalScriptKind::Asap => delayed_document.add_asap_script(self),
+            ExternalScriptKind::Asap => delayed_document.add_asap_script(self.upcast()),
         }
     }
 
@@ -1382,7 +1397,7 @@ pub fn substitute_with_local_script(script_source: &str, script: &mut Cow<'_, st
 }
 
 #[derive(Clone, Copy)]
-enum ExternalScriptKind {
+pub(crate) enum ExternalScriptKind {
     Deferred,
     ParsingBlocking,
     AsapInOrder,

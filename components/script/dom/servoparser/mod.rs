@@ -16,6 +16,7 @@ use embedder_traits::resources::{self, Resource};
 use encoding_rs::{Encoding, UTF_8};
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::{EndTag, StartTag};
 use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::{Attribute, ExpandedName, LocalName, QualName, local_name, ns};
 use hyper_serde::Serde;
@@ -423,11 +424,7 @@ impl ServoParser {
         assert_eq!(script_nesting_level, 0);
 
         self.script_nesting_level.set(script_nesting_level + 1);
-        if let Some(html) = script.downcast::<HTMLScriptElement>() {
-            html.execute(cx, result);
-        } else if let Some(svg) = script.downcast::<SVGScriptElement>() {
-            svg.execute(cx, result);
-        }
+        script.execute_script(cx, result);
         self.script_nesting_level.set(script_nesting_level);
 
         if !self.suspended.get() && !self.aborted.get() {
@@ -1743,6 +1740,7 @@ pub(crate) struct Sink {
     document: Dom<Document>,
     current_line: Cell<u64>,
     script: MutNullableDom<HTMLScriptElement>,
+    svg_script_probe: html::SvgScriptProbe<Dom<Node>>,
     // XML already calls TreeSink::pop for foreign elements.
     pending_svg_styles: Option<DomRefCell<Vec<Dom<Node>>>>,
     parsing_algorithm: ParsingAlgorithm,
@@ -1801,10 +1799,12 @@ impl TreeSink for Sink {
         let elem = target
             .downcast::<Element>()
             .expect("tried to get name of non-Element in HTML parsing");
-        ExpandedName {
+        let name = ExpandedName {
             ns: elem.namespace(),
             local: elem.local_name(),
-        }
+        };
+        self.svg_script_probe.observe(EndTag, name, target);
+        name
     }
 
     #[expect(unsafe_code)]
@@ -1843,7 +1843,16 @@ impl TreeSink for Sink {
         {
             pending.borrow_mut().push(Dom::from_ref(element.upcast()));
         }
-        Dom::from_ref(element.upcast())
+        let node = Dom::from_ref(element.upcast());
+        self.svg_script_probe.observe(
+            StartTag,
+            ExpandedName {
+                ns: element.namespace(),
+                local: element.local_name(),
+            },
+            &node,
+        );
+        node
     }
 
     #[expect(unsafe_code)]

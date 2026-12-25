@@ -89,6 +89,7 @@ use crate::dom::svg::svgimageelement::SVGImageElement;
 use crate::dom::svg::svgscriptelement::SVGScriptElement;
 use crate::dom::svg::svgstyleelement::SVGStyleElement;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
+use crate::dom::svg::svguseelement::SVGUseElement;
 use crate::script_thread::ScriptThread;
 
 fn create_svg_element(
@@ -114,6 +115,7 @@ fn create_svg_element(
         local_name!("script") => make!(SVGScriptElement, creator),
         local_name!("style") => make!(SVGStyleElement, creator),
         local_name!("svg") => make!(SVGSVGElement),
+        local_name!("use") => make!(SVGUseElement),
         _ => make!(SVGElement),
     }
 }

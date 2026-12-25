@@ -10,11 +10,14 @@ use std::io;
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::serialize::TraversalScope::IncludeNode;
 use html5ever::serialize::{AttrRef, Serialize, Serializer, TraversalScope};
-use html5ever::tokenizer::{Tokenizer as HtmlTokenizer, TokenizerOpts};
+use html5ever::tokenizer::{
+    TagKind, Token, TokenSink, TokenSinkResult, Tokenizer as HtmlTokenizer, TokenizerOpts,
+};
 use html5ever::tree_builder::{
     QuirksMode as HTML5EverQuirksMode, Tracer, TreeBuilder, TreeBuilderOpts, TreeSink,
 };
-use html5ever::{QualName, local_name, ns};
+use html5ever::{ExpandedName, QualName, local_name, ns};
+use js::jsapi::JSTracer;
 use markup5ever::TokenizerResult;
 use rustc_hash::FxHashSet;
 use script_bindings::script_runtime::temp_cx;
@@ -39,6 +42,94 @@ use crate::dom::node::Node;
 use crate::dom::processinginstruction::ProcessingInstruction;
 use crate::dom::servoparser::{ParsingAlgorithm, Sink};
 use crate::dom::shadowroot::ShadowRoot;
+
+// html5ever 0.39 has two FIXME(#118) paths for SVG scripts. Keep the candidate
+// in the traced sink until the builder has finished processing the token.
+#[derive(JSTraceable, MallocSizeOf)]
+pub(super) struct SvgScriptProbe<H: crate::JSTraceable> {
+    #[no_trace]
+    #[ignore_malloc_size_of = "TagKind has no heap allocations"]
+    watching: Cell<Option<TagKind>>,
+    candidate: RefCell<Option<H>>,
+}
+
+impl<H: Clone + crate::JSTraceable> SvgScriptProbe<H> {
+    pub(super) fn new() -> Self {
+        Self {
+            watching: Cell::new(None),
+            candidate: RefCell::new(None),
+        }
+    }
+
+    pub(super) fn observe(&self, kind: TagKind, name: ExpandedName<'_>, node: &H) {
+        if self.watching.get() == Some(kind)
+            && *name.ns == ns!(svg)
+            && *name.local == local_name!("script")
+        {
+            self.candidate.replace(Some(node.clone()));
+        }
+    }
+}
+
+pub(super) trait SvgScriptSink: TreeSink<Handle: crate::JSTraceable> {
+    fn svg_script_probe(&self) -> &SvgScriptProbe<Self::Handle>;
+}
+
+impl SvgScriptSink for Sink {
+    fn svg_script_probe(&self) -> &SvgScriptProbe<Dom<Node>> {
+        &self.svg_script_probe
+    }
+}
+
+pub(super) struct SvgScriptAdapter<S: TreeSink>(pub(super) TreeBuilder<S::Handle, S>);
+
+#[expect(unsafe_code)]
+unsafe impl CustomTraceable for SvgScriptAdapter<Sink> {
+    unsafe fn trace(&self, trc: *mut JSTracer) {
+        // The builder traces both its handles and the sink (including the probe).
+        unsafe { CustomTraceable::trace(&self.0, trc) }
+    }
+}
+
+impl<S: SvgScriptSink> TokenSink for SvgScriptAdapter<S> {
+    type Handle = S::Handle;
+
+    fn process_token(&self, token: Token, line: u64) -> TokenSinkResult<Self::Handle> {
+        let tree = &self.0;
+        let Token::TagToken(tag) = &token else {
+            return tree.process_token(token, line);
+        };
+        if tag.name != local_name!("script")
+            || (tag.kind == TagKind::StartTag && !tag.self_closing)
+            || tree.is_fragment()
+        {
+            return tree.process_token(token, line);
+        }
+
+        let probe = tree.sink.svg_script_probe();
+        probe.watching.set(Some(tag.kind));
+        if tag.kind == TagKind::EndTag {
+            // This query calls elem_name only on the adjusted current node.
+            // Disarm before the end-tag algorithm searches ancestors.
+            tree.adjusted_current_node_present_but_not_in_html_namespace();
+            probe.watching.set(None);
+        }
+        let result = tree.process_token(token, line);
+        probe.watching.set(None);
+        match (result, probe.candidate.take()) {
+            (TokenSinkResult::Continue, Some(node)) => TokenSinkResult::Script(node),
+            (result, _) => result,
+        }
+    }
+
+    fn end(&self) {
+        self.0.end();
+    }
+
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+        self.0.adjusted_current_node_present_but_not_in_html_namespace()
+    }
+}
 
 // html5ever truncates the stack for foreign end tags without calling TreeSink::pop,
 // and never pushes self-closing tags. Of the handles retained by the builder, only
@@ -81,7 +172,7 @@ pub(super) fn take_closed_svg_styles<H: Clone, S: TreeSink<Handle = H>>(
 pub(crate) struct Tokenizer {
     #[ignore_malloc_size_of = "Defined in html5ever"]
     #[custom_trace]
-    inner: HtmlTokenizer<TreeBuilder<Dom<Node>, Sink>>,
+    inner: HtmlTokenizer<SvgScriptAdapter<Sink>>,
 }
 
 impl Tokenizer {
@@ -97,6 +188,7 @@ impl Tokenizer {
             document: Dom::from_ref(document),
             current_line: Cell::new(1),
             script: Default::default(),
+            svg_script_probe: SvgScriptProbe::new(),
             pending_svg_styles: Some(Default::default()),
             parsing_algorithm,
             registry_state: Default::default(),
@@ -131,9 +223,12 @@ impl Tokenizer {
                 ..Default::default()
             };
 
-            HtmlTokenizer::new(tree_builder, tokenizer_options)
+            HtmlTokenizer::new(SvgScriptAdapter(tree_builder), tokenizer_options)
         } else {
-            HtmlTokenizer::new(TreeBuilder::new(sink, options), Default::default())
+            HtmlTokenizer::new(
+                SvgScriptAdapter(TreeBuilder::new(sink, options)),
+                Default::default(),
+            )
         };
 
         Tokenizer { inner }
@@ -159,7 +254,7 @@ impl Tokenizer {
     }
 
     fn finish_svg_styles(&self) {
-        let tree = &self.inner.sink;
+        let tree = &self.inner.sink.0;
         let Some(pending) = &tree.sink.pending_svg_styles else {
             return;
         };
@@ -175,7 +270,7 @@ impl Tokenizer {
     }
 
     pub(crate) fn url(&self) -> &ServoUrl {
-        &self.inner.sink.sink.base_url
+        &self.inner.sink.0.sink.base_url
     }
 
     pub(crate) fn set_plaintext_state(&self) {
@@ -183,7 +278,7 @@ impl Tokenizer {
     }
 
     pub(crate) fn get_current_line(&self) -> u32 {
-        self.inner.sink.sink.current_line.get() as u32
+        self.inner.sink.0.sink.current_line.get() as u32
     }
 }
 

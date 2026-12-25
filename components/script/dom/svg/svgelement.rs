@@ -25,11 +25,13 @@ use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::scrolling_box::{ScrollAxisState, ScrollRequirement};
+use crate::dom::svg::svganimatedstring::SVGAnimatedString;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 
 #[dom_struct]
 pub(crate) struct SVGElement {
     element: Element,
+    class_name: MutNullableDom<SVGAnimatedString>,
     style_decl: MutNullableDom<CSSStyleProperties>,
     dataset: MutNullableDom<DOMStringMap>,
 }
@@ -51,6 +53,7 @@ impl SVGElement {
     ) -> SVGElement {
         SVGElement {
             element: Element::new_inherited_with_state(state, tag_name, ns!(svg), prefix, document),
+            class_name: Default::default(),
             style_decl: Default::default(),
             dataset: Default::default(),
         }
@@ -106,6 +109,12 @@ impl VirtualMethods for SVGElement {
 }
 
 impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__className>
+    fn ClassName(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedString> {
+        self.class_name
+            .or_init(|| SVGAnimatedString::for_attribute(cx, &self.element, local_name!("class")))
+    }
+
     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__ownerSVGElement>
     fn GetOwnerSVGElement(&self) -> Option<DomRoot<SVGSVGElement>> {
         for ancestor in self.upcast::<Node>().ancestors() {

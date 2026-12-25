@@ -5,5 +5,6 @@
 // https://svgwg.org/svg2-draft/interact.html#InterfaceSVGScriptElement
 [Exposed=Window]
 interface SVGScriptElement : SVGElement {
+  [SameObject] readonly attribute SVGAnimatedString href;
   attribute DOMString type;
 };
