@@ -2338,7 +2338,8 @@ impl Window {
     }
 
     pub(crate) fn scroll_offset(&self) -> Vector2D<f32, LayoutPixel> {
-        self.scroll_offset_query_with_external_scroll_id(self.pipeline_id().root_scroll_id())
+        self.layout_reflow(QueryMsg::ScrollingAreaOrOffsetQuery);
+        self.scroll_offset_query_with_external_scroll_id_no_reflow(self.pipeline_id().root_scroll_id())
     }
 
     // https://heycam.github.io/webidl/#named-properties-object
@@ -3030,16 +3031,9 @@ impl Window {
         self.layout.borrow().reset_scroll_offset(self.element_scroll_id(node));
     }
 
-    pub(crate) fn scroll_offset_query(&self, node: &Node) -> Vector2D<f32, LayoutPixel> {
-        self.scroll_offset_query_with_external_scroll_id(self.element_scroll_id(node))
-    }
-
-    fn scroll_offset_query_with_external_scroll_id(
-        &self,
-        external_scroll_id: ExternalScrollId,
-    ) -> Vector2D<f32, LayoutPixel> {
+    pub(crate) fn scroll_offset_query(&self, node: &Node) -> Option<Vector2D<f32, LayoutPixel>> {
         self.layout_reflow(QueryMsg::ScrollingAreaOrOffsetQuery);
-        self.scroll_offset_query_with_external_scroll_id_no_reflow(external_scroll_id)
+        self.layout.borrow().scroll_offset(self.element_scroll_id(node))
     }
 
     fn scroll_offset_query_with_external_scroll_id_no_reflow(

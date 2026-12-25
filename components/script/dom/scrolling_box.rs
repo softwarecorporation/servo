@@ -140,7 +140,8 @@ impl ScrollingBox {
         match &self.target {
             ScrollingBoxSource::Element(element) => element
                 .owner_window()
-                .scroll_offset_query(element.upcast::<Node>()),
+                .scroll_offset_query(element.upcast::<Node>())
+                .unwrap_or_default(),
             ScrollingBoxSource::Viewport(document) => document.window().scroll_offset(),
         }
     }

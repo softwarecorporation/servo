@@ -3528,8 +3528,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         }
 
         // Step 9
-        let point = win.scroll_offset_query(node);
-        point.y.abs() as f64
+        win.scroll_offset_query(node).map_or(0., |point| point.y.abs() as f64)
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-element-scrolltop
@@ -3574,13 +3573,13 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             return;
         }
 
-        // Step 10
-        if !self.has_scrolling_box() {
+        // Steps 10-11. The scroll tree checks sensitivity and clamps to the
+        // live overflow bounds. Its offset also gives us the unchanged axis.
+        let Some(offset) = win.scroll_offset_query(node) else {
+            doc.interrupt_scroll(self.upcast());
             return;
-        }
-
-        // Step 11
-        win.scroll_an_element(cx, self, self.ScrollLeft() as f32, y, behavior);
+        };
+        win.scroll_an_element(cx, self, offset.x, y, behavior);
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollleft>
@@ -3625,8 +3624,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         }
 
         // Step 9
-        let point = win.scroll_offset_query(node);
-        point.x.abs() as f64
+        win.scroll_offset_query(node).map_or(0., |point| point.x.abs() as f64)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollleft>
@@ -3671,13 +3669,12 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             return;
         }
 
-        // Step 10
-        if !self.has_scrolling_box() {
+        // Steps 10-11. As for scrollTop, use the current scroll node directly.
+        let Some(offset) = win.scroll_offset_query(node) else {
+            doc.interrupt_scroll(self.upcast());
             return;
-        }
-
-        // Step 11
-        win.scroll_an_element(cx, self, x, self.ScrollTop() as f32, behavior);
+        };
+        win.scroll_an_element(cx, self, x, offset.y, behavior);
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollintoview>
