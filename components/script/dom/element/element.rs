@@ -410,15 +410,27 @@ impl Element {
 
         let data = self.rare_data();
         let Some(data) = data.as_ref().and_then(|d| d.animation_data.as_ref()) else { return };
+        data.logical_overlap.set(false);
         if data.animations.len() < 2 { return; }
         let mut covered = rustc_hash::FxHashMap::default();
+        let writing_mode = LazyCell::new(|| self.style().map(|style| style.writing_mode));
         for animation in data.animations.iter().rev() {
             if animation.PlayState() != AnimationPlayState::Finished || animation.GetTimeline().is_none() {
                 continue;
             }
             let Some(effect) = animation.GetEffect() else { continue };
             let Some(frames) = effect.downcast::<KeyframeEffect>() else { continue };
-            let properties = frames.properties();
+            let mut properties = frames.properties();
+            if properties.iter().any(|id| id.is_logical()) {
+                data.logical_overlap.set(true);
+                if let Some(mode) = *writing_mode {
+                    let logical = properties;
+                    properties.clear();
+                    for property in logical.iter() {
+                        properties.insert(property.to_physical(mode));
+                    }
+                }
+            }
             let later = covered.entry(frames.pseudo()).or_insert_with(LonghandIdSet::new);
             if !properties.is_empty() && later.contains_all(&properties) && animation.ReplaceState() == AnimationReplaceState::Active {
                 removed.push(animation.as_rooted());
@@ -4918,6 +4930,11 @@ impl VirtualMethods for Element {
             .attribute_mutated(cx, attr, mutation);
         let node = self.upcast::<Node>();
         let doc = node.owner_doc();
+        if self.rare_data().as_ref().and_then(|d| d.animation_data.as_ref())
+            .is_some_and(|state| state.logical_overlap.get())
+        {
+            doc.animations().check_replacement(doc.window(), self);
+        }
         match *attr.local_name() {
             // https://html.spec.whatwg.org/multipage/#event-handler-attributes:event-handler-content-attributes-3
             // Event handler content attributes are defined on `Element` rather than `HTMLElement`

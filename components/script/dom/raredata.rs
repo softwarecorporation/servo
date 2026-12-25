@@ -69,6 +69,7 @@ pub(crate) struct NodeRareData {
 #[derive(Default, JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct ElementAnimations {
+    pub(crate) logical_overlap: Cell<bool>,
     #[no_trace]
     pub(crate) samples: Vec<crate::dom::animations::sample::SampledEffect>,
     /// Relevant effects can outlive playback or have no sampled properties.
