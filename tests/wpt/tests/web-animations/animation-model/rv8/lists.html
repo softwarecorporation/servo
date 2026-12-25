@@ -1,0 +1,48 @@
+<!doctype html>
+<title>Animation lists interpolate identities and preserve discrete boundaries</title>
+<link rel="help" href="https://drafts.csswg.org/web-animations-1/#combining-effects">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  target.style.position = 'absolute';
+  const a = target.animate({
+    filter: ['blur(2px)', 'blur(6px) brightness(2)'],
+    clip: ['rect(0px, 20px, 18px, 2px)', 'rect(4px, 24px, 14px, 6px)'],
+    boxShadow: ['2px 4px 6px red', '6px 8px 10px blue'],
+    alignContent: ['flex-start', 'flex-end']
+  }, {duration: 1000, fill: 'both'});
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  const style = getComputedStyle(target);
+  a.currentTime = 499;
+  assert_equals(style.alignContent, 'flex-start');
+  a.currentTime = 500;
+  assert_equals(style.alignContent, 'flex-end');
+  assert_equals(style.filter, 'blur(4px) brightness(1.5)');
+  assert_equals(style.clip, 'rect(2px, 22px, 16px, 4px)');
+  assert_equals(style.boxShadow, 'rgb(128, 0, 128) 4px 6px 8px 0px');
+  a.currentTime = 0;
+  assert_equals(style.filter, 'blur(2px) brightness(1)');
+  a.cancel();
+  assert_equals(style.filter, 'none');
+  assert_equals(style.boxShadow, 'none');
+}, 'A reverse seek pads the short filter list and cancellation restores the base styles');
+
+test(t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  const a = target.animate({filter: ['blur(2px)', 'contrast(2)']},
+    {duration: 1000, iterations: 3, iterationComposite: 'accumulate'});
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  const style = getComputedStyle(target);
+  for (const [time, expected] of [[2499, 'blur(2px)'], [2500, 'contrast(4)'], [500, 'contrast(2)']]) {
+    a.currentTime = time;
+    assert_equals(style.filter, expected, `time ${time}`);
+  }
+}, 'An incompatible filter skips accumulation only on the endpoint it cannot combine with');
+</script>

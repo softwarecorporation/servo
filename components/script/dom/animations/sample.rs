@@ -23,7 +23,10 @@ use style::values::computed::Context;
 use style::values::computed::transform::TransformOperation;
 use style::values::generics::easing::BeforeFlag;
 use style::values::specified::calc::{CalcNode, Leaf};
-use style::values::specified::{Color, ColorPropertyValue, Inset, LengthPercentage, Margin, Size};
+use style::values::specified::{
+    ClipRectOrAuto, Color, ColorPropertyValue, Filter, Inset, Length, LengthOrAuto,
+    LengthPercentage, Margin, SimpleShadow, Size,
+};
 
 use crate::dom::animations::keyframeeffect::keyframe_input::{Composite, Keyframe};
 
@@ -159,7 +162,23 @@ impl SampledEffect {
                 return None;
             }
             match declaration {
-                PropertyDeclaration::Opacity(_) | PropertyDeclaration::FlexGrow(_) => {},
+                PropertyDeclaration::Opacity(_) | PropertyDeclaration::FlexGrow(_) |
+                PropertyDeclaration::AlignContent(_) => {},
+                PropertyDeclaration::Clip(clip) => {
+                    let ClipRectOrAuto::Rect(rect) = &**clip else { return None };
+                    for edge in [&rect.top, &rect.right, &rect.bottom, &rect.left] {
+                        if let LengthOrAuto::LengthPercentage(length) = edge && !absolute(length) {
+                            return None;
+                        }
+                    }
+                },
+                PropertyDeclaration::Filter(list) if list.0.iter().all(|item| match item {
+                    Filter::DropShadow(shadow) => independent_shadow(shadow),
+                    _ => item.to_computed_value_without_context().is_ok(),
+                }) => {},
+                PropertyDeclaration::BoxShadow(list) if list.0.iter().all(|shadow| {
+                    independent_shadow(&shadow.base) && shadow.spread.as_ref().is_none_or(absolute)
+                }) => {},
                 PropertyDeclaration::Color(ColorPropertyValue(Color::Absolute(_))) |
                 PropertyDeclaration::BackgroundColor(Color::Absolute(_)) => {},
                 PropertyDeclaration::Width(Size::LengthPercentage(value)) |
@@ -225,15 +244,10 @@ impl SampledEffect {
         let mut endpoint = |frame: Option<&Keyframe>| {
             let value = endpoint(frame)?;
             match &accumulated {
-                Some(last) => last
-                    .animate(
-                        &value,
-                        Procedure::Accumulate {
-                            count: self.accumulate,
-                        },
-                    )
-                    .ok()
-                    .and_then(renderable),
+                // Incompatible lists skip accumulation only at this endpoint.
+                Some(last) => renderable(last.animate(&value, Procedure::Accumulate {
+                    count: self.accumulate,
+                }).unwrap_or(value)),
                 None => Some(value),
             }
         };
@@ -253,19 +267,36 @@ impl SampledEffect {
         if opacity && progress == 1.0 {
             return endpoint(to);
         }
-        let start = endpoint(from)?;
-        if progress == 0.0 {
+        let Some(start) = endpoint(from) else {
+            return if progress == 1.0 { endpoint(to) } else { None };
+        };
+        // Lists interpolate even at endpoints to pad missing items with identities.
+        let list = matches!(start, AnimationValue::Filter(_) | AnimationValue::BoxShadow(_));
+        if !list && progress == 0.0 {
             return Some(start);
         }
-        let end = endpoint(to)?;
-        if progress == 1.0 {
+        let Some(end) = endpoint(to) else {
+            return (progress == 0.0).then_some(start);
+        };
+        if !list && progress == 1.0 {
             return Some(end);
         }
-        let value = start
-            .animate(&end, Procedure::Interpolate { progress })
-            .ok()?;
-        renderable(value)
+        match start.animate(&end, Procedure::Interpolate { progress }) {
+            Ok(value) => renderable(value),
+            Err(()) if list => Some(if progress < 0.5 { start } else { end }),
+            Err(()) => None,
+        }
     }
+}
+
+fn absolute(value: &Length) -> bool {
+    value.to_computed_pixel_length_without_context().is_ok_and(f32::is_finite)
+}
+
+fn independent_shadow(shadow: &SimpleShadow) -> bool {
+    absolute(&shadow.horizontal) && absolute(&shadow.vertical) &&
+        shadow.blur.as_ref().is_none_or(|b| absolute(&b.0)) &&
+        shadow.color.as_ref().is_none_or(|c| c.to_computed_color(None).is_ok())
 }
 
 fn renderable(value: AnimationValue) -> Option<AnimationValue> {
