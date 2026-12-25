@@ -69,6 +69,8 @@ pub(crate) struct NodeRareData {
 #[derive(Default, JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct ElementRareData {
+    /// A retained scroll tree may still have an offset for this element.
+    pub(crate) was_scrolled: bool,
     pub(crate) tag_collections: Vec<(DOMString, Dom<HTMLCollection>)>,
     /// <https://dom.spec.whatwg.org/#dom-element-shadowroot>
     /// The ShadowRoot this element is host of.

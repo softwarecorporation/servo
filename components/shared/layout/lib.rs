@@ -339,6 +339,9 @@ pub trait Layout {
     /// not exist in the tree.
     fn scroll_offset(&self, id: ExternalScrollId) -> Option<LayoutVector2D>;
 
+    /// Forget a removed box's scroll position without triggering layout.
+    fn reset_scroll_offset(&self, id: ExternalScrollId);
+
     /// Returns true if this layout needs to produce a new display list for rendering updates.
     fn needs_new_display_list(&self) -> bool;
 

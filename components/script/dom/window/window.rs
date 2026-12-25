@@ -2940,12 +2940,19 @@ impl Window {
             .query_scrolling_area(node.map(Node::to_trusted_node_address))
     }
 
-    pub(crate) fn scroll_offset_query(&self, node: &Node) -> Vector2D<f32, LayoutPixel> {
-        let external_scroll_id = ExternalScrollId(
+    fn element_scroll_id(&self, node: &Node) -> ExternalScrollId {
+        ExternalScrollId(
             combine_id_with_fragment_type(node.to_opaque().id(), FragmentType::FragmentBody),
             self.pipeline_id().into(),
-        );
-        self.scroll_offset_query_with_external_scroll_id(external_scroll_id)
+        )
+    }
+
+    pub(crate) fn reset_scroll_offset(&self, node: &Node) {
+        self.layout.borrow().reset_scroll_offset(self.element_scroll_id(node));
+    }
+
+    pub(crate) fn scroll_offset_query(&self, node: &Node) -> Vector2D<f32, LayoutPixel> {
+        self.scroll_offset_query_with_external_scroll_id(self.element_scroll_id(node))
     }
 
     fn scroll_offset_query_with_external_scroll_id(
@@ -2976,13 +2983,7 @@ impl Window {
         y: f32,
         behavior: ScrollBehavior,
     ) {
-        let scroll_id = ExternalScrollId(
-            combine_id_with_fragment_type(
-                element.upcast::<Node>().to_opaque().id(),
-                FragmentType::FragmentBody,
-            ),
-            self.pipeline_id().into(),
-        );
+        let scroll_id = self.element_scroll_id(element.upcast());
 
         // Step 6.
         // > Perform a scroll of box to position, element as the associated element and behavior as

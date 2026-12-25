@@ -1027,6 +1027,7 @@ impl Element {
     /// > Whenever an element gets scrolled (whether in response to user interaction or
     /// > by an API), the user agent must run these steps:
     pub(crate) fn handle_scroll_event(&self) {
+        self.ensure_rare_data().was_scrolled = true;
         // Step 1: Let doc be the element’s node document.
         let document = self.owner_document();
 
@@ -4990,6 +4991,12 @@ impl VirtualMethods for Element {
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
         self.super_type().unwrap().unbind_from_tree(cx, context);
+
+        // Reinsertion before the next layout would otherwise restore the old
+        // box's scroll position. State-preserving moves do not unbind.
+        if let Some(data) = self.rare_data_mut().as_mut() && std::mem::take(&mut data.was_scrolled) {
+            self.owner_window().reset_scroll_offset(self.upcast());
+        }
 
         if let Some(f) = self.as_maybe_form_control() {
             f.unbind_form_control_from_tree(cx);

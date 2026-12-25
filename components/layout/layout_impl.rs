@@ -25,7 +25,7 @@ use layout_api::{
     LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode, NodeRenderingType,
     OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
     ReflowRequestRestyle, ReflowResult, ReflowStatistics, ScrollContainerQueryFlags,
-    ScrollContainerResponse, TrustedNodeAddress, with_layout_state,
+    ScrollContainerResponse, TrustedNodeAddress, node_id_from_scroll_id, with_layout_state,
 };
 use log::{debug, warn};
 use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
@@ -200,6 +200,9 @@ pub struct LayoutThread {
 
     /// The [`StackingContextTree`] cached from previous layouts.
     stacking_context_tree: RefCell<Option<StackingContextTree>>,
+
+    /// Nonzero positions of connected elements temporarily without a scrolling box.
+    saved_scroll_offsets: RefCell<FxHashMap<ExternalScrollId, LayoutVector2D>>,
 
     // A cache that maps image resources specified in CSS (e.g as the `url()` value
     // for `background-image` or `content` properties) to either the final resolved
@@ -771,6 +774,11 @@ impl Layout for LayoutThread {
             .set_all_scroll_offsets(scroll_states);
     }
 
+    fn reset_scroll_offset(&self, id: ExternalScrollId) {
+        self.saved_scroll_offsets.borrow_mut().remove(&id);
+        self.set_scroll_offset_from_script(id, LayoutVector2D::zero());
+    }
+
     fn scroll_offset(&self, id: ExternalScrollId) -> Option<LayoutVector2D> {
         self.stacking_context_tree
             .borrow_mut()
@@ -897,6 +905,7 @@ impl LayoutThread {
             box_tree: Default::default(),
             fragment_tree: Default::default(),
             stacking_context_tree: Default::default(),
+            saved_scroll_offsets: Default::default(),
             paint_api: config.paint_api,
             stylist: Stylist::new(device, QuirksMode::NoQuirks),
             resolved_images_cache: Default::default(),
@@ -1464,9 +1473,16 @@ impl LayoutThread {
         };
 
         let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
-        let old_scroll_offsets = stacking_context_tree
-            .as_ref()
-            .map(|tree| tree.paint_info.scroll_tree.scroll_offsets());
+        let mut offsets = self.saved_scroll_offsets.borrow_mut();
+        if let Some(tree) = stacking_context_tree.as_ref() {
+            for node in &tree.paint_info.scroll_tree.nodes {
+                if let Some(offset) = node.offset() && offset != LayoutVector2D::zero() &&
+                    let Some(id) = node.external_id()
+                {
+                    offsets.insert(id, offset);
+                }
+            }
+        }
 
         // This will be done during `StackingContextTree::new` below
         self.need_containing_block_calculation.set(false);
@@ -1482,14 +1498,18 @@ impl LayoutThread {
             &self.debug,
         );
 
-        // When a new StackingContextTree is built, it contains a freshly built
-        // ScrollTree. We want to preserve any existing scroll offsets in that tree,
-        // adjusted by any new scroll constraints.
-        if let Some(old_scroll_offsets) = old_scroll_offsets {
-            new_stacking_context_tree
-                .paint_info
-                .scroll_tree
-                .set_all_scroll_offsets(&old_scroll_offsets);
+        // Restoring clamps to the new bounds. Once restored, the tree owns the
+        // position again. Only elements have an unbind hook to forget a saved id.
+        if !offsets.is_empty() {
+            let tree = &mut new_stacking_context_tree.paint_info.scroll_tree;
+            tree.set_all_scroll_offsets(&offsets);
+            for id in tree.nodes.iter().filter_map(|node| node.external_id()) {
+                offsets.remove(&id);
+                if offsets.is_empty() {
+                    break;
+                }
+            }
+            offsets.retain(|id, _| !id.is_root() && node_id_from_scroll_id(id.0 as usize) as u64 == id.0);
         }
 
         if self.debug.is_enabled(DiagnosticsLoggingOption::ScrollTree) {
