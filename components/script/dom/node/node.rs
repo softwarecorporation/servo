@@ -1058,11 +1058,35 @@ impl Node {
     }
 
     pub(crate) fn common_ancestor_in_flat_tree(&self, other: &Node) -> Option<DomRoot<Node>> {
-        self.inclusive_ancestors_in_flat_tree().find(|ancestor| {
-            other
-                .inclusive_ancestors_in_flat_tree()
-                .any(|node| node == *ancestor)
-        })
+        // Switching starts at the end of each chain cancels the depth difference.
+        // The walks meet at the first shared ancestor, or at None for separate trees.
+        let mut left = Some(DomRoot::from_ref(self));
+        let mut right = Some(DomRoot::from_ref(other));
+        // A pointer can move between a parent and child or neighboring boxes
+        // one level apart. Check the crossed links before either walk wraps.
+        let mut wrapped = false;
+        while left != right {
+            wrapped |= left.is_none() || right.is_none();
+            let next_left = match &left {
+                Some(node) => node.parent_in_flat_tree(),
+                None => Some(DomRoot::from_ref(other)),
+            };
+            let next_right = match &right {
+                Some(node) => node.parent_in_flat_tree(),
+                None => Some(DomRoot::from_ref(self)),
+            };
+            if !wrapped {
+                if next_left == right {
+                    return right;
+                }
+                if next_right == left {
+                    return left;
+                }
+            }
+            left = next_left;
+            right = next_right;
+        }
+        left
     }
 
     /// <https://dom.spec.whatwg.org/#concept-tree-inclusive-ancestor>
