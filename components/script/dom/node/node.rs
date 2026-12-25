@@ -37,7 +37,7 @@ use script_bindings::codegen::GenericBindings::EventBinding::EventMethods;
 use script_bindings::codegen::GenericBindings::ProcessingInstructionBinding::ProcessingInstructionMethods;
 use script_bindings::codegen::InheritTypes::{DocumentFragmentTypeId, TextTypeId};
 use script_bindings::reflector::{DomObject, DomObjectWrap, reflect_dom_object_with_proto_and_cx};
-use selectors::parser::{Component, SelectorList};
+use selectors::parser::{Combinator, Component, SelectorList};
 use servo_arc::Arc as ServoArc;
 use servo_base::id::PipelineId;
 use servo_config::pref;
@@ -1714,11 +1714,12 @@ impl Node {
     }
 
     fn prepare_query_ids(&self, no_gc: &NoGC, selectors: &SelectorList<SelectorImpl>) {
-        // A simple compound can only consult the ID entries it names. Leave
-        // unrelated duplicates dirty until layout or a query needs their order.
+        // Child and descendant combinators do not add any implicit ID lookups.
+        // Check every compound before leaving unrelated duplicate IDs unordered.
         if let [selector] = selectors.slice() &&
             selector.iter_raw_match_order().all(|component| match component {
                 Component::LocalName(_) | Component::ExplicitUniversalType | Component::Class(_) => true,
+                Component::Combinator(Combinator::Child | Combinator::Descendant) => true,
                 Component::ID(id) => !self.owner_doc().id_map().needs_ordering(&id.0),
                 _ => false,
             })
