@@ -208,7 +208,7 @@ pub trait ImageCache: Sync + Send {
         image_id: VectorImageId,
         size: DeviceIntSize,
         svg_id: Option<String>,
-    ) -> Option<RasterImage>;
+    ) -> Option<Arc<RasterImage>>;
 
     /// Adds a new listener to be notified once the given `image_id` has been rasterized at
     /// the given `size`. The listener will receive a `VectorImageRasterizationComplete`

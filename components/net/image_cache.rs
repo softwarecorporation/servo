@@ -465,7 +465,8 @@ impl PendingLoad {
 struct RasterizationTask {
     #[ignore_malloc_size_of = "Fn is difficult to measure"]
     listeners: Vec<(PipelineId, ImageCacheResponseCallback)>,
-    result: Option<RasterImage>,
+    #[conditional_malloc_size_of]
+    result: Option<Arc<RasterImage>>,
 }
 
 /// Used for storing images that do not have a `WebRenderImageKey` yet.
@@ -702,7 +703,7 @@ impl ImageCacheStore {
             self.rasterized_vector_images
                 .get_mut(&(pending_image_id, requested_size))
                 .map(|task| {
-                    task.result = Some(rasterized_image);
+                    task.result = Some(Arc::new(rasterized_image));
                     std::mem::take(&mut task.listeners)
                 })
                 .unwrap_or_default()
@@ -1063,7 +1064,7 @@ impl ImageCache for ImageCacheImpl {
         image_id: PendingImageId,
         requested_size: DeviceIntSize,
         svg_id: Option<String>,
-    ) -> Option<RasterImage> {
+    ) -> Option<Arc<RasterImage>> {
         let mut store = self.store.lock();
         let Some(vector_image) = store.vector_images.get(&image_id).cloned() else {
             warn!("Unknown image id {image_id:?} requested for rasterization");

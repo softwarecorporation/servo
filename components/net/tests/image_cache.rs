@@ -631,6 +631,10 @@ fn test_rasterization_listener() {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+
+    let first = cache.rasterize_vector_image(vec_img.id, size, None).unwrap();
+    let second = cache.rasterize_vector_image(vec_img.id, size, None).unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
 }
 
 #[test]

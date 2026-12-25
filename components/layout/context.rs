@@ -255,7 +255,7 @@ impl ImageResolver {
         size: DeviceIntSize,
         node: OpaqueNode,
         svg_id: Option<String>,
-    ) -> Option<RasterImage> {
+    ) -> Option<Arc<RasterImage>> {
         let result = self
             .image_cache
             .rasterize_vector_image(image_id, size, svg_id);

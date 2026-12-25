@@ -916,7 +916,7 @@ impl HTMLLinkElement {
                                 }
                                 let cache = element.owner_window().image_cache();
                                 if let Some(image) = cache.rasterize_vector_image(id, size, None) {
-                                    element.process_favicon_response(Image::Raster(std::sync::Arc::new(image)));
+                                    element.process_favicon_response(Image::Raster(image));
                                 }
                             }));
                         }),
