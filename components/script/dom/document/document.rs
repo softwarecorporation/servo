@@ -5352,6 +5352,42 @@ impl Document {
     pub(crate) fn set_iframe_load_in_progress(&self, value: bool) {
         self.iframe_load_in_progress.set(value)
     }
+
+    fn caret_hit(&self, x: f64, y: f64) -> Option<(DomRoot<Node>, Option<u32>)> {
+        let window = self.window();
+        let viewport = window.viewport_details().size;
+        if !self.has_browsing_context ||
+            x < 0.0 || y < 0.0 ||
+            x > f64::from(viewport.width) || y > f64::from(viewport.height)
+        {
+            return None;
+        }
+        window.caret_hit(Point2D::new(x as f32, y as f32))
+    }
+
+    fn retarget_caret(
+        mut node: DomRoot<Node>,
+        mut offset: u32,
+        options: Option<&CaretPositionFromPointOptions>,
+    ) -> Option<(DomRoot<Node>, u32)> {
+        while let Some(root) =
+            DomRoot::downcast::<ShadowRoot>(node.GetRootNode(&GetRootNodeOptions::empty()))
+        {
+            if root.is_user_agent_widget() {
+                return None;
+            }
+            if options.is_some_and(|options| options.shadowRoots.iter().any(|allowed| {
+                root.upcast::<Node>()
+                    .is_shadow_including_inclusive_ancestor_of(allowed.upcast())
+            })) {
+                break;
+            }
+            let host = root.Host();
+            offset = host.upcast::<Node>().index();
+            node = host.upcast::<Node>().GetParentNode()?;
+        }
+        Some((node, offset))
+    }
 }
 
 impl DocumentMethods<crate::DomTypeHolder> for Document {
@@ -6653,23 +6689,13 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         options: &CaretPositionFromPointOptions,
     ) -> Option<DomRoot<CaretPosition>> {
         let (x, y) = (*x, *y);
-        let window = self.window();
-        let viewport = window.viewport_details().size;
-        if !self.has_browsing_context
-            || x < 0.0
-            || y < 0.0
-            || x > f64::from(viewport.width)
-            || y > f64::from(viewport.height)
-        {
-            return None;
-        }
-
-        let (hit, index) = window.caret_hit(Point2D::new(x as f32, y as f32))?;
-        let (mut node, mut offset) = if let Some(offset) = index {
+        let (hit, index) = self.caret_hit(x, y)?;
+        let (node, offset) = if let Some(offset) = index {
             CaretPosition::normalize_text_boundary(hit, offset)?
         } else {
             // Padding and empty lines can hit the editor box instead of a glyph.
             let control = CaretPosition::text_control_for_hit(&hit)?;
+            let window = self.window();
             window.layout_reflow(QueryMsg::TextIndexQuery);
             let index = window.layout().query_text_index(
                 control.to_trusted_node_address(),
@@ -6678,24 +6704,28 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             CaretPosition::text_control_boundary(control, index)?
         };
 
-        while let Some(root) =
-            DomRoot::downcast::<ShadowRoot>(node.GetRootNode(&GetRootNodeOptions::empty()))
-        {
-            if root.is_user_agent_widget() {
-                return None;
-            }
-            if options.shadowRoots.iter().any(|allowed| {
-                root.upcast::<Node>()
-                    .is_shadow_including_inclusive_ancestor_of(allowed.upcast())
-            }) {
-                break;
-            }
-            let host = root.Host();
-            offset = host.upcast::<Node>().index();
-            node = host.upcast::<Node>().GetParentNode()?;
-        }
-
+        let (node, offset) = Self::retarget_caret(node, offset, Some(options))?;
         Some(CaretPosition::new(cx, self, &node, offset))
+    }
+
+    /// <https://github.com/w3c/csswg-drafts/pull/12362>
+    fn CaretRangeFromPoint(
+        &self,
+        cx: &mut JSContext,
+        x: Finite<f64>,
+        y: Finite<f64>,
+    ) -> Option<DomRoot<Range>> {
+        let (hit, index) = self.caret_hit(*x, *y)?;
+        let (node, offset) = if let Some(control) = CaretPosition::text_control_for_hit(&hit) {
+            // A DOM Range cannot address a control's internal value text.
+            (control, 0)
+        } else if let Some(offset) = index {
+            CaretPosition::normalize_text_boundary(hit, offset)?
+        } else {
+            (hit, 0)
+        };
+        let (node, offset) = Self::retarget_caret(node, offset, None)?;
+        Some(Range::new(cx, self, &node, offset, &node, offset))
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-document-scrollingelement>
