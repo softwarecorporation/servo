@@ -503,21 +503,6 @@ meter {
   overflow: clip;
 }
 
-/* FIXME: These should use the ::-moz-meter-bar pseudo element */
-meter div {
-  height: 100%;
-}
-
-meter:-moz-meter-optimum div {
-  background: linear-gradient(#ad7, #ad7, #cea 20%, #7a3 45%, #7a3 55%);
-}
-meter:-moz-meter-sub-optimum div {
-  background: linear-gradient(#fe7, #fe7, #ffc 20%, #db3 45%, #db3 55%);
-}
-meter:-moz-meter-sub-sub-optimum div {
-  background: linear-gradient(#f77, #f77, #fcc 20%, #d44 45%, #d44 55%);
-}
-
 /* https://html.spec.whatwg.org/#the-details-and-summary-elements */
 details, summary {
   display: block;
@@ -538,12 +523,6 @@ progress {
   height: 6px;
   border-radius: 3px;
   border: 1px solid rgba(0, 0, 0, 0.5);
-}
-/* FIXME: This should use ::-moz-progress-bar */
-progress #-servo-progress-bar {
-  display: block;
-  height: 100%;
-  background-color: #7a3;
 }
 
 slot {

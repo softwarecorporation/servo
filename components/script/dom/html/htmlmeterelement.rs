@@ -163,7 +163,15 @@ impl HTMLMeterElement {
         } else {
             (value - min) / span * 100.0
         };
-        let style = format!("width: {position}%");
+        // A descendant selector on the host cannot reach the UA shadow tree.
+        let stops = if element_state == ElementState::OPTIMUM {
+            "#ad7, #ad7, #cea 20%, #7a3 45%, #7a3 55%"
+        } else if element_state == ElementState::SUB_OPTIMUM {
+            "#fe7, #fe7, #ffc 20%, #db3 45%, #db3 55%"
+        } else {
+            "#f77, #f77, #fcc 20%, #d44 45%, #d44 55%"
+        };
+        let style = format!("width:{position}%;height:100%;background:linear-gradient({stops})");
         shadow_tree
             .meter_value
             .set_string_attribute(cx, &local_name!("style"), style.into());

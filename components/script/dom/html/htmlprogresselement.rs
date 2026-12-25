@@ -10,7 +10,6 @@ use js::context::JSContext;
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
 
-use crate::dom::bindings::codegen::Bindings::ElementBinding::Element_Binding::ElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLProgressElementBinding::HTMLProgressElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
 use crate::dom::bindings::inheritance::Castable;
@@ -84,8 +83,6 @@ impl HTMLProgressElement {
             None,
         );
 
-        // FIXME: This should use ::-moz-progress-bar
-        progress_bar.SetId(cx, "-servo-progress-bar".into());
         root.upcast::<Node>()
             .AppendChild(cx, progress_bar.upcast::<Node>())
             .unwrap();
@@ -111,7 +108,7 @@ impl HTMLProgressElement {
     fn update_state(&self, cx: &mut JSContext) {
         let shadow_tree = self.shadow_tree(cx);
         let position = (*self.Value() / *self.Max()) * 100.0;
-        let style = format!("width: {}%", position);
+        let style = format!("width:{position}%;height:100%;background-color:#7a3");
 
         shadow_tree
             .progress_bar
