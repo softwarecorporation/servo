@@ -40,6 +40,7 @@ pub(crate) mod fontface;
 pub(crate) mod fontfaceset;
 pub(crate) mod fontfacesetloadevent;
 mod numericalgebra;
+mod numericparser;
 pub(crate) mod styleblock;
 pub(crate) mod stylepropertymapreadonly;
 pub(crate) mod stylesheet;

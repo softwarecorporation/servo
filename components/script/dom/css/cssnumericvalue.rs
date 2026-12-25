@@ -4,7 +4,6 @@
 
 use std::collections::HashMap;
 
-use cssparser::{Parser, ParserInput, Token};
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use script_bindings::inheritance::Castable;
@@ -20,9 +19,16 @@ use super::cssnumericarray::CSSNumericArray;
 use super::cssstylevalue::CSSStyleValue;
 use super::cssunitvalue::CSSUnitValue;
 use super::numericalgebra::{Dimensions, Term};
+use crate::dom::bindings::codegen::Bindings::CSSMathInvertBinding::CSSMathInvertMethods;
+use crate::dom::bindings::codegen::Bindings::CSSMathMaxBinding::CSSMathMaxMethods;
+use crate::dom::bindings::codegen::Bindings::CSSMathMinBinding::CSSMathMinMethods;
+use crate::dom::bindings::codegen::Bindings::CSSMathNegateBinding::CSSMathNegateMethods;
+use crate::dom::bindings::codegen::Bindings::CSSMathProductBinding::CSSMathProductMethods;
+use crate::dom::bindings::codegen::Bindings::CSSMathSumBinding::CSSMathSumMethods;
 use crate::dom::bindings::codegen::Bindings::CSSNumericValueBinding::{
     CSSNumericType, CSSNumericValueMethods,
 };
+use crate::dom::bindings::codegen::Bindings::CSSUnitValueBinding::CSSUnitValueMethods;
 use crate::dom::bindings::codegen::UnionTypes::DoubleOrCSSNumericValue as CSSNumberish;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::num::Finite;
@@ -30,6 +36,105 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::window::Window;
+
+#[derive(Clone, Copy)]
+enum Arithmetic {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Min,
+    Max,
+}
+
+impl Arithmetic {
+    // Subtraction and division transform only the arguments, never the receiver.
+    fn argument(
+        self,
+        cx: &mut JSContext,
+        window: &Window,
+        arg: CSSNumberish,
+    ) -> Fallible<DomRoot<CSSNumericValue>> {
+        let value = CSSNumericValue::rectify(cx, window, arg);
+        match self {
+            Self::Sub => {
+                if let Some(negate) = value.downcast::<CSSMathNegate>() {
+                    return Ok(negate.Value());
+                }
+                if let Some(unit) = value.downcast::<CSSUnitValue>() {
+                    return Ok(DomRoot::upcast(CSSUnitValue::from_valid_unit(
+                        cx,
+                        window,
+                        None,
+                        Finite::wrap(-*unit.Value()),
+                        unit.Unit().0,
+                    )));
+                }
+                Ok(DomRoot::upcast(CSSMathNegate::Constructor(
+                    cx,
+                    window,
+                    None,
+                    CSSNumberish::CSSNumericValue(value),
+                )))
+            }
+            Self::Div => {
+                if let Some(invert) = value.downcast::<CSSMathInvert>() {
+                    return Ok(invert.Value());
+                }
+                if let Some(unit) = value.downcast::<CSSUnitValue>()
+                    && unit.Unit().0 == "number"
+                {
+                    let reciprocal = Finite::new(unit.Value().recip()).ok_or_else(|| {
+                        Error::Range(c"CSS divisor has no finite reciprocal".to_owned())
+                    })?;
+                    return Ok(DomRoot::upcast(CSSUnitValue::from_valid_unit(
+                        cx,
+                        window,
+                        None,
+                        reciprocal,
+                        "number".into(),
+                    )));
+                }
+                Ok(DomRoot::upcast(CSSMathInvert::Constructor(
+                    cx,
+                    window,
+                    None,
+                    CSSNumberish::CSSNumericValue(value),
+                )))
+            }
+            _ => Ok(value),
+        }
+    }
+
+    // Only identical units simplify, except for multiplication by numbers.
+    // Fold in input order, including the receiver, for WebIDL double rounding.
+    fn simplify(self, values: &[DomRoot<CSSNumericValue>]) -> Option<(f64, String)> {
+        let (first, rest) = values.split_first()?;
+        let first = first.downcast::<CSSUnitValue>()?;
+        let mut unit = first.Unit().0;
+        let mut result = *first.Value();
+        for value in rest {
+            let next = value.downcast::<CSSUnitValue>()?;
+            let next_unit = next.Unit().0;
+            let number = *next.Value();
+            match self {
+                Self::Mul | Self::Div => {
+                    if unit == "number" {
+                        unit = next_unit;
+                    } else if next_unit != "number" {
+                        return None;
+                    }
+                    result *= number;
+                }
+                _ if unit != next_unit => return None,
+                Self::Add | Self::Sub => result += number,
+                Self::Min => result = result.min(number),
+                Self::Max => result = result.max(number),
+            }
+        }
+        Some((result, unit))
+    }
+}
 
 #[dom_struct]
 pub(crate) struct CSSNumericValue {
@@ -70,6 +175,58 @@ impl CSSNumericValue {
             })
             .ok_or_else(|| Error::Type(c"Incompatible CSS numeric types".to_owned()))?;
         Ok((CSSNumericArray::new(cx, window, &values), dimensions))
+    }
+
+    fn arithmetic(
+        &self,
+        cx: &mut JSContext,
+        op: Arithmetic,
+        args: Vec<CSSNumberish>,
+    ) -> Fallible<DomRoot<Self>> {
+        let global = self.global();
+        let window = global.as_window();
+        // Flatten only a receiver of the matching class. Nested arguments keep
+        // their grouping and the constructors validate their combined type.
+        let prefix = match op {
+            Arithmetic::Add | Arithmetic::Sub => {
+                self.downcast::<CSSMathSum>().map(CSSMathSum::operands)
+            }
+            Arithmetic::Mul | Arithmetic::Div => self
+                .downcast::<CSSMathProduct>()
+                .map(CSSMathProduct::operands),
+            Arithmetic::Min => self.downcast::<CSSMathMin>().map(CSSMathMin::operands),
+            Arithmetic::Max => self.downcast::<CSSMathMax>().map(CSSMathMax::operands),
+        };
+        let mut values = Vec::with_capacity(prefix.map_or(1, |items| items.len()) + args.len());
+        if let Some(items) = prefix {
+            values.extend(items.iter().map(Dom::as_rooted));
+        } else {
+            values.push(DomRoot::from_ref(self));
+        }
+        for arg in args {
+            values.push(op.argument(cx, window, arg)?);
+        }
+        if let Some((number, unit)) = op.simplify(&values) {
+            let number = Finite::new(number)
+                .ok_or_else(|| Error::Range(c"Non-finite CSS arithmetic result".to_owned()))?;
+            return Ok(DomRoot::upcast(CSSUnitValue::from_valid_unit(
+                cx, window, None, number, unit,
+            )));
+        }
+        let args = values
+            .into_iter()
+            .map(CSSNumberish::CSSNumericValue)
+            .collect();
+        match op {
+            Arithmetic::Add | Arithmetic::Sub => {
+                CSSMathSum::Constructor(cx, window, None, args).map(DomRoot::upcast)
+            }
+            Arithmetic::Mul | Arithmetic::Div => {
+                CSSMathProduct::Constructor(cx, window, None, args).map(DomRoot::upcast)
+            }
+            Arithmetic::Min => CSSMathMin::Constructor(cx, window, None, args).map(DomRoot::upcast),
+            Arithmetic::Max => CSSMathMax::Constructor(cx, window, None, args).map(DomRoot::upcast),
+        }
     }
 
     fn dimensions(&self) -> Dimensions {
@@ -283,6 +440,30 @@ impl CSSNumericValue {
 }
 
 impl CSSNumericValueMethods<crate::DomTypeHolder> for CSSNumericValue {
+    fn Add(&self, cx: &mut JSContext, values: Vec<CSSNumberish>) -> Fallible<DomRoot<Self>> {
+        self.arithmetic(cx, Arithmetic::Add, values)
+    }
+
+    fn Sub(&self, cx: &mut JSContext, values: Vec<CSSNumberish>) -> Fallible<DomRoot<Self>> {
+        self.arithmetic(cx, Arithmetic::Sub, values)
+    }
+
+    fn Mul(&self, cx: &mut JSContext, values: Vec<CSSNumberish>) -> Fallible<DomRoot<Self>> {
+        self.arithmetic(cx, Arithmetic::Mul, values)
+    }
+
+    fn Div(&self, cx: &mut JSContext, values: Vec<CSSNumberish>) -> Fallible<DomRoot<Self>> {
+        self.arithmetic(cx, Arithmetic::Div, values)
+    }
+
+    fn Min(&self, cx: &mut JSContext, values: Vec<CSSNumberish>) -> Fallible<DomRoot<Self>> {
+        self.arithmetic(cx, Arithmetic::Min, values)
+    }
+
+    fn Max(&self, cx: &mut JSContext, values: Vec<CSSNumberish>) -> Fallible<DomRoot<Self>> {
+        self.arithmetic(cx, Arithmetic::Max, values)
+    }
+
     /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssnumericvalue-type>
     fn Type(&self) -> CSSNumericType {
         self.dimensions().dictionary()
@@ -306,38 +487,8 @@ impl CSSNumericValueMethods<crate::DomTypeHolder> for CSSNumericValue {
         ))
     }
 
-    // Simple numeric values only. Math functions require CSSMathValue objects.
+    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssnumericvalue-parse>
     fn Parse(cx: &mut JSContext, window: &Window, text: USVString) -> Fallible<DomRoot<Self>> {
-        let mut input = ParserInput::new(&text.0);
-        let mut parser = Parser::new(&mut input);
-        parser.skip_whitespace();
-        let start = parser.position();
-        let token = parser.next().map_err(|_| Error::Syntax(None))?.clone();
-        let raw = parser.slice_from(start);
-        parser.expect_exhausted().map_err(|_| Error::Syntax(None))?;
-        // Keep the original double precision instead of rounding through CSSFloat.
-        let (number, unit) = match &token {
-            Token::Number { .. } => (raw, "number"),
-            Token::Percentage { .. } => (&raw[..raw.len() - 1], "percent"),
-            Token::Dimension { unit, .. }
-                if !unit.eq_ignore_ascii_case("number")
-                    && !unit.eq_ignore_ascii_case("percent") =>
-            {
-                let suffix = raw.find('\\').unwrap_or(raw.len());
-                let end = raw[..suffix]
-                    .trim_end_matches(|c: char| c.is_ascii_alphabetic())
-                    .len();
-                (&raw[..end], &**unit)
-            }
-            _ => return Err(Error::Syntax(None)),
-        };
-        let value = number
-            .parse()
-            .ok()
-            .and_then(Finite::new)
-            .ok_or(Error::Syntax(None))?;
-        CSSUnitValue::new(cx, window, None, value, unit)
-            .map(DomRoot::upcast)
-            .map_err(|_| Error::Syntax(None))
+        super::numericparser::parse(cx, window, &text.0)
     }
 }

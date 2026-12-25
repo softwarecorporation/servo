@@ -22,6 +22,12 @@ dictionary CSSNumericType {
 
 [Exposed=Window, Pref="dom_web_animations_enabled"]
 interface CSSNumericValue : CSSStyleValue {
+    [Throws] CSSNumericValue add(CSSNumberish... values);
+    [Throws] CSSNumericValue sub(CSSNumberish... values);
+    [Throws] CSSNumericValue mul(CSSNumberish... values);
+    [Throws] CSSNumericValue div(CSSNumberish... values);
+    [Throws] CSSNumericValue min(CSSNumberish... values);
+    [Throws] CSSNumericValue max(CSSNumberish... values);
     [Throws] static CSSNumericValue parse(USVString cssText);
     [Throws] CSSUnitValue to(USVString unit);
     CSSNumericType type();
