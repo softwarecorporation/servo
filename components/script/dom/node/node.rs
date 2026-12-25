@@ -1754,8 +1754,6 @@ impl Node {
 
     pub(crate) fn set_owner_doc(&self, document: &Document) {
         self.owner_doc.set(Some(document));
-        // Class matching follows the new document's quirks mode.
-        self.invalidate_tag_and_class();
         if self.rare_data.borrow().as_ref().is_some_and(|data| data.node_iterators.is_some()) {
             document.upcast::<Node>().set_flag(NodeFlags::HAS_NODE_ITERATORS, true);
         }
@@ -2357,6 +2355,16 @@ impl Node {
                 let needs_registry = descendant.downcast::<Element>()
                     .is_some_and(|element| element.custom_element_registry().is_none());
                 descendant.set_owner_doc(document);
+                // Class matching follows the new document's quirks mode. Invalidate
+                // both kinds of retained lists without walking each ancestor again.
+                let doc = document.upcast::<Node>();
+                let version = cmp::max(
+                    descendant.inclusive_descendants_version(),
+                    doc.inclusive_descendants_version(),
+                ) + 1;
+                descendant.inclusive_descendants_version.set(version);
+                doc.inclusive_descendants_version.set(version);
+                descendant.invalidate_tag_and_class();
                 if let Some(shadow) = descendant.downcast::<ShadowRoot>() {
                     let registry = shadow.custom_element_registry();
                     if (registry.is_none() && !keep_null) ||

@@ -97,6 +97,7 @@ pub(crate) struct HTMLCollection {
     cursor_indices: [Cell<OptionU32>; 2],
     next_cursor: Cell<bool>,
     tag_or_class: bool,
+    tracks_membership: Cell<bool>,
     cached_length: Cell<OptionU32>,
     searched_names: Cell<bool>,
     names: DomRefCell<Option<Box<NamedPrefix>>>,
@@ -114,6 +115,7 @@ impl HTMLCollection {
             cursor_indices: std::array::from_fn(|_| Cell::new(OptionU32::none())),
             next_cursor: Cell::new(false),
             tag_or_class: false,
+            tracks_membership: Cell::new(false),
             cached_length: Cell::new(OptionU32::none()),
             searched_names: Cell::new(false),
             names: Default::default(),
@@ -205,7 +207,6 @@ impl HTMLCollection {
     ) -> DomRoot<Self> {
         let mut collection = Self::new_inherited(root, filter);
         collection.tag_or_class = true;
-        collection.cached_version.set(root.tag_and_class_version());
         reflect_dom_object_with_cx(Box::new(collection), window, cx)
     }
 
@@ -226,14 +227,19 @@ impl HTMLCollection {
     fn validate_cache(&self) {
         // Clear the cache if the root version is different from our cached version
         let cached_version = self.cached_version.get();
-        let curr_version = if self.tag_or_class {
+        let curr_version = if self.tracks_membership.get() {
             self.root.tag_and_class_version()
         } else {
             self.root.inclusive_descendants_version()
         };
         if curr_version != cached_version {
-            // Default values for the cache
-            self.cached_version.set(curr_version);
+            // Only allocate root tracking for collections read again after a change.
+            // Switching counters still invalidates, even if their values coincide.
+            if self.tag_or_class && !self.tracks_membership.replace(true) {
+                self.cached_version.set(self.root.tag_and_class_version());
+            } else {
+                self.cached_version.set(curr_version);
+            }
             for (element, index) in self.cursor_elements.iter().zip(&self.cursor_indices) {
                 element.set(None);
                 index.set(OptionU32::none());
