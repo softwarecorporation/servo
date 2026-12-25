@@ -7,18 +7,15 @@
 interface HTMLObjectElement : HTMLElement {
   [HTMLConstructor] constructor();
 
-  // [CEReactions]
-  //         attribute DOMString data;
+  [CEReactions] attribute USVString data;
   [CEReactions]
            attribute DOMString type;
   // [CEReactions]
   //         attribute boolean typeMustMatch;
   [CEReactions] attribute DOMString name;
   readonly attribute HTMLFormElement? form;
-  // [CEReactions]
-  //         attribute DOMString width;
-  // [CEReactions]
-  //         attribute DOMString height;
+  [CEReactions] attribute DOMString width;
+  [CEReactions] attribute DOMString height;
   //readonly attribute Document? contentDocument;
   //readonly attribute WindowProxy? contentWindow;
 
