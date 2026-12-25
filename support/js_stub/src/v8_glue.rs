@@ -248,6 +248,20 @@ pub enum CallbackString {
     Utf16(Vec<u16>),
 }
 
+#[derive(Clone, Copy)]
+struct ReturnSlot {
+    ptr: *mut jsapi::JSVal,
+    rooted_object: bool,
+    // Sticky through callback exit, even if a conversion consumes the string.
+    touched_strings: bool,
+}
+
+impl ReturnSlot {
+    const fn new(ptr: *mut jsapi::JSVal) -> Self {
+        Self { ptr, rooted_object: false, touched_strings: false }
+    }
+}
+
 thread_local! {
     // The same collection can serve many consecutive indexed reads. Slot zero
     // holds its native receiver. Writes and temporary handle removal invalidate it.
@@ -256,43 +270,47 @@ thread_local! {
 
     // The native's return slot is unique and live through finish_native, even
     // when an argument getter re-enters a different native on this thread.
-    static RETURN_SLOT: std::cell::Cell<(*mut jsapi::JSVal, bool)> =
-        const { std::cell::Cell::new((ptr::null_mut(), false)) };
+    static RETURN_SLOT: std::cell::Cell<ReturnSlot> =
+        const { std::cell::Cell::new(ReturnSlot::new(ptr::null_mut())) };
     static RETURN_STRING: std::cell::Cell<Option<CallbackString>> = const { std::cell::Cell::new(None) };
     static SETTER_STRING: std::cell::Cell<Option<CallbackString>> = const { std::cell::Cell::new(None) };
 }
 
 pub(crate) fn with_return_slot<R>(slot: *mut jsapi::JSVal, f: impl FnOnce() -> R) -> R {
     struct Restore(
-        (*mut jsapi::JSVal, bool),
+        ReturnSlot,
         Option<CallbackString>,
         Option<CallbackString>,
     );
     impl Drop for Restore {
         fn drop(&mut self) {
-            SETTER_STRING.set(self.2.take());
-            RETURN_STRING.set(self.1.take());
-            let (slot, used) = RETURN_SLOT.replace(self.0);
-            if used {
+            let slot = RETURN_SLOT.replace(self.0);
+            if slot.touched_strings || self.0.touched_strings {
+                SETTER_STRING.set(self.2.take());
+                RETURN_STRING.set(self.1.take());
+            }
+            if slot.rooted_object {
                 LAST_RECEIVER.set(None);
-                OBJECT_MAP.with_borrow_mut(|map| map.remove(&(slot as usize)));
+                OBJECT_MAP.with_borrow_mut(|map| map.remove(&(slot.ptr as usize)));
             }
         }
     }
-    let _restore = Restore(
-        RETURN_SLOT.replace((slot, false)),
-        RETURN_STRING.take(),
-        SETTER_STRING.take(),
-    );
+    let parent = RETURN_SLOT.replace(ReturnSlot::new(slot));
+    let _restore = if parent.touched_strings {
+        Restore(parent, RETURN_STRING.take(), SETTER_STRING.take())
+    } else {
+        Restore(parent, None, None)
+    };
     f()
 }
 
 pub(crate) fn set_setter_string(value: CallbackString) {
+    RETURN_SLOT.set(ReturnSlot { touched_strings: true, ..RETURN_SLOT.get() });
     SETTER_STRING.set(Some(value));
 }
 
 pub fn take_setter_string(value: jsapi::HandleValue) -> Option<CallbackString> {
-    let slot = RETURN_SLOT.get().0;
+    let slot = RETURN_SLOT.get().ptr;
     if !slot.is_null() && slot.wrapping_add(2).cast_const() == value.ptr {
         return SETTER_STRING.take();
     }
@@ -302,7 +320,9 @@ pub fn take_setter_string(value: jsapi::HandleValue) -> Option<CallbackString> {
 /// Generated bindings write their final result directly to the callback's slot.
 /// Only that slot can use handle zero: other JSVals may outlive this call.
 pub(crate) fn set_string(mut rval: jsapi::MutableHandleValue, text: &str) {
-    if !rval.ptr.is_null() && rval.ptr == RETURN_SLOT.get().0 {
+    let slot = RETURN_SLOT.get();
+    if !rval.ptr.is_null() && rval.ptr == slot.ptr {
+        RETURN_SLOT.set(ReturnSlot { touched_strings: true, ..slot });
         RETURN_STRING.set(Some(CallbackString::Utf8(text.to_owned())));
         rval.set(jsapi::JSVal::from_string(ptr::null()));
     } else {
@@ -311,7 +331,9 @@ pub(crate) fn set_string(mut rval: jsapi::MutableHandleValue, text: &str) {
 }
 
 pub fn set_utf16_string(mut rval: jsapi::MutableHandleValue, units: &[u16]) {
-    if !rval.ptr.is_null() && rval.ptr == RETURN_SLOT.get().0 {
+    let slot = RETURN_SLOT.get();
+    if !rval.ptr.is_null() && rval.ptr == slot.ptr {
+        RETURN_SLOT.set(ReturnSlot { touched_strings: true, ..slot });
         RETURN_STRING.set(Some(CallbackString::Utf16(units.to_vec())));
         rval.set(jsapi::JSVal::from_string(ptr::null()));
     } else {
@@ -329,11 +351,12 @@ pub(crate) fn store_return_object(
     scope: &v8::PinScope,
     obj: v8::Local<v8::Object>,
 ) -> *mut jsapi::JSObject {
-    let (slot, used) = RETURN_SLOT.get();
-    if slot.is_null() || used {
+    let current = RETURN_SLOT.get();
+    let slot = current.ptr;
+    if slot.is_null() || current.rooted_object {
         return store_object(scope, obj);
     }
-    RETURN_SLOT.set((slot, true));
+    RETURN_SLOT.set(ReturnSlot { rooted_object: true, ..current });
     OBJECT_MAP.with_borrow_mut(|map| {
         map.insert(slot as usize, ObjectRecord {
             object: v8::Global::new(scope, obj),
@@ -346,7 +369,7 @@ pub(crate) fn store_return_object(
 }
 
 pub fn new_dictionary(rval: jsapi::MutableHandleValue) -> *mut jsapi::JSObject {
-    if rval.ptr != RETURN_SLOT.get().0 {
+    if rval.ptr != RETURN_SLOT.get().ptr {
         return js_new_object();
     }
     with_scope(|scope| store_return_object(scope, v8::Object::new(scope)))
@@ -1372,7 +1395,7 @@ pub fn sequence_to_jsval(values: Vec<jsapi::JSVal>) -> jsapi::JSVal {
 }
 
 pub(crate) fn set_sequence(mut rval: jsapi::MutableHandleValue, values: Vec<jsapi::JSVal>) {
-    let returning = !rval.ptr.is_null() && rval.ptr == RETURN_SLOT.get().0;
+    let returning = !rval.ptr.is_null() && rval.ptr == RETURN_SLOT.get().ptr;
     rval.set(sequence_value(values, returning));
 }
 
@@ -2610,7 +2633,7 @@ fn write_property_by_name(
         throw_error(false, &format!("Cannot redefine property: {name}"));
     }
     written == Some(true) &&
-        (obj == RETURN_SLOT.get().0.cast() || set_property_side_table(obj, name, val))
+        (obj == RETURN_SLOT.get().ptr.cast() || set_property_side_table(obj, name, val))
 }
 
 /// Defines `name` on `obj` as a data property.

@@ -238,7 +238,16 @@ mod tests {
         with_return_slot(&mut outer, || {
             write(&mut retained, "saved");
             let before = sizes();
+            with_return_slot(&mut inner, || {
+                write(&mut inner, "abandoned");
+            });
+            assert!(take_return_string().is_none());
             write(&mut outer, "é\0界");
+            with_return_slot(&mut inner, || {
+                let mut nested = JSVal::undefined();
+                with_return_slot(&mut nested, || write(&mut nested, "discarded"));
+                assert!(take_return_string().is_none());
+            });
             with_return_slot(&mut inner, || {
                 assert!(take_return_string().is_none());
                 // SAFETY: The slot lives through this call.
