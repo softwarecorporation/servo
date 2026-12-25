@@ -8776,6 +8776,7 @@ dependencies = [
  "wgpu-core",
  "wgpu-types",
  "x25519-dalek",
+ "xml",
  "xml5ever",
  "zeroize",
 ]

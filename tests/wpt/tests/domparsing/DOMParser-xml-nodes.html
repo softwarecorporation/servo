@@ -1,0 +1,66 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>XML parsing preserves node kinds and namespace scope</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+const parse = s => new DOMParser().parseFromString(s, 'application/xml');
+
+test(() => {
+  const doc = parse('<?xml version="1.0" encoding="UTF-16"?><?before data?><r>é<!--a--><![CDATA[<b>]]>😀</r>');
+  assert_equals(doc.childNodes.length, 2);
+  assert_equals(doc.firstChild.target, 'before');
+  assert_equals(doc.firstChild.data, 'data');
+  const root = doc.documentElement;
+  assert_array_equals(Array.from(root.childNodes, n => n.nodeType), [3, 8, 4, 3]);
+  assert_equals(root.textContent, 'é<b>😀');
+}, 'An encoding declaration does not reinterpret decoded text or become a processing instruction');
+
+test(() => {
+  const root = parse('<r xmlns="urn:r" xmlns:p="urn:one"><b xmlns="" xmlns:p="urn:two"><p:c p:a="v"/></b><p:d/></r>').documentElement;
+  const child = root.firstElementChild;
+  assert_equals(root.getAttribute('xmlns:p'), 'urn:one');
+  assert_equals(child.getAttribute('xmlns'), '');
+  assert_equals(child.namespaceURI, null);
+  assert_equals(child.firstElementChild.getAttributeNS('urn:two', 'a'), 'v');
+  assert_equals(root.lastElementChild.namespaceURI, 'urn:one');
+}, 'Default and prefixed bindings return to the enclosing scope after an end tag');
+
+test(() => {
+  const doc = parse('<!DOCTYPE r [<!ENTITY greeting "hi">]><r>&greeting; &amp; &#x1F600;</r>');
+  assert_equals(doc.documentElement.textContent, 'hi & 😀');
+  assert_equals(doc.doctype.name, 'r');
+}, 'Internal, predefined and numeric entities share the same text stream');
+
+test(() => {
+  const root = parse(`<r xmlns="" xmlns:z="urn:z" a="xmlns:p='>'" xmlns:a="urn:a"><s xmlns:z="urn:z"/><t/></r>`).documentElement;
+  assert_equals(root.getAttribute('xmlns'), '');
+  assert_false(root.hasAttribute('xmlns:p'));
+  assert_array_equals(root.getAttributeNames().filter(n => n.startsWith('xmlns:')), ['xmlns:z', 'xmlns:a']);
+  assert_equals(root.firstElementChild.getAttribute('xmlns:z'), 'urn:z');
+  assert_false(root.lastElementChild.hasAttribute('xmlns:z'));
+}, 'Explicit declarations survive even when redundant, without copying inherited declarations');
+
+for (const attrs of ['xmlns:p="urn:a" xmlns:p="urn:b"', 'xmlns="urn:a" xmlns="urn:a"',
+                     'xmlns:a="urn:a" xmlns:b="urn:a" a:key="1" b:key="2"',
+                     'xmlns:p="http://www.w3.org/XML/1998/namespace"',
+                     'xmlns:p="http://www.w3.org/2000/xmlns/"']) {
+  test(() => {
+    assert_not_equals(parse(`<r ${attrs}/>`).querySelector('parsererror'), null);
+  }, `Duplicate attributes and reserved bindings are rejected: ${attrs}`);
+}
+
+test(() => {
+  const doc = parse(`<!DOCTYPE r [<!ENTITY child "<p:s xmlns:p='urn:p'/>">]><r>&child;<t/></r>`);
+  const child = doc.documentElement.firstElementChild;
+  assert_equals(child.namespaceURI, 'urn:p');
+  assert_equals(child.getAttribute('xmlns:p'), 'urn:p');
+  assert_false(child.nextElementSibling.hasAttribute('xmlns:p'));
+}, 'Entity expansion does not steal namespace declarations from adjacent literal tags');
+
+test(() => {
+  const root = parse('<r a="1&#xA;2\t3\r\n4&#9;5">one\r\ntwo\rthree&#13;</r>').documentElement;
+  assert_equals(root.textContent, 'one\ntwo\nthree\r');
+  assert_equals(root.getAttribute('a'), '1\n2 3 4\t5');
+}, 'Line ending and attribute normalization precede character reference expansion');
+</script>

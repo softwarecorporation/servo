@@ -63,6 +63,10 @@ impl HTMLTemplateElement {
     pub(crate) fn set_contents(&self, document_fragment: Option<&DocumentFragment>) {
         self.contents.set(document_fragment);
     }
+
+    pub(crate) fn existing_contents(&self) -> Option<DomRoot<DocumentFragment>> {
+        self.contents.get()
+    }
 }
 
 #[expect(unused_doc_comments)]

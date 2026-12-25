@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+use html5ever::{LocalName, Namespace, QualName};
 use js::rust::HandleObject;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx};
 use script_traits::DocumentActivity;
@@ -17,11 +18,16 @@ use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentReadyState
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::TrustedHTMLOrString;
 use crate::dom::bindings::error::Fallible;
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::document::{Document, DocumentSource, HasBrowsingContext, IsHTMLDocument};
+use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
+use crate::dom::node::Node;
 use crate::dom::servoparser::ServoParser;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::window::Window;
+
+mod xml;
 
 #[dom_struct]
 pub(crate) struct DOMParser {
@@ -153,9 +159,24 @@ impl DOMParserMethods<crate::DomTypeHolder> for DOMParser {
                     doc.pipeline_id(),
                     doc.image_cache(),
                 );
-                // Step switch-1. Create an XML parser parser, associated with document,
-                // and with XML scripting support disabled.
-                ServoParser::parse_xml_document(cx, &document, Some(compliant_string), url, None);
+                // Parse with scripting disabled and discard the partial tree on error.
+                if xml::parse(cx, &document, compliant_string).is_err() {
+                    let error = Element::create(
+                        cx,
+                        QualName::new(
+                            None,
+                            Namespace::from("http://www.mozilla.org/newlayout/xml/parsererror.xml"),
+                            LocalName::from("parsererror"),
+                        ),
+                        None,
+                        &document,
+                        ElementCreator::ScriptCreated,
+                        CustomElementCreationMode::Asynchronous,
+                        None,
+                    );
+                    Node::string_replace_all(cx, "XML parsing error.".into(), error.upcast());
+                    Node::replace_all(cx, Some(error.upcast()), document.upcast());
+                }
                 document
             },
         };

@@ -1,0 +1,55 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>DOMParser XML unclosed elements and well-formed controls</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+const parsererrorNS = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
+const parser = new DOMParser();
+for (const type of ["text/xml", "application/xml", "application/xhtml+xml", "image/svg+xml"]) {
+  for (const input of ["<foo>", "<foo><bar/>", "<foo><bar></bar>",
+                       '<!DOCTYPE foo><!--before--><?before data?><foo>']) {
+    test(() => {
+      const doc = parser.parseFromString(input, type);
+      assert_equals(doc.documentElement.namespaceURI, parsererrorNS);
+      assert_equals(doc.documentElement.localName, "parsererror");
+      assert_equals(doc.documentElement.tagName, "parsererror");
+      assert_equals(doc.getElementsByTagNameNS(parsererrorNS, "parsererror").length, 1);
+      assert_equals(doc.childNodes.length, 1, "Discard the entire partial document");
+      assert_not_equals(doc.documentElement.textContent, "");
+      assert_equals(doc.contentType, type);
+      assert_equals(doc.URL, document.URL);
+      assert_false(doc instanceof XMLDocument);
+    }, `Unclosed XML: ${type}: ${input}`);
+  }
+
+  for (const [input, namespace, name] of [
+    ["<foo/>", null, "foo"],
+    ["<foo></foo>", null, "foo"],
+    ["<foo><bar/></foo>", null, "foo"],
+    ["<foo><bar></bar></foo>", null, "foo"],
+    ['<p:foo xmlns:p="urn:example"><p:bar/></p:foo>', "urn:example", "foo"],
+    ['<foo xmlns="http://www.w3.org/1999/xhtml"><br/></foo>',
+     "http://www.w3.org/1999/xhtml", "foo"],
+    ['<svg xmlns="http://www.w3.org/2000/svg"><g/></svg>',
+     "http://www.w3.org/2000/svg", "svg"],
+    ["<foo><![CDATA[<bar>]]></foo>", null, "foo"],
+    ["<!DOCTYPE foo><!--before--><?before data?><foo></foo><!--after-->", null, "foo"],
+    ["<parsererror/>", null, "parsererror"],
+    [`<parsererror xmlns="${parsererrorNS}">literal</parsererror>`, parsererrorNS, "parsererror"],
+  ]) {
+    test(() => {
+      const doc = parser.parseFromString(input, type);
+      assert_equals(doc.documentElement.namespaceURI, namespace);
+      assert_equals(doc.documentElement.localName, name);
+      assert_equals(doc.contentType, type);
+      if (namespace === parsererrorNS) {
+        assert_equals(doc.documentElement.textContent, "literal", "Preserve a literal parsererror");
+      }
+      const serialized = new XMLSerializer().serializeToString(doc);
+      assert_equals(new XMLSerializer().serializeToString(parser.parseFromString(serialized, type)),
+                    serialized, "The valid document remains round-trippable");
+    }, `Well-formed XML control: ${type}: ${input}`);
+  }
+}
+</script>

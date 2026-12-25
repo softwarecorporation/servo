@@ -110,7 +110,6 @@ use crate::dom::node::virtualmethods::{VirtualMethods, vtable_for};
 use crate::dom::pointerevent::{PointerEvent, PointerId};
 use crate::dom::range::WeakRangeVec;
 use crate::dom::raredata::NodeRareData;
-use crate::dom::servoparser::html::HtmlSerialize;
 use crate::dom::servoparser::serialize_html_fragment;
 use crate::dom::shadowroot::{IsUserAgentWidget, ShadowRoot};
 use crate::dom::text::Text;
@@ -3344,24 +3343,7 @@ impl Node {
         &self,
         traversal_scope: xml_serialize::TraversalScope,
     ) -> Fallible<DOMString> {
-        let mut writer = vec![];
-        xml_serialize::serialize(
-            &mut writer,
-            &HtmlSerialize::new(self),
-            xml_serialize::SerializeOpts { traversal_scope },
-        )
-        .map_err(|error| {
-            error!("Cannot serialize node: {error}");
-            Error::InvalidState(None)
-        })?;
-
-        // FIXME(ajeffrey): Directly convert UTF8 to DOMString
-        let string = DOMString::from(String::from_utf8(writer).map_err(|error| {
-            error!("Cannot serialize node: {error}");
-            Error::InvalidState(None)
-        })?);
-
-        Ok(string)
+        crate::dom::xmlserializer::serialize_xml(self, traversal_scope)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#fragment-serializing-algorithm-steps>
@@ -3385,7 +3367,7 @@ impl Node {
         }
 
         // Step 3. Return the XML serialization of node given require well-formed.
-        // TODO: xml5ever doesn't seem to want require_well_formed
+        // TODO: The XML serializer does not yet implement require_well_formed.
         let _ = require_well_formed;
         self.xml_serialize(xml_serialize::TraversalScope::ChildrenOnly(None))
     }

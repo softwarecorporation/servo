@@ -1,0 +1,150 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Native XML serialization traversal and namespaces</title>
+<link rel="help" href="https://w3c.github.io/DOM-Parsing/#xml-serialization">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+const XMLNS = 'http://www.w3.org/2000/xmlns/';
+const HTML = 'http://www.w3.org/1999/xhtml';
+const serialize = node => new XMLSerializer().serializeToString(node);
+const xmlDocument = () => document.implementation.createDocument(null, 'root');
+const parse = source => new DOMParser().parseFromString(source, 'application/xml');
+
+test(() => {
+  const doc = xmlDocument();
+  doc.documentElement.appendChild(doc.createCDATASection('<tag>&\n'));
+  doc.documentElement.appendChild(doc.createTextNode('<&>'));
+  doc.documentElement.appendChild(doc.createCDATASection('tail'));
+  assert_equals(serialize(doc), '<root><![CDATA[<tag>&\n]]>&lt;&amp;&gt;<![CDATA[tail]]></root>');
+}, 'CDATA stays distinct from escaped Text nodes');
+
+test(() => {
+  const source = '<root xmlns="urn:r" xmlns:p="urn:p"><p:child p:key="v"><![CDATA[<x>&]]></p:child></root>';
+  assert_equals(serialize(parse(source)), source);
+}, 'Parser namespace declarations, prefixes, and CDATA round trip');
+
+test(() => {
+  const doc = xmlDocument();
+  const root = doc.documentElement;
+  root.setAttribute('value', '&<>"\t\n\r');
+  root.appendChild(doc.createTextNode('\u00a0<&>'));
+  const result = serialize(root);
+  assert_true(result.endsWith('>\u00a0&lt;&amp;&gt;</root>'));
+  assert_equals(parse(result).documentElement.getAttribute('value'), '&<>"\t\n\r');
+}, 'XML attribute whitespace uses references and XML text leaves NBSP intact');
+
+test(() => {
+  const img = document.createElement('img');
+  img.appendChild(document.createElement('style'));
+  img.appendChild(document.createTextNode('<&>'));
+  assert_equals(serialize(img), '<img xmlns="' + HTML + '"><style></style>&lt;&amp;&gt;</img>');
+}, 'HTML void elements with children serialize their children and end tag');
+
+test(() => {
+  const fragment = document.createDocumentFragment();
+  fragment.appendChild(document.createElement('br'));
+  fragment.appendChild(document.createElement('div'));
+  assert_equals(serialize(fragment), '<br xmlns="' + HTML + '" /><div xmlns="' + HTML + '"></div>');
+}, 'Empty HTML void and non-void elements differ and sibling namespaces are independent');
+
+test(() => {
+  const template = document.createElement('template');
+  const nested = document.createElement('template');
+  nested.content.appendChild(document.createTextNode('<&>'));
+  template.content.appendChild(nested);
+  assert_equals(serialize(template), '<template xmlns="' + HTML + '"><template>&lt;&amp;&gt;</template></template>');
+}, 'Nested HTML template content is traversed instead of ordinary child nodes');
+
+test(() => {
+  const doc = xmlDocument();
+  const root = doc.documentElement;
+  const namespaced = doc.createElementNS('urn:one', 'one');
+  namespaced.appendChild(doc.createElementNS(null, 'none'));
+  root.appendChild(namespaced);
+  root.appendChild(doc.createElementNS('urn:one', 'two'));
+  assert_equals(serialize(root), '<root><one xmlns="urn:one"><none xmlns=""/></one><two xmlns="urn:one"/></root>');
+}, 'Default namespaces reset for unnamespaced descendants and are restored for siblings');
+
+test(() => {
+  const doc = xmlDocument();
+  const root = doc.documentElement;
+  root.setAttributeNS('urn:attr', 'p:key', 'v');
+  root.setAttributeNS(XMLNS, 'xmlns:p', 'urn:other');
+  const reparsed = parse(serialize(root)).documentElement;
+  assert_equals(reparsed.getAttributeNS('urn:attr', 'key'), 'v');
+  assert_equals(reparsed.lookupNamespaceURI('p'), 'urn:other');
+}, 'An attribute sees conflicting namespace declarations later in the attribute list');
+
+test(() => {
+  const doc = xmlDocument();
+  const root = doc.documentElement;
+  root.setAttributeNS(XMLNS, 'xmlns:p', 'urn:one');
+  root.setAttributeNS(XMLNS, 'xmlns:q', 'urn:one');
+  const child = doc.createElementNS(null, 'child');
+  child.setAttributeNS(XMLNS, 'xmlns:q', 'urn:two');
+  child.setAttributeNS('urn:one', 'key', 'v');
+  root.appendChild(child);
+  const reparsed = parse(serialize(root));
+  assert_equals(reparsed.documentElement.firstChild.getAttributeNS('urn:one', 'key'), 'v');
+}, 'A shadowed prefix is not reused for its old namespace');
+
+test(() => {
+  const doc = xmlDocument();
+  const root = doc.documentElement;
+  root.setAttributeNS(XMLNS, 'xmlns:ns1', 'urn:one');
+  root.setAttributeNS('urn:two', 'key', 'v');
+  const result = serialize(root);
+  assert_equals(parse(result).documentElement.lookupNamespaceURI('ns1'), 'urn:one');
+  assert_equals(parse(result).documentElement.getAttributeNS('urn:two', 'key'), 'v');
+}, 'Generated prefixes do not duplicate declarations already on the element');
+
+test(() => {
+  const doc = xmlDocument();
+  const root = doc.documentElement;
+  root.appendChild(doc.createElementNS('http://www.w3.org/XML/1998/namespace', 'foo'));
+  assert_equals(serialize(root), '<root><xml:foo/></root>');
+}, 'The XML namespace always has its predefined prefix');
+
+test(() => {
+  const doc = xmlDocument();
+  doc.insertBefore(doc.createProcessingInstruction('before', ''), doc.documentElement);
+  doc.insertBefore(document.implementation.createDocumentType('root', 'pub', 'sys'), doc.documentElement);
+  doc.appendChild(doc.createComment('after'));
+  assert_equals(serialize(doc), '<?before ?><!DOCTYPE root PUBLIC "pub" "sys"><root/><!--after-->');
+}, 'Document traversal retains processing instructions, doctype IDs, and comments');
+
+test(() => {
+  const doc = xmlDocument();
+  assert_equals(serialize(doc.createAttribute('name')), '');
+}, 'Standalone attributes serialize to the empty string');
+
+test(() => {
+  const doc = xmlDocument();
+  const root = doc.documentElement;
+  const child = doc.createElementNS('urn:child', 'p:child');
+  child.appendChild(doc.createCDATASection('value<&'));
+  root.appendChild(child);
+  assert_equals(root.innerHTML, '<p:child xmlns:p="urn:child"><![CDATA[value<&]]></p:child>');
+  assert_equals(root.outerHTML, '<root><p:child xmlns:p="urn:child"><![CDATA[value<&]]></p:child></root>');
+}, 'XML innerHTML and outerHTML use the native serializer too');
+
+test(() => {
+  const root = parse('<r><é><a/><b/></é><outside/></r>').documentElement;
+  assert_equals(serialize(root.firstChild), '<é><a/><b/></é>');
+  assert_equals(root.innerHTML, '<é><a/><b/></é><outside/>');
+}, 'A subtree stops at its root while a fragment includes all siblings');
+
+test(() => {
+  const doc = xmlDocument();
+  const root = doc.documentElement;
+  let current = root;
+  const depth = 4096;
+  for (let index = 0; index < depth; ++index) {
+    const child = doc.createElementNS(null, 'n');
+    current.appendChild(child);
+    current = child;
+  }
+  assert_equals(serialize(root), '<root>' + '<n>'.repeat(depth - 1) + '<n/>' + '</n>'.repeat(depth - 1) + '</root>');
+}, 'Deep XML serialization uses an explicit traversal stack');
+</script>
