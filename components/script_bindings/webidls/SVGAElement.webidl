@@ -6,6 +6,7 @@
 [Exposed=Window]
 interface SVGAElement : SVGGraphicsElement {
   [SameObject] readonly attribute SVGAnimatedString href;
+  [SameObject] readonly attribute SVGAnimatedString target;
   attribute DOMString hreflang;
   attribute DOMString type;
   attribute DOMString rel;

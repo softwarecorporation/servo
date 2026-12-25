@@ -3,12 +3,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use html5ever::{LocalName, Prefix, local_name};
+use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::JSContext;
 use js::rust::HandleObject;
 use style::attr::AttrValue;
 use stylo_atoms::Atom;
 
+use crate::dom::activation::Activatable;
 use crate::dom::bindings::codegen::Bindings::SVGAElementBinding::SVGAElementMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
@@ -16,15 +17,19 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::domtokenlist::DOMTokenList;
 use crate::dom::element::Element;
+use crate::dom::event::Event;
+use crate::dom::eventtarget::EventTarget;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::svg::svganimatedstring::SVGAnimatedString;
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+use crate::links::{LinkRelations, follow_hyperlink};
 
 #[dom_struct]
 pub(crate) struct SVGAElement {
     svggraphicselement: SVGGraphicsElement,
     href: MutNullableDom<SVGAnimatedString>,
+    target: MutNullableDom<SVGAnimatedString>,
     rel_list: MutNullableDom<DOMTokenList>,
 }
 
@@ -37,6 +42,7 @@ impl SVGAElement {
         SVGAElement {
             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
             href: Default::default(),
+            target: Default::default(),
             rel_list: Default::default(),
         }
     }
@@ -75,7 +81,13 @@ impl VirtualMethods for SVGAElement {
 
 impl SVGAElementMethods<crate::DomTypeHolder> for SVGAElement {
     fn Href(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedString> {
-        self.href.or_init(|| SVGAnimatedString::new(cx, self.upcast()))
+        self.href
+            .or_init(|| SVGAnimatedString::new(cx, self.upcast()))
+    }
+
+    fn Target(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedString> {
+        self.target
+            .or_init(|| SVGAnimatedString::for_attribute(cx, self.upcast(), local_name!("target")))
     }
 
     make_getter!(Hreflang, "hreflang");
@@ -106,5 +118,23 @@ impl SVGAElementMethods<crate::DomTypeHolder> for SVGAElement {
                 ]),
             )
         })
+    }
+}
+
+impl Activatable for SVGAElement {
+    fn as_element(&self) -> &Element {
+        self.upcast()
+    }
+
+    fn is_instance_activatable(&self) -> bool {
+        let element = self.as_element();
+        element.has_attribute(&local_name!("href")) ||
+            element.with_attribute(&ns!(xlink), &local_name!("href"), |_| ()).is_some()
+    }
+
+    /// <https://svgwg.org/svg2-draft/linking.html#AElement>
+    fn activation_behavior(&self, cx: &mut JSContext, _event: &Event, _target: &EventTarget) {
+        let element = self.as_element();
+        follow_hyperlink(cx, element, LinkRelations::for_element(element), None);
     }
 }
