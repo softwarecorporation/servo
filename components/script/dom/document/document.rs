@@ -331,22 +331,6 @@ pub(crate) enum DeclarativeRefresh {
     CreatedAfterLoad,
 }
 
-#[derive(JSTraceable, MallocSizeOf, PartialEq)]
-#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
-struct PendingScrollEvent {
-    /// The target of this pending scroll event.
-    target: Dom<EventTarget>,
-    /// The kind of event.
-    #[no_trace]
-    event: Atom,
-}
-
-impl PendingScrollEvent {
-    fn equivalent(&self, target: &EventTarget, event: &Atom) -> bool {
-        &*self.target == target && self.event == *event
-    }
-}
-
 /// Reasons why a [`Document`] might need a rendering update that is otherwise
 /// untracked via other [`Document`] properties.
 #[derive(Clone, Copy, Debug, Default, JSTraceable, MallocSizeOf)]
@@ -662,9 +646,8 @@ pub(crate) struct Document {
     /// The node that is currently highlighted by the devtools
     highlighted_dom_node: MutNullableDom<Node>,
     /// <https://drafts.csswg.org/cssom-view/#document-pending-scroll-events>
-    /// > Each Document has an associated list of pending scroll events, which stores
-    /// > pairs of (EventTarget, DOMString), initially empty.
-    pending_scroll_events: DomRefCell<Vec<PendingScrollEvent>>,
+    /// Synchronous scrolling queues one scroll and one scrollend per target.
+    pending_scroll_events: DomRefCell<Vec<Dom<EventTarget>>>,
     /// Other reasons that a rendering update might be required for this [`Document`].
     rendering_update_reasons: Cell<RenderingUpdateReason>,
     /// Whether or not this [`Document`] is waiting on canvas image updates. If it is
@@ -1526,84 +1509,22 @@ impl Document {
 
     /// <https://drafts.csswg.org/cssom-view/#document-run-the-scroll-steps>
     pub(crate) fn run_the_scroll_steps(&self, cx: &mut JSContext) {
-        // Step 1: For each scrolling box `box` that was scrolled:
-        //
-        // Note: Since scrolling is currently synchronous (no scroll animations /
-        // smooth scrolling), we consider any box event target that had a scroll
-        // event to be a box that scrolled. Once scrolling is asynchronous this
-        // should reflect scrolling targets which have finished their scroll
-        // animation.
-        let boxes_that_were_scrolled: Vec<_> = self
-            .pending_scroll_events
-            .borrow()
-            .iter()
-            .filter_map(|pending_event| {
-                if &*pending_event.event == "scroll" {
-                    Some(pending_event.target.as_rooted())
+        // All scrolls are synchronous, so the completed targets are precisely
+        // the queued targets. Take them before dispatch so listeners queue new
+        // scrolls for the next rendering update.
+        if !self.has_pending_scroll_events() {
+            return;
+        }
+        rooted_vec!(let targets <- self.pending_scroll_events.take().into_iter());
+        for event in [Atom::from("scroll"), Atom::from("scrollend")] {
+            for target in targets.iter() {
+                if target.is::<Document>() {
+                    target.fire_bubbling_event(cx, event.clone());
                 } else {
-                    None
+                    target.fire_event(cx, event.clone());
                 }
-            })
-            .collect();
-
-        for target in boxes_that_were_scrolled.into_iter() {
-            // Step 1.1: If box belongs to a viewport, let doc be the viewport’s associated
-            // Document and target be the viewport. If box belongs to a VisualViewport,
-            // let doc be the VisualViewport’s associated document and target be the
-            // VisualViewport. Otherwise, box belongs to an element and let doc be the
-            // element’s node document and target be the element.
-            let Some(element) = target.downcast::<Element>() else {
-                continue;
-            };
-            let document = element.owner_document();
-
-            // Step 1.2: If box belongs to a snap container, snapcontainer, run the
-            // update scrollsnapchange targets steps for snapcontainer.
-            // TODO: Implement this.
-
-            // Step 1.3: If (target, "scrollend") is already in doc’s pending scroll
-            // events, abort these steps.
-            let mut pending_scroll_events = document.pending_scroll_events.borrow_mut();
-            let event = "scrollend".into();
-            if pending_scroll_events
-                .iter()
-                .any(|existing| existing.equivalent(&target, &event))
-            {
-                continue;
-            }
-
-            // > Step 1.4: Append (target, "scrollend") to doc’s pending scroll events.
-            pending_scroll_events.push(PendingScrollEvent {
-                target: target.as_traced(),
-                event: "scrollend".into(),
-            });
-        }
-
-        // Step 2: For each item (target, type) in doc’s pending scroll events, in
-        // the order they were added to the list, run these substeps:
-        rooted_vec!(let pending_scroll_events <- self.pending_scroll_events.take().into_iter());
-        for pending_event in pending_scroll_events.iter() {
-            // Step 2.1: If target is a Document, and type is "scroll" or "scrollend",
-            // fire an event named type that bubbles at target.
-            let event = pending_event.event.clone();
-            if pending_event.target.is::<Document>() {
-                pending_event.target.fire_bubbling_event(cx, event);
-            }
-            // Step 2.2: Otherwise, if type is "scrollsnapchange", then:
-            //  ....
-            // TODO: Implement this.
-            // Step 2.3: Otherwise, if type is "scrollsnapchanging", then:
-            //  ...
-            // TODO: Implement this.
-            //
-            // Step 2.4: Otherwise, fire an event named type at target.
-            else {
-                pending_event.target.fire_event(cx, event);
             }
         }
-
-        // Step 3. Empty doc’s pending scroll events.
-        // Note: This is done above.
     }
 
     /// <https://drafts.csswg.org/cssom-view/#scrolling-events>
@@ -1632,24 +1553,10 @@ impl Document {
     pub(crate) fn finish_handle_scroll_event(&self, event_target: &EventTarget) {
         // Step 3.
         // > If the element is already in doc’s pending scroll event targets, abort these steps.
-        let event = "scroll".into();
-        if self
-            .pending_scroll_events
-            .borrow()
-            .iter()
-            .any(|existing| existing.equivalent(event_target, &event))
-        {
-            return;
+        let mut targets = self.pending_scroll_events.borrow_mut();
+        if !targets.iter().any(|existing| &**existing == event_target) {
+            targets.push(Dom::from_ref(event_target));
         }
-
-        // Step 4.
-        // > Append the element to doc’s pending scroll event targets.
-        self.pending_scroll_events
-            .borrow_mut()
-            .push(PendingScrollEvent {
-                target: Dom::from_ref(event_target),
-                event: "scroll".into(),
-            });
     }
 
     // https://dom.spec.whatwg.org/#converting-nodes-into-a-node

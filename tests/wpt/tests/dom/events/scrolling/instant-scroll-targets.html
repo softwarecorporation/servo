@@ -1,0 +1,32 @@
+<!doctype html>
+<title>Instant scroll coalescing across document and element targets</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#scrolling-events">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>body {height:300vh} div#box {height:50px; overflow:auto} p {height:500px}</style>
+<div id="box"><p></p></div>
+<script>
+promise_test(async t => {
+  const frame = () => new Promise(requestAnimationFrame);
+  await frame();
+  const box = document.getElementById('box');
+  const events = new Map([[window, []], [box, []]]);
+  for (const [target, seen] of events) {
+    for (const type of ['scroll', 'scrollend']) {
+      const listener = e => {
+        seen.push([e.target === document ? 'document' : e.target.id, type, e.bubbles].join(':'));
+      };
+      target.addEventListener(type, listener);
+      t.add_cleanup(() => target.removeEventListener(type, listener));
+    }
+  }
+  scrollTo(0, 30);
+  box.scrollTop = 19;
+  scrollTo(0, 49);
+  box.scrollTop = 32;
+  await frame();
+  await frame();
+  assert_array_equals(events.get(window), ['document:scroll:true', 'document:scrollend:true']);
+  assert_array_equals(events.get(box), ['box:scroll:false', 'box:scrollend:false']);
+}, 'Instant scrolls coalesce per target and only document events bubble');
+</script>
