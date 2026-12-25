@@ -1,0 +1,39 @@
+<!doctype html>
+<title>Offset dimensions use the untransformed border box</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetwidth">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const position of ['relative', 'sticky', 'absolute', 'fixed']) {
+  test(t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    host.style.cssText = 'width:182px; transform:scale(2); height:80px; overflow:hidden';
+    const child = host.appendChild(document.createElement('div'));
+    child.style.cssText = `position:${position};top:3px;width:50%;height:19px;padding:3px 7px;border:2px solid`;
+    const check = (w, h) => assert_array_equals([child.offsetWidth, child.offsetHeight], [w, h]);
+    check(109, 29);
+    host.style.width = '240px';
+    check(138, 29);
+    assert_equals(child.getBoundingClientRect().width, 276);
+    host.style.display = 'none';
+    check(0, 0);
+    host.style.display = 'block';
+    check(138, 29);
+    child.remove();
+    check(0, 0);
+  }, `Unscaled border dimensions of a ${position} child after resize and removal`);
+}
+test(t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  host.style.cssText = 'width:100px;font:16px/20px monospace';
+  host.innerHTML = '<span>longer<br>x</span>';
+  const span = host.firstChild;
+  const rects = span.getClientRects();
+  assert_greater_than_equal(rects.length, 2);
+  assert_equals(span.offsetWidth, Math.round(rects[0].width));
+  assert_equals(span.offsetHeight, Math.round(rects[rects.length - 1].bottom - rects[0].top));
+}, 'An inline split across lines includes both fragments');
+</script>

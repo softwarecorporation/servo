@@ -27,7 +27,7 @@ use atomic_refcell::AtomicRefCell;
 use background_hang_monitor_api::BackgroundHangMonitorRegister;
 use bitflags::bitflags;
 use embedder_traits::{Cursor, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails};
-use euclid::{Point2D, Rect};
+use euclid::{Point2D, Rect, Size2D};
 use fonts::{FontContext, TextByteRange, WebFontDocumentContext};
 pub use layout_damage::LayoutDamage;
 pub use layout_dom::{
@@ -385,6 +385,7 @@ pub trait Layout {
     fn query_current_css_zoom(&self, node: TrustedNodeAddress) -> f32;
     fn query_element_inner_outer_text(&self, node: TrustedNodeAddress) -> String;
     fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse;
+    fn query_offset_size(&self, node: TrustedNodeAddress) -> Size2D<Au, CSSPixel>;
     /// Query the scroll container for the given node. If node is `None`, the scroll container for
     /// the viewport is returned.
     fn query_scroll_container(
@@ -576,6 +577,7 @@ pub enum QueryMsg {
     InnerWindowDimensionsQuery,
     NodesFromPointQuery,
     OffsetParentQuery,
+    OffsetSizeQuery,
     ScrollParentQuery,
     ResolvedFontStyleQuery,
     /// A style query, with an optional [`PropertyId`], used to limit the phases

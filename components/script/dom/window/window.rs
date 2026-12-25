@@ -3142,6 +3142,13 @@ impl Window {
             .and_then(|iframe| iframe.size)
     }
 
+    pub(crate) fn offset_size_query(&self, node: &Node) -> Size2D<Au, CSSPixel> {
+        self.layout_reflow(QueryMsg::OffsetSizeQuery);
+        self.layout
+            .borrow()
+            .query_offset_size(node.to_trusted_node_address())
+    }
+
     #[expect(unsafe_code)]
     pub(crate) fn offset_parent_query(
         &self,

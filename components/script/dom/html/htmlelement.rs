@@ -601,20 +601,18 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetwidth>
     fn OffsetWidth(&self) -> i32 {
-        let node = self.upcast::<Node>();
-        let window = self.owner_window();
-        let (_, rect) = window.offset_parent_query(node);
-
-        rect.size.width.to_nearest_px()
+        self.owner_window()
+            .offset_size_query(self.upcast())
+            .width
+            .to_nearest_px()
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetheight>
     fn OffsetHeight(&self) -> i32 {
-        let node = self.upcast::<Node>();
-        let window = self.owner_window();
-        let (_, rect) = window.offset_parent_query(node);
-
-        rect.size.height.to_nearest_px()
+        self.owner_window()
+            .offset_size_query(self.upcast())
+            .height
+            .to_nearest_px()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-innertext-idl-attribute>
