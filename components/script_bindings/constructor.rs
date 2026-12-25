@@ -120,9 +120,10 @@ pub(crate) unsafe fn create_namespace_interface_objects<D: DomTypes>(
 ) {
     rooted!(&in(cx) let mut proto: *mut JSObject = std::ptr::null_mut());
     if init.is_proto_hack {
-        proto.set(GetRealmObjectPrototype(cx));
-    } else {
+        // The console namespace has an extra empty object in its prototype chain.
         proto.set(JS_NewPlainObject(cx));
+    } else {
+        proto.set(GetRealmObjectPrototype(cx));
     }
 
     assert!(!proto.is_null());

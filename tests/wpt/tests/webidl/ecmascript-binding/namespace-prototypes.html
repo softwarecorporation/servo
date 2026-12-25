@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Namespace prototypes use the namespace's own realm</title>
+<link rel="help" href="https://webidl.spec.whatwg.org/#es-namespaces">
+<link rel="help" href="https://console.spec.whatwg.org/#console-namespace">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<iframe></iframe>
+<script>
+for (const realm of [window, frames[0]]) {
+  const name = realm === window ? 'window' : 'iframe';
+  test(() => {
+    assert_equals(Object.getPrototypeOf(realm.CSS), realm.Object.prototype);
+    assert_equals(realm.CSS, realm.CSS);
+  }, `CSS inherits directly from Object.prototype in the ${name}`);
+
+  test(() => {
+    const proto = Object.getPrototypeOf(realm.console);
+    assert_array_equals(Reflect.ownKeys(proto), []);
+    assert_equals(Object.getPrototypeOf(proto), realm.Object.prototype);
+  }, `console has an extra empty prototype in the ${name}`);
+}
+</script>
