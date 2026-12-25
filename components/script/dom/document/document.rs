@@ -68,6 +68,7 @@ use servo_constellation_traits::{NavigationHistoryBehavior, ScriptToConstellatio
 use servo_media::{ClientContextId, ServoMedia};
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use style::attr::AttrValue;
+use style::color::AbsoluteColor;
 use style::context::QuirksMode;
 use style::dom::OpaqueNode;
 use style::invalidation::element::restyle_hints::RestyleHint;
@@ -494,6 +495,9 @@ pub(crate) struct Document {
     /// Information on elements needing restyle to ship over to layout when the
     /// time comes.
     pending_restyles: DomRefCell<FxHashMap<Dom<Element>, NoTrace<PendingRestyle>>>,
+    #[no_trace]
+    body_link_colors: Cell<(Option<AbsoluteColor>, Option<AbsoluteColor>)>,
+    body_link_colors_dirty: Cell<bool>,
     /// A collection of reasons that the [`Document`] needs to be restyled at the next
     /// opportunity for a reflow. If this is empty, then the [`Document`] does not need to
     /// be restyled.
@@ -3757,6 +3761,11 @@ pub(crate) enum DocumentSource {
 }
 
 impl<'dom> LayoutDom<'dom, Document> {
+    pub(crate) fn link_color(self, active: bool) -> Option<AbsoluteColor> {
+        let (link, alink) = self.unsafe_get().body_link_colors.get();
+        if active { alink.or(link) } else { link }
+    }
+
     #[inline]
     pub(crate) fn is_html_document_for_layout(&self) -> bool {
         self.unsafe_get().is_html_document
@@ -3976,6 +3985,8 @@ impl Document {
             target_base_element: Default::default(),
             appropriate_template_contents_owner_document: Default::default(),
             pending_restyles: DomRefCell::new(FxHashMap::default()),
+            body_link_colors: Cell::default(),
+            body_link_colors_dirty: Cell::new(false),
             needs_restyle: Cell::new(RestyleReason::DOMChanged),
             origin: DomRefCell::new(origin),
             referrer,
@@ -4971,7 +4982,29 @@ impl Document {
         self.name_map.get_all(cx.no_gc(), self.upcast(), name)
     }
 
+    pub(crate) fn invalidate_body_link_colors(&self) {
+        self.body_link_colors_dirty.set(true);
+    }
+
     pub(crate) fn drain_pending_restyles(&self) -> Vec<(TrustedNodeAddress, PendingRestyle)> {
+        // Resolve the effective body once after tree mutations, not once per link in layout.
+        if self.body_link_colors_dirty.replace(false) {
+            let body = self.GetBody().filter(|body| body.is::<HTMLBodyElement>());
+            let color = |name: &LocalName| {
+                body.as_ref()?
+                    .upcast::<Element>()
+                    .with_attribute(&ns!(), name, |attr| attr.value().as_color().copied())
+                    .flatten()
+            };
+            let colors = (color(&local_name!("link")), color(&local_name!("alink")));
+            if self.body_link_colors.replace(colors) != colors &&
+                let Some(root) = self.GetDocumentElement()
+            {
+                self.ensure_pending_restyle(&root)
+                    .hint
+                    .insert(RestyleHint::restyle_subtree());
+            }
+        }
         self.pending_restyles
             .borrow_mut()
             .drain()

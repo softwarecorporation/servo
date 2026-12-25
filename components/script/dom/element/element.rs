@@ -1217,8 +1217,11 @@ impl<'dom> LayoutDom<'dom, Element> {
         }
     }
 
-    pub(crate) fn synthesize_presentational_hints_for_legacy_attributes<V>(self, hints: &mut V)
-    where
+    pub(crate) fn synthesize_presentational_hints_for_legacy_attributes<V>(
+        self,
+        is_link: bool,
+        hints: &mut V,
+    ) where
         V: Push<ApplicableDeclarationBlock>,
     {
         let document = self.upcast::<Node>().owner_doc_for_layout();
@@ -1270,7 +1273,9 @@ impl<'dom> LayoutDom<'dom, Element> {
             ));
         }
 
-        let color = if let Some(this) = self.downcast::<HTMLFontElement>() {
+        let color = if is_link {
+            document.link_color(self.get_state_for_layout().contains(ElementState::ACTIVE))
+        } else if let Some(this) = self.downcast::<HTMLFontElement>() {
             this.get_color()
         } else if let Some(this) = self.downcast::<HTMLBodyElement>() {
             // https://html.spec.whatwg.org/multipage/#the-page:the-body-element-20
@@ -5237,6 +5242,11 @@ impl Element {
         {
             let document = self.owner_document();
             let mut entry = document.ensure_pending_restyle(self);
+            if which.contains(ElementState::ACTIVE) &&
+                matches!(*self.local_name(), local_name!("a") | local_name!("area"))
+            {
+                entry.hint.insert(RestyleHint::RESTYLE_SELF);
+            }
             if entry.snapshot.is_none() {
                 entry.snapshot = Some(Snapshot::new());
             }

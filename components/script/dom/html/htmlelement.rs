@@ -1234,6 +1234,9 @@ impl VirtualMethods for HTMLElement {
             .attribute_mutated(cx, attr, mutation);
         let element = self.as_element();
         match (attr.local_name(), mutation) {
+            (&local_name!("link") | &local_name!("alink"), _) if self.is_body_or_frameset() => {
+                self.owner_document().invalidate_body_link_colors();
+            },
             (&local_name!("accesskey"), ..) => {
                 self.update_assigned_access_key();
             },
@@ -1298,6 +1301,10 @@ impl VirtualMethods for HTMLElement {
             super_type.bind_to_tree(cx, context);
         }
 
+        if self.is_body_or_frameset() && context.tree_is_in_a_document_tree {
+            self.owner_document().invalidate_body_link_colors();
+        }
+
         // Binding to a tree can disable a form control if one of the new
         // ancestors is a fieldset.
         let element = self.as_element();
@@ -1324,6 +1331,9 @@ impl VirtualMethods for HTMLElement {
     fn unbind_from_tree(&self, cx: &mut js::context::JSContext, context: &UnbindContext) {
         // 1. Let document be removedNode's node document.
         let document = self.owner_document();
+        if self.is_body_or_frameset() {
+            document.invalidate_body_link_colors();
+        }
 
         // 2. If document's focused area is removedNode, then set document's focused area to
         // document's viewport, and set document's relevant global object's navigation API's focus

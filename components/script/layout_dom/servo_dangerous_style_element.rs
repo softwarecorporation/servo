@@ -438,7 +438,7 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         V: Push<ApplicableDeclarationBlock>,
     {
         self.element
-            .synthesize_presentational_hints_for_legacy_attributes(hints);
+            .synthesize_presentational_hints_for_legacy_attributes(self.is_link(), hints);
     }
 
     /// The shadow root this element is a host of.
