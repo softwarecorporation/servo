@@ -77,6 +77,7 @@ use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{BindContext, MoveContext, Node, NodeDamage, NodeTraits, UnbindContext};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::promise::Promise;
+use crate::dom::svg::svgimageelement::SVGImageElement;
 use crate::dom::window::Window;
 use crate::fetch::{RequestWithGlobalScope, create_a_potential_cors_request};
 use crate::microtask::{Microtask, MicrotaskRunnable};
@@ -156,6 +157,7 @@ enum LazyImageLoad {
 #[dom_struct]
 pub(crate) struct HTMLImageElement {
     htmlelement: HTMLElement,
+    svg_owner: MutNullableDom<SVGImageElement>,
     image_request: Cell<ImageRequestPhase>,
     current_request: DomRefCell<ImageRequest>,
     pending_request: DomRefCell<ImageRequest>,
@@ -557,7 +559,9 @@ impl HTMLImageElement {
 
         // A parent can capture even non-bubbling events. Only a standalone
         // image without handlers can skip creating the event wrappers entirely.
-        if !self.upcast::<Node>().has_parent() && !self.upcast::<EventTarget>().has_handlers() {
+        if self.svg_owner.get().is_none() &&
+            !self.upcast::<Node>().has_parent() && !self.upcast::<EventTarget>().has_handlers()
+        {
             return;
         }
 
@@ -991,12 +995,16 @@ impl HTMLImageElement {
             // Step 13.4. Queue an element task on the DOM manipulation task source given the img
             // element and the following steps:
             let this = Trusted::new(self);
+            let generation = self.generation_id();
 
             self.owner_global()
                 .task_manager()
                 .dom_manipulation_task_source()
                 .queue(task!(image_selected_source_error: move |cx| {
                     let this = this.root();
+                    if this.svg_owner.get().is_some() && generation != this.generation_id() {
+                        return;
+                    }
 
                     // Step 13.4.1. Change the current request's current URL to selected source.
                     {
@@ -1024,6 +1032,15 @@ impl HTMLImageElement {
         // Cancel any outstanding tasks that were queued before.
         self.generation.set(self.generation.get() + 1);
         self.cancel_lazy_load(&self.owner_document());
+
+        // An SVG loader updates only for a new effective href or owner document.
+        // Retire the old request before an inert document can skip selection or
+        // a cache hit can fulfill promises belonging to the previous source.
+        if self.svg_owner.get().is_some() {
+            self.abort_request(State::Broken, ImageRequestPhase::Current, cx);
+            self.abort_request(State::Unavailable, ImageRequestPhase::Pending, cx);
+            self.image_request.set(ImageRequestPhase::Current);
+        }
 
         // Step 1. If the element's node document is not fully active, then:
         // Parser-created documents and template contents have no browsing context.
@@ -1454,6 +1471,7 @@ impl HTMLImageElement {
     ) -> HTMLImageElement {
         HTMLImageElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
+            svg_owner: Default::default(),
             image_request: Cell::new(ImageRequestPhase::Current),
             lazy_load: DomRefCell::new(None),
             current_request: DomRefCell::new(ImageRequest {
@@ -1505,6 +1523,19 @@ impl HTMLImageElement {
             .dimension_attribute_source
             .set(Some(image_element.upcast()));
         image_element
+    }
+
+    pub(crate) fn new_for_svg(cx: &mut JSContext, owner: &SVGImageElement) -> DomRoot<Self> {
+        let image = Self::new(
+            cx,
+            local_name!("img"),
+            None,
+            &owner.owner_document(),
+            None,
+            ElementCreator::ScriptCreated,
+        );
+        image.svg_owner.set(Some(owner));
+        image
     }
 
     pub(crate) fn areas(&self) -> Option<Vec<DomRoot<HTMLAreaElement>>> {
@@ -1584,6 +1615,7 @@ pub(crate) enum ImageElementMicrotask {
     },
     Decode {
         elem: DomRoot<HTMLImageElement>,
+        generation: u32,
         #[conditional_malloc_size_of]
         promise: Rc<Promise>,
     },
@@ -1611,8 +1643,13 @@ impl MicrotaskRunnable for ImageElementMicrotask {
             },
             ImageElementMicrotask::Decode {
                 ref elem,
+                generation,
                 ref promise,
             } => {
+                if elem.svg_owner.get().is_some() && generation != elem.generation_id() {
+                    promise.reject_error(cx, Error::Encoding(None));
+                    return;
+                }
                 elem.react_to_decode_image_sync_steps(cx, promise.clone());
             },
         }
@@ -1927,6 +1964,7 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
         // Step 2. Queue a microtask to perform the following steps:
         let task = ImageElementMicrotask::Decode {
             elem: DomRoot::from_ref(self),
+            generation: self.generation_id(),
             promise: promise.clone(),
         };
 
@@ -2085,7 +2123,14 @@ impl VirtualMethods for HTMLImageElement {
     }
 
     fn handle_event(&self, cx: &mut js::context::JSContext, event: &Event) {
-        if event.type_() != atom!("click") {
+        let name = event.type_();
+        if (name == atom!("load") || name == atom!("error")) &&
+            let Some(owner) = self.svg_owner.get()
+        {
+            owner.upcast::<EventTarget>().fire_event(cx, name);
+            return;
+        }
+        if name != atom!("click") {
             return;
         }
 

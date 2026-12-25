@@ -11,6 +11,7 @@ interface SVGImageElement : SVGGraphicsElement {
   //[SameObject] readonly attribute SVGAnimatedLength height;
   //[SameObject] readonly attribute SVGAnimatedPreserveAspectRatio preserveAspectRatio;
   //attribute DOMString? crossOrigin;
+  Promise<undefined> decode();
 };
 
 //SVGImageElement includes SVGURIReference;
