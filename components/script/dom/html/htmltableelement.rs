@@ -6,8 +6,9 @@ use std::cell::Cell;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, QualName, local_name, ns};
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
+use script_bindings::dom::UnrootedDom;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto, parse_unsigned_integer};
 use style::color::AbsoluteColor;
 use style::str::HTML_SPACE_CHARACTERS;
@@ -17,12 +18,12 @@ use crate::dom::bindings::codegen::Bindings::HTMLTableElementBinding::HTMLTableE
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
+use crate::dom::bindings::root::{DomRoot, LayoutDom, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, CustomElementCreationMode, Element, ElementCreator};
-use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
+use crate::dom::html::htmlcollection::{CollectionSource, HTMLCollection};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmltablecaptionelement::HTMLTableCaptionElement;
 use crate::dom::html::htmltablecolelement::HTMLTableColElement;
@@ -60,21 +61,36 @@ pub(crate) struct HTMLTableElement {
     cellpadding: Cell<Option<u32>>,
     cellspacing: Cell<Option<u32>>,
     tbodies: MutNullableDom<HTMLCollection>,
+    rows: MutNullableDom<HTMLCollection>,
 }
 
-#[cfg_attr(crown, expect(crown::unrooted_must_root))]
 #[derive(JSTraceable, MallocSizeOf)]
-struct TableRowFilter {
-    sections: Vec<Dom<Node>>,
-}
+struct TableRows;
 
-impl CollectionFilter for TableRowFilter {
-    fn filter(&self, elem: &Element, root: &Node) -> bool {
-        elem.is::<HTMLTableRowElement>() &&
-            (root.is_parent_of(elem.upcast()) ||
-                self.sections
-                    .iter()
-                    .any(|section| section.is_parent_of(elem.upcast())))
+impl CollectionSource for TableRows {
+    fn iter<'a>(
+        &'a self,
+        no_gc: &'a NoGC,
+        root: &'a Node,
+    ) -> Box<dyn Iterator<Item = UnrootedDom<'a, Element>> + 'a> {
+        // Direct rows are interleaved with body sections, between all heads and feet.
+        let groups = [
+            local_name!("thead"),
+            local_name!("tbody"),
+            local_name!("tfoot"),
+        ];
+        Box::new(groups.into_iter().flat_map(move |group| {
+            root.child_elements_unrooted(no_gc).flat_map(move |child| {
+                let section = child.is::<HTMLTableSectionElement>() && child.local_name() == &group;
+                let rows = section.then(|| child.upcast::<Node>().child_elements_unrooted(no_gc));
+                let direct = group == local_name!("tbody") && child.is::<HTMLTableRowElement>();
+                direct.then_some(child).into_iter().chain(
+                    rows.into_iter()
+                        .flatten()
+                        .filter(|row| row.is::<HTMLTableRowElement>()),
+                )
+            })
+        }))
     }
 }
 
@@ -90,6 +106,7 @@ impl HTMLTableElement {
             cellpadding: Cell::new(None),
             cellspacing: Cell::new(None),
             tbodies: Default::default(),
+            rows: Default::default(),
         }
     }
 
@@ -197,26 +214,19 @@ impl HTMLTableElement {
             thead.upcast::<Node>().remove_self(cx);
         }
     }
-
-    fn get_rows(&self) -> TableRowFilter {
-        TableRowFilter {
-            sections: self
-                .upcast::<Node>()
-                .children()
-                .filter_map(|ref node| {
-                    node.downcast::<HTMLTableSectionElement>()
-                        .map(|_| Dom::from_ref(&**node))
-                })
-                .collect(),
-        }
-    }
 }
 
 impl HTMLTableElementMethods<crate::DomTypeHolder> for HTMLTableElement {
     /// <https://html.spec.whatwg.org/multipage/#dom-table-rows>
     fn Rows(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
-        let filter = self.get_rows();
-        HTMLCollection::new(cx, &self.owner_window(), self.upcast(), Box::new(filter))
+        self.rows.or_init(|| {
+            HTMLCollection::new_with_source(
+                cx,
+                &self.owner_window(),
+                self.upcast(),
+                Box::new(TableRows),
+            )
+        })
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-table-caption>
