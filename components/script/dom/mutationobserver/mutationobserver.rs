@@ -385,19 +385,13 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
     /// <https://dom.spec.whatwg.org/#dom-mutationobserver-disconnect>
     fn Disconnect(&self) {
         // Step 1
-        let nodes = self
-            .node_list
-            .borrow()
-            .iter()
-            .map(|node| node.as_rooted())
-            .collect::<Vec<_>>();
-        self.node_list.borrow_mut().clear();
-
+        let mut nodes = self.node_list.borrow_mut();
         let observers = ScriptThread::mutation_observers();
         observers.registrations.set(observers.registrations.get() - nodes.len());
-        for node in nodes {
+        for node in nodes.iter() {
             node.remove_mutation_observer(self);
         }
+        nodes.clear();
 
         // Step 2
         self.record_queue.borrow_mut().clear();
