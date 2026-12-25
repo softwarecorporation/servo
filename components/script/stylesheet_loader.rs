@@ -298,9 +298,10 @@ impl StylesheetContext {
                     let response = &stylesheet.contents.read_with(&guard).url_data.0;
                     document.register_clean_import(response.clone());
                 }
-                // Layout knows about this stylesheet, because Stylo added it to the Stylist,
-                // but Layout doesn't know about any new web fonts that it contains.
-                document.load_web_fonts_from_stylesheet(cx, &stylesheet);
+                // Document imports join the ordered font set after the rule is attached.
+                if self.shadow_root.is_some() {
+                    document.load_web_fonts_from_stylesheet(cx, &stylesheet);
+                }
 
                 let mut guard = document.style_shared_author_lock().write();
                 import_rule.write_with(&mut guard).stylesheet = ImportSheet::Sheet(stylesheet);

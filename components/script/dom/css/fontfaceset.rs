@@ -10,16 +10,19 @@ use cssparser::{Parser, ParserInput};
 use dom_struct::dom_struct;
 use fonts::{FontMatchDistanceMethod, LowercaseFontFamilyName};
 use js::context::JSContext;
-use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::FontFaceBinding::{
     FontFaceLoadStatus, FontFaceMethods,
 };
 use script_bindings::like::Setlike;
 use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
+use servo_arc::Arc;
 use smallvec::SmallVec;
 use style::properties::CSSWideKeyword;
+use style::properties::font_face::Descriptors;
 use style::properties::shorthands::font;
+use style::shared_lock::Locked;
+use style::stylesheets::FontFaceRule;
 use style::stylesheets::{CssRuleType, UrlExtraData};
 use style::values::computed::font::{
     FontFamilyNameSyntax, FontStretch, FontStyle, FontWeight, SingleFontFamily,
@@ -31,13 +34,13 @@ use crate::css::parser_context_for_anonymous_content;
 use crate::dom::bindings::codegen::Bindings::FontFaceSetBinding::{
     FontFaceSetLoadStatus, FontFaceSetMethods,
 };
-use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::document::Document;
 use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::fontface::FontFace;
@@ -67,6 +70,13 @@ pub(crate) struct FontFaceSet {
     status: Cell<FontFaceSetLoadStatus>,
     loading_batch: DomRefCell<Vec<Dom<FontFace>>>,
     set_entries: DomRefCell<Vec<Dom<FontFace>>>,
+    document: Option<Dom<Document>>,
+    rules_dirty: Cell<bool>,
+    selection_dirty: Cell<bool>,
+    /// Each effective rule owns the corresponding entry in the CSS prefix.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Stylo"]
+    rules: RefCell<Vec<(Arc<Locked<FontFaceRule>>, Descriptors)>>,
     #[no_trace = "Only family names and positions in set_entries"]
     families: RefCell<Option<HashMap<LowercaseFontFamilyName, SmallVec<[usize; 1]>>>>,
     #[no_trace = "Parsed shorthand only; matches and status are always read live"]
@@ -74,13 +84,21 @@ pub(crate) struct FontFaceSet {
 }
 
 impl FontFaceSet {
-    fn new_inherited(cx: &mut JSContext, global: &GlobalScope) -> Self {
+    fn new_inherited(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        document: Option<&Document>,
+    ) -> Self {
         FontFaceSet {
             target: EventTarget::new_inherited(),
             promise: Promise::new(cx, global).into(),
             status: Cell::new(FontFaceSetLoadStatus::Loaded),
             loading_batch: Default::default(),
             set_entries: Default::default(),
+            document: document.map(Dom::from_ref),
+            rules_dirty: Cell::new(document.is_some()),
+            selection_dirty: Cell::new(false),
+            rules: Default::default(),
             families: Default::default(),
             last_query: Default::default(),
         }
@@ -89,14 +107,130 @@ impl FontFaceSet {
     pub(crate) fn new(
         cx: &mut JSContext,
         global: &GlobalScope,
-        proto: Option<HandleObject>,
+        document: Option<&Document>,
     ) -> DomRoot<Self> {
         reflect_dom_object_with_proto_and_cx(
-            Box::new(FontFaceSet::new_inherited(cx, global)),
+            Box::new(FontFaceSet::new_inherited(cx, global, document)),
             global,
-            proto,
+            None,
             cx,
         )
+    }
+
+    pub(crate) fn invalidate_rules(&self) {
+        self.rules_dirty.set(true);
+    }
+
+    #[expect(unsafe_code)]
+    fn ensure_current(&self) {
+        if self.rules_dirty.get() &&
+            let Some(document) = &self.document
+        {
+            // Setlike iteration has no context parameter, even when a new face needs reflection.
+            let mut cx = unsafe { script_bindings::script_runtime::temp_cx() };
+            self.refresh_rules(&mut cx, document);
+        }
+    }
+
+    pub(crate) fn refresh_rules(&self, cx: &mut JSContext, document: &Document) {
+        if !self.rules_dirty.replace(false) {
+            return;
+        }
+        let current = document.effective_font_rules();
+        {
+            // Unrelated stylesheet edits must not invalidate cached font groups or reshape text.
+            let old = self.rules.borrow();
+            if old.len() == current.len() {
+                let guard = document.style_shared_author_lock().read();
+                if old.iter().zip(&current).all(|((rule, descriptors), next)| {
+                    Arc::ptr_eq(rule, next) && *descriptors == next.read_with(&guard).descriptors
+                }) {
+                    return;
+                }
+            }
+        }
+        let old = self.rules.take();
+        let global = self.global();
+        let count = old.len();
+        let mut previous: HashMap<_, _> = old
+            .iter()
+            .zip(self.set_entries.borrow().iter())
+            .map(|((rule, descriptors), face)| {
+                (std::ptr::from_ref(&**rule), (descriptors, face.as_rooted()))
+            })
+            .collect();
+        let mut rules = Vec::with_capacity(current.len());
+        let mut prefix = Vec::with_capacity(current.len());
+        for rule in current {
+            let key = std::ptr::from_ref(&*rule);
+            let descriptors = rule
+                .read_with(&document.style_shared_author_lock().read())
+                .descriptors
+                .clone();
+            let face = if let std::collections::hash_map::Entry::Occupied(entry) =
+                previous.entry(key) &&
+                *entry.get().0 == descriptors
+            {
+                entry.remove().1
+            } else {
+                let face = FontFace::from_stylesheet(cx, &global, descriptors.clone());
+                face.attach(self);
+                face
+            };
+            rules.push((rule, descriptors));
+            prefix.push(face);
+        }
+        for (_, face) in previous.into_values() {
+            self.loading_batch
+                .borrow_mut()
+                .retain(|entry| &**entry != &*face);
+            face.detach(self, global.font_context().map(AsRef::as_ref));
+        }
+        self.set_entries
+            .borrow_mut()
+            .splice(..count, prefix.iter().map(|face| Dom::from_ref(&**face)));
+        self.rules.replace(rules);
+        self.invalidate_families();
+    }
+
+    pub(super) fn invalidate_selection(&self) {
+        if let Some(document) = &self.document &&
+            !self.selection_dirty.replace(true)
+        {
+            // A family previously resolved to fallback may now have a better match.
+            document.dirty_all_nodes();
+        }
+    }
+
+    pub(crate) fn prepare_for_layout(&self, context: &fonts::FontContext) {
+        if !self.selection_dirty.replace(false) {
+            return;
+        }
+        let entries = self.set_entries.borrow();
+        let pending = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, face)| {
+                if !matches!(
+                    face.Status(),
+                    FontFaceLoadStatus::Unloaded | FontFaceLoadStatus::Loading
+                ) {
+                    return None;
+                }
+                Some((index as u64, face.family_key()?, face.layout_descriptor()))
+            })
+            .collect();
+        context.replace_pending_script_fonts(pending);
+    }
+
+    pub(crate) fn load_requested_faces(&self, cx: &mut JSContext, context: &fonts::FontContext) {
+        // Layout runs synchronously. Resolve its indices before script can mutate the set.
+        for index in context.drain_pending_script_font_demands() {
+            let face = self.set_entries.borrow()[index as usize].as_rooted();
+            if face.Status() == FontFaceLoadStatus::Unloaded {
+                face.Load(cx);
+            }
+        }
     }
 
     pub(super) fn handle_font_face_status_changed(&self, cx: &mut JSContext, font_face: &FontFace) {
@@ -117,11 +251,9 @@ impl FontFaceSet {
                     .template()
                     .expect("A loaded web font should have a template");
                 context.add_template_to_font_context(family_name, template);
-                if let Some(window) = global.downcast::<Window>() {
-                    window.Document().dirty_all_nodes();
-                }
+                self.invalidate_selection();
             },
-            _ => {},
+            FontFaceLoadStatus::Unloaded | FontFaceLoadStatus::Error => self.invalidate_selection(),
         }
         // Workers have no document rendering step to settle the ready promise.
         if !self.global().is::<Window>() {
@@ -175,6 +307,7 @@ impl FontFaceSet {
     }
 
     fn contains_face(&self, target: &FontFace) -> bool {
+        self.ensure_current();
         self.set_entries
             .borrow()
             .iter()
@@ -183,6 +316,7 @@ impl FontFaceSet {
 
     pub(super) fn invalidate_families(&self) {
         self.families.take();
+        self.invalidate_selection();
     }
 
     fn append_face(&self, face: &FontFace) {
@@ -194,6 +328,7 @@ impl FontFaceSet {
         }
         entries.push(Dom::from_ref(face));
         face.attach(self);
+        self.invalidate_selection();
     }
 
     fn parse_query(&self, font: &str) -> Fallible<FontQuery> {
@@ -255,6 +390,7 @@ impl FontFaceSet {
         font: &DOMString,
         text: &DOMString,
     ) -> Fallible<Vec<DomRoot<FontFace>>> {
+        self.ensure_current();
         let font = font.str();
         let mut cache = self.last_query.borrow_mut();
         if let Some((key, query)) = cache.as_deref() &&
@@ -324,21 +460,21 @@ impl FontFaceSet {
 
     /// Removes a face from the set's set entries.
     fn delete_face(&self, target: &FontFace) -> bool {
+        self.ensure_current();
         let mut set_entries = self.set_entries.borrow_mut();
         let Some(index) = set_entries.iter().position(|face| &**face == target) else {
             return false;
         };
+        if index < self.rules.borrow().len() {
+            return false;
+        }
         set_entries.remove(index);
         self.invalidate_families();
         self.loading_batch
             .borrow_mut()
             .retain(|face| &**face != target);
         let global = self.global();
-        if target.detach(self, global.font_context().map(AsRef::as_ref))
-            && let Some(window) = global.downcast::<Window>()
-        {
-            window.Document().dirty_all_nodes();
-        }
+        target.detach(self, global.font_context().map(AsRef::as_ref));
         if target.Status() == FontFaceLoadStatus::Loading {
             self.check_worker_ready_after_removal();
         }
@@ -385,11 +521,13 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
     event_handler!(loadingerror, GetOnloadingerror, SetOnloadingerror);
 
     fn Status(&self) -> FontFaceSetLoadStatus {
+        self.ensure_current();
         self.status.get()
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-ready>
     fn Ready(&self) -> Rc<Promise> {
+        self.ensure_current();
         self.promise.borrow().clone()
     }
 
@@ -418,8 +556,6 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-delete>
     fn Delete(&self, to_delete: &FontFace) -> bool {
-        // TODO Step 1. If font is CSS-connected, return false and exit this algorithm immediately.
-
         // Step 2. Let deleted be the result of removing font from the FontFaceSet’s set entries.
         // TODO: Step 3. If font is present in the FontFaceSet’s [[LoadedFonts]], or [[FailedFonts]] lists, remove it.
         // TODO: Step 4. If font is present in the FontFaceSet’s [[LoadingFonts]] list, remove it. If font was the last
@@ -433,14 +569,18 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
         // Step 1. Remove all non-CSS-connected items from the FontFaceSet’s set entries,
         // its [[LoadedFonts]] list, and its [[FailedFonts]] list.
         let global = self.global();
-        let mut changed = false;
-        self.invalidate_families();
-        self.loading_batch.borrow_mut().clear();
-        for face in self.set_entries.borrow_mut().drain(..) {
-            changed |= face.detach(self, global.font_context().map(AsRef::as_ref));
+        self.ensure_current();
+        let count = self.rules.borrow().len();
+        let mut entries = self.set_entries.borrow_mut();
+        if entries.len() == count {
+            return;
         }
-        if changed && let Some(window) = global.downcast::<Window>() {
-            window.Document().dirty_all_nodes();
+        self.invalidate_families();
+        self.loading_batch
+            .borrow_mut()
+            .retain(|face| entries[..count].contains(face));
+        for face in entries.drain(count..) {
+            face.detach(self, global.font_context().map(AsRef::as_ref));
         }
 
         self.check_worker_ready_after_removal();
@@ -474,7 +614,7 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
 
     /// <https://html.spec.whatwg.org/multipage/#customstateset>
     fn Size(&self) -> u32 {
-        self.set_entries.borrow().len() as u32
+        self.size()
     }
 }
 
@@ -483,6 +623,7 @@ impl Setlike for FontFaceSet {
 
     #[inline(always)]
     fn get_index(&self, index: u32) -> Option<Self::Key> {
+        self.ensure_current();
         self.set_entries
             .borrow()
             .get(index as usize)
@@ -491,6 +632,7 @@ impl Setlike for FontFaceSet {
 
     #[inline(always)]
     fn size(&self) -> u32 {
+        self.ensure_current();
         self.set_entries.borrow().len() as u32
     }
 

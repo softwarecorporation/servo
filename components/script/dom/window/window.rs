@@ -2592,6 +2592,8 @@ impl Window {
             None
         };
 
+        let fonts = document.Fonts(cx);
+        fonts.prepare_for_layout(self.font_context());
         let restyle_reason = document.restyle_reason();
         document.clear_restyle_reasons();
         let restyle = if restyle_reason.needs_restyle() {
@@ -2644,7 +2646,9 @@ impl Window {
             rooted_nodes_for_accessibility_integrity_check,
         };
 
-        let Some(reflow_result) = self.layout.borrow_mut().reflow(reflow) else {
+        let result = self.layout.borrow_mut().reflow(reflow);
+        fonts.load_requested_faces(cx, self.font_context());
+        let Some(reflow_result) = result else {
             return Default::default();
         };
 
@@ -3240,6 +3244,7 @@ impl Window {
         if !self.layout_mut().set_viewport_details(viewport_details) {
             return;
         }
+        self.Document().invalidate_font_faces();
         self.Document()
             .add_restyle_reason(RestyleReason::ViewportChanged);
     }

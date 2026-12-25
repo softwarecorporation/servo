@@ -147,7 +147,6 @@ fn parse_font_face_descriptors(
         sources
             .0
             .retain(|source| FontContext::is_supported_web_font_source(&source));
-        sources.0.reverse();
         if sources.0.is_empty() {
             return Err(Error::Syntax(None));
         }
@@ -156,17 +155,23 @@ fn parse_font_face_descriptors(
 }
 
 fn serialize_parsed_descriptors(descriptors: &Descriptors) -> FontFaceDescriptors {
+    // Stylesheet rules can omit descriptors that the JS constructor supplies by default.
+    fn css<T: ToCss>(value: &Option<T>, default: &str) -> DOMString {
+        value
+            .as_ref()
+            .map_or_else(|| default.into(), |value| value.to_css_string().into())
+    }
     FontFaceDescriptors {
-        ascentOverride: descriptors.ascent_override.to_css_string().into(),
-        descentOverride: descriptors.descent_override.to_css_string().into(),
-        display: descriptors.font_display.to_css_string().into(),
-        featureSettings: descriptors.font_feature_settings.to_css_string().into(),
-        lineGapOverride: descriptors.line_gap_override.to_css_string().into(),
-        stretch: descriptors.font_stretch.to_css_string().into(),
-        style: descriptors.font_style.to_css_string().into(),
-        unicodeRange: descriptors.unicode_range.to_css_string().into(),
-        variationSettings: descriptors.font_variation_settings.to_css_string().into(),
-        weight: descriptors.font_weight.to_css_string().into(),
+        ascentOverride: css(&descriptors.ascent_override, "normal"),
+        descentOverride: css(&descriptors.descent_override, "normal"),
+        display: css(&descriptors.font_display, "auto"),
+        featureSettings: css(&descriptors.font_feature_settings, "normal"),
+        lineGapOverride: css(&descriptors.line_gap_override, "normal"),
+        stretch: css(&descriptors.font_stretch, "normal"),
+        style: css(&descriptors.font_style, "normal"),
+        unicodeRange: css(&descriptors.unicode_range, "U+0-10FFFF"),
+        variationSettings: css(&descriptors.font_variation_settings, "normal"),
+        weight: css(&descriptors.font_weight, "normal"),
     }
 }
 
@@ -222,14 +227,27 @@ impl FontFace {
         // descriptor of the @font-face rule.
         let parse_result = parse_font_face_descriptors(global, &family_name, source, descriptors);
 
-        let Ok(mut parsed) = parse_result else {
+        let Ok(parsed) = parse_result else {
             // If any of them fail to parse correctly, reject font face’s
             // [[FontStatusPromise]] with a DOMException named "SyntaxError", set font face’s
             // corresponding attributes to the empty string, and set font face’s status attribute
             // to "error".
             return Self::new_failed_font_face(cx, global);
         };
+        Self::from_descriptors(cx, global, parsed)
+    }
 
+    pub(super) fn from_stylesheet(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        descriptors: Descriptors,
+    ) -> DomRoot<Self> {
+        let face = Self::from_descriptors(cx, global, descriptors);
+        face.font_status_promise.set_promise_is_handled(cx);
+        reflect_dom_object_with_proto(Box::new(face), global, None, CanGc::from_cx(cx))
+    }
+
+    fn from_descriptors(cx: &mut JSContext, global: &GlobalScope, mut parsed: Descriptors) -> Self {
         // Set its internal [[FontStatusPromise]] slot to a fresh pending Promise object.
         let font_status_promise = Promise::new(cx, global);
 
@@ -379,17 +397,43 @@ impl FontFace {
         self.template.borrow().clone()
     }
 
-    pub(super) fn detach(&self, set: &FontFaceSet, context: Option<&FontContext>) -> bool {
+    pub(super) fn detach(&self, set: &FontFaceSet, context: Option<&FontContext>) {
         self.font_face_sets
             .borrow_mut()
             .retain(|member| &**member != set);
-        let Some(context) = context else { return false };
-        self.template
-            .borrow()
-            .as_ref()
-            .is_some_and(|(family, template)| {
-                context.remove_template_from_font_context(family, template)
-            })
+        if let Some(context) = context &&
+            let Some((family, template)) = self.template.borrow().as_ref()
+        {
+            context.remove_template_from_font_context(family, template);
+        }
+    }
+
+    fn update_registration(&self, parsed: CSSFontFaceDescriptors) {
+        let renamed = self.family_key().as_ref() != Some(&parsed.family_name);
+        let family = parsed.family_name.clone();
+        self.parsed.replace(Some(parsed));
+        let mut loaded = self.template.borrow_mut();
+        if let Some((old_family, template)) = loaded.as_mut() {
+            let descriptor = self.layout_descriptor();
+            if !renamed && descriptor == template.descriptor {
+                return;
+            }
+            template.descriptor = descriptor;
+            for set in self.font_face_sets.borrow().iter() {
+                if let Some(context) = set.global().font_context() {
+                    context.remove_template_from_font_context(old_family, template);
+                    context.add_template_to_font_context(family.clone(), template.clone());
+                }
+            }
+            *old_family = family;
+        }
+        for set in self.font_face_sets.borrow().iter() {
+            if renamed {
+                set.invalidate_families();
+            } else {
+                set.invalidate_selection();
+            }
+        }
     }
 
     /// Implements the body of the setter for the descriptor attributes of the [`FontFace`] interface.
@@ -408,7 +452,7 @@ impl FontFace {
         )?;
 
         *self.descriptors.borrow_mut() = serialize_parsed_descriptors(&parsed_font_face_rule);
-        self.parsed.replace(Some((&parsed_font_face_rule).into()));
+        self.update_registration((&parsed_font_face_rule).into());
         Ok(())
     }
 
@@ -426,6 +470,16 @@ impl FontFace {
             .expect("Only parsed faces enter the family index");
         let mut descriptor = FontTemplateDescriptor::default();
         descriptor.override_matching_descriptors(face);
+        descriptor
+    }
+
+    pub(super) fn layout_descriptor(&self) -> FontTemplateDescriptor {
+        let mut descriptor = self.matching_descriptor();
+        descriptor.unicode_range = self
+            .parsed
+            .borrow()
+            .as_ref()
+            .and_then(|face| face.unicode_range.clone());
         descriptor
     }
 
@@ -459,11 +513,8 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
         let descriptors = self.descriptors.borrow();
         let global = self.global();
         let rule = parse_font_face_descriptors(&global, &family_name, None, &descriptors)?;
-        self.parsed.replace(Some((&rule).into()));
+        self.update_registration((&rule).into());
         *self.family_name.borrow_mut() = rule.font_family.to_css_string().into();
-        for set in self.font_face_sets.borrow().iter() {
-            set.invalidate_families();
-        }
         Ok(())
     }
 
@@ -617,7 +668,7 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
             .to_sendable();
 
         let finished_callback = Box::new(
-            move |family_name: LowercaseFontFamilyName, load_result: Option<_>| {
+            move |_: LowercaseFontFamilyName, load_result: Option<FontTemplate>| {
                 let trusted = trusted.clone();
 
                 // Step 5. When the load operation completes, successfully or not, queue a task to
@@ -633,11 +684,14 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
                             font_face.status.set(FontFaceLoadStatus::Error);
                             font_face.font_status_promise.reject_error(cx, Error::Network(None));
                         }
-                        Some(template) => {
+                        Some(mut template) => {
                             // Step 5.2. Otherwise, font face now represents the loaded font;
                             // fulfill font face’s [[FontStatusPromise]] with font face and set
                             // font face’s status attribute to "loaded".
                             font_face.status.set(FontFaceLoadStatus::Loaded);
+                            // Descriptors may have changed while the request was in flight.
+                            let family_name = font_face.family_key().expect("A URL face has a family");
+                            template.descriptor = font_face.layout_descriptor();
                             let old_template = font_face.template.borrow_mut().replace((family_name, template));
                             debug_assert!(old_template.is_none(), "FontFace's template must be intialized only once");
                             font_face.font_status_promise.resolve_native(cx, &font_face);

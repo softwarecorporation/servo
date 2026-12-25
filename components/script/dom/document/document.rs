@@ -72,10 +72,12 @@ use style::context::QuirksMode;
 use style::dom::OpaqueNode;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::selector_parser::{SelectorImpl, Snapshot};
-use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
+use style::shared_lock::{Locked, SharedRwLock, SharedRwLockReadGuard};
 use style::str::{split_html_space_chars, str_join};
 use style::stylesheet_set::DocumentStylesheetSet;
-use style::stylesheets::{Origin, OriginSet, Stylesheet};
+use style::stylesheets::{
+    CssRule, CustomMediaMap, FontFaceRule, Origin, OriginSet, Stylesheet, StylesheetInDocument,
+};
 use style::stylist::Stylist;
 use stylo_atoms::Atom;
 use time::Duration as TimeDuration;
@@ -1725,6 +1727,7 @@ impl Document {
     }
 
     pub(crate) fn invalidate_stylesheets(&self) {
+        self.invalidate_font_faces();
         self.stylesheets.borrow_mut().force_dirty(OriginSet::all());
 
         // Mark the document element dirty so a reflow will be performed.
@@ -4768,7 +4771,7 @@ impl Document {
     #[cfg_attr(crown, expect(crown::unrooted_must_root))] // Owner needs to be rooted already necessarily.
     pub(crate) fn add_owned_stylesheet(
         &self,
-        cx: &mut JSContext,
+        _cx: &mut JSContext,
         owner_node: &Element,
         sheet: Arc<Stylesheet>,
     ) {
@@ -4791,8 +4794,8 @@ impl Document {
             .cloned();
 
         if self.has_browsing_context() {
-            self.add_stylesheet_to_stylist(
-                cx,
+            self.invalidate_font_faces();
+            self.window.layout_mut().add_stylesheet(
                 sheet.clone(),
                 insertion_point.as_ref().map(|s| s.sheet.clone()),
             );
@@ -4814,7 +4817,7 @@ impl Document {
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub(crate) fn append_constructed_stylesheet(
         &self,
-        cx: &mut JSContext,
+        _cx: &mut JSContext,
         cssom_stylesheet: &CSSStyleSheet,
     ) {
         debug_assert!(cssom_stylesheet.is_constructed());
@@ -4823,7 +4826,8 @@ impl Document {
         let sheet = cssom_stylesheet.style_stylesheet().clone();
 
         if self.has_browsing_context() {
-            self.add_stylesheet_to_stylist(cx, sheet.clone(), None);
+            self.invalidate_font_faces();
+            self.window.layout_mut().add_stylesheet(sheet.clone(), None);
         }
 
         DocumentOrShadowRoot::add_stylesheet(
@@ -4855,24 +4859,50 @@ impl Document {
         self.switch_font_face_set_to_loading_if_needed(cx);
     }
 
-    pub(crate) fn add_stylesheet_to_stylist(
-        &self,
-        cx: &mut JSContext,
-        stylesheet: Arc<Stylesheet>,
-        before_stylesheet: Option<Arc<Stylesheet>>,
-    ) {
-        self.window.layout_mut().add_stylesheet(
-            stylesheet,
-            before_stylesheet,
-            &self.window.web_font_context(),
-        );
-        self.switch_font_face_set_to_loading_if_needed(cx);
+    pub(crate) fn invalidate_font_faces(&self) {
+        if let Some(fonts) = self.fonts.get() {
+            fonts.invalidate_rules();
+        }
+    }
+
+    pub(crate) fn effective_font_rules(&self) -> Vec<Arc<Locked<FontFaceRule>>> {
+        let mut rules = Vec::new();
+        if !self.has_browsing_context() {
+            return rules;
+        }
+        let layout = self.window.layout();
+        let device = layout.device();
+        let media = CustomMediaMap::default();
+        let guard = self.style_shared_author_lock().read();
+        let mut seen = HashSet::new();
+        for (sheet, _) in self.stylesheets.borrow().iter() {
+            if !sheet.enabled() || !sheet.is_effective_for_device(device, &media, &guard) {
+                continue;
+            }
+            for rule in sheet
+                .contents(&guard)
+                .effective_rules(device, &media, &guard)
+            {
+                let CssRule::FontFace(lock) = rule else {
+                    continue;
+                };
+                let descriptors = &lock.read_with(&guard).descriptors;
+                if descriptors.font_family.is_some() &&
+                    descriptors.src.is_some() &&
+                    seen.insert(std::ptr::from_ref(&**lock))
+                {
+                    rules.push(lock.clone());
+                }
+            }
+        }
+        rules
     }
 
     /// Remove a stylesheet owned by `owner` from the list of document sheets.
     #[cfg_attr(crown, expect(crown::unrooted_must_root))] // Owner needs to be rooted already necessarily.
     pub(crate) fn remove_stylesheet(&self, owner: StylesheetSource, stylesheet: &Arc<Stylesheet>) {
         if self.has_browsing_context() {
+            self.invalidate_font_faces();
             self.window
                 .layout_mut()
                 .remove_stylesheet(stylesheet.clone());
@@ -6948,8 +6978,11 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://drafts.csswg.org/css-font-loading/#font-face-source>
     fn Fonts(&self, cx: &mut JSContext) -> DomRoot<FontFaceSet> {
-        self.fonts
-            .or_init(|| FontFaceSet::new(cx, &self.global(), None))
+        let fonts = self
+            .fonts
+            .or_init(|| FontFaceSet::new(cx, &self.global(), Some(self)));
+        fonts.refresh_rules(cx, self);
+        fonts
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-hidden>

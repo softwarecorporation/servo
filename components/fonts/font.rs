@@ -38,6 +38,7 @@ use style::values::computed::{
 use unicode_script::Script;
 use webrender_api::{FontInstanceFlags, FontInstanceKey, FontVariation};
 
+use crate::font_context::{PendingScriptFont, ScriptFontCandidate};
 use crate::platform::font::{FontTable, PlatformFont};
 use crate::platform::font_list::fallback_font_families;
 use crate::{
@@ -732,6 +733,7 @@ impl FontGroup {
 
         if let Some(font) = self.find(
             font_context,
+            Some(options.character),
             &char_in_template,
             &font_has_glyph_and_presentation,
         ) {
@@ -782,7 +784,7 @@ impl FontGroup {
         // > Note: it does not matter whether that font actually has a glyph for the space character.
         let space_in_template = |template: FontTemplateRef| template.char_in_unicode_range(' ');
         let font_predicate = |_: &FontRef| true;
-        self.find(font_context, &space_in_template, &font_predicate)
+        self.find(font_context, None, &space_in_template, &font_predicate)
             .or_else(|| {
                 self.find_fallback_using_system_font_list(
                     font_context,
@@ -799,19 +801,30 @@ impl FontGroup {
     fn find(
         &self,
         font_context: &FontContext,
+        codepoint: Option<char>,
         template_predicate: &impl Fn(FontTemplateRef) -> bool,
         font_predicate: &impl Fn(&FontRef) -> bool,
     ) -> Option<FontRef> {
+        let mut demanded = false;
         self.families
             .iter()
-            .flat_map(|family| family.templates(font_context, &self.descriptor))
-            .find_map(|template| {
-                template.font_if_matches(
+            .flat_map(|family| family.members(font_context, &self.descriptor))
+            .find_map(|member| match member {
+                FontGroupFamilyMember::Loaded(template) => template.font_if_matches(
                     font_context,
                     &self.descriptor,
                     template_predicate,
                     font_predicate,
-                )
+                ),
+                FontGroupFamilyMember::Pending(face) => {
+                    if !demanded && codepoint.is_some_and(|codepoint| face.covers(codepoint)) {
+                        face.demand();
+                        // Later faces only provide fallback for this pending face;
+                        // rendering fallback must not start additional loads.
+                        demanded = true;
+                    }
+                    None
+                },
             })
     }
 
@@ -903,6 +916,12 @@ impl FontGroupFamilyTemplate {
     }
 }
 
+#[derive(MallocSizeOf)]
+enum FontGroupFamilyMember {
+    Loaded(FontGroupFamilyTemplate),
+    Pending(#[conditional_malloc_size_of] Arc<PendingScriptFont>),
+}
+
 /// A `FontGroupFamily` is a single font family in a `FontGroup`. It corresponds to one of the
 /// families listed in the `font-family` CSS property. The corresponding font data is lazy-loaded,
 /// only if actually needed. A single `FontGroupFamily` can have multiple fonts, in the case that
@@ -910,7 +929,7 @@ impl FontGroupFamilyTemplate {
 #[derive(MallocSizeOf)]
 struct FontGroupFamily {
     family_descriptor: FontFamilyDescriptor,
-    members: OnceLock<Vec<FontGroupFamilyTemplate>>,
+    members: OnceLock<Vec<FontGroupFamilyMember>>,
 }
 
 impl From<FontFamilyDescriptor> for FontGroupFamily {
@@ -932,12 +951,39 @@ impl FontGroupFamily {
         font_context: &FontContext,
         font_descriptor: &FontDescriptor,
     ) -> impl Iterator<Item = &FontGroupFamilyTemplate> {
+        self.members(font_context, font_descriptor)
+            .filter_map(|member| match member {
+                FontGroupFamilyMember::Loaded(template) => Some(template),
+                FontGroupFamilyMember::Pending(_) => None,
+            })
+    }
+
+    fn members(
+        &self,
+        font_context: &FontContext,
+        font_descriptor: &FontDescriptor,
+    ) -> impl Iterator<Item = &FontGroupFamilyMember> {
         self.members
             .get_or_init(|| {
+                if let Some(candidates) = font_context
+                    .matching_script_font_candidates(font_descriptor, &self.family_descriptor)
+                {
+                    return candidates
+                        .into_iter()
+                        .map(|candidate| match candidate {
+                            ScriptFontCandidate::Loaded(template) => {
+                                FontGroupFamilyMember::Loaded(template.into())
+                            },
+                            ScriptFontCandidate::Pending(face) => {
+                                FontGroupFamilyMember::Pending(face)
+                            },
+                        })
+                        .collect();
+                }
                 font_context
                     .matching_templates(font_descriptor, &self.family_descriptor)
                     .into_iter()
-                    .map(Into::into)
+                    .map(|template| FontGroupFamilyMember::Loaded(template.into()))
                     .collect()
             })
             .iter()

@@ -1,0 +1,74 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSS-connected faces follow active rules in a retained FontFaceSet</title>
+<link rel="help" href="https://drafts.csswg.org/css-font-loading/#font-face-set">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+const source = 'url(/fonts/Ahem.ttf)';
+const rule = family => `@font-face { font-family: ${family}; src: ${source} }`;
+
+function sheet(t, css) {
+  const style = document.createElement('style');
+  style.textContent = css;
+  document.head.append(style);
+  t.add_cleanup(() => style.remove());
+  return style.sheet;
+}
+
+test(t => {
+  const fonts = document.fonts;
+  const script = new FontFace('ScriptFace', source);
+  fonts.add(script);
+  t.add_cleanup(() => { fonts.delete(script); });
+  const css = sheet(t, rule('FirstFace') + rule('LastFace'));
+  const [first, last] = Array.from(fonts);
+  assert_array_equals(Array.from(fonts), [first, last, script]);
+  css.insertRule(rule('MiddleFace'), 1);
+  const middle = Array.from(fonts)[1];
+  assert_equals(middle.family, 'MiddleFace');
+  assert_array_equals(Array.from(fonts), [first, middle, last, script]);
+  css.deleteRule(1);
+  assert_false(fonts.has(middle));
+  assert_array_equals(Array.from(fonts), [first, last, script]);
+  fonts.clear();
+  assert_array_equals(Array.from(fonts), [first, last]);
+}, 'Inserting and deleting a rule preserves surrounding faces and the script suffix');
+
+test(t => {
+  const fonts = document.fonts;
+  const css = sheet(t, rule('EnabledFace') + '@font-face {font-family: MissingSource}');
+  assert_equals(fonts.size, 1);
+  const [face] = Array.from(fonts);
+  assert_equals(face.weight, 'normal');
+  assert_equals(face.style, 'normal');
+  assert_equals(face.stretch, 'normal');
+  assert_equals(face.display, 'auto');
+  css.disabled = true;
+  assert_equals(fonts.size, 0);
+  css.insertRule(rule('LaterFace'), 0);
+  assert_equals(fonts.size, 0);
+  css.disabled = false;
+  assert_equals(fonts.size, 2);
+  assert_true(Array.from(fonts).some(f => f.family === 'LaterFace'));
+}, 'Only complete rules in enabled sheets contribute faces, with default descriptors');
+
+promise_test(async t => {
+  const fonts = document.fonts;
+  const css = sheet(t, rule('RenderedFace'));
+  const [face] = Array.from(fonts);
+  const loaded = face.loaded;
+  const text = document.createElement('span');
+  text.style.font = '40px RenderedFace, monospace';
+  text.textContent = 'iiii';
+  document.body.append(text);
+  t.add_cleanup(() => text.remove());
+  assert_array_equals(await fonts.load('40px RenderedFace', 'i'), [face]);
+  assert_equals(await loaded, face);
+  assert_equals(text.offsetWidth, 160);
+  css.deleteRule(0);
+  assert_false(fonts.has(face));
+  assert_not_equals(text.offsetWidth, 160);
+}, 'Loading a CSS face shares its promise and removing the rule restores fallback');
+</script>

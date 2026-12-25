@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use app_units::Au;
 use content_security_policy::Violation;
 use fonts_traits::{
-    CSSFontFaceDescriptors, FontDescriptor, FontIdentifier, FontTemplate, FontTemplateRef,
-    FontTemplateRefMethods, StylesheetWebFontLoadFinishedCallback,
+    CSSFontFaceDescriptors, FontDescriptor, FontIdentifier, FontMatchDistanceMethod, FontTemplate,
+    FontTemplateDescriptor, FontTemplateRef, FontTemplateRefMethods,
+    StylesheetWebFontLoadFinishedCallback,
 };
 use log::{debug, trace};
 use malloc_size_of::MallocSizeOf;
@@ -67,6 +68,44 @@ pub(crate) struct FontParameters {
 
 pub type FontGroupRef = Arc<FontGroup>;
 
+#[derive(MallocSizeOf)]
+pub(crate) struct PendingScriptFont {
+    id: u64,
+    descriptor: FontTemplateDescriptor,
+    demanded: AtomicBool,
+    #[conditional_malloc_size_of]
+    demands: Arc<Mutex<Vec<u64>>>,
+}
+
+impl PendingScriptFont {
+    pub(crate) fn covers(&self, codepoint: char) -> bool {
+        self.descriptor.unicode_range.as_ref().is_none_or(|ranges| {
+            ranges
+                .iter()
+                .any(|range| range.contains(&u32::from(codepoint)))
+        })
+    }
+
+    pub(crate) fn demand(&self) {
+        if !self.demanded.load(Ordering::Relaxed) && !self.demanded.swap(true, Ordering::Relaxed) {
+            self.demands.lock().push(self.id);
+        }
+    }
+}
+
+#[derive(Default, MallocSizeOf)]
+struct PendingScriptFonts {
+    #[conditional_malloc_size_of]
+    families: HashMap<LowercaseFontFamilyName, Vec<Arc<PendingScriptFont>>>,
+    #[conditional_malloc_size_of]
+    demands: Arc<Mutex<Vec<u64>>>,
+}
+
+pub(crate) enum ScriptFontCandidate {
+    Loaded(FontTemplateRef),
+    Pending(Arc<PendingScriptFont>),
+}
+
 /// The FontContext represents the per-thread/thread state necessary for
 /// working with fonts. It is the public API used by the layout and
 /// paint code. It talks directly to the system font service where
@@ -92,6 +131,7 @@ pub struct FontContext {
     resolved_font_groups: RwLock<HashMap<FontGroupCacheKey, FontGroupRef>>,
 
     web_fonts: CrossThreadFontStore,
+    pending_script_fonts: Mutex<PendingScriptFonts>,
 
     /// A collection of WebRender [`FontKey`]s generated for the web fonts that this
     /// [`FontContext`] controls.
@@ -171,6 +211,7 @@ impl FontContext {
             fonts: Default::default(),
             resolved_font_groups: Default::default(),
             web_fonts: Default::default(),
+            pending_script_fonts: Default::default(),
             webrender_font_keys: RwLock::default(),
             webrender_font_instance_keys: RwLock::default(),
             have_removed_web_fonts: AtomicBool::new(false),
@@ -180,6 +221,104 @@ impl FontContext {
 
     pub fn web_fonts_still_loading(&self) -> usize {
         self.currently_downloading_fonts.lock().len()
+    }
+
+    /// Replace the pending-face snapshot on the script thread before reflow after
+    /// set/descriptor changes. IDs are indices in that set's entries; descriptors
+    /// must include Unicode ranges. An empty snapshot removes all pending faces.
+    /// The caller must also dirty affected text so it is shaped again.
+    pub fn replace_pending_script_fonts(
+        &self,
+        faces: Vec<(u64, LowercaseFontFamilyName, FontTemplateDescriptor)>,
+    ) {
+        let demands = Arc::new(Mutex::new(Vec::new()));
+        let mut families = HashMap::<_, Vec<_>>::new();
+        for (id, family, descriptor) in faces {
+            families
+                .entry(family)
+                .or_default()
+                .push(Arc::new(PendingScriptFont {
+                    id,
+                    descriptor,
+                    demanded: AtomicBool::new(false),
+                    demands: demands.clone(),
+                }));
+        }
+        // Old groups keep their old queue, so their indices cannot leak into
+        // the new snapshot even if those groups outlive this replacement.
+        *self.pending_script_fonts.lock() = PendingScriptFonts { families, demands };
+        self.resolved_font_groups.write().clear();
+    }
+
+    /// Drain on the script thread immediately after reflow, before script can
+    /// mutate the set or font readiness is settled. Resolve indices in the same
+    /// snapshot and invoke Load for unloaded faces. Each face is demanded at
+    /// most once per snapshot; replacing the snapshot discards queued demands.
+    pub fn drain_pending_script_font_demands(&self) -> Vec<u64> {
+        let pending = self.pending_script_fonts.lock();
+        let mut demands = pending.demands.lock();
+        std::mem::take(&mut *demands)
+    }
+
+    /// Called only while initializing FontGroupFamily.members. Rank loaded and
+    /// pending web faces together before checking coverage. None retains the
+    /// normal matching path for families without pending faces.
+    pub(crate) fn matching_script_font_candidates(
+        &self,
+        descriptor_to_match: &FontDescriptor,
+        family_descriptor: &FontFamilyDescriptor,
+    ) -> Option<Vec<ScriptFontCandidate>> {
+        if family_descriptor.scope != FontSearchScope::Any {
+            return None;
+        }
+        let SingleFontFamily::FamilyName(ref name) = family_descriptor.family else {
+            return None;
+        };
+        let family = LowercaseFontFamilyName::from(name.name.clone());
+        let pending = self
+            .pending_script_fonts
+            .lock()
+            .families
+            .get(&family)?
+            .clone();
+        let loaded = self
+            .web_fonts
+            .read()
+            .families
+            .get(&family)
+            .map(|templates| templates.find_for_descriptor(None))
+            .unwrap_or_default();
+        let mut best = (f32::INFINITY, f32::INFINITY, f32::INFINITY);
+        let mut candidates = Vec::new();
+        let distance = |descriptor: &FontTemplateDescriptor| {
+            (
+                descriptor_to_match
+                    .stretch
+                    .match_distance(&descriptor.stretch),
+                descriptor_to_match.style.match_distance(&descriptor.style),
+                descriptor_to_match
+                    .weight
+                    .match_distance(&descriptor.weight),
+            )
+        };
+        for candidate in loaded
+            .into_iter()
+            .map(ScriptFontCandidate::Loaded)
+            .chain(pending.into_iter().map(ScriptFontCandidate::Pending))
+        {
+            let distance = match &candidate {
+                ScriptFontCandidate::Loaded(template) => distance(&template.borrow().descriptor),
+                ScriptFontCandidate::Pending(face) => distance(&face.descriptor),
+            };
+            if distance < best {
+                candidates.clear();
+                best = distance;
+            }
+            if distance == best {
+                candidates.push(candidate);
+            }
+        }
+        Some(candidates)
     }
 
     /// Returns a `FontGroup` representing fonts which can be used for layout, given the `style`.

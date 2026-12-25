@@ -1,0 +1,76 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Only matching glyphs trigger pending web font downloads</title>
+<link rel="help" href="https://drafts.csswg.org/css-fonts/#font-matching-algorithm">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+let nextSource = 0;
+function register(t, family, options = {}) {
+  const face = new FontFace(family, `url(/fonts/Ahem.ttf?face=${++nextSource})`, options);
+  document.fonts.add(face);
+  t.add_cleanup(() => { document.fonts.delete(face); });
+  return face;
+}
+
+function sample(t, family) {
+  const span = document.createElement('span');
+  span.style.font = `40px ${family}, monospace`;
+  span.textContent = 'iiii';
+  document.body.append(span);
+  t.add_cleanup(() => span.remove());
+  return span;
+}
+
+promise_test(async t => {
+  const text = sample(t, 'LateFamily');
+  assert_not_equals(text.offsetWidth, 160);
+  const face = register(t, 'LateFamily');
+  const unused = register(t, 'UnusedFamily');
+  const promise = face.loaded;
+  text.offsetWidth;
+  assert_equals(await promise, face);
+  assert_equals(text.offsetWidth, 160);
+  assert_equals(unused.status, 'unloaded');
+}, 'A late registration replaces a cached fallback only for the family in use');
+
+promise_test(async t => {
+  const excluded = register(t, 'RangeFamily', {unicodeRange: 'U+41'});
+  const italic = register(t, 'RangeFamily', {style: 'italic'});
+  const selected = register(t, 'RangeFamily', {unicodeRange: 'U+69'});
+  const text = sample(t, 'RangeFamily');
+  text.offsetWidth;
+  await selected.loaded;
+  assert_equals(text.offsetWidth, 160);
+  for (const face of [excluded, italic]) {
+    assert_equals(face.status, 'unloaded', face.family + ' ' + face.style);
+  }
+}, 'Variant and Unicode coverage exclude unnecessary downloads');
+
+promise_test(async t => {
+  const face = register(t, 'ChangedFamily', {unicodeRange: 'U+41'});
+  const text = sample(t, 'ChangedFamily');
+  assert_not_equals(text.offsetWidth, 160);
+  assert_equals(face.status, 'unloaded');
+  face.unicodeRange = 'U+69';
+  text.offsetWidth;
+  await face.loaded;
+  assert_equals(text.offsetWidth, 160);
+}, 'Changing an unloaded face’s coverage invalidates the cached miss');
+
+promise_test(async t => {
+  const active = register(t, 'ChoiceFamily');
+  await active.load();
+  const other = register(t, 'ChoiceFamily', {weight: '700'});
+  const later = register(t, 'LaterFamily');
+  const removed = register(t, 'RemovedFamily');
+  document.fonts.delete(removed);
+  const text = sample(t, 'RemovedFamily, ChoiceFamily, LaterFamily');
+  assert_equals(text.offsetWidth, 160);
+  await document.fonts.ready;
+  assert_equals(other.status, 'unloaded');
+  assert_equals(later.status, 'unloaded');
+  assert_equals(removed.status, 'unloaded');
+}, 'A loaded better match wins and a removed candidate cannot trigger a load');
+</script>
