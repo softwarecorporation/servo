@@ -75,11 +75,11 @@ impl InnerDOMLayoutData {
         data
     }
 
-    fn fragments(&self) -> Vec<Fragment> {
+    fn query_fragments<T: Default>(&self, query: impl FnOnce(&[Fragment]) -> T) -> T {
         self.self_box
             .borrow()
             .as_ref()
-            .and_then(|layout_box| layout_box.with_base(|base| base.fragments().clone()))
+            .and_then(|layout_box| layout_box.with_base(|base| query(&base.fragments())))
             .unwrap_or_default()
     }
 
@@ -353,7 +353,12 @@ pub(crate) trait NodeExt<'dom> {
     /// based on whether it has a [`LayoutBox`] and what kind.
     fn rendering_type(&self) -> NodeRenderingType;
 
-    fn fragments_for_pseudo(&self, pseudo_element: Option<PseudoElement>) -> Vec<Fragment>;
+    /// Borrow the fragments only for the query, without copying every line of an inline.
+    fn query_fragments<T: Default>(
+        &self,
+        pseudo: Option<PseudoElement>,
+        query: impl FnOnce(&[Fragment]) -> T,
+    ) -> T;
     fn with_layout_box_base(&self, callback: impl FnMut(&LayoutBoxBase));
     fn with_layout_box_base_including_pseudos(&self, callback: impl FnMut(&LayoutBoxBase));
 
@@ -563,16 +568,20 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         }
     }
 
-    fn fragments_for_pseudo(&self, pseudo_element: Option<PseudoElement>) -> Vec<Fragment> {
+    fn query_fragments<T: Default>(
+        &self,
+        pseudo: Option<PseudoElement>,
+        query: impl FnOnce(&[Fragment]) -> T,
+    ) -> T {
         let Some(layout_data) = self.inner_layout_data() else {
-            return vec![];
+            return T::default();
         };
-        match pseudo_element {
+        match pseudo {
             Some(pseudo_element) => layout_data
                 .pseudo_layout_data(pseudo_element)
-                .map(|pseudo_layout_data| pseudo_layout_data.borrow().fragments())
+                .map(|data| data.borrow().query_fragments(query))
                 .unwrap_or_default(),
-            None => layout_data.fragments(),
+            None => layout_data.query_fragments(query),
         }
     }
 

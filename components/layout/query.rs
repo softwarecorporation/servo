@@ -61,17 +61,6 @@ use crate::layout_impl::LayoutThread;
 use crate::style_ext::ComputedValuesExt;
 use crate::taffy::SpecificTaffyGridInfo;
 
-// Read the same fragment slice for geometry and its transform. Cloning the list
-// would acquire and release every fragment even for a single bounding rect.
-fn with_box_fragments<T: Default>(
-    node: ServoLayoutNode<'_>,
-    mut query: impl FnMut(&[Fragment]) -> T,
-) -> T {
-    let mut result = T::default();
-    node.with_layout_box_base(|base| result = query(&base.fragments()));
-    result
-}
-
 fn root_transform_for_fragments(
     scroll_tree: &ScrollTree,
     fragments: &[Fragment],
@@ -82,8 +71,7 @@ fn root_transform_for_fragments(
 }
 
 pub(crate) fn process_padding_request(node: ServoLayoutNode<'_>) -> Option<PhysicalSides> {
-    let fragments = node.fragments_for_pseudo(None);
-    let fragment = fragments.first()?;
+    let fragment = first_fragment(node)?;
     Some(
         fragment
             .retrieve_box_fragment()
@@ -105,8 +93,7 @@ pub(crate) fn mouse_offset_origin(
     tree: &StackingContextTree,
     node: ServoLayoutNode<'_>,
 ) -> Option<Point2D<Au, CSSPixel>> {
-    let fragments = node.fragments_for_pseudo(None);
-    if let Some(inline) = fragments.first()?.retrieve_box_fragment() &&
+    if let Some(inline) = first_fragment(node)?.retrieve_box_fragment() &&
         inline.with_style().is_inline_box()
     {
         // A non-atomic inline has no independent coordinate space. Its border
@@ -127,7 +114,7 @@ pub(crate) fn process_box_area_request(
     area: BoxAreaType,
     exclude_transform_and_inline: bool,
 ) -> Option<Rect<Au, CSSPixel>> {
-    with_box_fragments(node, |fragments| {
+    node.query_fragments(None, |fragments| {
         let mut rects = fragments
             .iter()
             .filter(|fragment| {
@@ -162,7 +149,7 @@ pub(crate) fn process_box_areas_request(
     node: ServoLayoutNode<'_>,
     area: BoxAreaType,
 ) -> CSSPixelRectVec {
-    with_box_fragments(node, |fragments| {
+    node.query_fragments(None, |fragments| {
         let rects = fragments
             .iter()
             .filter_map(|fragment| fragment.cumulative_box_area_rect(area, layout_thread.into()));
@@ -653,8 +640,8 @@ fn text_range_rect(text: &TextFragment, start: usize, end: usize) -> Option<Rect
 }
 
 pub fn process_client_rect_request(node: ServoLayoutNode<'_>) -> Rect<i32, CSSPixel> {
-    node.fragments_for_pseudo(None)
-        .first()
+    first_fragment(node)
+        .as_ref()
         .map(Fragment::client_rect)
         .unwrap_or_default()
 }
@@ -689,9 +676,7 @@ pub fn process_node_scroll_area_request(
     };
 
     let rect = match requested_node {
-        Some(node) => node
-            .fragments_for_pseudo(None)
-            .first()
+        Some(node) => first_fragment(node)
             .map(|fragment| fragment.scrolling_area(layout_thread))
             .unwrap_or_default(),
         None => tree
@@ -919,9 +904,7 @@ pub fn process_resolved_style_request(
         .to_css_string()
     };
 
-    node.fragments_for_pseudo(*pseudo)
-        .first()
-        .map(resolve_for_fragment)
+    node.query_fragments(*pseudo, |fragments| fragments.first().map(resolve_for_fragment))
         .unwrap_or_else(|| computed_style(None))
 }
 
@@ -1155,11 +1138,9 @@ fn advance_dom_parent<'a>(
     false
 }
 
-// Position queries only need the first box, even for an inline spanning many lines.
+// A first-box query should not copy every line of a fragmented inline.
 fn first_fragment(node: ServoLayoutNode<'_>) -> Option<Fragment> {
-    let mut first = None;
-    node.with_layout_box_base(|base| first = base.fragments().first().cloned());
-    first
+    node.query_fragments(None, |fragments| fragments.first().cloned())
 }
 
 /// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetparent>
@@ -1998,13 +1979,15 @@ pub fn find_character_offset_in_fragment_descendants(
     }
 
     let mut closest_relative_fragment = None;
-    for fragment in &node.fragments_for_pseudo(None) {
-        if let Some(point_in_fragment) =
-            stacking_context_tree.offset_in_fragment(fragment, point_in_viewport)
-        {
-            collect_relevant_children(fragment, point_in_fragment, &mut closest_relative_fragment);
+    node.query_fragments(None, |fragments| {
+        for fragment in fragments {
+            if let Some(point_in_fragment) =
+                stacking_context_tree.offset_in_fragment(fragment, point_in_viewport)
+            {
+                collect_relevant_children(fragment, point_in_fragment, &mut closest_relative_fragment);
+            }
         }
-    }
+    });
 
     closest_relative_fragment.and_then(|closest_fragment| {
         closest_fragment
@@ -2147,8 +2130,8 @@ pub(crate) fn transform_au_rectangle(
 }
 
 pub(crate) fn process_effective_overflow_query(node: ServoLayoutNode<'_>) -> Option<AxesOverflow> {
-    let fragments = node.fragments_for_pseudo(None);
-    let box_fragment = fragments.first()?.retrieve_box_fragment()?;
+    let fragment = first_fragment(node)?;
+    let box_fragment = fragment.retrieve_box_fragment()?;
 
     Some(
         box_fragment

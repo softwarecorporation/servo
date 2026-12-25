@@ -521,21 +521,20 @@ impl Layout for LayoutThread {
     fn query_offset_size(&self, node: TrustedNodeAddress) -> Size2D<Au, CSSPixel> {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };
-            let fragments = node.fragments_for_pseudo(None);
-            // The offset parent and sticky offsets only translate the border box.
-            if let [first] = fragments.as_slice() &&
-                let Some(fragment) = first.retrieve_box_fragment()
-            {
-                return Some(fragment.border_rect().size);
-            }
-            // Fragments on different lines need a common coordinate space.
-            fragments
-                .iter()
-                .filter_map(|fragment| {
-                    fragment.cumulative_box_area_rect(BoxAreaType::Border, self.into())
-                })
-                .reduce(|a, b| a.union(&b))
-                .map(|rect| rect.size)
+            node.query_fragments(None, |fragments| {
+                // The offset parent and sticky offsets only translate the border box.
+                if let [first] = fragments && let Some(fragment) = first.retrieve_box_fragment() {
+                    return Some(fragment.border_rect().size);
+                }
+                // Fragments on different lines need a common coordinate space.
+                fragments
+                    .iter()
+                    .filter_map(|fragment| {
+                        fragment.cumulative_box_area_rect(BoxAreaType::Border, self.into())
+                    })
+                    .reduce(|a, b| a.union(&b))
+                    .map(|rect| rect.size)
+            })
         })
         .unwrap_or_default()
     }
