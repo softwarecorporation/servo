@@ -4933,14 +4933,16 @@ class CGMemberJITInfo(CGThing):
                             and not any(self.member.getExtendedAttribute(key) for key in
                                         ("PutForwards", "Replaceable", "LegacyLenientSetter")))
             stringArgument = "Some(0)" if stringSetter else "None"
-            # A required (interface or DOMString) union tests objects, then
-            # converts the original slot to DOMString. No overload, default,
-            # nullable branch or other primitive may inspect the placeholder.
+            # A string must reach DOMString conversion in its original slot.
+            # Interface unions only test objects first. Overloads, defaults and
+            # nullable branches could inspect the placeholder instead.
             if opType == "Method" and len(self.member.signatures()) == 1:
                 parameters = self.member.signatures()[0][1]
                 if parameters and not parameters[-1].optional and not parameters[-1].variadic:
                     t = parameters[-1].type
-                    if t.isUnion() and not t.nullable() and not t.unroll().hasNullableType:
+                    if t.isDOMString() and not t.nullable():
+                        stringArgument = f"Some({len(parameters) - 1})"
+                    elif t.isUnion() and not t.nullable() and not t.unroll().hasNullableType:
                         members = t.unroll().flatMemberTypes
                         if (any(m.isDOMString() for m in members)
                                 and all(m.isDOMString() or m.isInterface() for m in members)):
