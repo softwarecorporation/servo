@@ -11,6 +11,7 @@ use fonts::ShapedTextSlice;
 use itertools::Either;
 use layout_api::SharedSelection;
 use malloc_size_of_derive::MallocSizeOf;
+use smallvec::SmallVec;
 use style::Zero;
 use style::computed_values::position::T as Position;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
@@ -20,7 +21,7 @@ use style::values::specified::align::AlignFlags;
 use style::values::specified::box_::DisplayOutside;
 use unicode_bidi::{BidiInfo, Level};
 
-use super::inline_box::{InlineBoxContainerState, InlineBoxIdentifier, InlineBoxTreePathToken};
+use super::inline_box::{InlineBoxContainerState, InlineBoxIdentifier};
 use super::{InlineFormattingContextLayout, LineBlockSizes, SharedInlineStyles, line_height};
 use crate::cell::ArcRefCell;
 use crate::flow::inline::text_run::FontAndScriptInfo;
@@ -195,26 +196,24 @@ impl LineItemLayout<'_, '_> {
 
     /// Start and end inline boxes in tree order, so that it reflects the given inline box.
     fn prepare_layout_for_inline_box(&mut self, new_inline_box: Option<InlineBoxIdentifier>) {
-        // Optimize the case where we are moving to the root of the inline box stack.
-        let Some(new_inline_box) = new_inline_box else {
-            while !self.state_stack.is_empty() {
-                self.end_inline_box();
-            }
+        if self.current_state.identifier == new_inline_box {
             return;
-        };
-
-        // Otherwise, follow the path given to us by our collection of inline boxes, so we know which
-        // inline boxes to start and end.
-        let path = self
-            .layout
-            .ifc
-            .inline_boxes
-            .get_path(self.current_state.identifier, new_inline_box);
-        for token in path {
-            match token {
-                InlineBoxTreePathToken::Start(ref identifier) => self.start_inline_box(identifier),
-                InlineBoxTreePathToken::End(_) => self.end_inline_box(),
+        }
+        // Parents precede children in preorder. Climb the later of the two
+        // boxes until we reach their common ancestor, even for reversed bidi runs.
+        let mut target = new_inline_box;
+        let mut starts = SmallVec::<[InlineBoxIdentifier; 4]>::new();
+        while self.current_state.identifier != target {
+            if self.current_state.identifier > target {
+                self.end_inline_box();
+            } else {
+                let id = target.unwrap();
+                starts.push(id);
+                target = self.layout.ifc.inline_boxes.parent(id);
             }
+        }
+        for id in starts.iter().rev() {
+            self.start_inline_box(id);
         }
     }
 

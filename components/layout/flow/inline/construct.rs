@@ -270,7 +270,9 @@ impl InlineFormattingContextBuilder {
             .push(borrowed_inline_box.shared_inline_styles.clone());
         std::mem::drop(borrowed_inline_box);
 
-        let identifier = self.inline_boxes.start_inline_box(inline_box.clone());
+        let identifier = self
+            .inline_boxes
+            .start_inline_box(inline_box.clone(), self.inline_box_stack.last().copied());
         let inline_item = InlineItem::StartInlineBox(inline_box);
         self.inline_items.push(inline_item.clone());
         self.inline_box_stack.push(identifier);
@@ -289,7 +291,6 @@ impl InlineFormattingContextBuilder {
             .inline_box_stack
             .pop()
             .expect("Ended non-existent inline box");
-        self.inline_boxes.end_inline_box(identifier);
         let inline_level_box = self.inline_boxes.get(&identifier);
         let bidi_control_chars = inline_level_box.borrow().base.style.bidi_control_chars();
         self.push_control_character_string(bidi_control_chars.1);
