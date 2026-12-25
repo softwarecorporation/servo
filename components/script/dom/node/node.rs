@@ -1703,10 +1703,15 @@ impl Node {
     }
 
     fn prepare_query_ids(&self, no_gc: &NoGC, selectors: &SelectorList<SelectorImpl>) {
-        // Stylo matches a bare class by walking descendants, never the ID map.
-        // Leave duplicate IDs dirty until a query or layout needs their order.
+        // Stylo walks descendants for a single compound of types and classes.
+        // Keep ID ordering lazy only for components that cannot consult the map.
         if let [selector] = selectors.slice() &&
-            let [Component::Class(_)] = selector.iter_raw_match_order().as_slice()
+            selector.iter_raw_match_order().all(|component| {
+                matches!(
+                    component,
+                    Component::LocalName(_) | Component::ExplicitUniversalType | Component::Class(_)
+                )
+            })
         {
             return;
         }
