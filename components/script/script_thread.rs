@@ -1360,11 +1360,13 @@ impl ScriptThread {
             Duration::from_millis(20)
         };
 
+        // When the refresh driver is starting, the script timer is a fallback,
+        // not a second source of immediate animation frames.
         let time_since_last_rendering_opportunity = self
             .last_render_opportunity_time
             .get()
             .map(|last_render_opportunity_time| Instant::now() - last_render_opportunity_time)
-            .unwrap_or(Duration::MAX)
+            .unwrap_or(if running_animations { Duration::ZERO } else { Duration::MAX })
             .min(animation_delay);
         self.schedule_update_the_rendering_timer_if_necessary(
             animation_delay - time_since_last_rendering_opportunity,
