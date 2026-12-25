@@ -34,7 +34,7 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::element::Element;
-use crate::dom::node::{Node, NodeTraits};
+use crate::dom::node::{Node, NodeFlags, NodeTraits};
 use crate::dom::window::{LayoutValue, Window};
 
 // http://dev.w3.org/csswg/cssom/#the-cssstyledeclaration-interface
@@ -636,6 +636,11 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
         if self.readonly {
             // Readonly style declarations are used for getComputedStyle.
             return DOMString::new();
+        }
+        if let CSSStyleOwner::Element(element) = &self.owner &&
+            element.upcast::<Node>().get_flag(NodeFlags::CANONICAL_STYLE_ATTRIBUTE)
+        {
+            return element.get_string_attribute(&local_name!("style"));
         }
         self.owner.with_block(|pdb| {
             let mut serialization = String::new();

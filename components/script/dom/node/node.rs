@@ -201,6 +201,9 @@ bitflags! {
         /// This persists even if the corresponding attribute is removed.
         const KEEP_CUSTOM_ELEMENT_REGISTRY_NULL = 1 << 3;
 
+        /// The style attribute serializes its declaration block, not raw author text.
+        const CANONICAL_STYLE_ATTRIBUTE = 1 << 4;
+
         /// Specifies whether the parser has set an associated form owner for
         /// this element. Only applicable for form-associatable elements.
         const PARSER_ASSOCIATED_FORM_OWNER = 1 << 6;

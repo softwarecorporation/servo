@@ -2433,6 +2433,8 @@ impl Element {
     ) {
         let doc = self.upcast::<Node>().owner_doc();
         // Modifying the `style` attribute might change style.
+        let node = self.upcast::<Node>();
+        node.set_flag(NodeFlags::CANONICAL_STYLE_ATTRIBUTE, false);
         *self.style_attribute.borrow_mut() = match mutation {
             AttributeMutation::Set(..) => {
                 let value = attr.as_attr().map_or_else(
@@ -2441,7 +2443,13 @@ impl Element {
                 );
 
                 Some(match &*value {
-                    AttrValue::Declaration { block, .. } => block.clone(),
+                    AttrValue::Declaration { block, serialization, .. } => {
+                        // A clone can carry the original author's spelling in a populated cell.
+                        if serialization.get().is_none() {
+                            node.set_flag(NodeFlags::CANONICAL_STYLE_ATTRIBUTE, true);
+                        }
+                        block.clone()
+                    },
                     _ => {
                         let win = self.owner_window();
                         let source = &**attr.value();
