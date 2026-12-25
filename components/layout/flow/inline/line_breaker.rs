@@ -4,7 +4,9 @@
 
 use std::ops::Range;
 
-use icu_segmenter::{LineBreakOptions, LineSegmenter};
+use icu_segmenter::{
+    GraphemeClusterSegmenter, LineBreakOptions, LineBreakStrictness, LineSegmenter,
+};
 
 pub(crate) struct LineBreaker {
     linebreaks: Vec<usize>,
@@ -13,15 +15,21 @@ pub(crate) struct LineBreaker {
 
 impl LineBreaker {
     pub(crate) fn new(string: &str, options: LineBreakOptions) -> Self {
-        let line_segmenter = LineSegmenter::new_auto_with_options(options);
+        // CSS allows breaks between typographic units. ICU's Anywhere mode also
+        // breaks inside combining sequences and joined emoji. Both iterators start at 0.
+        let linebreaks = if options.strictness == LineBreakStrictness::Anywhere {
+            GraphemeClusterSegmenter::new()
+                .segment_str(string)
+                .skip(1)
+                .collect()
+        } else {
+            LineSegmenter::new_auto_with_options(options)
+                .segment_str(string)
+                .skip(1)
+                .collect()
+        };
         Self {
-            // From https://docs.rs/icu_segmenter/1.5.0/icu_segmenter/struct.LineSegmenter.html
-            // > For consistency with the grapheme, word, and sentence segmenters, there is always a
-            // > breakpoint returned at index 0, but this breakpoint is not a meaningful line break
-            // > opportunity.
-            //
-            // Skip this first line break opportunity, as it isn't interesting to us.
-            linebreaks: line_segmenter.segment_str(string).skip(1).collect(),
+            linebreaks,
             current_offset: 0,
         }
     }
