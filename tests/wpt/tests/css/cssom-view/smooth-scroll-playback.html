@@ -1,0 +1,48 @@
+<!doctype html>
+<title>Native smooth scrolling completion and interruption</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function box(t) {
+  const el = document.body.appendChild(document.createElement('div'));
+  el.style.cssText = 'height:80px;overflow:auto';
+  el.innerHTML = '<div style="height:900px"></div>';
+  t.add_cleanup(() => el.remove());
+  return el;
+}
+const move = (el, top) => el.scrollTo({top, behavior:'smooth'});
+const frame = () => new Promise(requestAnimationFrame);
+promise_test(async t => {
+  const a = box(t), b = box(t), seen = [];
+  let ends = 0;
+  a.onscroll = () => seen.push(a.scrollTop);
+  a.onscrollend = () => ++ends;
+  const p = move(a,520), q = move(b,340);
+  assert_less_than(a.scrollTop,520);
+  assert_false((await p).interrupted);
+  assert_false((await q).interrupted);
+  await frame(); await frame();
+  assert_equals(a.scrollTop,520); assert_equals(b.scrollTop,340);
+  assert_true(seen.some(x => x > 0 && x < 520), JSON.stringify(seen));
+  assert_equals(ends,1);
+}, 'Independent scrolls advance across frames and finish once');
+promise_test(async t => {
+  const a = box(t);
+  let replacement;
+  a.addEventListener('scroll', () => { replacement = move(a,92); }, {once:true});
+  assert_true((await move(a,570)).interrupted);
+  assert_false((await replacement).interrupted);
+  assert_equals(a.scrollTop,92);
+}, 'A scroll listener can replace an active scroll');
+for (const mode of ['remove','same','instant']) {
+  promise_test(async t => {
+    const a = box(t), p = move(a,590);
+    if (mode === 'remove') { a.remove(); document.body.append(a); }
+    else a.scrollTop = mode === 'same' ? 0 : 38;
+    assert_true((await p).interrupted);
+    await frame();
+    assert_equals(a.scrollTop,mode === 'instant' ? 38 : 0);
+  }, `Cancel before first tick: ${mode}`);
+}
+</script>

@@ -167,7 +167,7 @@ use crate::dom::promise::Promise;
 use crate::dom::reporting::reportingendpoint::{ReportingEndpoint, SendReportsToEndpoints};
 use crate::dom::reporting::reportingobserver::ReportingObserver;
 use crate::dom::screen::Screen;
-use crate::dom::scrolling_box::{ScrollingBox, ScrollingBoxSource};
+use crate::dom::scrolling_box::{ScrollBatch, ScrollingBox, ScrollingBoxSource};
 use crate::dom::selection::Selection;
 use crate::dom::shadowroot::ShadowRoot;
 use crate::dom::storage::Storage;
@@ -2007,15 +2007,20 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // Step 1.1: Let options be the argument.
         // Step 1.2: Let x be the value of the left dictionary member of options, if
         // present, or the viewport’s current scroll position on the x axis otherwise.
-        let x = options.left.map_or_else(|| self.scroll_offset().x, |x| x as f32);
+        let x = options
+            .left
+            .map_or_else(|| self.scroll_offset().x, |x| x as f32);
 
         // Step 1.3: Let y be the value of the top dictionary member of options, if
         // present, or the viewport’s current scroll position on the y axis otherwise.
-        let y = options.top.map_or_else(|| self.scroll_offset().y, |y| y as f32);
+        let y = options
+            .top
+            .map_or_else(|| self.scroll_offset().y, |y| y as f32);
 
         // The rest of the specification continues from `Self::scroll`.
-        self.scroll(cx, x, y, options.parent.behavior);
-        self.completed_scroll(cx)
+        self.scroll_request(cx, options.parent.behavior, |cx, batch| {
+            self.scroll(cx, x, y, batch)
+        })
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scroll>
@@ -2023,7 +2028,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // Step 2: If invoked with two arguments, follow these substeps:
         // Step 2.1 Let options be null converted to a ScrollToOptions dictionary. [WEBIDL]
         // Step 2.2: Let x and y be the arguments, respectively.
-        self.scroll(cx, x as f32, y as f32, ScrollBehavior::Auto);
+        self.scroll(cx, x as f32, y as f32, None);
         self.completed_scroll(cx)
     }
 
@@ -2053,8 +2058,9 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         let dx = options.left.filter(|x| x.is_finite()).unwrap_or_default();
         let dy = options.top.filter(|y| y.is_finite()).unwrap_or_default();
         let offset = self.scroll_offset();
-        self.scroll(cx, offset.x + dx as f32, offset.y + dy as f32, options.parent.behavior);
-        self.completed_scroll(cx)
+        self.scroll_request(cx, options.parent.behavior, |cx, batch| {
+            self.scroll(cx, offset.x + dx as f32, offset.y + dy as f32, batch);
+        })
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollby>
@@ -2416,7 +2422,13 @@ impl Window {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scroll>
-    pub(crate) fn scroll(&self, cx: &mut JSContext, x: f32, y: f32, behavior: ScrollBehavior) {
+    pub(crate) fn scroll(
+        &self,
+        cx: &mut JSContext,
+        x: f32,
+        y: f32,
+        batch: Option<&Rc<ScrollBatch>>,
+    ) {
         // Step 3: Normalize non-finite values for x and y.
         let xfinite = if x.is_finite() { x } else { 0.0 };
         let yfinite = if y.is_finite() { y } else { 0.0 };
@@ -2461,6 +2473,8 @@ impl Window {
             self.pipeline_id().root_scroll_id(),
         );
         if x == scroll_offset.x && y == scroll_offset.y {
+            let document = self.Document();
+            document.interrupt_scroll(document.upcast());
             return;
         }
 
@@ -2468,18 +2482,26 @@ impl Window {
         // Step 12: Perform a scroll of the viewport to position, document’s root element
         // as the associated element, if there is one, or null otherwise, and the scroll
         // behavior being the value of the behavior dictionary member of options.
-        self.perform_a_scroll(
-            cx,
-            x,
-            y,
-            self.pipeline_id().root_scroll_id(),
-            behavior,
-            None,
-        );
+        self.perform_a_scroll(cx, x, y, self.pipeline_id().root_scroll_id(), batch, None);
     }
 
-    // Scrolls currently finish synchronously, including no-ops. Smooth scrolling
-    // will need to settle these promises when the animation finishes or aborts.
+    pub(crate) fn scroll_request(
+        &self,
+        cx: &mut JSContext,
+        behavior: ScrollBehavior,
+        run: impl FnOnce(&mut JSContext, Option<&Rc<ScrollBatch>>),
+    ) -> Rc<Promise> {
+        if !matches!(behavior, ScrollBehavior::Smooth) {
+            run(cx, None);
+            return self.completed_scroll(cx);
+        }
+        let promise = Promise::new(cx, self.upcast());
+        let batch = Rc::new(ScrollBatch::new(promise.clone()));
+        run(cx, Some(&batch));
+        batch.finish(cx, false);
+        promise
+    }
+
     pub(crate) fn completed_scroll(&self, cx: &mut JSContext) -> Rc<Promise> {
         Promise::new_resolved(cx, self.upcast(), ScrollResult { interrupted: false })
     }
@@ -2491,16 +2513,64 @@ impl Window {
         x: f32,
         y: f32,
         scroll_id: ExternalScrollId,
-        _behavior: ScrollBehavior,
+        batch: Option<&Rc<ScrollBatch>>,
         element: Option<&Element>,
     ) {
-        // TODO Step 1
-        // TODO(mrobinson, #18709): Add smooth scrolling support to WebRender so that we can
-        // properly process ScrollBehavior here.
-        let (reflow_phases_run, _) = self.reflow(
-            cx,
-            ReflowGoal::UpdateScrollNode(scroll_id, Vector2D::new(x, y)),
-        );
+        let document = self.Document();
+        let target: &EventTarget = match element {
+            Some(element) => element.upcast(),
+            None => document.upcast(),
+        };
+        if let Some(batch) = batch {
+            if !document.is_fully_active() {
+                return;
+            }
+            let start = self.scroll_offset_query_with_external_scroll_id_no_reflow(scroll_id);
+            let mut end = Vector2D::new(x, y);
+            if let Some(element) = element {
+                let area = self.scrolling_area_query(Some(element.upcast())).size;
+                let size = element.client_rect().size;
+                end.x = x.clamp(0., (area.width - size.width).max(0) as f32);
+                end.y = y.clamp(0., (area.height - size.height).max(0) as f32);
+            }
+            document.start_smooth_scroll(target, start, end, batch);
+            return;
+        }
+        document.interrupt_scroll(target);
+        self.apply_scroll_offset(cx, scroll_id, element, Vector2D::new(x, y));
+    }
+
+    pub(crate) fn advance_smooth_scroll(
+        &self,
+        cx: &mut JSContext,
+        target: &EventTarget,
+        last: Vector2D<f32, LayoutPixel>,
+        position: Vector2D<f32, LayoutPixel>,
+    ) -> Option<Vector2D<f32, LayoutPixel>> {
+        let element = target.downcast::<Element>();
+        let id = match element {
+            Some(element) => self.element_scroll_id(element.upcast()),
+            None => self.pipeline_id().root_scroll_id(),
+        };
+        // A compositor or user scroll takes precedence over this animation.
+        if self.layout.borrow().scroll_offset(id)? != last {
+            return None;
+        }
+        if position != last {
+            self.apply_scroll_offset(cx, id, element, position);
+        }
+        self.layout.borrow().scroll_offset(id)
+    }
+
+    fn apply_scroll_offset(
+        &self,
+        cx: &mut JSContext,
+        scroll_id: ExternalScrollId,
+        element: Option<&Element>,
+        position: Vector2D<f32, LayoutPixel>,
+    ) {
+        let (reflow_phases_run, _) =
+            self.reflow(cx, ReflowGoal::UpdateScrollNode(scroll_id, position));
         // The painter already requests a frame in the scroll transaction.
         if (reflow_phases_run - ReflowPhasesRun::UpdatedScrollNodeOffset).needs_frame() {
             self.paint_api()
@@ -2990,14 +3060,14 @@ impl Window {
         element: &Element,
         x: f32,
         y: f32,
-        behavior: ScrollBehavior,
+        batch: Option<&Rc<ScrollBatch>>,
     ) {
         let scroll_id = self.element_scroll_id(element.upcast());
 
         // Step 6.
         // > Perform a scroll of box to position, element as the associated element and behavior as
         // > the scroll behavior.
-        self.perform_a_scroll(cx, x, y, scroll_id, behavior, Some(element));
+        self.perform_a_scroll(cx, x, y, scroll_id, batch, Some(element));
     }
 
     pub(crate) fn computed_style_query(

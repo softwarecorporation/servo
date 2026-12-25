@@ -170,7 +170,7 @@ use crate::dom::nodelist::NodeList;
 use crate::dom::promise::Promise;
 use crate::dom::raredata::ElementRareData;
 use crate::dom::sanitizer::Sanitizer;
-use crate::dom::scrolling_box::{ScrollAxisState, ScrollingBox};
+use crate::dom::scrolling_box::{ScrollAxisState, ScrollBatch, ScrollingBox};
 use crate::dom::servoparser::ServoParser;
 use crate::dom::shadowroot::{IsUserAgentWidget, ShadowRoot};
 use crate::dom::svg::svgaelement::SVGAElement;
@@ -935,7 +935,20 @@ impl Element {
     pub(crate) fn scroll_into_view_with_options(
         &self,
         cx: &mut JSContext,
-        behavior: ScrollBehavior,
+        _behavior: ScrollBehavior,
+        block: ScrollAxisState,
+        inline: ScrollAxisState,
+        container: Option<&Element>,
+        inner_target_rect: Option<Rect<Au, CSSPixel>>,
+    ) {
+        // Keep internal focus and fragment scrolling synchronous.
+        self.scroll_into_view_boxes(cx, None, block, inline, container, inner_target_rect);
+    }
+
+    fn scroll_into_view_boxes(
+        &self,
+        cx: &mut JSContext,
+        batch: Option<&Rc<ScrollBatch>>,
         block: ScrollAxisState,
         inline: ScrollAxisState,
         container: Option<&Element>,
@@ -955,6 +968,7 @@ impl Element {
         // Step 1: For each ancestor element or viewport that establishes a scrolling box `scrolling
         // box`, in order of innermost to outermost scrolling box, run these substeps:
         let mut parent_scrolling_box = self.scrolling_box(ScrollContainerQueryFlags::empty());
+        let mut projected = None;
         while let Some(scrolling_box) = parent_scrolling_box {
             parent_scrolling_box = scrolling_box.parent();
 
@@ -968,14 +982,26 @@ impl Element {
             // determine the scroll-into-view position of `target` with `behavior` as the scroll
             // behavior, `block` as the block flow position, `inline` as the inline base direction
             // position and `scrolling box` as the scrolling box.
-            let position =
-                scrolling_box.determine_scroll_into_view_position(block, inline, get_target_rect());
+            let rect = projected.unwrap_or_else(&get_target_rect);
+            let mut position =
+                scrolling_box.determine_scroll_into_view_position(block, inline, rect);
+            let current = scrolling_box.scroll_position();
+            if batch.is_some() {
+                // Outer boxes must align the target where it will be after the inner move.
+                let extent = scrolling_box.content_size() - scrolling_box.size();
+                position.x = position.x.clamp(0., extent.width.max(0.));
+                position.y = position.y.clamp(0., extent.height.max(0.));
+                projected =
+                    Some(rect.translate((current - position).map(Au::from_f32_px).cast_unit()));
+            }
 
             // Step 1.3: If `position` is not the same as `scrolling box`’s current scroll position, or
             // `scrolling box` has an ongoing smooth scroll,
-            //
-            // TODO: Handle smooth scrolling.
-            if position != scrolling_box.scroll_position() {
+            if position != current
+                || self
+                    .owner_document()
+                    .is_smooth_scrolling(scrolling_box.node().upcast())
+            {
                 //  ↪ If `scrolling box` is associated with an element
                 //    Perform a scroll of the element’s scrolling box to `position`,
                 //    with the `element` as the associated element and `behavior` as the
@@ -986,7 +1012,7 @@ impl Element {
                 //    null otherwise.
                 //    Step 3: Perform a scroll of the viewport to `position`, with `root element`
                 //    as the associated element and `behavior` as the scroll behavior.
-                scrolling_box.scroll_to(cx, position, behavior);
+                scrolling_box.scroll_to_position(cx, position, batch);
             }
 
             // Step 1.4: If `container` is not null and either `scrolling box` is a shadow-including
@@ -1007,19 +1033,12 @@ impl Element {
             return;
         };
 
-        let inner_target_rect = Some(get_target_rect());
+        let inner_target_rect = Some(projected.unwrap_or_else(get_target_rect));
 
         let mut realm = enter_auto_realm(cx, frame_element);
         let cx = &mut realm;
 
-        frame_element.scroll_into_view_with_options(
-            cx,
-            behavior,
-            block,
-            inline,
-            None,
-            inner_target_rect,
-        )
+        frame_element.scroll_into_view_boxes(cx, batch, block, inline, None, inner_target_rect)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#scrolling-events>
@@ -2708,7 +2727,7 @@ impl Element {
     ///
     /// TODO(stevennovaryo): Need to update the scroll API to follow the spec since it is
     /// quite outdated.
-    pub(crate) fn scroll(&self, cx: &mut JSContext, x: f64, y: f64, behavior: ScrollBehavior) {
+    fn scroll(&self, cx: &mut JSContext, x: f64, y: f64, batch: Option<&Rc<ScrollBatch>>) {
         // Step 1.2 or 2.3
         let x = if x.is_finite() { x } else { 0.0 } as f32;
         let y = if y.is_finite() { y } else { 0.0 } as f32;
@@ -2732,28 +2751,29 @@ impl Element {
         // Step 7
         if *self.root_element() == *self {
             if doc.quirks_mode() != QuirksMode::Quirks {
-                win.scroll(cx, x, y, behavior);
+                win.scroll(cx, x, y, batch);
             }
 
             return;
         }
 
         // Step 9
-        if doc.GetBody().as_deref() == self.downcast::<HTMLElement>() &&
-            doc.quirks_mode() == QuirksMode::Quirks &&
-            !self.is_potentially_scrollable_body()
+        if doc.GetBody().as_deref() == self.downcast::<HTMLElement>()
+            && doc.quirks_mode() == QuirksMode::Quirks
+            && !self.is_potentially_scrollable_body()
         {
-            win.scroll(cx, x, y, behavior);
+            win.scroll(cx, x, y, batch);
             return;
         }
 
         // Step 10
         if !self.has_scrolling_box() {
+            doc.interrupt_scroll(self.upcast());
             return;
         }
 
         // Step 11
-        win.scroll_an_element(cx, self, x, y, behavior);
+        win.scroll_an_element(cx, self, x, y, batch);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#fragment-parsing-algorithm-steps>
@@ -3423,13 +3443,15 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 1
         let left = options.left.unwrap_or_else(|| self.ScrollLeft());
         let top = options.top.unwrap_or_else(|| self.ScrollTop());
-        self.scroll(cx, left, top, options.parent.behavior);
-        self.owner_window().completed_scroll(cx)
+        self.owner_window()
+            .scroll_request(cx, options.parent.behavior, |cx, batch| {
+                self.scroll(cx, left, top, batch);
+            })
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scroll>
     fn Scroll_(&self, cx: &mut JSContext, x: f64, y: f64) -> Rc<Promise> {
-        self.scroll(cx, x, y, ScrollBehavior::Auto);
+        self.scroll(cx, x, y, None);
         self.owner_window().completed_scroll(cx)
     }
 
@@ -3450,13 +3472,10 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         let delta_top = options.top.filter(|y| y.is_finite()).unwrap_or_default();
         let left = self.ScrollLeft();
         let top = self.ScrollTop();
-        self.scroll(
-            cx,
-            left + delta_left,
-            top + delta_top,
-            options.parent.behavior,
-        );
-        self.owner_window().completed_scroll(cx)
+        self.owner_window()
+            .scroll_request(cx, options.parent.behavior, |cx, batch| {
+                self.scroll(cx, left + delta_left, top + delta_top, batch);
+            })
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollby>
@@ -3516,7 +3535,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     // https://drafts.csswg.org/cssom-view/#dom-element-scrolltop
     // TODO(stevennovaryo): Need to update the scroll API to follow the spec since it is quite outdated.
     fn SetScrollTop(&self, cx: &mut JSContext, y_: f64) {
-        let behavior = ScrollBehavior::Auto;
+        let behavior = None;
 
         // Step 1, 2
         let y = if y_.is_finite() { y_ } else { 0.0 } as f32;
@@ -3612,7 +3631,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollleft>
     fn SetScrollLeft(&self, cx: &mut JSContext, x: f64) {
-        let behavior = ScrollBehavior::Auto;
+        let behavior = None;
 
         // Step 1, 2
         let x = if x.is_finite() { x } else { 0.0 } as f32;
@@ -3701,18 +3720,17 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         }
 
         // Step 8: Scroll the element into view with behavior, block, inline, and container.
-        self.scroll_into_view_with_options(
-            cx,
-            behavior,
-            ScrollAxisState::new_always_scroll_position(block),
-            ScrollAxisState::new_always_scroll_position(inline),
-            container,
-            None,
-        );
-
-        // Step 9: Optionally perform some other action that brings the
-        // element to the user’s attention.
-        self.owner_window().completed_scroll(cx)
+        self.owner_window()
+            .scroll_request(cx, behavior, |cx, batch| {
+                self.scroll_into_view_boxes(
+                    cx,
+                    batch,
+                    ScrollAxisState::new_always_scroll_position(block),
+                    ScrollAxisState::new_always_scroll_position(inline),
+                    container,
+                    None,
+                );
+            })
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollwidth>
@@ -4991,10 +5009,13 @@ impl VirtualMethods for Element {
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
         self.super_type().unwrap().unbind_from_tree(cx, context);
+        self.owner_document().interrupt_scroll(self.upcast());
 
         // Reinsertion before the next layout would otherwise restore the old
         // box's scroll position. State-preserving moves do not unbind.
-        if let Some(data) = self.rare_data_mut().as_mut() && std::mem::take(&mut data.was_scrolled) {
+        if let Some(data) = self.rare_data_mut().as_mut()
+            && std::mem::take(&mut data.was_scrolled)
+        {
             self.owner_window().reset_scroll_offset(self.upcast());
         }
 

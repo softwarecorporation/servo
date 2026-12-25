@@ -84,6 +84,7 @@ use style::stylist::Stylist;
 use stylo_atoms::Atom;
 use time::Duration as TimeDuration;
 use url::{Host, Position};
+use webrender_api::units::LayoutVector2D;
 
 use crate::animations::Animations;
 use crate::document_loader::{DocumentLoader, LoadType};
@@ -210,7 +211,7 @@ use crate::dom::promise::Promise;
 use crate::dom::range::Range;
 use crate::dom::resizeobserver::{ResizeObservationDepth, ResizeObserver};
 use crate::dom::sanitizer::Sanitizer;
-use crate::dom::scrolling_box::{ScrollAxisState, ScrollingBox};
+use crate::dom::scrolling_box::{ScrollAxisState, ScrollBatch, ScrollingBox};
 use crate::dom::selection::Selection;
 use crate::dom::servoparser::ServoParser;
 use crate::dom::shadowroot::ShadowRoot;
@@ -262,6 +263,21 @@ impl FireMouseEventType {
             FireMouseEventType::Leave => "mouseleave",
         }
     }
+}
+
+#[derive(JSTraceable, MallocSizeOf)]
+struct SmoothScroll {
+    target: Dom<EventTarget>,
+    #[conditional_malloc_size_of]
+    batch: Rc<ScrollBatch>,
+    started: f64,
+    #[no_trace]
+    start: LayoutVector2D,
+    #[no_trace]
+    end: LayoutVector2D,
+    #[no_trace]
+    last: LayoutVector2D,
+    interrupted: bool,
 }
 
 #[derive(JSTraceable, MallocSizeOf)]
@@ -646,8 +662,8 @@ pub(crate) struct Document {
     /// The node that is currently highlighted by the devtools
     highlighted_dom_node: MutNullableDom<Node>,
     /// <https://drafts.csswg.org/cssom-view/#document-pending-scroll-events>
-    /// Synchronous scrolling queues one scroll and one scrollend per target.
     pending_scroll_events: DomRefCell<Vec<Dom<EventTarget>>>,
+    smooth_scrolls: DomRefCell<Vec<SmoothScroll>>,
     /// Other reasons that a rendering update might be required for this [`Document`].
     rendering_update_reasons: Cell<RenderingUpdateReason>,
     /// Whether or not this [`Document`] is waiting on canvas image updates. If it is
@@ -1004,6 +1020,7 @@ impl Document {
             ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
 
         if activity != DocumentActivity::FullyActive {
+            self.abort_smooth_scrolls(cx);
             self.window().suspend(cx);
             media.suspend(&client_context_id);
             return;
@@ -1334,7 +1351,7 @@ impl Document {
             //
             // FIXME(stshine): this should be the origin of the stacking context space,
             // which may differ under the influence of writing mode.
-            self.window.scroll(cx, 0.0, 0.0, ScrollBehavior::Instant);
+            self.window.scroll(cx, 0.0, 0.0, None);
             // Step 2.3. Return.
             return;
         }
@@ -1507,23 +1524,191 @@ impl Document {
         }
     }
 
+    pub(crate) fn is_smooth_scrolling(&self, target: &EventTarget) -> bool {
+        self.smooth_scrolls
+            .borrow()
+            .iter()
+            .any(|s| s.target == target && !s.interrupted)
+    }
+
+    pub(crate) fn interrupt_scroll(&self, target: &EventTarget) {
+        // Unbinding may run with script blocked. Settle in the scroll steps,
+        // never from inside the tree mutation or while holding this borrow.
+        if let Some(scroll) = self
+            .smooth_scrolls
+            .borrow_mut()
+            .iter_mut()
+            .rev()
+            .find(|s| s.target == target)
+        {
+            scroll.interrupted = true;
+        }
+    }
+
+    fn abort_smooth_scrolls(&self, cx: &mut JSContext) {
+        // Inactive and destroyed documents may never get another frame.
+        let scrolls = self.smooth_scrolls.take();
+        if scrolls.is_empty() {
+            return;
+        }
+        if !self.has_active_request_animation_frame_callbacks() {
+            self.window().send_to_constellation(
+                ScriptToConstellationMessage::ChangeRunningAnimationsState(
+                    AnimationState::NoAnimationCallbacksPresent,
+                ),
+            );
+        }
+        // Removing an iframe destroys its document inside the parent's tree mutation.
+        let mut document = DomRoot::from_ref(self);
+        loop {
+            if document.script_and_layout_blockers.get() != 0 {
+                document.add_delayed_task(
+                    task!(AbortSmoothScrolls: |cx, scrolls: Vec<SmoothScroll>| {
+                        for scroll in scrolls {
+                            scroll.batch.finish(cx, true);
+                        }
+                    }),
+                );
+                return;
+            }
+            let proxy = document.window().window_proxy();
+            let Some(frame) = proxy.frame_element() else {
+                break;
+            };
+            document = frame.owner_document();
+        }
+        for scroll in scrolls {
+            scroll.batch.finish(cx, true);
+        }
+    }
+
+    fn scroll_time_in_seconds(&self) -> f64 {
+        if self.layout_animations_test_enabled {
+            self.current_animation_timeline_value()
+        } else {
+            (CrossProcessInstant::now() - self.window().navigation_start()).as_seconds_f64()
+        }
+    }
+
+    pub(crate) fn start_smooth_scroll(
+        &self,
+        target: &EventTarget,
+        start: LayoutVector2D,
+        end: LayoutVector2D,
+        batch: &Rc<ScrollBatch>,
+    ) {
+        let mut started = self.scroll_time_in_seconds();
+        let mut origin = start;
+        if let Some(previous) = self
+            .smooth_scrolls
+            .borrow_mut()
+            .iter_mut()
+            .rev()
+            .find(|s| s.target == target && !s.interrupted)
+        {
+            // Repeated requests for the same destination replace the promise,
+            // but must not restart the easing curve on every frame.
+            if previous.end == end && previous.last == start {
+                started = previous.started;
+                origin = previous.start;
+            }
+            previous.interrupted = true;
+        }
+        if start == end {
+            return;
+        }
+        self.ensure_animation_ticks();
+        batch.register();
+        self.smooth_scrolls.borrow_mut().push(SmoothScroll {
+            target: Dom::from_ref(target),
+            batch: batch.clone(),
+            started,
+            start: origin,
+            end,
+            last: start,
+            interrupted: false,
+        });
+    }
+
+    fn advance_smooth_scrolls(&self, cx: &mut JSContext) -> Vec<SmoothScroll> {
+        let mut scrolls = self.smooth_scrolls.take();
+        let now = self.scroll_time_in_seconds();
+        let scale = self.window.device_pixel_ratio().get();
+        let finished = scrolls
+            .extract_if(.., |scroll| {
+                if scroll.interrupted {
+                    return true;
+                }
+                // A 300 ms ease-in-out, snapping exactly to the endpoint on the last frame.
+                let t = ((now - scroll.started) / 0.3).clamp(0., 1.) as f32;
+                let position = if t == 1. {
+                    scroll.end
+                } else {
+                    // scrollIntoView measures edges on the device pixel grid. Keep
+                    // intermediate offsets on that grid so its destination stays stable.
+                    let point = scroll.start + (scroll.end - scroll.start) * (t * t * (3. - 2. * t));
+                    ((point * scale).round() / scale).clamp(
+                        scroll.start.min(scroll.end),
+                        scroll.start.max(scroll.end),
+                    )
+                };
+                let Some(actual) =
+                    self.window
+                        .advance_smooth_scroll(cx, &scroll.target, scroll.last, position)
+                else {
+                    scroll.interrupted = true;
+                    return true;
+                };
+                scroll.last = actual;
+                t == 1. || actual == scroll.end
+            })
+            .collect();
+        *self.smooth_scrolls.borrow_mut() = scrolls;
+        finished
+    }
+
     /// <https://drafts.csswg.org/cssom-view/#document-run-the-scroll-steps>
     pub(crate) fn run_the_scroll_steps(&self, cx: &mut JSContext) {
-        // All scrolls are synchronous, so the completed targets are precisely
-        // the queued targets. Take them before dispatch so listeners queue new
-        // scrolls for the next rendering update.
-        if !self.has_pending_scroll_events() {
+        let finished = if self.smooth_scrolls.borrow().is_empty() {
+            Vec::new()
+        } else {
+            self.advance_smooth_scrolls(cx)
+        };
+        if finished.is_empty() && !self.has_pending_scroll_events() {
             return;
         }
         rooted_vec!(let targets <- self.pending_scroll_events.take().into_iter());
-        for event in [Atom::from("scroll"), Atom::from("scrollend")] {
-            for target in targets.iter() {
-                if target.is::<Document>() {
-                    target.fire_bubbling_event(cx, event.clone());
-                } else {
-                    target.fire_event(cx, event.clone());
-                }
+        let fire = |cx: &mut JSContext, target: &EventTarget, event: Atom| {
+            if target.is::<Document>() {
+                target.fire_bubbling_event(cx, event);
+            } else {
+                target.fire_event(cx, event);
             }
+        };
+        for target in targets.iter() {
+            fire(cx, target, Atom::from("scroll"));
+        }
+        // An interruption at the current offset can end a scroll without
+        // translating it again. Don't synthesize another scroll in that case.
+        let mut ends = targets;
+        for scroll in &finished {
+            if scroll.last != scroll.start && !ends.contains(&scroll.target) {
+                ends.push(scroll.target.clone());
+            }
+        }
+        for target in ends.iter() {
+            if !self
+                .smooth_scrolls
+                .borrow()
+                .iter()
+                .any(|s| s.target == *target)
+                && !self.pending_scroll_events.borrow().contains(target)
+            {
+                fire(cx, target, Atom::from("scrollend"));
+            }
+        }
+        for scroll in finished {
+            scroll.batch.finish(cx, scroll.interrupted);
         }
     }
 
@@ -1703,37 +1888,36 @@ impl Document {
         }
     }
 
-    /// Whether or not this `Document` has any active requestAnimationFrame callbacks
-    /// registered.
+    /// Native smooth scrolls share the rAF tick source, not the JS callback list.
     pub(crate) fn has_active_request_animation_frame_callbacks(&self) -> bool {
-        !self.animation_frame_list.borrow().is_empty()
+        !self.animation_frame_list.borrow().is_empty() || !self.smooth_scrolls.borrow().is_empty()
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#dom-window-requestanimationframe>
-    pub(crate) fn request_animation_frame(&self, callback: AnimationFrameCallback) -> u32 {
-        let ident = self.animation_frame_ident.get() + 1;
-        self.animation_frame_ident.set(ident);
-
-        let had_animation_frame_callbacks;
-        {
-            let mut animation_frame_list = self.animation_frame_list.borrow_mut();
-            had_animation_frame_callbacks = !animation_frame_list.is_empty();
-            animation_frame_list.push_back((ident, Some(callback)));
-        }
-
+    fn ensure_animation_ticks(&self) {
         // No need to send a `ChangeRunningAnimationsState` if we're running animation callbacks:
         // we're guaranteed to already be in the "animation callbacks present" state.
         //
         // This reduces CPU usage by avoiding needless thread wakeups in the common case of
         // repeated rAF.
-        if !self.running_animation_callbacks.get() && !had_animation_frame_callbacks {
+        if !self.running_animation_callbacks.get()
+            && !self.has_active_request_animation_frame_callbacks()
+        {
             self.window().send_to_constellation(
                 ScriptToConstellationMessage::ChangeRunningAnimationsState(
                     AnimationState::AnimationCallbacksPresent,
                 ),
             );
         }
+    }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-window-requestanimationframe>
+    pub(crate) fn request_animation_frame(&self, callback: AnimationFrameCallback) -> u32 {
+        let ident = self.animation_frame_ident.get() + 1;
+        self.animation_frame_ident.set(ident);
+        self.ensure_animation_ticks();
+        self.animation_frame_list
+            .borrow_mut()
+            .push_back((ident, Some(callback)));
         ident
     }
 
@@ -1762,7 +1946,7 @@ impl Document {
         }
         self.running_animation_callbacks.set(false);
 
-        if self.animation_frame_list.borrow().is_empty() {
+        if !self.has_active_request_animation_frame_callbacks() {
             self.window().send_to_constellation(
                 ScriptToConstellationMessage::ChangeRunningAnimationsState(
                     AnimationState::NoAnimationCallbacksPresent,
@@ -2687,7 +2871,8 @@ impl Document {
         // Step 4.1. Let incrementDestroyed be an algorithm step which increments numberDestroyed.
         // Step 4.2. Destroy a document and its descendants given childNavigable's active document and incrementDestroyed.
         // Step 5. Wait until numberDestroyed equals childNavigable's size.
-        for exited_iframe in self.iframes().iter() {
+        let children: Vec<_> = self.iframes().iter().collect();
+        for exited_iframe in children {
             debug!("Destroying nested iframe document");
             exited_iframe.destroy_document_and_its_descendants(cx);
         }
@@ -2703,6 +2888,7 @@ impl Document {
     /// <https://html.spec.whatwg.org/multipage/#destroy-a-document>
     pub(crate) fn destroy(&self, cx: &mut JSContext) {
         let exited_window = self.window();
+        self.abort_smooth_scrolls(cx);
         // Step 2. Abort document.
         self.abort(cx);
         // Step 3. Set document's salvageable state to false.
@@ -4009,6 +4195,7 @@ impl Document {
             lazy_load_intersection_observer: Default::default(),
             highlighted_dom_node: Default::default(),
             pending_scroll_events: Default::default(),
+            smooth_scrolls: Default::default(),
             rendering_update_reasons: Default::default(),
             waiting_on_canvas_image_updates: Cell::new(false),
             root_removal_noted: Cell::new(true),

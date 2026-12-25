@@ -3,12 +3,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use app_units::Au;
 use euclid::{Rect, Vector2D};
 use js::context::JSContext;
 use layout_api::{AxesOverflow, ScrollContainerQueryFlags};
-use script_bindings::codegen::GenericBindings::WindowBinding::ScrollBehavior;
+use script_bindings::codegen::GenericBindings::WindowBinding::{ScrollBehavior, ScrollResult};
 use script_bindings::inheritance::Castable;
 use script_bindings::root::DomRoot;
 use style::values::computed::Overflow;
@@ -17,7 +18,45 @@ use webrender_api::units::{LayoutSize, LayoutVector2D};
 
 use crate::dom::bindings::codegen::Bindings::ElementBinding::ScrollLogicalPosition;
 use crate::dom::node::{Node, NodeTraits};
+use crate::dom::promise::Promise;
 use crate::dom::types::{Document, Element};
+
+/// One JS invocation can move several boxes, even in different documents.
+#[derive(JSTraceable, MallocSizeOf)]
+pub(crate) struct ScrollBatch {
+    #[conditional_malloc_size_of]
+    promise: Rc<Promise>,
+    remaining: Cell<usize>,
+    interrupted: Cell<bool>,
+}
+
+impl ScrollBatch {
+    pub(crate) fn new(promise: Rc<Promise>) -> Self {
+        // Keep one share until the ancestor walk has registered all boxes.
+        Self {
+            promise,
+            remaining: Cell::new(1),
+            interrupted: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn register(&self) {
+        self.remaining.set(self.remaining.get() + 1);
+    }
+
+    pub(crate) fn finish(&self, cx: &mut JSContext, interrupted: bool) {
+        self.interrupted.set(self.interrupted.get() || interrupted);
+        self.remaining.set(self.remaining.get() - 1);
+        if self.remaining.get() == 0 {
+            self.promise.resolve_native(
+                cx,
+                &ScrollResult {
+                    interrupted: self.interrupted.get(),
+                },
+            );
+        }
+    }
+}
 
 pub(crate) struct ScrollingBox {
     target: ScrollingBoxSource,
@@ -163,18 +202,25 @@ impl ScrollingBox {
         &self,
         cx: &mut JSContext,
         position: LayoutVector2D,
-        behavior: ScrollBehavior,
+        _behavior: ScrollBehavior,
+    ) {
+        self.scroll_to_position(cx, position, None);
+    }
+
+    pub(crate) fn scroll_to_position(
+        &self,
+        cx: &mut JSContext,
+        position: LayoutVector2D,
+        batch: Option<&Rc<ScrollBatch>>,
     ) {
         match &self.target {
             ScrollingBoxSource::Element(element) => {
                 element
                     .owner_window()
-                    .scroll_an_element(cx, element, position.x, position.y, behavior);
+                    .scroll_an_element(cx, element, position.x, position.y, batch);
             },
             ScrollingBoxSource::Viewport(document) => {
-                document
-                    .window()
-                    .scroll(cx, position.x, position.y, behavior);
+                document.window().scroll(cx, position.x, position.y, batch);
             },
         }
     }
