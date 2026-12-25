@@ -10,6 +10,7 @@ use js::context::JSContext;
 use js::gc::RootedVec;
 use js::rust::HandleObject;
 use script_bindings::codegen::InheritTypes::{CharacterDataTypeId, NodeTypeId};
+use script_bindings::reflector::DomObject;
 
 use crate::ScriptThread;
 use crate::dom::bindings::codegen::Bindings::HTMLSlotElementBinding::{
@@ -59,23 +60,8 @@ impl HTMLSlotElementMethods<crate::DomTypeHolder> for HTMLSlotElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-slot-assignednodes>
     fn AssignedNodes(&self, cx: &JSContext, options: &AssignedNodesOptions) -> Vec<DomRoot<Node>> {
-        // Assigned nodes are children of the same host. Outside a shadow tree
-        // none can expand, even when a light child is itself a slot.
-        let assigned = self.assigned_nodes();
-        if !options.flatten ||
-            assigned
-                .first()
-                .is_some_and(|item| !item.node().is_in_a_shadow_tree())
-        {
-            return assigned
-                .iter()
-                .map(|slottable| slottable.node())
-                .map(DomRoot::from_ref)
-                .collect();
-        }
-
-        // Step 2. Return the result of finding flattened slottables with this.
-        self.find_flattened_slottables(cx)
+        self.direct_assigned_roots(options, |node| Some(node))
+            .unwrap_or_else(|| self.find_flattened_slottables(cx))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-slot-assignedelements>
@@ -84,9 +70,12 @@ impl HTMLSlotElementMethods<crate::DomTypeHolder> for HTMLSlotElement {
         cx: &JSContext,
         options: &AssignedNodesOptions,
     ) -> Vec<DomRoot<Element>> {
-        self.AssignedNodes(cx, options)
+        if let Some(elements) = self.direct_assigned_roots(options, |node| node.downcast::<Element>()) {
+            return elements;
+        }
+        self.find_flattened_slottables(cx)
             .into_iter()
-            .flat_map(|node| node.downcast::<Element>().map(DomRoot::from_ref))
+            .filter_map(DomRoot::downcast::<Element>)
             .collect()
     }
 
@@ -218,6 +207,29 @@ impl HTMLSlotElement {
 
     pub(crate) fn has_assigned_nodes(&self) -> bool {
         !self.assigned_nodes.borrow().is_empty()
+    }
+
+    fn direct_assigned_roots<T: DomObject>(
+        &self,
+        options: &AssignedNodesOptions,
+        select: impl Fn(&Node) -> Option<&T>,
+    ) -> Option<Vec<DomRoot<T>>> {
+        // Assigned nodes share a host. Outside a shadow tree none can expand.
+        let assigned = self.assigned_nodes();
+        if options.flatten && assigned.first().is_none_or(|item| item.node().is_in_a_shadow_tree()) {
+            return None;
+        }
+
+        // RootCollection searches from the end, while Vec drops in forward order.
+        // Register in reverse so each drop finds the newest root first.
+        let mut roots = Vec::with_capacity(assigned.len());
+        for item in assigned.iter().rev() {
+            if let Some(node) = select(item.node()) {
+                roots.push(DomRoot::from_ref(node));
+            }
+        }
+        roots.reverse();
+        Some(roots)
     }
 
     /// <https://dom.spec.whatwg.org/#find-flattened-slotables>
