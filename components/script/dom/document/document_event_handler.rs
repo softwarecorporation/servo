@@ -58,17 +58,19 @@ use crate::dom::clipboardevent::ClipboardEventType;
 use crate::dom::document::FireMouseEventType;
 use crate::dom::document::focus::FocusableArea;
 use crate::dom::event::{EventBubbles, EventCancelable, EventComposed, EventFlags};
+use crate::dom::execcommand::basecommand::CommandName;
 #[cfg(feature = "gamepad")]
 use crate::dom::gamepad::gamepad::{Gamepad, contains_user_gesture};
 #[cfg(feature = "gamepad")]
 use crate::dom::gamepad::gamepadevent::GamepadEventType;
-use crate::dom::inputevent::HitTestResult;
+use crate::dom::inputevent::{HitTestResult, InputEvent as DOMInputEvent};
 use crate::dom::interactive_element_command::InteractiveElementCommand;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::keyboardevent::KeyboardEvent;
 use crate::dom::node::{self, Node, NodeTraits};
 use crate::dom::pointerevent::{PointerEvent, PointerId};
 use crate::dom::scrolling_box::{ScrollAxisState, ScrollRequirement, ScrollingBoxAxis};
+use crate::dom::selection::Selection;
 use crate::dom::types::{
     ClipboardEvent, CompositionEvent, DataTransfer, Element, Event, EventTarget, GlobalScope,
     HTMLAnchorElement, HTMLElement, HTMLLabelElement, MouseEvent, Touch, TouchEvent, TouchList,
@@ -1526,6 +1528,16 @@ impl DocumentEventHandler {
             *self.click_counting_info.borrow_mut() = ClickCountingInfo::default();
         }
         let target = &self.target_for_events_following_focus();
+        let typing =
+            if keyboard_event.event.state == KeyState::Down && !keyboard_event.event.is_composing {
+                Self::printable_key_text(&keyboard_event.event.key, keyboard_event.event.modifiers)
+                    .and_then(|text| {
+                        self.contenteditable_typing_host(target)
+                            .map(|host| (host, text))
+                    })
+            } else {
+                None
+            };
         let keyevent = KeyboardEvent::new_with_platform_keyboard_event(
             cx,
             &self.window,
@@ -1567,10 +1579,130 @@ impl DocumentEventHandler {
             keypress_event.upcast::<Event>().set_composed(true);
             let event = keypress_event.upcast::<Event>();
             event.fire(cx, target);
-            flags = event.flags();
+            flags |= event.flags();
+        }
+
+        if !flags.intersects(EventFlags::Canceled | EventFlags::Handled) &&
+            let Some((host, text)) = typing
+        {
+            return InputEventResult::from(flags) |
+                self.insert_printable_key(cx, target, &host, text);
         }
 
         flags.into()
+    }
+
+    fn printable_key_text(key: &Key, modifiers: Modifiers) -> Option<&str> {
+        // Modified shortcuts are not text input; Shift and lock modifiers are allowed.
+        if modifiers.intersects(Modifiers::CONTROL | Modifiers::META | Modifiers::ALT) {
+            return None;
+        }
+        let Key::Character(text) = key else {
+            return None;
+        };
+        if text.is_empty() || text.chars().any(char::is_control) {
+            return None;
+        }
+        Some(text.as_str())
+    }
+
+    fn contenteditable_typing_host(&self, target: &EventTarget) -> Option<DomRoot<Node>> {
+        if &*self.target_for_events_following_focus() != target {
+            return None;
+        }
+        let node = target.downcast::<Node>()?;
+        if !node.is_editable_or_editing_host() || !node.is_connected() ||
+            node.owner_doc() != self.window.Document()
+        {
+            return None;
+        }
+        // These elements own their keyboard defaults even inside an editable subtree.
+        if matches!(
+            node.type_id(),
+            NodeTypeId::Element(ElementTypeId::HTMLElement(
+                HTMLElementTypeId::HTMLInputElement |
+                    HTMLElementTypeId::HTMLTextAreaElement |
+                    HTMLElementTypeId::HTMLSelectElement |
+                    HTMLElementTypeId::HTMLButtonElement
+            ))
+        ) {
+            return None;
+        }
+        node.editing_host_of()
+    }
+
+    fn typing_selection(
+        &self,
+        cx: &mut JSContext,
+        target: &EventTarget,
+        host: &Node,
+    ) -> Option<DomRoot<Selection>> {
+        if self.contenteditable_typing_host(target).as_deref() != Some(host) {
+            return None;
+        }
+        let selection = self.window.Document().GetSelection(cx)?;
+        let range = selection.active_range()?;
+        if range.start_container().editing_host_of().as_deref() != Some(host) ||
+            range.end_container().editing_host_of().as_deref() != Some(host)
+        {
+            return None;
+        }
+        Some(selection)
+    }
+
+    fn insert_printable_key(
+        &self,
+        cx: &mut JSContext,
+        target: &EventTarget,
+        host: &Node,
+        text: &str,
+    ) -> InputEventResult {
+        if self.typing_selection(cx, target, host).is_none() {
+            return InputEventResult::default();
+        }
+        let text = DOMString::from(text);
+        let beforeinput = DOMInputEvent::new(
+            cx,
+            &self.window,
+            None,
+            atom!("beforeinput"),
+            true,
+            true,
+            Some(&self.window),
+            0,
+            Some(text.clone()),
+            false,
+            "insertText".into(),
+        );
+        let event = beforeinput.upcast::<Event>();
+        event.set_composed(true);
+        if !event.fire(cx, host.upcast()) {
+            return InputEventResult::Consumed | InputEventResult::DefaultPrevented;
+        }
+        // beforeinput may move focus or selection, detach the host, or change editability.
+        let Some(selection) = self.typing_selection(cx, target, host) else {
+            return InputEventResult::Consumed;
+        };
+        if !CommandName::InsertText.execute(cx, &self.window.Document(), &selection, text.clone()) {
+            return InputEventResult::Consumed;
+        }
+        let input = DOMInputEvent::new(
+            cx,
+            &self.window,
+            None,
+            atom!("input"),
+            true,
+            false,
+            Some(&self.window),
+            0,
+            Some(text),
+            false,
+            "insertText".into(),
+        );
+        let event = input.upcast::<Event>();
+        event.set_composed(true);
+        event.fire(cx, host.upcast());
+        InputEventResult::Consumed
     }
 
     fn handle_ime_event(&self, cx: &mut JSContext, event: ImeEvent) -> InputEventResult {
@@ -2191,6 +2323,12 @@ impl DocumentEventHandler {
             Key::Named(NamedKey::PageDown) => KeyboardScroll::PageDown,
             Key::Named(NamedKey::PageUp) => KeyboardScroll::PageUp,
             Key::Character(string) if &string == " " => {
+                // Editable insertion runs after the cancelable legacy keypress event.
+                if Self::printable_key_text(&event.key(), event.modifiers()).is_some() &&
+                    self.contenteditable_typing_host(node.upcast()).is_some()
+                {
+                    return;
+                }
                 is_space = true;
                 if event.modifiers().contains(Modifiers::SHIFT) {
                     KeyboardScroll::PageUp

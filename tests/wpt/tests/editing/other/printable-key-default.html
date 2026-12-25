@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Printable keys in a focused editing host</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/resources/testdriver.js"></script>
+<script src="/resources/testdriver-vendor.js"></script>
+<body>
+<script>
+for (const cancel of [null, 'keydown', 'keypress', 'beforeinput']) {
+  promise_test(async t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    host.contentEditable = 'true';
+    host.textContent = 'ab😀c';
+    host.focus();
+    getSelection().setBaseAndExtent(host.firstChild, 1, host.firstChild, 4);
+    const edits = [];
+    for (const type of ['beforeinput', 'input']) {
+      host.addEventListener(type, e => edits.push([e.type, e.inputType, e.data, e.isTrusted].join(':')));
+    }
+    if (cancel) host.addEventListener(cancel, e => e.preventDefault());
+    await test_driver.send_keys(host, 'x');
+    assert_equals(host.textContent, cancel ? 'ab😀c' : 'axc');
+    const before = 'beforeinput:insertText:x:true';
+    assert_array_equals(edits, !cancel ? [before, 'input:insertText:x:true'] :
+                              cancel === 'beforeinput' ? [before] : []);
+    if (!cancel) {
+      assert_true(getSelection().isCollapsed);
+      assert_equals(getSelection().anchorOffset, 2);
+    }
+  }, cancel ? `Canceling ${cancel} prevents replacement` : 'A printable key replaces the selection exactly once');
+}
+</script>
