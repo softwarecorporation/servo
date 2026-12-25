@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use cssparser::{Parser, ParserInput};
@@ -51,7 +51,6 @@ use crate::dom::promise::{Promise, wait_for_all_promise};
 use crate::dom::window::Window;
 use crate::realms::enter_auto_realm;
 
-#[derive(MallocSizeOf)]
 struct FontQuery {
     families: SmallVec<[LowercaseFontFamilyName; 1]>,
     stretch: FontStretch,
@@ -80,8 +79,8 @@ pub(crate) struct FontFaceSet {
     rules: RefCell<Vec<(Arc<Locked<FontFaceRule>>, Descriptors)>>,
     #[no_trace = "Only family names and positions in set_entries"]
     families: RefCell<Option<HashMap<LowercaseFontFamilyName, SmallVec<[usize; 1]>>>>,
-    #[no_trace = "Parsed shorthand only; matches and status are always read live"]
-    last_query: RefCell<Option<Box<(String, FontQuery)>>>,
+    #[no_trace = "Shorthand and winning positions in set_entries, never DOM references"]
+    last_query: RefCell<Option<Box<(String, SmallVec<[usize; 1]>)>>>,
 }
 
 impl FontFaceSet {
@@ -195,6 +194,7 @@ impl FontFaceSet {
     }
 
     pub(super) fn invalidate_selection(&self) {
+        self.last_query.take();
         if let Some(document) = &self.document &&
             !self.selection_dirty.replace(true)
         {
@@ -416,29 +416,42 @@ impl FontFaceSet {
         self.ensure_current();
         let font = font.str();
         let mut cache = self.last_query.borrow_mut();
-        if let Some((key, query)) = cache.as_deref() &&
+        let covered_faces = |positions: &[usize]| {
+            if text.is_empty() {
+                return Vec::new();
+            }
+            let entries = self.set_entries.borrow();
+            positions
+                .iter()
+                .map(|&position| &entries[position])
+                .filter(|face| face.covers_text(text))
+                .map(|face| face.as_rooted())
+                .collect()
+        };
+        if let Some((key, positions)) = cache.as_deref() &&
             key == font.as_ref()
         {
-            return Ok(self.match_query(query, text));
+            return Ok(covered_faces(positions));
         }
         let parsed = self.parse_query(&font)?;
-        let matches = self.match_query(&parsed, text);
+        let positions = self.match_query(&parsed);
+        let matches = covered_faces(&positions);
         // Exclude functions, escapes and preference-dependent keywords (system-ui, revert-rule).
         if font.len() <= 256 && !font.contains(['(', '\\', '-']) {
-            if let Some((key, query)) = cache.as_deref_mut() {
+            if let Some((key, previous)) = cache.as_deref_mut() {
                 font.as_ref().clone_into(key);
-                *query = parsed;
+                *previous = positions;
             } else {
-                *cache = Some(Box::new((font.to_string(), parsed)));
+                *cache = Some(Box::new((font.to_string(), positions)));
             }
         }
         Ok(matches)
     }
 
-    fn match_query(&self, query: &FontQuery, text: &DOMString) -> Vec<DomRoot<FontFace>> {
+    fn match_query(&self, query: &FontQuery) -> SmallVec<[usize; 1]> {
         let entries = self.set_entries.borrow();
-        let mut matches: Vec<DomRoot<FontFace>> = Vec::new();
-        if entries.is_empty() || text.is_empty() {
+        let mut matches = SmallVec::new();
+        if entries.is_empty() {
             return matches;
         }
         let mut index = self.families.borrow_mut();
@@ -451,10 +464,14 @@ impl FontFaceSet {
             }
             by_family
         });
+        let mut seen = HashSet::new();
         for requested in &query.families {
             let Some(positions) = index.get(requested) else {
                 continue;
             };
+            if query.families.len() > 1 && !seen.insert(requested) {
+                continue;
+            }
             let start = matches.len();
             let mut best = (f32::INFINITY, f32::INFINITY, f32::INFINITY);
             for &position in positions {
@@ -470,11 +487,8 @@ impl FontFaceSet {
                     matches.truncate(start);
                     best = distance;
                 }
-                if distance == best &&
-                    face.covers_text(text) &&
-                    !matches[..start].iter().any(|matched| &**matched == &**face)
-                {
-                    matches.push(face.as_rooted());
+                if distance == best {
+                    matches.push(position);
                 }
             }
         }
