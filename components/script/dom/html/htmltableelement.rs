@@ -10,6 +10,7 @@ use js::context::JSContext;
 use js::rust::HandleObject;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto, parse_unsigned_integer};
 use style::color::AbsoluteColor;
+use style::str::HTML_SPACE_CHARACTERS;
 
 use crate::dom::bindings::codegen::Bindings::HTMLCollectionBinding::HTMLCollectionMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLTableElementBinding::HTMLTableElementMethods;
@@ -29,6 +30,28 @@ use crate::dom::html::htmltablerowelement::HTMLTableRowElement;
 use crate::dom::html::htmltablesectionelement::HTMLTableSectionElement;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeTraits};
+
+// Keep the original spelling for getAttribute, even when the integer is
+// too large for u32. Only the layout and IDL values are clamped.
+pub(crate) fn parse_span(value: DOMString, min: u32, max: u32) -> AttrValue {
+    let raw = String::from(value);
+    let input = raw.trim_start_matches(HTML_SPACE_CHARACTERS);
+    let digits = input.strip_prefix(['+', '-']).unwrap_or(input);
+    let mut span = 1;
+    if digits.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        span = 0;
+        for digit in digits.bytes().take_while(u8::is_ascii_digit) {
+            span = span * 10 + u32::from(digit - b'0');
+            if span >= max {
+                break;
+            }
+        }
+        if input.starts_with('-') && span != 0 {
+            span = 1;
+        }
+    }
+    AttrValue::UInt(raw.into(), span.clamp(min, max))
+}
 
 #[dom_struct]
 pub(crate) struct HTMLTableElement {
@@ -467,6 +490,30 @@ impl HTMLTableElementMethods<crate::DomTypeHolder> for HTMLTableElement {
     // <https://html.spec.whatwg.org/multipage/#dom-table-align>
     make_setter!(cx, SetAlign, "align");
     make_getter!(Align, "align");
+
+    // https://html.spec.whatwg.org/multipage/#dom-table-border
+    make_getter!(Border, "border");
+
+    // https://html.spec.whatwg.org/multipage/#dom-table-border
+    fn SetBorder(&self, cx: &mut JSContext, value: DOMString) {
+        self.upcast::<Element>().set_attribute(
+            cx,
+            &local_name!("border"),
+            AttrValue::from_u32(value.into(), 1),
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/#dom-table-frame
+    make_getter!(Frame, "frame");
+    make_setter!(SetFrame, "frame");
+
+    // https://html.spec.whatwg.org/multipage/#dom-table-rules
+    make_getter!(Rules, "rules");
+    make_setter!(SetRules, "rules");
+
+    // https://html.spec.whatwg.org/multipage/#dom-table-summary
+    make_getter!(Summary, "summary");
+    make_setter!(SetSummary, "summary");
 
     // <https://html.spec.whatwg.org/multipage/#dom-table-cellpadding>
     make_setter!(cx, SetCellPadding, "cellpadding");

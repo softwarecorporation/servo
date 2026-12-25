@@ -353,14 +353,15 @@ macro_rules! make_clamped_uint_setter(
             use $crate::dom::bindings::inheritance::Castable;
             use $crate::dom::element::Element;
             use $crate::dom::values::UNSIGNED_LONG_MAX;
-            let value = if value > UNSIGNED_LONG_MAX {
-                $default
+            let value = if value > UNSIGNED_LONG_MAX { $default } else { value };
+            let clamped = value.clamp($min, $max);
+            let attr = if value == clamped {
+                value.into()
             } else {
-                value.clamp($min, $max)
+                style::attr::AttrValue::UInt(value.to_string().into(), clamped)
             };
-
             let element = self.upcast::<Element>();
-            element.set_attribute(cx, &html5ever::local_name!($htmlname), value.into())
+            element.set_attribute(cx, &html5ever::local_name!($htmlname), attr)
         }
     );
 );
