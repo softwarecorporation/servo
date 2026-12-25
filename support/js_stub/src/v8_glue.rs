@@ -200,36 +200,45 @@ fn remember_object(scope: &v8::PinScope, obj: v8::Local<v8::Object>, handle: *mu
         if known <= handle {
             return;
         }
-        HOT_RECEIVER.set(None);
+        HOT_RECEIVERS.set([None, None]);
     }
     register_identity(scope, obj, handle);
 }
 
+type HotReceiver = (v8::Global<v8::Object>, *mut jsapi::JSObject);
+
 thread_local! {
-    static HOT_RECEIVER: RefCell<Option<(v8::Global<v8::Object>, *mut jsapi::JSObject)>> = const { RefCell::new(None) };
-    static RECEIVER_CANDIDATE: std::cell::Cell<(*mut jsapi::JSObject, bool)> =
-        const { std::cell::Cell::new((ptr::null_mut(), false)) };
+    static HOT_RECEIVERS: RefCell<[Option<HotReceiver>; 2]> = const { RefCell::new([None, None]) };
+    static RECENT_RECEIVERS: std::cell::Cell<[*mut jsapi::JSObject; 3]> =
+        const { std::cell::Cell::new([ptr::null_mut(); 3]) };
 }
 
-/// Promote only repeated receivers so walking a collection never creates a
-/// persistent handle per element. V8 keeps the identity valid across GC.
+/// Track repeated misses (AAA or ABAB), not a single write/read pair or a
+/// collection walk. Only a V8 identity match can skip the map.
 pub(crate) fn native_receiver(
     scope: &v8::PinScope,
     object: v8::Local<v8::Object>,
 ) -> Option<*mut jsapi::JSObject> {
-    if let Some(handle) = HOT_RECEIVER.with_borrow(|cached| {
-        let (root, handle) = cached.as_ref()?;
+    if let Some(handle) = HOT_RECEIVERS.with_borrow(|cached| {
+        let (root, handle) = cached[0].as_ref()?;
+        if *root == object {
+            return Some(*handle);
+        }
+        let (root, handle) = cached[1].as_ref()?;
         (*root == object).then_some(*handle)
     }) {
         return Some(handle);
     }
     let handle = crate::bindings_bridge::handle_for_object(scope, object)?;
     let receiver = resolve_window_proxy(handle);
-    // A single write/read pair is common even on a cold object.
-    let (previous, repeated) = RECEIVER_CANDIDATE.get();
-    RECEIVER_CANDIDATE.set((handle, previous == handle));
-    if previous == handle && repeated && receiver == handle {
-        HOT_RECEIVER.set(Some((v8::Global::new(scope, object), handle)));
+    let [a, b, c] = RECENT_RECEIVERS.get();
+    RECENT_RECEIVERS.set([b, c, handle]);
+    if b == handle && (c == handle || a == c) && receiver == handle {
+        let root = v8::Global::new(scope, object);
+        HOT_RECEIVERS.with_borrow_mut(|cached| {
+            cached[1] = cached[0].take();
+            cached[0] = Some((root, handle));
+        });
     }
     Some(receiver)
 }
@@ -1256,7 +1265,7 @@ pub fn set_window_proxy(window: *mut jsapi::JSObject, proxy: *mut jsapi::JSObjec
     if window.is_null() || proxy.is_null() {
         return false;
     }
-    HOT_RECEIVER.set(None);
+    HOT_RECEIVERS.set([None, None]);
     WINDOW_TO_PROXY.with(|windows| {
         windows.borrow_mut().insert(window as usize, proxy as usize);
     });
