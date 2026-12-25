@@ -238,7 +238,7 @@ impl SampledEffect {
                 return None;
             }
             match declaration {
-                PropertyDeclaration::CSSWideKeyword(keyword) if (list || geometry) && matches!(keyword.keyword,
+                PropertyDeclaration::CSSWideKeyword(keyword) if (opacity || list || geometry) && matches!(keyword.keyword,
                     CSSWideKeyword::Initial | CSSWideKeyword::Inherit | CSSWideKeyword::Unset) => {},
                 PropertyDeclaration::WithVariables(_) if opacity => {},
                 PropertyDeclaration::Custom(_) => {},
