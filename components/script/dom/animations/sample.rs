@@ -65,6 +65,7 @@ impl Keyframes {
                 }
                 needs_target_style |= match declaration {
                     PropertyDeclaration::LineHeight(_) | PropertyDeclaration::WithVariables(_) |
+                    PropertyDeclaration::BackgroundPositionX(_) | PropertyDeclaration::BackgroundPositionY(_) |
                     PropertyDeclaration::Translate(_) => true,
                     PropertyDeclaration::Transform(list) => list.to_transform_3d_matrix(None).is_err(),
                     PropertyDeclaration::Width(Size::LengthPercentage(value)) |
@@ -191,7 +192,11 @@ impl SampledEffect {
             .chain(end.iter().filter(|f| f.declarations.contains(id)));
         // A missing boundary is a neutral additive keyframe with linear easing.
         let opacity = id == PropertyDeclarationId::Longhand(LonghandId::Opacity);
-        let list = matches!(id, PropertyDeclarationId::Longhand(LonghandId::Filter | LonghandId::BoxShadow));
+        // Stylo repeats position layers to a common length even at exact endpoints.
+        let list = matches!(id, PropertyDeclarationId::Longhand(
+            LonghandId::Filter | LonghandId::BoxShadow |
+            LonghandId::BackgroundPositionX | LonghandId::BackgroundPositionY
+        ));
         let physical = match id {
             PropertyDeclarationId::Longhand(property) => PropertyDeclarationId::Longhand(property.to_physical(context.builder.writing_mode)),
             _ => id,
@@ -245,6 +250,7 @@ impl SampledEffect {
                     CSSWideKeyword::Initial | CSSWideKeyword::Inherit | CSSWideKeyword::Unset) => {},
                 PropertyDeclaration::WithVariables(_) if opacity => {},
                 PropertyDeclaration::Custom(_) => {},
+                PropertyDeclaration::BackgroundPositionX(_) | PropertyDeclaration::BackgroundPositionY(_) |
                 PropertyDeclaration::Translate(_) | PropertyDeclaration::Rotate(_) | PropertyDeclaration::Scale(_) |
                 PropertyDeclaration::Opacity(_) | PropertyDeclaration::FlexGrow(_) |
                 PropertyDeclaration::AlignContent(_) => {},
