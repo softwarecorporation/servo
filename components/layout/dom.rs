@@ -660,7 +660,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
             );
             Contents::for_element(info.node, layout_context)
         };
-        match layout_box {
+        let rebuilt = match layout_box {
             LayoutBox::DisplayContents(..) => false,
             LayoutBox::BlockLevel(block_level) => {
                 let mut block_level = block_level.borrow_mut();
@@ -789,7 +789,13 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
             },
             LayoutBox::TaffyItemBox(..) => false,
             LayoutBox::Text(..) => unreachable!("An element should never be a text node"),
+        };
+        if rebuilt {
+            // Rebuilding replaces children without resetting this node's box slot,
+            // so reconnect their parent links as BoxSlot::set does on construction.
+            layout_box.attached_to_tree(layout_box.downgrade());
         }
+        rebuilt
     }
 
     fn is_absolutely_positioned(&self) -> bool {

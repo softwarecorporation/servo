@@ -79,5 +79,14 @@ test(t => {
   range.setStart(middle, 1);
   range.setEnd(middle, middle.length);
   assert_approx_equals(range.getBoundingClientRect().width, 3 * unit, 1);
+
+  for (const display of ['inline-block', 'flow-root']) {
+    line.style.display = display;
+    check(3, 5);
+    first.data = 'aa';
+    check(2, 5);
+    first.data = 'aaa';
+    check(3, 5);
+  }
 }, 'Adjacent text ranges track mutations after space collapse and uppercase expansion');
 </script>
