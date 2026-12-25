@@ -1848,6 +1848,17 @@ impl Node {
         if !self.is_editable_or_editing_host() {
             return;
         }
+        // A single interior ASCII space is already canonical in both collapsing
+        // and preserving styles. Avoid forcing layout to distinguish them.
+        if offset >= 2 && offset < self.len() && let Some(text) = self.downcast::<Text>() {
+            let data = text.upcast::<CharacterData>();
+            if data.code_unit_at(offset - 1) == Some(0x20) &&
+                !matches!(data.code_unit_at(offset - 2), Some(0x20 | 0xa0)) &&
+                !matches!(data.code_unit_at(offset), Some(0x20 | 0xa0))
+            {
+                return;
+            }
+        }
         // Step 2. Let start node equal node and let start offset equal offset.
         let mut start_node = DomRoot::from_ref(self);
         let mut start_offset = offset;
@@ -1938,11 +1949,7 @@ impl Node {
                 // Step 7.3.1. If fix collapsed space is true, and collapse spaces is true,
                 // and the end offsetth code unit of end node's data is a space (0x0020):
                 // call deleteData(end offset, 1) on end node, then continue this loop from the beginning.
-                let has_space_at_offset = text
-                    .data()
-                    .encode_utf16()
-                    .nth(end_offset as usize)
-                    .is_some_and(|c| c == 0x20);
+                let has_space_at_offset = text.upcast::<CharacterData>().code_unit_at(end_offset) == Some(0x20);
                 if fix_collapsed_space && collapse_spaces && has_space_at_offset {
                     if text
                         .upcast::<CharacterData>()
@@ -2055,8 +2062,8 @@ impl Node {
             // Step 10.3.1. Remove the first code unit from replacement whitespace, and let element be that code unit.
             if let Some(element) = replacement_whitespace_chars.next() {
                 // Step 10.3.2. If element is not the same as the start offsetth code unit of start node's data:
-                if start_node_as_text.data().encode_utf16().nth(start_offset as usize) != Some(element as u16) {
-                    let character_data = start_node_as_text.upcast::<CharacterData>();
+                let character_data = start_node_as_text.upcast::<CharacterData>();
+                if character_data.code_unit_at(start_offset) != Some(element as u16) {
                     // Step 10.3.2.1. Call insertData(start offset, element) on start node.
                     if character_data
                         .InsertData(cx, start_offset, element.to_string().into())

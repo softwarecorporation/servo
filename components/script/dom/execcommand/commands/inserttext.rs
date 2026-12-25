@@ -7,11 +7,13 @@ use script_bindings::inheritance::Castable;
 
 use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterDataMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::RangeBinding::RangeMethods;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::document::Document;
+use crate::dom::element::Element;
 use crate::dom::execcommand::commands::insertparagraph::execute_insert_paragraph_command;
 use crate::dom::execcommand::contenteditable::selection::SelectionDeletionStripWrappers;
 use crate::dom::html::htmlbrelement::HTMLBRElement;
@@ -67,6 +69,38 @@ pub(crate) fn execute_insert_text_command(
     if !node.is_editable_or_editing_host() {
         return false;
     }
+    // A DOM selection can be inside a void element, but inserted children
+    // there would be invisible and lost during HTML serialization.
+    if node.downcast::<Element>().is_some_and(Element::is_void) {
+        let Some(parent) = node.GetParentNode().filter(|p| p.same_editing_host(&node)) else {
+            return false;
+        };
+        offset = node.index();
+        if node.is_inline_node() {
+            let mut previous = node.GetPreviousSibling();
+            while let Some(candidate) = previous {
+                if !candidate.same_editing_host(&node) || !candidate.is_inline_node() ||
+                    candidate.downcast::<Element>().is_some_and(Element::is_void)
+                {
+                    break;
+                }
+                if candidate.is::<Text>() && !candidate.is_empty() {
+                    offset = candidate.len();
+                    node = candidate;
+                    break;
+                }
+                previous = if candidate.is_empty() {
+                    candidate.GetPreviousSibling()
+                } else {
+                    candidate.GetLastChild()
+                };
+            }
+        }
+        if !node.is::<Text>() {
+            node = parent;
+        }
+        selection.collapse_current_range(&node, offset);
+    }
     if !node.is::<Text>() {
         let mut children = node.children();
         let previous = offset.checked_sub(1).and_then(|i| children.nth(i as usize));
@@ -104,6 +138,12 @@ pub(crate) fn execute_insert_text_command(
         }
         node = DomRoot::upcast(text);
         offset = length;
+    }
+    if !has_spaces && offset > length &&
+        node.downcast::<CharacterData>().is_some_and(|data| data.code_unit_at(offset - length - 1) == Some(0xa0))
+    {
+        // A formerly trailing non-breaking space may now be an interior space.
+        node.canonicalize_whitespace(cx, offset - length, false);
     }
     if has_spaces {
         node.canonicalize_whitespace(cx, offset, false);

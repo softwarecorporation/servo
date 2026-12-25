@@ -157,6 +157,28 @@ impl CharacterData {
         Ref::map(self.data.borrow(), TextData::text)
     }
 
+    pub(crate) fn code_unit_at(&self, offset: u32) -> Option<u16> {
+        let length = self.Length();
+        if offset >= length {
+            return None;
+        }
+        match &*self.data.borrow() {
+            TextData::Unpaired(data) => data.units.get(offset as usize).copied(),
+            // A UTF-8 string has one byte per UTF-16 unit only for ASCII.
+            TextData::Utf8(text) if text.len() == length as usize => {
+                Some(u16::from(text.as_bytes()[offset as usize]))
+            },
+            TextData::Utf8(text) if offset >= length / 2 => text.chars().rev()
+                .flat_map(|c| {
+                    let mut units = [0; 2];
+                    let count = c.encode_utf16(&mut units).len();
+                    units.into_iter().take(count).rev()
+                })
+                .nth((length - offset - 1) as usize),
+            TextData::Utf8(text) => text.encode_utf16().nth(offset as usize),
+        }
+    }
+
     pub(crate) fn same_data(&self, other: &Self) -> bool {
         *self.data.borrow() == *other.data.borrow()
     }
