@@ -396,12 +396,8 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     #[inline]
     fn lang_attr(&self) -> Option<SelectorAttrValue> {
         self.element
-            .get_attr_for_layout(&ns!(xml), &local_name!("lang"))
-            .or_else(|| {
-                self.element
-                    .get_attr_for_layout(&ns!(), &local_name!("lang"))
-            })
-            .map(|v| SelectorAttrValue::from(v as &str))
+            .get_lang_attr_val_for_layout()
+            .map(SelectorAttrValue::from)
     }
 
     fn match_element_lang(
