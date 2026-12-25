@@ -1368,6 +1368,15 @@ pub fn try_number_array(
 /// V8 isolate, which a thread that runs no script has, the value is an object
 /// that holds them in the shim's tables.
 pub fn sequence_to_jsval(values: Vec<jsapi::JSVal>) -> jsapi::JSVal {
+    sequence_value(values, false)
+}
+
+pub(crate) fn set_sequence(mut rval: jsapi::MutableHandleValue, values: Vec<jsapi::JSVal>) {
+    let returning = !rval.ptr.is_null() && rval.ptr == RETURN_SLOT.get().0;
+    rval.set(sequence_value(values, returning));
+}
+
+fn sequence_value(values: Vec<jsapi::JSVal>, returning: bool) -> jsapi::JSVal {
     if !isolate_ready() {
         return jsapi::JSVal::from_object(new_array_object(values));
     }
@@ -1380,7 +1389,11 @@ pub fn sequence_to_jsval(values: Vec<jsapi::JSVal>) -> jsapi::JSVal {
             }
         }
         let array = v8::Array::new_with_elements(hs, &converted);
-        crate::bindings_bridge::v8_to_jsval(hs, array.into())
+        if returning {
+            jsapi::JSVal::from_object(store_return_object(hs, array.into()))
+        } else {
+            crate::bindings_bridge::v8_to_jsval(hs, array.into())
+        }
     })
 }
 
@@ -3942,6 +3955,38 @@ mod tests {
         }
         let empty = try_number_array(std::iter::empty()).unwrap();
         assert_eq!(native_array_length(empty.to_object()), Some(0));
+    }
+
+    #[test]
+    fn returned_sequences_live_only_as_long_as_the_page_keeps_them() {
+        use crate::conversions::ToJSValConvertible;
+
+        create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let mut slot = jsapi::JSVal::undefined();
+        let mut stored = jsapi::JSVal::undefined();
+        let (weak, retained) = with_return_slot(&raw mut slot, || {
+            let values = [jsapi::JSVal::from_uint32(42)];
+            unsafe {
+                values.to_jsval(ptr::null_mut(), jsapi::MutableHandle::from_raw(&raw mut stored));
+                values.to_jsval(ptr::null_mut(), jsapi::MutableHandle::from_raw(&raw mut slot));
+            }
+            with_scope(|scope| {
+                let array = object_local(scope, slot.to_object()).unwrap();
+                (v8::Weak::new(scope, array), v8::Global::new(scope, array))
+            })
+        });
+        collect_garbage();
+        with_scope(|scope| {
+            let array = v8::Local::new(scope, &retained);
+            assert_eq!(array.get_index(scope, 0).unwrap().uint32_value(scope), Some(42));
+        });
+        drop(retained);
+        collect_garbage();
+        assert!(weak.is_empty());
+        with_scope(|scope| {
+            let array = object_local(scope, stored.to_object()).unwrap();
+            assert_eq!(array.get_index(scope, 0).unwrap().uint32_value(scope), Some(42));
+        });
     }
 
     #[test]

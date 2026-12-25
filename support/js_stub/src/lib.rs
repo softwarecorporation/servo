@@ -7279,7 +7279,7 @@ pub mod conversions {
         }
     }
     impl<T: ToJSValConvertible> ToJSValConvertible for [T] {
-        unsafe fn to_jsval(&self, cx: *mut jsapi::JSContext, mut rval: jsapi::MutableHandleValue) {
+        unsafe fn to_jsval(&self, cx: *mut jsapi::JSContext, rval: jsapi::MutableHandleValue) {
             let values: Vec<jsapi::JSVal> = self
                 .iter()
                 .map(|item| {
@@ -7291,7 +7291,7 @@ pub mod conversions {
                     value
                 })
                 .collect();
-            rval.set(crate::v8_glue::sequence_to_jsval(values));
+            crate::v8_glue::set_sequence(rval, values);
         }
     }
     impl<T: ToJSValConvertible> ToJSValConvertible for Vec<T> {
