@@ -153,6 +153,86 @@ pub(crate) fn process_box_areas_request(
         .collect()
 }
 
+fn rendered_prefix(
+    text: &str,
+    offset: usize,
+    style: &ComputedValues,
+    trim: bool,
+    boundary: bool,
+) -> usize {
+    let chars = WhitespaceCollapse::new(
+        text.chars().take(offset),
+        style.clone_white_space_collapse(),
+        trim,
+    );
+    let case = style.clone_text_transform().case();
+    if case == TextTransformCase::Capitalize {
+        capitalize_string(&chars.collect::<String>(), boundary)
+            .chars()
+            .count()
+    } else {
+        TextTransformation::new(chars, case).count()
+    }
+}
+
+/// The fragment tag identifies the first text node of a possibly merged run.
+/// Resolve the source only on demand, without retaining an offset table per run.
+#[expect(unsafe_code)]
+pub(crate) fn caret_source(
+    node: ServoLayoutNode<'_>,
+    hit: layout_api::CaretHit,
+) -> Option<(style::dom::OpaqueNode, u32)> {
+    let data = node.inner_layout_data()?;
+    let slot = data.self_box.borrow();
+    let LayoutBox::Text(run, range, ..) = slot.as_ref()? else {
+        return None;
+    };
+    let source = if range.contains(&hit.character) {
+        node
+    } else {
+        // Layout has finished and script cannot mutate the flat tree during this query.
+        let parent = unsafe { node.dangerous_flat_tree_parent() }?;
+        parent.flat_tree_children().find(|child| {
+            let Some(data) = child.inner_layout_data() else {
+                return false;
+            };
+            let slot = data.self_box.borrow();
+            matches!(slot.as_ref(), Some(LayoutBox::Text(other, range, ..))
+                if run.ptr_eq(other) && range.contains(&hit.character))
+        })?
+    };
+    let data = source.inner_layout_data()?;
+    let slot = data.self_box.borrow();
+    let LayoutBox::Text(_, range, trim, boundary) = slot.as_ref()? else {
+        return None;
+    };
+    let target = hit.boundary.clamp(range.start, range.end) - range.start;
+    let text = source.text_content();
+    let run = run.borrow();
+    let style = run.inline_styles.style.borrow();
+    let mut low = 0;
+    let mut high = text.chars().count();
+    if range.len() == high && style.clone_text_transform().case() == TextTransformCase::None {
+        low = target;
+    } else {
+        // The leading edge of a glyph after collapsed spaces belongs to the
+        // last source boundary at this advance, not the first collapsed space.
+        let leading = hit.boundary == hit.character;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let prefix =
+                rendered_prefix(&text, mid + usize::from(leading), &style, *trim, *boundary);
+            if prefix < target || (leading && prefix == target) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+    }
+    let units: usize = text.chars().take(low).map(char::len_utf16).sum();
+    Some((source.opaque(), units.try_into().ok()?))
+}
+
 pub(crate) fn process_text_rects_request(
     tree: &StackingContextTree,
     node: ServoLayoutNode<'_>,
@@ -175,16 +255,8 @@ pub(crate) fn process_text_rects_request(
     let (start, end) = if let Some(Range { start, end }) = range {
         // Replay only partial selections. WhitespaceCollapse::count counts the input.
         let text = node.text_content();
-        let case = style.clone_text_transform().case();
         let to_ifc = |offset| {
-            let chars = WhitespaceCollapse::new(text.chars().take(offset), collapse, *trim);
-            let length = if case == TextTransformCase::Capitalize {
-                capitalize_string(&chars.collect::<String>(), *boundary)
-                    .chars()
-                    .count()
-            } else {
-                TextTransformation::new(chars, case).count()
-            };
+            let length = rendered_prefix(&text, offset, &style, *trim, *boundary);
             (node_range.start + length).min(node_range.end)
         };
         let from = to_ifc(start);
@@ -316,6 +388,71 @@ pub(crate) fn process_text_rects_request(
     results.into_iter().map(|(_, rect)| rect).collect()
 }
 
+// A cluster's continuation glyphs affect its advance, not its source length.
+fn cluster_advances(
+    slice: &fonts::ShapedTextSlice,
+    adjustment: Au,
+) -> impl Iterator<Item = (usize, Au)> + '_ {
+    let mut glyphs = slice.glyphs().peekable();
+    std::iter::from_fn(move || {
+        let mut glyph = glyphs.next()?;
+        let count = glyph.character_count();
+        let mut width = Au::zero();
+        loop {
+            width += glyph.advance();
+            if glyph.char_is_word_separator() {
+                width += adjustment;
+            }
+            let Some(extra) = glyphs.next_if(|g| g.character_count() == 0) else {
+                break;
+            };
+            glyph = extra;
+        }
+        Some((count, width))
+    })
+}
+
+pub(crate) fn caret_at_point(
+    text: &TextFragment,
+    point: Point2D<f32, CSSPixel>,
+) -> Option<layout_api::CaretHit> {
+    let distance = Au::from_f32_px(if text.base.style().writing_mode.is_horizontal() {
+        point.x
+    } else {
+        point.y
+    });
+    let mut advance = Au::zero();
+    let mut index = text.character_start;
+    let mut trailing = None;
+    for slice in &text.glyphs {
+        let next = index + slice.character_count();
+        let mut cursor = if text.is_rtl { next } else { index };
+        for (count, width) in cluster_advances(slice, text.justification_adjustment) {
+            let before = cursor;
+            advance += width;
+            cursor = if text.is_rtl {
+                cursor - count
+            } else {
+                cursor + count
+            };
+            let hit = layout_api::CaretHit {
+                character: before.min(cursor),
+                boundary: if distance < advance - width / 2 {
+                    before
+                } else {
+                    cursor
+                },
+            };
+            if distance < advance {
+                return Some(hit);
+            }
+            trailing = Some(hit);
+        }
+        index = next;
+    }
+    trailing
+}
+
 fn text_range_rect(text: &TextFragment, start: usize, end: usize) -> Option<Rect<Au, CSSPixel>> {
     let mut index = text.character_start;
     if end < index || (end == index && start != end) {
@@ -335,21 +472,9 @@ fn text_range_rect(text: &TextFragment, start: usize, end: usize) -> Option<Rect
         // Slices are in logical order, but glyphs within a slice are stored
         // left-to-right. Include every glyph of a partially selected cluster.
         let mut cursor = if text.is_rtl { next } else { index };
-        let mut glyphs = slice.glyphs().peekable();
-        while let Some(glyph) = glyphs.next() {
+        for (count, width) in cluster_advances(slice, text.justification_adjustment) {
             let before = advance;
-            let count = glyph.character_count();
-            let mut current = glyph;
-            loop {
-                advance += current.advance();
-                if current.char_is_word_separator() {
-                    advance += text.justification_adjustment;
-                }
-                let Some(extra) = glyphs.next_if(|g| g.character_count() == 0) else {
-                    break;
-                };
-                current = extra;
-            }
+            advance += width;
             let (low, high) = if text.is_rtl {
                 cursor -= count;
                 (cursor, cursor + count)

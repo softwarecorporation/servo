@@ -417,6 +417,15 @@ pub trait Layout {
         point: Point2D<Au, CSSPixel>,
     ) -> Option<usize>;
     fn query_elements_from_point(&self, point: LayoutPoint) -> Vec<ElementsFromPointResult>;
+    fn query_caret_hit(
+        &self,
+        point: LayoutPoint,
+    ) -> Option<(ElementsFromPointResult, Option<CaretHit>)>;
+    fn query_caret_source(
+        &self,
+        node: TrustedNodeAddress,
+        hit: CaretHit,
+    ) -> Option<(OpaqueNode, u32)>;
     fn query_effective_overflow(&self, node: TrustedNodeAddress) -> Option<AxesOverflow>;
     fn stylist_mut(&mut self) -> &mut Stylist;
 
@@ -906,6 +915,13 @@ impl ImageAnimationState {
             *completed_loops += 1;
         }
     }
+}
+
+/// Adjacent nodes can share a caret boundary. The character under the point
+/// distinguishes which node owns the hit even when shaping merged both nodes.
+pub struct CaretHit {
+    pub character: usize,
+    pub boundary: usize,
 }
 
 /// Describe an item that matched a hit-test query.

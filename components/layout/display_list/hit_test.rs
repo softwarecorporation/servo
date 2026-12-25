@@ -36,6 +36,9 @@ pub(crate) struct HitTest<'a> {
     stacking_context_tree: &'a StackingContextTree,
     /// The resulting [`HitTestResultItems`] for this hit test.
     results: Vec<ElementsFromPointResult>,
+    // Only caret queries retain the topmost hit's shaping data.
+    caret: bool,
+    text: Option<Arc<TextFragment>>,
     /// A cache of hit test results for shared clip nodes.
     clip_hit_test_results: FxHashMap<ClipId, bool>,
 }
@@ -45,8 +48,34 @@ impl<'a> HitTest<'a> {
         stacking_context_tree: &'a StackingContextTree,
         point_to_test: LayoutPoint,
     ) -> Vec<ElementsFromPointResult> {
+        let mut hits = Self::collect(stacking_context_tree, point_to_test, false).results;
+        // Paint traversal visits fragments from back to front.
+        hits.reverse();
+        hits
+    }
+
+    pub(crate) fn caret(
+        tree: &'a StackingContextTree,
+        point: LayoutPoint,
+    ) -> Option<(ElementsFromPointResult, Option<layout_api::CaretHit>)> {
+        let mut hits = Self::collect(tree, point, true);
+        let hit = hits.results.pop()?;
+        let offset = hits
+            .text
+            .as_ref()
+            .and_then(|text| crate::query::caret_at_point(text, hit.point_in_target));
+        Some((hit, offset))
+    }
+
+    fn collect(
+        stacking_context_tree: &'a StackingContextTree,
+        point_to_test: LayoutPoint,
+        caret: bool,
+    ) -> Self {
         let mut hit_test = Self {
             point_to_test,
+            caret,
+            text: None,
             projected_point_to_test: None,
             stacking_context_tree,
             results: Vec::new(),
@@ -55,15 +84,7 @@ impl<'a> HitTest<'a> {
 
         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut hit_test);
 
-        // PaintTraversal::traverse walks forward through all fragments via the stacking
-        // context tree, so results will be in back-to-front order. We want results to be
-        // front-to-back order, so reverse them.
-        //
-        // TODO: Eventually PaintTraversal should support walking backward through
-        // fragments.
-        hit_test.results.reverse();
-
-        hit_test.results
+        hit_test
     }
 
     /// Perform a hit test against a the clip node for the given [`ClipId`], returning
@@ -207,6 +228,13 @@ impl Fragment {
                         fragment_rect.origin.y.to_f32_px(),
                     );
 
+                if hit_test.caret {
+                    hit_test.results.clear();
+                    hit_test.text = match self {
+                        Fragment::Text(text) => Some(text.clone()),
+                        _ => None,
+                    };
+                }
                 hit_test.results.push(ElementsFromPointResult {
                     node: tag.node,
                     point_in_target,

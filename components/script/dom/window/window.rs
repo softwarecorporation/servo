@@ -3124,6 +3124,25 @@ impl Window {
         self.layout().query_elements_from_point(point)
     }
 
+    #[expect(unsafe_code)]
+    pub(crate) fn caret_hit(&self, point: LayoutPoint) -> Option<(DomRoot<Node>, Option<u32>)> {
+        self.layout_reflow(QueryMsg::ElementsFromPoint);
+        let layout = self.layout();
+        let (hit, index) = layout.query_caret_hit(point)?;
+        // The reflow removed stale fragments. No script runs between this hit and
+        // resolving the source text node from the same layout snapshot.
+        let node = unsafe {
+            from_untrusted_node_address(UntrustedNodeAddress(hit.node.0 as *const c_void))
+        };
+        let Some(index) = index else {
+            return Some((node, None));
+        };
+        let (source, offset) = layout.query_caret_source(node.to_trusted_node_address(), index)?;
+        let source =
+            unsafe { from_untrusted_node_address(UntrustedNodeAddress(source.0 as *const c_void)) };
+        Some((source, Some(offset)))
+    }
+
     pub(crate) fn query_effective_overflow(&self, node: &Node) -> Option<AxesOverflow> {
         self.layout_reflow(QueryMsg::EffectiveOverflow);
         self.query_effective_overflow_without_reflow(node)

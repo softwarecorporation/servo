@@ -1,0 +1,72 @@
+<!doctype html>
+<title>Caret positions map shaped text back to DOM boundaries</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-document-caretpositionfrompoint">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function fixture(t, text) {
+  const span = document.body.appendChild(document.createElement('span'));
+  span.style.cssText = 'display:inline-block; font:20px/1 monospace';
+  span.textContent = text;
+  t.add_cleanup(() => span.remove());
+  return span;
+}
+
+function atBoundary(node, offset) {
+  const range = document.createRange();
+  range.setStart(node, offset);
+  range.collapse(true);
+  const rect = range.getBoundingClientRect();
+  assert_greater_than(rect.height, 0);
+  const caret = document.caretPositionFromPoint(rect.x + 0.25, rect.y + rect.height / 2);
+  assert_true(caret instanceof CaretPosition);
+  assert_equals(caret.offsetNode, node);
+  assert_equals(caret.offset, offset);
+  return caret;
+}
+
+test(t => {
+  const span = fixture(t, 'abcdef');
+  const second = span.firstChild.splitText(2);
+  atBoundary(second, 2);
+  span.firstChild.data = 'longer prefix';
+  atBoundary(second, 2);
+}, 'Adjacent text nodes retain their own offsets after reshaping');
+
+test(t => {
+  const span = fixture(t, 'A😀BC');
+  atBoundary(span.firstChild, 3);
+}, 'A supplementary character consumes two UTF-16 units');
+
+test(t => {
+  const span = fixture(t, 'ab   cd');
+  span.style.transform = 'translate(30px, 15px) scale(1.25)';
+  atBoundary(span.firstChild, 5);
+  atBoundary(span.firstChild, 6);
+}, 'Collapsed whitespace maps to a source offset after transforms');
+
+test(t => {
+  const span = fixture(t, 'aßbc');
+  span.style.textTransform = 'uppercase';
+  atBoundary(span.firstChild, 3);
+}, 'Expanding uppercase text keeps DOM offsets');
+
+test(t => {
+  const span = fixture(t, 'abcd');
+  const caret = atBoundary(span.firstChild, 2);
+  const rect = caret.getClientRect();
+  span.style.transform = 'translateX(45px)';
+  const moved = caret.getClientRect();
+  assert_not_equals(moved, rect);
+  assert_approx_equals(moved.left - rect.left, 45, 0.1);
+  assert_equals(caret.offset, 2);
+}, 'Caret geometry follows layout without changing the saved position');
+
+test(() => {
+  assert_equals(document.caretPositionFromPoint(-1, 0), null);
+  assert_equals(document.caretPositionFromPoint(0, innerHeight + 1), null);
+  assert_throws_js(TypeError, () => document.caretPositionFromPoint(NaN, 0));
+  assert_throws_js(TypeError, () => document.caretPositionFromPoint(0, 0, {shadowRoots:[document]}));
+}, 'Invalid coordinates and non-shadow roots are rejected');
+</script>

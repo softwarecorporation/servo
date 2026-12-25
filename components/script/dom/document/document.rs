@@ -13,6 +13,7 @@ use std::str::FromStr;
 use std::sync::{Arc as StdArc, LazyLock, Mutex};
 use std::time::Duration;
 
+use app_units::Au;
 use bitflags::bitflags;
 use chrono::Local;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
@@ -25,6 +26,7 @@ use embedder_traits::{
     AllowOrDeny, AnimationState, CustomHandlersAutomationMode, EmbedderMsg, Image, LoadStatus,
 };
 use encoding_rs::{Encoding, UTF_8};
+use euclid::Point2D;
 use html5ever::{LocalName, Namespace, QualName, local_name, ns};
 use hyper_serde::Serde;
 use indexmap::IndexSet;
@@ -32,7 +34,7 @@ use js::context::{JSContext, NoGC};
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject, HandleValue, MutableHandleValue};
 use layout_api::{
-    PendingRestyle, ReflowGoal, ReflowPhasesRun, ReflowStatistics, RestyleReason,
+    PendingRestyle, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowStatistics, RestyleReason,
     ScrollContainerQueryFlags, TrustedNodeAddress,
 };
 use metrics::{InteractiveFlag, InteractiveWindow, ProgressiveWebMetrics};
@@ -87,7 +89,8 @@ use crate::dom::beforeunloadevent::BeforeUnloadEvent;
 use crate::dom::bindings::callback::ExceptionHandling;
 use crate::dom::bindings::codegen::Bindings::BeforeUnloadEventBinding::BeforeUnloadEvent_Binding::BeforeUnloadEventMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
-    DocumentMethods, DocumentReadyState, DocumentVisibilityState, NamedPropertyValue,
+    CaretPositionFromPointOptions, DocumentMethods, DocumentReadyState, DocumentVisibilityState,
+    NamedPropertyValue,
 };
 use crate::dom::bindings::codegen::Bindings::ElementBinding::ScrollLogicalPosition;
 use crate::dom::bindings::codegen::Bindings::EventBinding::Event_Binding::EventMethods;
@@ -95,12 +98,13 @@ use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFram
 use crate::dom::bindings::codegen::Bindings::IntersectionObserverBinding::IntersectionObserverMethods;
 #[cfg(any(feature = "webxr", feature = "gamepad"))]
 use crate::dom::bindings::codegen::Bindings::NavigatorBinding::Navigator_Binding::NavigatorMethods;
-use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
 use crate::dom::bindings::codegen::Bindings::NodeFilterBinding::NodeFilter;
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::PermissionName;
 use crate::dom::bindings::codegen::Bindings::SanitizerBinding::{
     SetHTMLOptions, SetHTMLUnsafeOptions,
 };
+use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRootMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::{
     FrameRequestCallback, ScrollBehavior, WindowMethods,
 };
@@ -122,6 +126,7 @@ use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::trace::{HashMapTracedValues, NoTrace};
 use crate::dom::bindings::weakref::DOMTracker;
 use crate::dom::bindings::xmlname::matches_name_production;
+use crate::dom::caretposition::CaretPosition;
 use crate::dom::cdatasection::CDATASection;
 use crate::dom::comment::Comment;
 use crate::dom::compositionevent::CompositionEvent;
@@ -6570,6 +6575,60 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             self.GetDocumentElement(),
             self.has_browsing_context,
         )
+    }
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-document-caretpositionfrompoint>
+    fn CaretPositionFromPoint(
+        &self,
+        cx: &mut JSContext,
+        x: Finite<f64>,
+        y: Finite<f64>,
+        options: &CaretPositionFromPointOptions,
+    ) -> Option<DomRoot<CaretPosition>> {
+        let (x, y) = (*x, *y);
+        let window = self.window();
+        let viewport = window.viewport_details().size;
+        if !self.has_browsing_context
+            || x < 0.0
+            || y < 0.0
+            || x > f64::from(viewport.width)
+            || y > f64::from(viewport.height)
+        {
+            return None;
+        }
+
+        let (hit, index) = window.caret_hit(Point2D::new(x as f32, y as f32))?;
+        let (mut node, mut offset) = if let Some(offset) = index {
+            CaretPosition::normalize_text_boundary(hit, offset)?
+        } else {
+            // Padding and empty lines can hit the editor box instead of a glyph.
+            let control = CaretPosition::text_control_for_hit(&hit)?;
+            window.layout_reflow(QueryMsg::TextIndexQuery);
+            let index = window.layout().query_text_index(
+                control.to_trusted_node_address(),
+                Point2D::new(Au::from_f64_px(x), Au::from_f64_px(y)),
+            );
+            CaretPosition::text_control_boundary(control, index)?
+        };
+
+        while let Some(root) =
+            DomRoot::downcast::<ShadowRoot>(node.GetRootNode(&GetRootNodeOptions::empty()))
+        {
+            if root.is_user_agent_widget() {
+                return None;
+            }
+            if options.shadowRoots.iter().any(|allowed| {
+                root.upcast::<Node>()
+                    .is_shadow_including_inclusive_ancestor_of(allowed.upcast())
+            }) {
+                break;
+            }
+            let host = root.Host();
+            offset = host.upcast::<Node>().index();
+            node = host.upcast::<Node>().GetParentNode()?;
+        }
+
+        Some(CaretPosition::new(cx, self, &node, offset))
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-document-scrollingelement>

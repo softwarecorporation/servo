@@ -624,6 +624,29 @@ impl Layout for LayoutThread {
     }
 
     #[servo_tracing::instrument(skip_all)]
+    fn query_caret_hit(
+        &self,
+        point: webrender_api::units::LayoutPoint,
+    ) -> Option<(
+        layout_api::ElementsFromPointResult,
+        Option<layout_api::CaretHit>,
+    )> {
+        with_layout_state(|| HitTest::caret(self.stacking_context_tree.borrow().as_ref()?, point))
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_caret_source(
+        &self,
+        node: TrustedNodeAddress,
+        hit: layout_api::CaretHit,
+    ) -> Option<(OpaqueNode, u32)> {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            crate::query::caret_source(node, hit)
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
     fn query_elements_from_point(
         &self,
         point: webrender_api::units::LayoutPoint,
