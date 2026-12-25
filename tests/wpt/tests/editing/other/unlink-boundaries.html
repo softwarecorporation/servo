@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Unlink follows selection boundaries and leaves adjacent links alone</title>
+<link rel=help href="https://w3c.github.io/editing/docs/execCommand/#the-unlink-command">
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<body>
+<script>
+for (const [name, select, remaining] of [
+  ['caret in nested text', (s, h, a, b) => s.collapse(b, 1), 'acd'],
+  ['partial text', (s, h, a, b) => s.setBaseAndExtent(b, 1, b, 2), 'acd'],
+  ['partial links and a contained link', (s, h, a, b, c) => s.setBaseAndExtent(a, 1, c, 2), 'd'],
+  ['backward selection', (s, h, a, b, c) => s.setBaseAndExtent(c, 2, a, 1), 'd'],
+  ['element offsets', (s, h) => s.setBaseAndExtent(h, 1, h, 3), 'ad'],
+  ['caret between links', (s, h) => s.collapse(h, 2), 'abcd'],
+]) {
+  test(t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    host.contentEditable = 'true';
+    host.innerHTML = Array.from('abcd', x => `<a href="#${x}"><b>${x.repeat(3)}</b></a>`).join('');
+    host.focus();
+    select(getSelection(), host, ...Array.from(host.children, a => a.firstChild.firstChild));
+    assert_true(document.execCommand('unlink'));
+    assert_equals(host.textContent, 'aaabbbcccddd');
+    assert_equals(Array.from(host.querySelectorAll('a[href]'), a => a.getAttribute('href')[1]).join(''), remaining);
+  }, name);
+}
+</script>

@@ -368,7 +368,7 @@ impl Range {
         Self::bounding_rect(cx, &window, rects.into_iter())
     }
 
-    fn after_boundary(root: &Node, node: &Node, offset: u32) -> Option<DomRoot<Node>> {
+    pub(crate) fn after_boundary(root: &Node, node: &Node, offset: u32) -> Option<DomRoot<Node>> {
         let count = node.children_count();
         if offset >= count {
             node.following_nodes(root, ShadowIncluding::No).next_skipping_children()
