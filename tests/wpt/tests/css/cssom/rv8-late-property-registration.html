@@ -1,0 +1,24 @@
+<!doctype html>
+<title>Retained computed styles reflect late custom property registration</title>
+<link rel="help" href="https://drafts.css-houdini.org/css-properties-values-api/#the-registerproperty-function">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<main></main>
+<script>
+test(() => {
+  const target = document.querySelector('main');
+  const element = getComputedStyle(target);
+  const pseudo = getComputedStyle(target, '::before');
+  const count = element.length;
+  assert_equals(pseudo.length, count);
+  assert_equals(element.item(count), '');
+  assert_equals(pseudo.item(count), '');
+
+  CSS.registerProperty({name: '--late', syntax: '<length>', inherits: false, initialValue: '2px'});
+  for (const style of [pseudo, element]) {
+    assert_equals(style.length, count + 1);
+    assert_equals(style.item(count), '--late');
+    assert_equals(style.getPropertyValue('--late'), '2px');
+  }
+}, 'Registration updates empty element and pseudo-element lists without a separate mutation');
+</script>

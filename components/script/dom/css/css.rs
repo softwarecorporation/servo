@@ -132,7 +132,12 @@ impl CSSMethods<crate::DomTypeHolder> for CSS {
                 .as_deref(),
         );
         Err(match result {
-            SuccessfullyRegistered => return Ok(()),
+            SuccessfullyRegistered => {
+                // Registration changes initial values and inheritance even for
+                // elements with no explicit custom property declarations.
+                window.Document().invalidate_stylesheets();
+                return Ok(());
+            },
             InvalidName |
             InvalidSyntax |
             InvalidInitialValue |

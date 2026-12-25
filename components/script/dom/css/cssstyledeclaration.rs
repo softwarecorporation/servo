@@ -322,14 +322,11 @@ impl CSSStyleDeclaration {
         }
         let style = window.computed_style_query(node.to_trusted_node_address(), self.pseudo);
         let mut cache = self.custom_names.borrow_mut();
-        let Some(properties) = style
-            .as_ref()
-            .map(|s| s.custom_properties())
-            .filter(|p| !p.is_empty())
-        else {
+        let Some(style) = style else {
             *cache = None;
             return read(&[]);
         };
+        let properties = style.custom_properties();
         // Shared maps visit descendants first. Even an invalid override hides its ancestor.
         let mut seen = HashSet::new();
         let names = properties
