@@ -272,7 +272,8 @@ bitflags! {
         const IS_INPUT_ELEMENT = 1 << 12;
         /// The inline box of an HTML `<wbr>`, excluding its pseudo-elements.
         const IS_WBR_ELEMENT = 1 << 13;
-
+        /// The middle continuation of an inline split around an in-flow block.
+        const IS_BLOCK_IN_INLINE_WRAPPER = 1 << 14;
     }
 }
 

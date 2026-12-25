@@ -1,0 +1,83 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Hit testing an inline split by an in-flow block</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-document-elementsfrompoint">
+<link rel="help" href="https://drafts.csswg.org/css2/#anonymous-block-level">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="container" style="width: 200px"></div>
+<script>
+const box = document.getElementById('container');
+const ancestors = [box, document.body, document.documentElement];
+
+function fixture(t, nested = false) {
+  const outer = document.createElement('span');
+  box.appendChild(outer);
+  t.add_cleanup(() => outer.remove());
+  const inner = nested ? outer.appendChild(document.createElement('span')) : outer;
+  const child = inner.appendChild(document.createElement('div'));
+  child.style.cssText = 'width: 50px; height: 30px; margin-left: 20px; pointer-events: auto';
+  return {outer, inner, child};
+}
+
+function checkHits(offset, expected) {
+  const rect = box.getBoundingClientRect();
+  const x = rect.left + offset;
+  const y = rect.top + 10;
+  assert_equals(document.elementFromPoint(x, y), expected[0]);
+  assert_array_equals(document.elementsFromPoint(x, y), expected);
+}
+
+test(t => {
+  const {inner, child} = fixture(t);
+  checkHits(30, [child, inner, ...ancestors]);
+}, 'A block child is hit before its split inline parent');
+
+test(t => {
+  const {inner} = fixture(t);
+  checkHits(5, [inner, ...ancestors]);
+  checkHits(150, [inner, ...ancestors]);
+}, 'The continuation is hittable on both sides of a narrow block');
+
+test(t => {
+  const {inner, child} = fixture(t);
+  inner.style.pointerEvents = 'none';
+  checkHits(30, [child, ...ancestors]);
+  checkHits(150, ancestors);
+}, 'A split inline with pointer-events:none does not mask an enabled child');
+
+test(t => {
+  const {inner, child} = fixture(t, true);
+  checkHits(30, [child, inner, ...ancestors]);
+  checkHits(150, [inner, ...ancestors]);
+}, 'Only the innermost split inline is the anonymous block hit target');
+
+test(t => {
+  const {outer, inner} = fixture(t, true);
+  const rect = box.getBoundingClientRect();
+  for (const inline of [outer, inner]) {
+    const middle = inline.getClientRects()[1];
+    assert_array_equals([middle.x, middle.y, middle.width, middle.height],
+                        [rect.x, rect.y, 200, 30]);
+  }
+}, 'Both split inlines expose the full continuation rectangle');
+
+test(t => {
+  const {outer, inner, child} = fixture(t, true);
+  inner.insertBefore(document.createTextNode('before'), child);
+  child.style.marginTop = '9px';
+  child.style.border = '2px solid';
+  const normal = child.getBoundingClientRect();
+  child.style.position = 'relative';
+  child.style.top = '5px';
+  assert_equals(child.getBoundingClientRect().top, normal.top + 5);
+  for (const inline of [outer, inner]) {
+    const middle = inline.getClientRects()[1];
+    assert_equals(middle.top, normal.top);
+    assert_equals(middle.height, 34);
+  }
+  const x = box.getBoundingClientRect().left + 150;
+  assert_equals(document.elementFromPoint(x, normal.top - 4), box);
+  assert_equals(document.elementFromPoint(x, normal.top + 1), inner);
+}, 'The continuation excludes vertical margins and ignores the child’s relative offset');
+</script>

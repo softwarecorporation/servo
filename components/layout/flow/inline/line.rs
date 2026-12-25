@@ -24,7 +24,9 @@ use super::inline_box::{InlineBoxContainerState, InlineBoxIdentifier, InlineBoxT
 use super::{InlineFormattingContextLayout, LineBlockSizes, SharedInlineStyles, line_height};
 use crate::cell::ArcRefCell;
 use crate::flow::inline::text_run::FontAndScriptInfo;
-use crate::fragment_tree::{BaseFragment, BaseFragmentInfo, BoxFragment, Fragment, TextFragment};
+use crate::fragment_tree::{
+    BaseFragment, BaseFragmentInfo, BoxFragment, Fragment, FragmentFlags, TextFragment,
+};
 use crate::geom::{
     LogicalRect, LogicalVec2, PhysicalRect, ToLogical, ToLogicalWithContainingBlock,
 };
@@ -157,6 +159,9 @@ pub(super) struct LineItemLayout<'layout_data, 'layout> {
     /// Whether this is a phantom line box.
     /// <https://drafts.csswg.org/css-inline-3/#invisible-line-boxes>
     is_phantom_line: bool,
+
+    /// Continuation spanning the block's normal-flow border box, excluding margins.
+    block_in_inline_rect: Option<LogicalRect<Au>>,
 }
 
 impl LineItemLayout<'_, '_> {
@@ -183,6 +188,7 @@ impl LineItemLayout<'_, '_> {
             },
             justification_adjustment,
             is_phantom_line,
+            block_in_inline_rect: None,
         }
         .layout(line_items)
     }
@@ -420,6 +426,11 @@ impl LineItemLayout<'_, '_> {
             border.inline_end = Au::zero();
             margin.inline_end = Au::zero();
         }
+        if self.block_in_inline_rect.is_some() {
+            padding = Default::default();
+            border = Default::default();
+            margin = Default::default();
+        }
         let pbm_sums = padding + border + margin;
 
         // Make `content_rect` relative to the parent Fragment.
@@ -437,6 +448,14 @@ impl LineItemLayout<'_, '_> {
                 },
             },
         };
+        // The anonymous block spans the containing block even for a narrow child.
+        // Give each enclosing inline its continuation rect without advancing text.
+        if let Some(rect) = self.block_in_inline_rect {
+            content_rect = rect;
+            if !self.state_stack.is_empty() {
+                content_rect.start_corner.block = Au::zero();
+            }
+        }
 
         // Relative adjustment should not affect the rest of line layout, so we can
         // do it right before creating the Fragment.
@@ -488,6 +507,12 @@ impl LineItemLayout<'_, '_> {
             margin.to_physical(containing_block_writing_mode),
             None, /* specific_layout_info */
         );
+        if self.block_in_inline_rect.is_some() {
+            fragment
+                .base
+                .flags
+                .insert(FragmentFlags::IS_BLOCK_IN_INLINE_WRAPPER | FragmentFlags::DO_NOT_PAINT);
+        }
 
         let offset_from_parent_ifc = LogicalVec2 {
             inline: pbm_sums.inline_start + self.current_state.inline_advance,
@@ -771,9 +796,18 @@ impl LineItemLayout<'_, '_> {
     fn layout_block_level(&mut self, block_level: Arc<BoxFragment>) {
         let containing_block = self.containing_block();
         let mut content_rect = block_level.content_rect().to_logical(containing_block);
-        // Block-level boxes are always placed at the logical origin of the line.
-        content_rect.start_corner.inline -= self.current_state.parent_offset.inline;
         content_rect.start_corner.block -= self.line_metrics.block_offset;
+        if !self.state_stack.is_empty() {
+            let mut rect = block_level.border_rect().to_logical(containing_block);
+            rect.start_corner.inline = Au::zero();
+            rect.size.inline = containing_block.size.inline;
+            // Placement excludes relative positioning, which moves only the child.
+            rect.start_corner.block = self.layout.placement_state.current_block_direction_position -
+                rect.size.block -
+                self.line_metrics.block_offset;
+            content_rect.start_corner.block -= rect.start_corner.block;
+            self.block_in_inline_rect = Some(rect);
+        }
         let fragment_and_rect = (Fragment::Box(block_level), content_rect);
         self.current_state.fragments.push(fragment_and_rect);
     }

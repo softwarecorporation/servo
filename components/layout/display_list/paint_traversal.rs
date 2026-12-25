@@ -122,6 +122,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
 
         // > Step 6: For each of root’s in-flow, non-positioned, block-level descendants, in
         // > tree order, paint a block’s decorations given the descendant and canvas.
+        self.visit_block_in_inline_wrapper(state, root);
         let inner_state = state.push_box_fragment(root);
         for child in root.children.iter() {
             saw_inline_level_or_replaced |=
@@ -228,6 +229,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
 
                 // Don't paint any inline boxes, but do descend into them, in case they contain floats.
                 if box_fragment.is_inline_box() {
+                    self.visit_block_in_inline_wrapper(state, box_fragment);
                     saw_inline_level_or_replaced = true;
                 } else {
                     self.handle_box(state, box_fragment);
@@ -416,7 +418,13 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
 
         // > Step 1: Paint the backgrounds of root’s fragments that are in line box into canvas.
         // > Step 2: Paint the borders of root’s fragments that are in line box into canvas.
-        self.handle_box(state, box_fragment);
+        if !box_fragment
+            .base
+            .flags
+            .contains(FragmentFlags::IS_BLOCK_IN_INLINE_WRAPPER)
+        {
+            self.handle_box(state, box_fragment);
+        }
 
         // > Step 3:
         //
@@ -477,6 +485,26 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                 _ => {},
             }
         }
+    }
+
+    // A split creates one anonymous block, even when several inlines are split.
+    // Hit it behind the block child, using the innermost inline as its target.
+    // DO_NOT_PAINT suppresses decorations; bypass handle_box to omit the outline too.
+    fn visit_block_in_inline_wrapper(
+        &mut self,
+        state: &TraversalState,
+        fragment: &BoxFragmentWithStyle<'_>,
+    ) {
+        let wrapper = FragmentFlags::IS_BLOCK_IN_INLINE_WRAPPER;
+        if !fragment.base.flags.contains(wrapper) {
+            return;
+        }
+        if fragment.children.iter().any(
+            |child| matches!(child, Fragment::Box(child) if child.base.flags.contains(wrapper)),
+        ) {
+            return;
+        }
+        self.handler.visit_box(state, fragment);
     }
 
     fn handle_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>) {
