@@ -208,6 +208,9 @@ impl From<ServoLayoutNode<'_>> for BaseFragmentInfo {
                 &local_name!("br") => {
                     flags.insert(FragmentFlags::IS_BR_ELEMENT);
                 },
+                &local_name!("wbr") if pseudo_element_chain.is_empty() => {
+                    flags.insert(FragmentFlags::IS_WBR_ELEMENT);
+                },
                 &local_name!("table") | &local_name!("th") | &local_name!("td") => {
                     flags.insert(FragmentFlags::IS_TABLE_TH_OR_TD_ELEMENT);
                 },
@@ -267,6 +270,8 @@ bitflags! {
         const IS_COLLAPSED = 1 << 11;
         /// Whether or not the node that created this Fragment is a `<input>` element.
         const IS_INPUT_ELEMENT = 1 << 12;
+        /// The inline box of an HTML `<wbr>`, excluding its pseudo-elements.
+        const IS_WBR_ELEMENT = 1 << 13;
 
     }
 }

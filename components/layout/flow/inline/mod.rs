@@ -1052,7 +1052,19 @@ impl InlineFormattingContextLayout<'_> {
             .line_items
             .push(LineItem::InlineEndBoxPaddingBorderMargin(
                 inline_box_state.identifier,
-            ))
+            ));
+
+        // Keep the opportunity out of the text stream: it must not consume a character
+        // offset or interrupt whitespace collapsing. An empty box doesn't propagate its
+        // wrap mode, so consult the element itself (including the UA rule for nobr wbr).
+        if inline_box_state
+            .base_fragment_info
+            .flags
+            .contains(FragmentFlags::IS_WBR_ELEMENT)
+        {
+            let text_style = inline_box_state.base.style.get_inherited_text();
+            self.process_soft_wrap_opportunity_with_mode(text_style.text_wrap_mode);
+        }
     }
 
     fn finish_last_line(&mut self) {
@@ -1751,10 +1763,11 @@ impl InlineFormattingContextLayout<'_> {
     /// segment to the current line, if it fits within the containing block and float
     /// placement boundaries, or do a line break and then commit the segment.
     fn process_soft_wrap_opportunity(&mut self) {
-        if self.current_line_segment.line_items.is_empty() {
-            return;
-        }
-        if self.text_wrap_mode == TextWrapMode::Nowrap {
+        self.process_soft_wrap_opportunity_with_mode(self.text_wrap_mode);
+    }
+
+    fn process_soft_wrap_opportunity_with_mode(&mut self, mode: TextWrapMode) {
+        if self.current_line_segment.line_items.is_empty() || mode == TextWrapMode::Nowrap {
             return;
         }
         if !self.unbreakable_segment_fits_on_line() {
@@ -2817,10 +2830,18 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
     ) {
         match inline_item {
             InlineItem::StartInlineBox(inline_box) => {
+                let inline_box = inline_box.borrow();
+                let flags = inline_box.base.base_fragment_info.flags;
+                if flags.contains(FragmentFlags::IS_WBR_ELEMENT) &&
+                    inline_box.base.style.get_inherited_text().text_wrap_mode ==
+                        TextWrapMode::Wrap
+                {
+                    self.line_break_opportunity();
+                }
+
                 // For margins and paddings, a cyclic percentage is resolved against zero
                 // for determining intrinsic size contributions.
                 // https://drafts.csswg.org/css-sizing-3/#min-percentage-contribution
-                let inline_box = inline_box.borrow();
                 let zero = Au::zero();
                 let writing_mode = self.constraint_space.style.writing_mode;
                 let layout_style = inline_box.layout_style();
