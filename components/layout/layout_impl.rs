@@ -1108,7 +1108,12 @@ impl LayoutThread {
             .as_document()
             .unwrap();
         let Some(root_element) = document.root_element() else {
-            if !self.last_display_list_was_empty.get() {
+            // The registration transaction at epoch zero isn't a document frame.
+            // Publish the first blank frame even if script removed the root before paint.
+            if !self.last_display_list_was_empty.get() ||
+                (!self.have_ever_generated_display_list.get() &&
+                    reflow_request.reflow_goal == ReflowGoal::UpdateTheRendering)
+            {
                 return self.clear_layout_trees_and_send_empty_display_list(&reflow_request);
             }
             debug!("layout: No root node: bailing");
