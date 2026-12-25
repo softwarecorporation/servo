@@ -230,7 +230,7 @@ pub(crate) fn find_enum_value<'a, T>(
 pub(crate) fn get_dictionary_property(
     _cx: &mut JSContext,
     object: HandleObject,
-    property: &CStr,
+    property: &'static CStr,
     mut rval: MutableHandleValue,
 ) -> Result<bool, ()> {
     if object.get().is_null() {

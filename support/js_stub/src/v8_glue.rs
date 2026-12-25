@@ -2620,11 +2620,28 @@ pub fn set_property(obj: *mut jsapi::JSObject, name: &str, val: jsapi::JSVal) ->
 
 pub fn get_property_by_name(obj: *mut jsapi::JSObject, name: *const u8) -> Option<jsapi::JSVal> {
     let name = property_name_from_ptr(name)?;
-    read_property(obj, &name)
+    read_property(obj, |scope| v8::String::new_from_utf8(scope, name.as_bytes(), v8::NewStringType::Internalized))
 }
 
-pub fn dictionary_member(obj: *mut jsapi::JSObject, name: &std::ffi::CStr) -> Option<jsapi::JSVal> {
-    read_property(obj, name.to_str().ok()?)
+pub fn dictionary_member(obj: *mut jsapi::JSObject, name: &'static std::ffi::CStr) -> Option<jsapi::JSVal> {
+    // Only generated WebIDL names can enter this isolate's table, never page keys or values.
+    #[derive(Default)]
+    struct DictionaryKeys(FxHashMap<&'static std::ffi::CStr, v8::Global<v8::String>>);
+    read_property(obj, |scope| {
+        if let Some(key) = scope.get_slot::<DictionaryKeys>().and_then(|keys| keys.0.get(name)) {
+            return Some(v8::Local::new(scope, key));
+        }
+        let key = v8::String::new_from_utf8(scope, name.to_bytes(), v8::NewStringType::Internalized)?;
+        let handle = v8::Global::new(scope, key);
+        if let Some(keys) = scope.get_slot_mut::<DictionaryKeys>() {
+            keys.0.insert(name, handle);
+        } else {
+            let mut keys = DictionaryKeys::default();
+            keys.0.insert(name, handle);
+            scope.set_slot(keys);
+        }
+        Some(key)
+    })
 }
 
 /// Keep absence distinct from an own property whose value is undefined.
@@ -2650,12 +2667,14 @@ pub fn own_property_value(
     })
 }
 
-fn read_property(obj: *mut jsapi::JSObject, name: &str) -> Option<jsapi::JSVal> {
+fn read_property(
+    obj: *mut jsapi::JSObject,
+    make_key: impl for<'s> FnOnce(&mut v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::String>>,
+) -> Option<jsapi::JSVal> {
     with_scope(|hs| {
+        let key = make_key(hs)?;
         v8::tc_scope!(scope, hs);
-        let target = v8::Local::new(scope, lookup_object(obj)?);
-        let key =
-            v8::String::new_from_utf8(scope, name.as_bytes(), v8::NewStringType::Internalized)?;
+        let target = object_local(scope, obj)?;
         let value = target.get(scope, key.into());
         if let Some(error) = scope.exception() {
             set_pending_exception(crate::bindings_bridge::v8_to_jsval(scope, error));
@@ -3924,6 +3943,19 @@ mod tests {
             });
             assert_eq!(same, expected, "{left} vs {right}");
         }
+    }
+
+    #[test]
+    fn dictionary_reads_invoke_inherited_getters_each_time() {
+        create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let obj = evaluate_script_value(
+            "({count: 0, __proto__: {get key() { if (++this.count === 2) throw 42; return this.count }}})",
+        ).unwrap().to_object();
+        assert_eq!(dictionary_member(obj, c"key").unwrap().to_number(), 1.0);
+        assert!(dictionary_member(obj, c"key").is_none());
+        assert_eq!(take_pending_exception().unwrap().to_number(), 42.0);
+        assert_eq!(dictionary_member(obj, c"key").unwrap().to_number(), 3.0);
+        assert!(dictionary_member(obj, c"missing").unwrap().is_undefined());
     }
 
     #[test]
