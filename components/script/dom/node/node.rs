@@ -4272,13 +4272,18 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                     let child_2 = other_and_ancestors.pop().unwrap();
 
                     if child_1 != child_2 {
+                        // Endpoints and neighbors already carry their order in the sibling links.
+                        if child_1.next_sibling == None || child_1.prev_sibling == Some(&*child_2) {
+                            return NodeConstants::DOCUMENT_POSITION_PRECEDING;
+                        }
+                        if child_2.next_sibling == None || child_2.prev_sibling == Some(&*child_1) {
+                            return NodeConstants::DOCUMENT_POSITION_FOLLOWING;
+                        }
                         for child in parent.children() {
                             if child == child_1 {
-                                // `other` is following `self`.
                                 return NodeConstants::DOCUMENT_POSITION_FOLLOWING;
                             }
                             if child == child_2 {
-                                // `other` is preceding `self`.
                                 return NodeConstants::DOCUMENT_POSITION_PRECEDING;
                             }
                         }
