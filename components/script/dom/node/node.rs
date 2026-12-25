@@ -2657,9 +2657,18 @@ impl Node {
             let inserted_slot = parent.add_child(cx, kid, child);
 
             // Step 7.4 If parent is a shadow host and node is a slottable, then assign a slot for node.
-            if parent_shadow_root.is_some() && (kid.is::<Element>() || kid.is::<Text>()) {
+            if let Some(shadow) = parent_shadow_root.as_ref() &&
+                (kid.is::<Element>() || kid.is::<Text>())
+            {
                 rooted!(&in(cx) let slottable = Slottable(Dom::from_ref(kid)));
-                slottable.assign_a_slot(cx);
+                if child.is_none() &&
+                    shadow.SlotAssignment() == SlotAssignmentMode::Named &&
+                    kid.assigned_slot().is_none()
+                {
+                    slottable.assign_appended_slot(cx);
+                } else {
+                    slottable.assign_a_slot(cx);
+                }
             }
 
             // Step 7.5 If parent’s root is a shadow root, and parent is a slot whose assigned nodes

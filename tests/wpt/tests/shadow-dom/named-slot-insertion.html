@@ -35,4 +35,34 @@ promise_test(async t => {
   await Promise.resolve();
   assert_array_equals(events, [empty, earlier, original]);
 }, 'Internal inserts preserve nested and fallback signals, and a nested earlier slot takes over immediately');
+
+promise_test(async t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  const root = host.attachShadow({mode: 'open'});
+  root.innerHTML = '<slot><div style="height:13px"></div></slot><slot></slot>';
+  const [slot, duplicate] = root.children;
+  assert_equals(host.offsetHeight, 13);
+  await Promise.resolve();
+  const events = [];
+  root.addEventListener('slotchange', event => events.push(event.target));
+  const first = host.appendChild(document.createElement('div'));
+  first.style.height = '17px';
+  assert_equals(host.offsetHeight, 17);
+  const fragment = document.createDocumentFragment();
+  const text = fragment.appendChild(document.createTextNode(''));
+  const last = fragment.appendChild(document.createElement('div'));
+  last.style.height = '19px';
+  host.appendChild(fragment);
+  assert_equals(host.offsetHeight, 36);
+  assert_array_equals(slot.assignedNodes(), [first, text, last]);
+  assert_array_equals(duplicate.assignedNodes(), []);
+  host.appendChild(first);
+  assert_array_equals(slot.assignedNodes(), [text, last, first]);
+  assert_equals(first.offsetTop - last.offsetTop, 19);
+  await Promise.resolve();
+  assert_array_equals(events, [slot]);
+  host.replaceChildren();
+  assert_equals(host.offsetHeight, 13);
+}, 'Tail appends replace fallback, preserve fragment order and coalesce assignment changes');
 </script>

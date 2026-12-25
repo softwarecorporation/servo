@@ -426,6 +426,19 @@ impl Slottable {
         shadow_root.slot_for_name(&self.name())
     }
 
+    /// A new last child in named mode extends the matching list without
+    /// changing any existing slottable's position or assigned slot.
+    pub(crate) fn assign_appended_slot(&self, cx: &JSContext) {
+        let Some(slot) = self.find_a_slot(false) else {
+            return;
+        };
+        slot.signal_a_slot_change();
+        slot.assigned_nodes.borrow_mut().push(self.clone());
+        self.set_assigned_slot(Some(&slot));
+        self.node().remove_style_and_layout_data_from_subtree(cx);
+        self.node().dirty(NodeDamage::Other);
+    }
+
     /// <https://dom.spec.whatwg.org/#assign-a-slot>
     pub(crate) fn assign_a_slot(&self, cx: &JSContext) {
         // Step 1. Let slot be the result of finding a slot with slottable.
