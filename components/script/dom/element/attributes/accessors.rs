@@ -76,13 +76,10 @@ impl Element {
     }
 
     pub(crate) fn get_url_attribute(&self, local_name: &LocalName) -> USVString {
-        let Some(value) = self.get_attribute_string_value(local_name) else {
-            return Default::default();
-        };
-        self.owner_document()
-            .encoding_parse_a_url(&value)
-            .map(|parsed| USVString(parsed.into_string()))
-            .unwrap_or_else(|_| USVString(value))
+        self.with_attribute(&ns!(), local_name, |attr| {
+            self.owner_document().reflect_url(&attr.value())
+        })
+        .unwrap_or_default()
     }
 
     pub(crate) fn set_url_attribute(

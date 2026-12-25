@@ -389,6 +389,14 @@ pub(crate) struct NavigationTiming {
     pub(crate) top_level_dom_complete: Cell<Option<CrossProcessInstant>>,
 }
 
+#[derive(MallocSizeOf)]
+struct ReflectedUrl {
+    base: ServoUrl,
+    encoding: &'static Encoding,
+    input: String,
+    serialized: String,
+}
+
 /// <https://dom.spec.whatwg.org/#document>
 #[dom_struct]
 pub(crate) struct Document {
@@ -412,6 +420,8 @@ pub(crate) struct Document {
     /// <https://html.spec.whatwg.org/multipage/#concept-document-about-base-url>
     #[no_trace]
     about_base_url: DomRefCell<Option<ServoUrl>>,
+    #[no_trace]
+    reflected_url: DomRefCell<Option<ReflectedUrl>>,
     #[ignore_malloc_size_of = "defined in selectors"]
     #[no_trace]
     quirks_mode: Cell<QuirksMode>,
@@ -3449,12 +3459,44 @@ impl Document {
         let base_url = self.base_url();
 
         // Step 5. Return the result of applying the URL parser to url, with baseURL and encoding.
+        Self::parse_with_encoding(url, &base_url, encoding).map(ServoUrl::from)
+    }
+
+    fn parse_with_encoding(
+        url: &str,
+        base_url: &ServoUrl,
+        encoding: &'static Encoding,
+    ) -> Result<url::Url, url::ParseError> {
         crate::dom::url::parse_url(
             url,
             Some(base_url.as_url()),
             Some(&|input| servo_url::encoding::encode_as_url_query_string(input, encoding)),
         )
-        .map(ServoUrl::from)
+    }
+
+    pub(crate) fn reflect_url(&self, input: &str) -> USVString {
+        let base = self.base_url();
+        let encoding = self.encoding.get();
+        let mut cache = self.reflected_url.borrow_mut();
+        if let Some(last) = cache.as_ref() && last.input == input &&
+            last.base == base && last.encoding == encoding
+        {
+            return USVString(last.serialized.clone());
+        }
+        let Ok(parsed) = Self::parse_with_encoding(input, &base, encoding) else {
+            return USVString(input.to_owned());
+        };
+        let serialized = String::from(parsed);
+        // Share one entry across elements without pinning large data URLs.
+        if input.len() + base.as_str().len() + serialized.len() <= 4096 {
+            *cache = Some(ReflectedUrl {
+                base,
+                encoding,
+                input: input.to_owned(),
+                serialized: serialized.clone(),
+            });
+        }
+        USVString(serialized)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#allowed-to-use>
@@ -3937,6 +3979,7 @@ impl Document {
             last_modified,
             url: DomRefCell::new(url),
             about_base_url: DomRefCell::new(about_base_url),
+            reflected_url: DomRefCell::new(None),
             // https://dom.spec.whatwg.org/#concept-document-quirks
             quirks_mode: Cell::new(QuirksMode::NoQuirks),
             event_handler: DocumentEventHandler::new(window),
