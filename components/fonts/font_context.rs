@@ -150,6 +150,15 @@ impl Clone for WebFontDocumentContext {
 }
 
 impl FontContext {
+    /// Workers share system services, but not web fonts or pending URL requests.
+    pub fn for_worker(&self, resources: ResourceThreads) -> Self {
+        Self::new(
+            self.system_font_service_proxy.clone(),
+            self.paint_api.lock().clone(),
+            resources,
+        )
+    }
+
     pub fn new(
         system_font_service_proxy: Arc<SystemFontServiceProxy>,
         paint_api: CrossProcessPaintApi,

@@ -919,7 +919,18 @@ impl Window {
     }
 
     pub(crate) fn web_font_context(&self) -> WebFontDocumentContext {
-        let global = self.as_global_scope();
+        self.as_global_scope().web_font_context()
+    }
+
+    pub(crate) fn with_timers<T>(&self, f: impl FnOnce(&OneshotTimers) -> T) -> T {
+        let document = self.Document();
+        f(document.timers())
+    }
+}
+
+impl GlobalScope {
+    pub(crate) fn web_font_context(&self) -> WebFontDocumentContext {
+        let global = self;
         WebFontDocumentContext {
             policy_container: global.policy_container(),
             request_client: global.request_client(),
@@ -941,11 +952,6 @@ impl Window {
                     .to_sendable(),
             }),
         }
-    }
-
-    pub(crate) fn with_timers<T>(&self, f: impl FnOnce(&OneshotTimers) -> T) -> T {
-        let document = self.Document();
-        f(document.timers())
     }
 }
 

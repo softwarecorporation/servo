@@ -1,0 +1,40 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Worker font loading and readiness are independent of the document</title>
+<link rel="help" href="https://drafts.csswg.org/css-font-loading/#font-face-source">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+promise_test(async t => {
+  const source = new Blob([`
+    onmessage = async ({data: url}) => {
+      try {
+        const set = self.fonts;
+        const initial = self.fonts;
+        const face = new FontFace('WorkerAhem', 'url("' + url + '")');
+        set.add(face);
+        const loaded = await set.load('20px WorkerAhem');
+        const ready = await set.ready;
+        const result = [initial === set, ready === set, loaded.length,
+                        loaded[0] === face, face.status, set.status, set.has(face)];
+        set.clear();
+        postMessage([...result, set.size]);
+      } catch (error) {
+        postMessage(String(error));
+      }
+    };
+  `], {type: 'text/javascript'});
+  const url = URL.createObjectURL(source);
+  t.add_cleanup(() => URL.revokeObjectURL(url));
+  const worker = new Worker(url);
+  t.add_cleanup(() => worker.terminate());
+  const reply = new Promise((resolve, reject) => {
+    worker.onmessage = event => resolve(event.data);
+    worker.onerror = reject;
+  });
+  const before = document.fonts.size;
+  worker.postMessage(new URL('/fonts/Ahem.ttf', location.href).href);
+  assert_array_equals(await reply, [true, true, 1, true, 'loaded', 'loaded', true, 0]);
+  assert_equals(document.fonts.size, before);
+}, 'Worker fonts.load selects the registered face and ready settles without layout');
+</script>

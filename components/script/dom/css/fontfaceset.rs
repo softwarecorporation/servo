@@ -18,9 +18,10 @@ use script_bindings::codegen::GenericBindings::FontFaceBinding::{
 use script_bindings::like::Setlike;
 use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
 use smallvec::SmallVec;
+use style::properties::CSSWideKeyword;
 use style::properties::shorthands::font;
 use style::stylesheets::{CssRuleType, UrlExtraData};
-use style::values::computed::font::{FontStyle, FontWeight, SingleFontFamily};
+use style::values::computed::font::{FontFamilyNameSyntax, FontStyle, FontWeight, SingleFontFamily};
 use style::values::specified::font::{self as specified, FontFamily, SpecifiedFontStyle};
 use style_traits::ParsingMode;
 
@@ -94,19 +95,24 @@ impl FontFaceSet {
                 self.switch_to_loading(cx);
             },
             FontFaceLoadStatus::Loaded => {
-                let Some(window) = DomRoot::downcast::<Window>(self.global()) else {
+                let global = self.global();
+                let Some(context) = global.font_context() else {
                     return;
                 };
 
                 let (family_name, template) = font_face
                     .template()
                     .expect("A loaded web font should have a template");
-                window
-                    .font_context()
-                    .add_template_to_font_context(family_name, template);
-                window.Document().dirty_all_nodes();
+                context.add_template_to_font_context(family_name, template);
+                if let Some(window) = global.downcast::<Window>() {
+                    window.Document().dirty_all_nodes();
+                }
             },
             _ => {},
+        }
+        // Workers have no document rendering step to settle the ready promise.
+        if !self.global().is::<Window>() {
+            self.fulfill_ready_promise_if_needed(cx);
         }
     }
 
@@ -196,6 +202,15 @@ impl FontFaceSet {
             .parse_entirely(|input| font::parse_value(&context, input))
             .map_err(|_| Error::Syntax(None))?;
         let FontFamily::Values(families) = parsed.font_family;
+        // Stylo's family parser predates newer CSS-wide keywords such as revert-layer.
+        for family in families.iter() {
+            if let SingleFontFamily::FamilyName(name) = family &&
+                name.syntax == FontFamilyNameSyntax::Identifiers &&
+                CSSWideKeyword::from_ident(&name.name).is_ok()
+            {
+                return Err(Error::Syntax(None));
+            }
+        }
 
         let specified::FontStretch::Keyword(stretch) = parsed.font_stretch else {
             return Err(Error::Syntax(None));
@@ -278,11 +293,28 @@ impl FontFaceSet {
             .borrow_mut()
             .retain(|face| &**face != target);
         let global = self.global();
-        let window = global.as_window();
-        if target.detach(self, window.font_context()) {
+        if target.detach(self, global.font_context().map(AsRef::as_ref))
+            && let Some(window) = global.downcast::<Window>()
+        {
             window.Document().dirty_all_nodes();
         }
+        if target.Status() == FontFaceLoadStatus::Loading {
+            self.check_worker_ready_after_removal();
+        }
         true
+    }
+
+    fn check_worker_ready_after_removal(&self) {
+        if self.status.get() != FontFaceSetLoadStatus::Loading || self.global().is::<Window>() {
+            return;
+        }
+        let set = Trusted::new(self);
+        self.global()
+            .task_manager()
+            .font_loading_task_source()
+            .queue(task!(font_set_removed: move |cx| {
+                set.root().fulfill_ready_promise_if_needed(cx);
+            }));
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#switch-the-fontfaceset-to-loading>
@@ -360,19 +392,17 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
         // Step 1. Remove all non-CSS-connected items from the FontFaceSet’s set entries,
         // its [[LoadedFonts]] list, and its [[FailedFonts]] list.
         let global = self.global();
-        let window = global.as_window();
         let mut changed = false;
         self.invalidate_families();
         self.loading_batch.borrow_mut().clear();
         for face in self.set_entries.borrow_mut().drain(..) {
-            changed |= face.detach(self, window.font_context());
+            changed |= face.detach(self, global.font_context().map(AsRef::as_ref));
         }
-        if changed {
+        if changed && let Some(window) = global.downcast::<Window>() {
             window.Document().dirty_all_nodes();
         }
 
-        // TODO Step 2. If the FontFaceSet’s [[LoadingFonts]] list is non-empty, remove all items from it,
-        // then switch the FontFaceSet to loaded.
+        self.check_worker_ready_after_removal();
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-load>

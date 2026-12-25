@@ -66,6 +66,7 @@ use crate::dom::crypto::Crypto;
 use crate::dom::csp::{GlobalCspReporting, Violation, parse_csp_list_from_metadata};
 use crate::dom::debugger::debuggerglobalscope::DebuggerGlobalScope;
 use crate::dom::dedicatedworkerglobalscope::DedicatedWorkerGlobalScope;
+use crate::dom::fontfaceset::FontFaceSet;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::globalscope::script_execution::{ErrorReporting, RethrowErrors};
 use crate::dom::htmlscriptelement::{SCRIPT_JS_MIMES, Script};
@@ -286,6 +287,7 @@ pub(crate) struct WorkerGlobalScope {
     runtime: DomRefCell<Option<Runtime>>,
     location: MutNullableDom<WorkerLocation>,
     navigator: MutNullableDom<WorkerNavigator>,
+    fonts: MutNullableDom<FontFaceSet>,
     crypto: MutNullableDom<Crypto>,
     #[no_trace]
     /// <https://html.spec.whatwg.org/multipage/#the-workerglobalscope-common-interface:policy-container>
@@ -379,6 +381,8 @@ impl WorkerGlobalScope {
             None => None,
         };
 
+        let font_context =
+            font_context.map(|parent| Arc::new(parent.for_worker(init.resource_threads.clone())));
         Self {
             globalscope: GlobalScope::new_inherited(
                 init.to_devtools_sender,
@@ -406,6 +410,7 @@ impl WorkerGlobalScope {
             runtime: DomRefCell::new(Some(runtime)),
             location: Default::default(),
             navigator: Default::default(),
+            fonts: Default::default(),
             crypto: Default::default(),
             policy_container: Default::default(),
             devtools_receiver,
@@ -705,6 +710,15 @@ impl WorkerGlobalScope {
 }
 
 impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
+    /// <https://drafts.csswg.org/css-font-loading/#font-face-source>
+    fn Fonts(&self, cx: &mut JSContext) -> DomRoot<FontFaceSet> {
+        self.fonts.or_init(|| {
+            let fonts = FontFaceSet::new(cx, self.upcast(), None);
+            fonts.fulfill_ready_promise_if_needed(cx);
+            fonts
+        })
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-workerglobalscope-self>
     fn Self_(&self) -> DomRoot<WorkerGlobalScope> {
         DomRoot::from_ref(self)

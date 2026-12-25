@@ -18,7 +18,6 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::event::Event;
 use crate::dom::fontface::FontFace;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::window::Window;
 
 /// <https://drafts.csswg.org/css-font-loading/#fontfacesetloadevent>
 #[dom_struct]
@@ -70,14 +69,14 @@ impl FontFaceSetLoadEventMethods<crate::DomTypeHolder> for FontFaceSetLoadEvent 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontfacesetloadevent-fontfacesetloadevent>
     fn Constructor(
         cx: &mut JSContext,
-        window: &Window,
+        global: &GlobalScope,
         proto: Option<HandleObject>,
         type_: DOMString,
         init: &FontFaceSetLoadEventInit,
     ) -> DomRoot<Self> {
         Self::new_with_proto(
             cx,
-            window.as_global_scope(),
+            global,
             proto,
             type_.into(),
             &init.parent,

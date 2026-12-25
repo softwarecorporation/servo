@@ -21,7 +21,7 @@ use style::stylesheets::{CssRuleType, UrlExtraData};
 use style::values::computed::font::{FamilyName, FontFamilyNameSyntax};
 use style_traits::{ParsingMode, ToCss};
 
-use crate::css::parser_context_for_document;
+use crate::css::{parser_context_for_anonymous_content, parser_context_for_document};
 use crate::dom::bindings::codegen::Bindings::FontFaceBinding::{
     FontFaceDescriptors, FontFaceLoadStatus, FontFaceMethods,
 };
@@ -29,13 +29,13 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes;
 use crate::dom::bindings::codegen::UnionTypes::StringOrArrayBufferViewOrArrayBuffer;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::css::fontfaceset::FontFaceSet;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::node::NodeTraits;
 use crate::dom::promise::Promise;
 use crate::dom::window::Window;
 use crate::script_runtime::CanGc;
@@ -77,15 +77,18 @@ fn parse_font_face_descriptors(
     sources: Option<&DOMString>,
     input_descriptors: &FontFaceDescriptors,
 ) -> Fallible<Descriptors> {
-    let window = global.as_window(); // TODO: Support calling FontFace APIs from Worker
-    let document = window.Document();
-    let url_data = UrlExtraData(document.owner_global().api_base_url().get_arc());
-    let parser_context = parser_context_for_document(
-        &document,
-        CssRuleType::FontFace,
-        ParsingMode::DEFAULT,
-        &url_data,
-    );
+    let url_data = UrlExtraData(global.api_base_url().get_arc());
+    let document = global.downcast::<Window>().map(WindowMethods::Document);
+    let parser_context = if let Some(document) = document.as_ref() {
+        parser_context_for_document(
+            document,
+            CssRuleType::FontFace,
+            ParsingMode::DEFAULT,
+            &url_data,
+        )
+    } else {
+        parser_context_for_anonymous_content(CssRuleType::FontFace, ParsingMode::DEFAULT, &url_data)
+    };
 
     let FontFaceDescriptors {
         ascentOverride,
@@ -342,8 +345,7 @@ impl FontFace {
         // FIXME: This is not asynchronous.
         let result = self.parsed.borrow().as_ref().and_then(|descriptors| {
             global
-                .as_window()
-                .font_context()
+                .font_context()?
                 .construct_web_font_from_data(&data, descriptors.clone())
         });
 
@@ -377,10 +379,11 @@ impl FontFace {
         self.template.borrow().clone()
     }
 
-    pub(super) fn detach(&self, set: &FontFaceSet, context: &FontContext) -> bool {
+    pub(super) fn detach(&self, set: &FontFaceSet, context: Option<&FontContext>) -> bool {
         self.font_face_sets
             .borrow_mut()
             .retain(|member| &**member != set);
+        let Some(context) = context else { return false };
         self.template
             .borrow()
             .as_ref()
@@ -646,14 +649,18 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
             },
         );
 
-        // Construct a WebFontDocumentContext object for the current document.
-        let document_context = global.as_window().web_font_context();
+        let Some(context) = global.font_context() else {
+            self.status.set(FontFaceLoadStatus::Error);
+            self.font_status_promise
+                .reject_error(cx, Error::Network(None));
+            self.notify_sets(cx);
+            return self.font_status_promise.clone();
+        };
+        let document_context = global.web_font_context();
 
         // Step 4. Using the value of font face’s [[Urls]] slot, attempt to load a font as defined
         // in [CSS-FONTS-3], as if it was the value of a @font-face rule’s src descriptor.
-        // TODO: FontFaceSet is not supported on Workers yet. The `as_window` call below should be
-        // replaced when we do support it.
-        global.as_window().font_context().load_web_font_for_script(
+        context.load_web_font_for_script(
             global.webview_id(),
             sources,
             self.parsed
@@ -684,13 +691,12 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
     /// <https://drafts.csswg.org/css-font-loading/#font-face-constructor>
     fn Constructor(
         cx: &mut JSContext,
-        window: &Window,
+        global: &GlobalScope,
         proto: Option<HandleObject>,
         family: DOMString,
         source: UnionTypes::StringOrArrayBufferViewOrArrayBuffer,
         descriptors: &FontFaceDescriptors,
     ) -> DomRoot<FontFace> {
-        let global = window.as_global_scope();
         FontFace::new(cx, global, proto, family, source, descriptors)
     }
 }
