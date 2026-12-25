@@ -2605,26 +2605,47 @@ impl Element {
     where
         F: Fn(AttrRef<'_>) -> bool,
     {
-        let idx = self.attrs.borrow().iter().position(find);
-        idx.map(|idx| {
-            let attr = self.attrs.ensure_dom(cx, idx, self);
+        let idx = self.attrs.borrow().iter().position(find)?;
+        Some(self.remove_attribute_node_at(cx, idx))
+    }
 
-            // Step 2. Remove attribute from element’s attribute list.
-            self.will_mutate_attr(AttrRef::Dom(&attr));
-            self.attrs.remove(idx);
-            // Step 3. Set attribute’s element to null.
-            attr.set_owner(cx, None);
-            // Step 4. Handle attribute changes for attribute with element, attribute’s value, and null.
-            self.handle_attribute_changes(
-                cx,
-                AttrRef::Dom(&attr),
-                Some(&attr.value()),
-                None,
-                AttributeMutationReason::Directly,
-            );
+    fn remove_attribute_node_at(&self, cx: &mut JSContext, idx: usize) -> DomRoot<Attr> {
+        let attr = self.attrs.ensure_dom(cx, idx, self);
+        self.will_mutate_attr(AttrRef::Dom(&attr));
+        self.attrs.remove(idx);
+        attr.set_owner(cx, None);
+        self.handle_attribute_changes(
+            cx,
+            AttrRef::Dom(&attr),
+            Some(&attr.value()),
+            None,
+            AttributeMutationReason::Directly,
+        );
+        attr
+    }
 
-            attr
-        })
+    /// When the caller needs no Attr, only detach one if it already exists.
+    fn discard_attribute_at(&self, cx: &mut JSContext, idx: usize) {
+        {
+            let attrs = self.attrs.borrow();
+            let Some(AttrRef::Raw(data)) = attrs.get(idx) else {
+                drop(attrs);
+                self.remove_attribute_node_at(cx, idx);
+                return;
+            };
+            self.will_mutate_attr(AttrRef::Raw(data));
+        }
+        // Keep the old value alive without borrowing the list during mutation hooks.
+        let AttributeEntry::Raw(data) = self.attrs.remove(idx) else {
+            unreachable!();
+        };
+        self.handle_attribute_changes(
+            cx,
+            AttrRef::Raw(&data),
+            Some(&data.value),
+            None,
+            AttributeMutationReason::Directly,
+        );
     }
 
     pub(crate) fn has_class(&self, name: &Atom, case_sensitivity: CaseSensitivity) -> bool {
@@ -3379,10 +3400,10 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
                 // Step 4.2.
                 Some(false) => Ok(false),
             },
-            Some(_index) => match force {
+            Some(index) => match force {
                 // Step 5.
                 None | Some(false) => {
-                    self.remove_attribute_by_name(cx, &name);
+                    self.discard_attribute_at(cx, index);
                     Ok(false)
                 },
                 // Step 6.
@@ -3490,7 +3511,9 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     /// <https://dom.spec.whatwg.org/#dom-element-removeattribute>
     fn RemoveAttribute(&self, cx: &mut JSContext, name: DOMString) {
         let name = self.parsed_name(name);
-        self.remove_attribute_by_name(cx, &name);
+        if let Some(idx) = self.attribute_index_by_name(&name) {
+            self.discard_attribute_at(cx, idx);
+        }
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-removeattributens>
@@ -3502,7 +3525,12 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     ) {
         let namespace = namespace_from_domstring(namespace);
         let local_name = LocalName::from(local_name);
-        self.remove_attribute(cx, &namespace, &local_name);
+        let idx = self.attrs.borrow().iter().position(|attr| {
+            attr.namespace() == &namespace && attr.local_name() == &local_name
+        });
+        if let Some(idx) = idx {
+            self.discard_attribute_at(cx, idx);
+        }
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-removeattributenode>
