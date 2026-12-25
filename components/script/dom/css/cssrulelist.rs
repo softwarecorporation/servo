@@ -26,7 +26,6 @@ use crate::dom::bindings::codegen::Bindings::CSSRuleListBinding::CSSRuleListMeth
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
-use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::window::Window;
 use crate::stylesheet_loader::ElementStylesheetLoader;
 
@@ -128,10 +127,7 @@ impl CSSRuleList {
         let index = idx as usize;
 
         let parent_stylesheet = self.parent_stylesheet.style_stylesheet();
-        let owner = self
-            .parent_stylesheet
-            .owner_node()
-            .and_then(DomRoot::downcast::<HTMLElement>);
+        let owner = self.parent_stylesheet.owner_node();
         let loader = owner
             .as_ref()
             .map(|element| ElementStylesheetLoader::new(element));

@@ -85,6 +85,7 @@ use crate::dom::htmlmarqueeelement::HTMLMarqueeElement;
 use crate::dom::mathmlelement::MathMLElement;
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::svg::svgimageelement::SVGImageElement;
+use crate::dom::svg::svgstyleelement::SVGStyleElement;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 use crate::script_thread::ScriptThread;
 
@@ -94,18 +95,20 @@ fn create_svg_element(
     prefix: Option<Prefix>,
     document: &Document,
     proto: Option<HandleObject>,
+    creator: ElementCreator,
 ) -> DomRoot<Element> {
     assert_eq!(name.ns, ns!(svg));
 
     macro_rules! make(
-        ($ctor:ident) => ({
-            let obj = $ctor::new(cx, name.local, prefix, document, proto);
+        ($ctor:ident $(, $arg:expr)*) => ({
+            let obj = $ctor::new(cx, name.local, prefix, document, proto $(, $arg)*);
             DomRoot::upcast(obj)
         });
     );
 
     match name.local {
         local_name!("image") => make!(SVGImageElement),
+        local_name!("style") => make!(SVGStyleElement, creator),
         local_name!("svg") => make!(SVGSVGElement),
         _ => make!(SVGElement),
     }
@@ -428,7 +431,7 @@ impl Element {
                     cx, name, prefix, is, document, creator, mode, proto, registry,
                 );
             },
-            ns!(svg) => create_svg_element(cx, name, prefix, document, proto),
+            ns!(svg) => create_svg_element(cx, name, prefix, document, proto, creator),
             ns!(mathml) => {
                 DomRoot::upcast(MathMLElement::new(cx, name.local, prefix, document, proto))
             },

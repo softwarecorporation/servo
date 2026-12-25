@@ -1765,6 +1765,8 @@ pub(crate) struct Sink {
     document: Dom<Document>,
     current_line: Cell<u64>,
     script: MutNullableDom<HTMLScriptElement>,
+    // XML already calls TreeSink::pop for foreign elements.
+    pending_svg_styles: Option<DomRefCell<Vec<Dom<Node>>>>,
     parsing_algorithm: ParsingAlgorithm,
     registry_state: ParserRegistry,
     #[conditional_malloc_size_of]
@@ -1857,6 +1859,12 @@ impl TreeSink for Sink {
             flags.had_duplicate_attributes,
             &self.registry_state,
         );
+        if element.local_name() == &local_name!("style")
+            && element.namespace() == &ns!(svg)
+            && let Some(pending) = &self.pending_svg_styles
+        {
+            pending.borrow_mut().push(Dom::from_ref(element.upcast()));
+        }
         Dom::from_ref(element.upcast())
     }
 

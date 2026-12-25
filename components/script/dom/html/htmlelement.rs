@@ -60,7 +60,6 @@ use crate::dom::html::input_element::HTMLInputElement;
 use crate::dom::htmlformelement::FormControlElementHelpers;
 use crate::dom::input_element::input_type::InputType;
 use crate::dom::iterators::ShadowIncluding;
-use crate::dom::medialist::MediaList;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
     BindContext, MoveContext, Node, NodeTraits, UnbindContext, from_untrusted_node_address,
@@ -189,16 +188,6 @@ impl HTMLElement {
 
         // Step 2: Replace all with fragment within element.
         Node::replace_all(cx, Some(fragment.upcast()), self.upcast::<Node>());
-    }
-
-    /// <https://html.spec.whatwg.org/multipage/#matches-the-environment>
-    pub(crate) fn media_attribute_matches_media_environment(&self) -> bool {
-        // A string matches the environment of the user if it is the empty string,
-        // a string consisting of only ASCII whitespace, or is a media query list that
-        // matches the user's environment according to the definitions given in Media Queries. [MQ]
-        self.element
-            .get_attribute_string_value(&local_name!("media"))
-            .is_none_or(|media| MediaList::matches_environment(&self.owner_document(), &media))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#editing-host>

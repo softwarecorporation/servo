@@ -35,6 +35,7 @@ impl Tokenizer {
             document: Dom::from_ref(document),
             current_line: Cell::new(1),
             script: Default::default(),
+            pending_svg_styles: None,
             parsing_algorithm: ParsingAlgorithm::Normal,
             registry_state: Default::default(),
             custom_element_reaction_stack: document.custom_element_reaction_stack(),

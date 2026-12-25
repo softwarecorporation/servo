@@ -97,7 +97,6 @@ use crate::dom::html::htmlcollection::HTMLCollection;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmllinkelement::HTMLLinkElement;
 use crate::dom::html::htmlslotelement::{HTMLSlotElement, Slottable};
-use crate::dom::html::htmlstyleelement::HTMLStyleElement;
 use crate::dom::iterators::{
     ShadowIncluding, UnrootedFollowingNodeIterator, UnrootedPrecedingNodeIterator,
 };
@@ -1972,8 +1971,9 @@ impl Node {
     }
 
     pub(crate) fn get_stylesheet(&self) -> Option<ServoArc<Stylesheet>> {
-        if let Some(node) = self.downcast::<HTMLStyleElement>() {
-            node.get_stylesheet()
+        let element = self.downcast::<Element>()?;
+        if let Some(block) = element.style_block() {
+            block.get_stylesheet()
         } else if let Some(node) = self.downcast::<HTMLLinkElement>() {
             node.get_stylesheet()
         } else {
@@ -1982,8 +1982,9 @@ impl Node {
     }
 
     pub(crate) fn get_cssom_stylesheet(&self) -> Option<DomRoot<CSSStyleSheet>> {
-        if let Some(node) = self.downcast::<HTMLStyleElement>() {
-            node.get_cssom_stylesheet()
+        let element = self.downcast::<Element>()?;
+        if let Some(block) = element.style_block() {
+            block.get_cssom_stylesheet(element)
         } else if let Some(node) = self.downcast::<HTMLLinkElement>() {
             node.get_cssom_stylesheet(CanGc::deprecated_note())
         } else {

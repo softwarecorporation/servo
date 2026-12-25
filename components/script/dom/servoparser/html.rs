@@ -4,16 +4,19 @@
 
 #![cfg_attr(crown, expect(crown::unrooted_must_root))]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io;
 
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::serialize::TraversalScope::IncludeNode;
 use html5ever::serialize::{AttrRef, Serialize, Serializer, TraversalScope};
 use html5ever::tokenizer::{Tokenizer as HtmlTokenizer, TokenizerOpts};
-use html5ever::tree_builder::{QuirksMode as HTML5EverQuirksMode, TreeBuilder, TreeBuilderOpts};
+use html5ever::tree_builder::{
+    QuirksMode as HTML5EverQuirksMode, Tracer, TreeBuilder, TreeBuilderOpts, TreeSink,
+};
 use html5ever::{QualName, local_name, ns};
 use markup5ever::TokenizerResult;
+use rustc_hash::FxHashSet;
 use script_bindings::script_runtime::temp_cx;
 use script_bindings::trace::CustomTraceable;
 use servo_url::ServoUrl;
@@ -38,6 +41,42 @@ use crate::dom::processinginstruction::ProcessingInstruction;
 use crate::dom::servoparser::{ParsingAlgorithm, Sink};
 use crate::dom::shadowroot::ShadowRoot;
 
+// html5ever truncates the stack for foreign end tags without calling TreeSink::pop,
+// and never pushes self-closing tags. Of the handles retained by the builder, only
+// the open stack can contain an SVG style created by this parser. Check it once
+// per feed, before handing a script back to the caller, not once per style.
+pub(super) fn take_closed_svg_styles<H: Clone, S: TreeSink<Handle = H>>(
+    tree: &TreeBuilder<H, S>,
+    pending: &mut Vec<H>,
+    id: fn(&H) -> usize,
+) -> Vec<H> {
+    if pending.is_empty() {
+        return Vec::new();
+    }
+
+    struct Retained<H> {
+        id: fn(&H) -> usize,
+        ids: RefCell<FxHashSet<usize>>,
+    }
+    impl<H> Tracer for Retained<H> {
+        type Handle = H;
+
+        fn trace_handle(&self, node: &H) {
+            self.ids.borrow_mut().insert((self.id)(node));
+        }
+    }
+
+    let retained = Retained {
+        id,
+        ids: Default::default(),
+    };
+    tree.trace_handles(&retained);
+    let ids = retained.ids.into_inner();
+    pending
+        .extract_if(.., |node| !ids.contains(&id(node)))
+        .collect()
+}
+
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct Tokenizer {
@@ -59,6 +98,7 @@ impl Tokenizer {
             document: Dom::from_ref(document),
             current_line: Cell::new(1),
             script: Default::default(),
+            pending_svg_styles: Some(Default::default()),
             parsing_algorithm,
             registry_state: Default::default(),
             custom_element_reaction_stack,
@@ -101,7 +141,7 @@ impl Tokenizer {
     }
 
     pub(crate) fn feed(&self, input: &BufferQueue) -> TokenizerResult<DomRoot<HTMLScriptElement>> {
-        match self.inner.feed(input) {
+        let result = match self.inner.feed(input) {
             TokenizerResult::Done => TokenizerResult::Done,
             TokenizerResult::Script(script) => {
                 TokenizerResult::Script(DomRoot::from_ref(script.downcast().unwrap()))
@@ -109,11 +149,30 @@ impl Tokenizer {
             TokenizerResult::EncodingIndicator(encoding) => {
                 TokenizerResult::EncodingIndicator(encoding)
             },
-        }
+        };
+        self.finish_svg_styles();
+        result
     }
 
     pub(crate) fn end(&self) {
         self.inner.end();
+        self.finish_svg_styles();
+    }
+
+    fn finish_svg_styles(&self) {
+        let tree = &self.inner.sink;
+        let Some(pending) = &tree.sink.pending_svg_styles else {
+            return;
+        };
+        let closed = take_closed_svg_styles(tree, &mut pending.borrow_mut(), |node| {
+            node.as_ptr() as usize
+        });
+        // Root the batch before pop can run script. Root in reverse so processing
+        // siblings in source order removes each root from the end of the root list.
+        let mut roots: Vec<_> = closed.iter().rev().map(Dom::as_rooted).collect();
+        while let Some(node) = roots.pop() {
+            tree.sink.pop(&Dom::from_ref(&node));
+        }
     }
 
     pub(crate) fn url(&self) -> &ServoUrl {

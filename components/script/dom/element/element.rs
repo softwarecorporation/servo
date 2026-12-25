@@ -153,6 +153,7 @@ use crate::dom::html::htmlvideoelement::HTMLVideoElement;
 use crate::dom::input_element::HTMLInputElement;
 use crate::dom::intersectionobserver::{IntersectionObserver, IntersectionObserverRegistration};
 use crate::dom::iterators::ShadowIncluding;
+use crate::dom::medialist::MediaList;
 use crate::dom::mutationobserver::{Mutation, MutationObserver};
 use crate::dom::namednodemap::NamedNodeMap;
 use crate::dom::node::virtualmethods::{VirtualMethods, vtable_for};
@@ -168,6 +169,7 @@ use crate::dom::sanitizer::Sanitizer;
 use crate::dom::scrolling_box::{ScrollAxisState, ScrollingBox};
 use crate::dom::servoparser::ServoParser;
 use crate::dom::shadowroot::{IsUserAgentWidget, ShadowRoot};
+use crate::dom::svg::svgstyleelement::SVGStyleElement;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 use crate::dom::text::Text;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
@@ -5093,8 +5095,25 @@ impl Element {
         })
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#matches-the-environment>
+    pub(crate) fn media_attribute_matches_media_environment(&self) -> bool {
+        self.get_attribute_string_value(&local_name!("media"))
+            .is_none_or(|media| MediaList::matches_environment(&self.owner_document(), &media))
+    }
+
+    pub(crate) fn style_block(&self) -> Option<&crate::dom::css::styleblock::StyleBlock> {
+        if let Some(style) = self.downcast::<HTMLStyleElement>() {
+            return Some(style.block());
+        }
+        self.downcast::<SVGStyleElement>().map(SVGStyleElement::block)
+    }
+
     pub(crate) fn as_stylesheet_owner(&self) -> Option<&dyn StylesheetOwner> {
         if let Some(s) = self.downcast::<HTMLStyleElement>() {
+            return Some(s as &dyn StylesheetOwner);
+        }
+
+        if let Some(s) = self.downcast::<SVGStyleElement>() {
             return Some(s as &dyn StylesheetOwner);
         }
 

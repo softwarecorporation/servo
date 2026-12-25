@@ -689,6 +689,7 @@ fn run(
             ToParserThreadMsg::Feed { input } => {
                 let input = create_buffer_queue(input);
                 let res = html_tokenizer.feed(&input);
+                finish_svg_styles(&html_tokenizer.sink);
 
                 // Gather changes to 'input' and place them in 'updated_input',
                 // which will be sent to the main thread to update feed method's 'input'
@@ -716,11 +717,23 @@ fn run(
             },
             ToParserThreadMsg::End => {
                 html_tokenizer.end();
+                finish_svg_styles(&html_tokenizer.sink);
                 sender.send(FromParserThreadMsg::End).unwrap();
                 break;
             },
             ToParserThreadMsg::SetPlainTextState => html_tokenizer.set_plaintext_state(),
         };
+    }
+}
+
+fn finish_svg_styles(tree: &TreeBuilder<ParseNode, Sink>) {
+    let closed = super::html::take_closed_svg_styles(
+        tree,
+        &mut tree.sink.pending_svg_styles.borrow_mut(),
+        |node| node.id,
+    );
+    for node in closed {
+        tree.sink.pop(&node);
     }
 }
 
@@ -732,6 +745,7 @@ struct ParseNodeData {
 
 pub(crate) struct Sink {
     current_line: Cell<u64>,
+    pending_svg_styles: RefCell<Vec<ParseNode>>,
     parse_node_data: RefCell<FxHashMap<ParseNodeId, ParseNodeData>>,
     next_parse_node_id: Cell<ParseNodeId>,
     document_node: ParseNode,
@@ -743,6 +757,7 @@ impl Sink {
     fn new(sender: Sender<FromParserThreadMsg>, allow_declarative_shadow_roots: bool) -> Sink {
         let sink = Sink {
             current_line: Cell::new(1),
+            pending_svg_styles: Default::default(),
             parse_node_data: RefCell::new(FxHashMap::default()),
             next_parse_node_id: Cell::new(1),
             document_node: ParseNode {
@@ -843,6 +858,9 @@ impl TreeSink for Sink {
     ) -> Self::Handle {
         let mut node = self.new_parse_node();
         node.qual_name = Some(name.clone());
+        if name.local == local_name!("style") && name.ns == ns!(svg) {
+            self.pending_svg_styles.borrow_mut().push(node.clone());
+        }
         {
             let mut node_data = self.get_parse_node_data_mut(&node.id);
             node_data.is_integration_point = html_attrs.iter().any(|attr| {

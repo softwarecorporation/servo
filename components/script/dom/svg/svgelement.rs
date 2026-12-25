@@ -35,7 +35,7 @@ pub(crate) struct SVGElement {
 }
 
 impl SVGElement {
-    fn new_inherited(
+    pub(super) fn new_inherited(
         tag_name: LocalName,
         prefix: Option<Prefix>,
         document: &Document,

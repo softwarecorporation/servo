@@ -1,0 +1,70 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG style sheets share CSSOM behavior with HTML style sheets</title>
+<link rel="help" href="https://svgwg.org/svg2-draft/styling.html#StyleElement">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<svg><style id="parsed">#target { color: green }</style></svg>
+<div id="target"></div>
+<script>
+const svgNS = 'http://www.w3.org/2000/svg';
+const parsed = document.getElementById('parsed');
+const target = document.getElementById('target');
+test(() => {
+  assert_true(parsed instanceof SVGStyleElement);
+  assert_equals(parsed.sheet.ownerNode, parsed);
+  assert_equals(getComputedStyle(target).color, 'rgb(0, 128, 0)');
+}, 'An SVG style element parsed in HTML owns a sheet that styles HTML siblings');
+
+test(t => {
+  const el = document.createElementNS(svgNS, 'style');
+  el.textContent = '#target { color: red }';
+  el.type = 'text/plain';
+  document.body.append(el);
+  t.add_cleanup(() => el.remove());
+  const live = getComputedStyle(target);
+  assert_equals(el.sheet, null);
+  el.type = 'text/css';
+  const sheet = el.sheet;
+  assert_equals(live.color, 'rgb(255, 0, 0)');
+  el.media = 'not all';
+  assert_equals(live.color, 'rgb(0, 128, 0)');
+  el.removeAttribute('media');
+  assert_equals(el.sheet, sheet);
+  assert_equals(live.color, 'rgb(255, 0, 0)');
+  el.type = 'text/plain';
+  assert_equals(el.sheet, null);
+  assert_equals(sheet.ownerNode, null);
+  assert_equals(live.color, 'rgb(0, 128, 0)');
+}, 'Type replaces a sheet while media changes its applicability in place');
+
+test(t => {
+  const html = document.createElement('style');
+  html.textContent = parsed.textContent;
+  document.body.append(html);
+  t.add_cleanup(() => html.remove());
+  const rule = parsed.sheet.cssRules[0];
+  t.add_cleanup(() => { rule.style.color = 'green'; });
+  rule.style.color = 'blue';
+  assert_equals(parsed.sheet.cssRules[0], rule);
+  assert_equals(rule.style.color, 'blue');
+  assert_equals(html.sheet.cssRules[0].style.color, 'green');
+  html.remove();
+  assert_equals(getComputedStyle(target).color, 'rgb(0, 0, 255)');
+}, 'Editing an SVG rule leaves an identical HTML stylesheet unchanged');
+
+promise_test(async t => {
+  const el = document.createElementNS(svgNS, 'style');
+  el.textContent = '@import url(/css/cssom/support/a-green.css);';
+  const probe = document.createElement('div');
+  probe.className = 'a';
+  document.body.append(el, probe);
+  t.add_cleanup(() => el.remove());
+  t.add_cleanup(() => probe.remove());
+  await t.step_wait(() => getComputedStyle(probe).color === 'rgb(0, 128, 0)', 'import applied');
+  const rule = el.sheet.cssRules[0];
+  assert_equals(rule.styleSheet.ownerRule, rule);
+  assert_equals(rule.styleSheet.parentStyleSheet, el.sheet);
+  assert_greater_than(rule.styleSheet.cssRules.length, 0);
+}, 'An imported sheet belongs to its SVG parent after load');
+</script>
