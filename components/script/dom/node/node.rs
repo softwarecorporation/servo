@@ -156,6 +156,10 @@ pub struct Node {
     /// A bitfield of flags for node items.
     flags: Cell<NodeFlags>,
 
+    /// The DOM node type is immutable, even when the element upgrades or
+    /// changes documents. Zero means we have not queried the binding yet.
+    cached_node_type: Cell<u16>,
+
     /// The maximum version of any inclusive descendant of this node.
     inclusive_descendants_version: Cell<u64>,
 
@@ -2317,6 +2321,7 @@ impl Node {
             rare_data: Default::default(),
             children_count: Cell::new(0u32),
             flags: Cell::new(flags),
+            cached_node_type: Cell::new(0),
             inclusive_descendants_version: Cell::new(0),
             layout_data: Default::default(),
         }
@@ -3551,7 +3556,11 @@ impl Node {
 impl NodeMethods<crate::DomTypeHolder> for Node {
     /// <https://dom.spec.whatwg.org/#dom-node-nodetype>
     fn NodeType(&self) -> u16 {
-        match self.type_id() {
+        let cached = self.cached_node_type.get();
+        if cached != 0 {
+            return cached;
+        }
+        let node_type = match self.type_id() {
             NodeTypeId::Attr => NodeConstants::ATTRIBUTE_NODE,
             NodeTypeId::CharacterData(CharacterDataTypeId::Text(TextTypeId::Text)) => {
                 NodeConstants::TEXT_NODE
@@ -3567,7 +3576,9 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
             NodeTypeId::DocumentType => NodeConstants::DOCUMENT_TYPE_NODE,
             NodeTypeId::DocumentFragment(_) => NodeConstants::DOCUMENT_FRAGMENT_NODE,
             NodeTypeId::Element(_) => NodeConstants::ELEMENT_NODE,
-        }
+        };
+        self.cached_node_type.set(node_type);
+        node_type
     }
 
     /// <https://dom.spec.whatwg.org/#dom-node-nodename>

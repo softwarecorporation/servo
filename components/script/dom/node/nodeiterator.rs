@@ -190,21 +190,24 @@ impl NodeIterator {
         }
         let mut node = self.reference_node.get();
         let mut before = self.pointer_before_reference_node.get();
+        let visible = |node: &Node| {
+            self.what_to_show == NodeFilterConstants::SHOW_ALL ||
+                self.what_to_show & (1 << (node.NodeType() - 1)) != 0
+        };
         loop {
-            if before != forward {
+            if before != forward || !visible(&node) {
+                // Only nodes selected by the mask can enter a script callback.
                 let next = if forward {
-                    node.following_nodes(&self.root_node, ShadowIncluding::No)
-                        .next()
+                    node.following_nodes_unrooted(cx.no_gc(), &self.root_node, ShadowIncluding::No)
+                        .find(|candidate| visible(candidate))
                 } else {
-                    node.preceding_nodes(&self.root_node).next()
+                    node.preceding_nodes_unrooted(cx.no_gc(), &self.root_node)
+                        .find(|candidate| visible(candidate))
                 };
                 let Some(next) = next else { return Ok(None) };
-                node = next;
+                node = next.as_rooted();
             }
             before = !forward;
-            if self.what_to_show & (1 << (node.NodeType() - 1)) == 0 {
-                continue;
-            }
             if let Filter::Callback(callback) = &self.filter {
                 check_filter_realm(callback)?;
                 // Script can remove the candidate. Return the node the filter saw,
