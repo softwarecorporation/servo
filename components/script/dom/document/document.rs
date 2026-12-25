@@ -4329,9 +4329,28 @@ impl Document {
     /// If no further blockers remain, any delayed tasks in the queue will
     /// be executed in queue order until the queue is empty.
     pub(crate) fn remove_script_and_layout_blocker(&self, cx: &mut JSContext) {
+        self.release_blocker();
+        self.run_delayed_tasks(cx);
+    }
+
+    /// A post-connection listener can run in the other document's realm.
+    /// Release both holds before either queue can re-enter script.
+    pub(crate) fn unblock_document_pair(&self, other: &Document, cx: &mut JSContext) {
+        self.release_blocker();
+        other.release_blocker();
+        self.run_delayed_tasks(cx);
+        if self != other {
+            other.run_delayed_tasks(cx);
+        }
+    }
+
+    fn release_blocker(&self) {
         assert!(self.script_and_layout_blockers.get() > 0);
         self.script_and_layout_blockers
             .set(self.script_and_layout_blockers.get() - 1);
+    }
+
+    fn run_delayed_tasks(&self, cx: &mut JSContext) {
         while self.script_and_layout_blockers.get() == 0 && !self.delayed_tasks.borrow().is_empty()
         {
             let task = self.delayed_tasks.borrow_mut().remove(0);
@@ -6226,10 +6245,11 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             return Err(Error::HierarchyRequest(None));
         }
 
-        // Step 3.
-        Node::adopt(cx, node, self);
+        // Template contents follow their host through its adopting steps only.
+        if !node.downcast::<DocumentFragment>().is_some_and(|fragment| fragment.host().is_some()) {
+            Node::adopt(cx, node, self);
+        }
 
-        // Step 4.
         Ok(DomRoot::from_ref(node))
     }
 

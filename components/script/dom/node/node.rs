@@ -2470,8 +2470,7 @@ impl Node {
             }
         }
 
-        old_doc.remove_script_and_layout_blocker(cx);
-        document.remove_script_and_layout_blocker(cx);
+        old_doc.unblock_document_pair(document, cx);
     }
 
     /// <https://dom.spec.whatwg.org/#concept-node-ensure-pre-insertion-validity>
@@ -2850,8 +2849,7 @@ impl Node {
             }),
         );
 
-        parent_document.remove_script_and_layout_blocker(cx);
-        from_document.remove_script_and_layout_blocker(cx);
+        parent_document.unblock_document_pair(&from_document, cx);
     }
 
     /// <https://dom.spec.whatwg.org/#concept-node-replace-all>

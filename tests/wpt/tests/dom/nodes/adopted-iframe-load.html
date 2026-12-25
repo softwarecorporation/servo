@@ -1,0 +1,25 @@
+<!doctype html>
+<title>Adopted iframe load listeners can inspect both documents</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+promise_test(async t => {
+  const outer = document.createElement('iframe');
+  t.add_cleanup(() => outer.remove());
+  const loaded = new Promise(resolve => outer.onload = resolve);
+  document.body.appendChild(outer);
+  await loaded;
+  const target = outer.contentDocument;
+  const inner = document.createElement('iframe');
+  const connected = new Promise(resolve => inner.addEventListener('load', t.step_func(() => {
+    assert_equals(inner.ownerDocument, target);
+    assert_true(inner.isConnected);
+    assert_greater_than(outer.offsetWidth, 0);
+    assert_greater_than(inner.offsetWidth, 0);
+    resolve();
+  }), {once: true}));
+  target.body.appendChild(inner);
+  await connected;
+}, 'An iframe created in the outer realm may load during insertion in a child document');
+</script>
