@@ -100,6 +100,10 @@ fn inner_module_loading(
     let first_visit = state.visited.borrow_mut().insert(Rc::as_ptr(&module));
     if let Some(record) = &module.record
         && first_visit
+        // A linked dependency already has its whole graph. Evaluation, including
+        // top-level await, still belongs to V8 when the new root executes.
+        && !record.requests().is_empty()
+        && !record.is_linked()
     {
         let requested_modules_count = record.requests().len() as u32;
 
