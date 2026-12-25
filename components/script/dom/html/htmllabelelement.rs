@@ -3,12 +3,11 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use html5ever::{LocalName, Prefix, local_name};
+use html5ever::{LocalName, Prefix, local_name, ns};
 use js::rust::HandleObject;
 use style::attr::AttrValue;
 
 use crate::dom::activation::Activatable;
-use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLLabelElementBinding::HTMLLabelElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
@@ -16,6 +15,7 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
+use crate::dom::document::documentfragment::DocumentFragment;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::event::Event;
@@ -25,6 +25,7 @@ use crate::dom::html::htmlformelement::{FormControl, FormControlElementHelpers, 
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::VirtualMethods;
+use crate::dom::shadowroot::ShadowRoot;
 
 #[dom_struct]
 pub(crate) struct HTMLLabelElement {
@@ -102,43 +103,27 @@ impl HTMLLabelElementMethods<crate::DomTypeHolder> for HTMLLabelElement {
     fn GetControl(&self) -> Option<DomRoot<HTMLElement>> {
         let Some(for_value) = self
             .upcast::<Element>()
-            .get_attribute_string_value(&local_name!("for"))
+            .with_attribute(&ns!(), &local_name!("for"), |attr| attr.value().as_atom().clone())
         else {
             return self.first_labelable_descendant();
         };
-
-        // "If the attribute is specified and there is an element in the tree
-        // whose ID is equal to the value of the for attribute, and the first
-        // such element in tree order is a labelable element, then that
-        // element is the label element's labeled control."
-        // Two subtle points here: we need to search the _tree_, which is
-        // not necessarily the document if we're detached from the document,
-        // and we only consider one element even if a later element with
-        // the same ID is labelable.
-
-        let maybe_found = self
-            .upcast::<Node>()
-            .GetRootNode(&GetRootNodeOptions::empty())
-            .traverse_preorder(ShadowIncluding::No)
-            .find_map(|e| {
-                if let Some(htmle) = e.downcast::<HTMLElement>() {
-                    if htmle.upcast::<Element>().Id() == for_value {
-                        Some(DomRoot::from_ref(htmle))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            });
-        // We now have the element that we would return, but only return it
-        // if it's labelable.
-        if let Some(ref maybe_labelable) = maybe_found &&
-            maybe_labelable.is_labelable_element()
-        {
-            return maybe_found;
+        if for_value.is_empty() {
+            return None;
         }
-        None
+
+        // A foreign or non-labelable first match still masks later controls.
+        let root = self.upcast::<Node>().GetRootNode(&GetRootNodeOptions::empty());
+        let first = if let Some(document) = root.downcast::<Document>() {
+            document.id_map().first_rooted(&root, &for_value)
+        } else if let Some(shadow) = root.downcast::<ShadowRoot>() {
+            shadow.upcast::<DocumentFragment>().id_map().first_rooted(&root, &for_value)
+        } else {
+            root.traverse_preorder(ShadowIncluding::No)
+                .filter_map(DomRoot::downcast::<Element>)
+                .find(|element| element.get_id().as_ref() == Some(&for_value))
+        };
+        first.and_then(DomRoot::downcast::<HTMLElement>)
+            .filter(|element| element.is_labelable_element())
     }
 }
 

@@ -208,6 +208,23 @@ impl TreeOrderedIndexMap {
         entry.element.get()
     }
 
+    /// Callers without a NoGC token only need the first match. Root each node
+    /// on a duplicate-key miss and leave the full ordering lazy for get_all.
+    pub(crate) fn first_rooted(&self, scope: &Node, key: &Atom) -> Option<DomRoot<Element>> {
+        assert_in_script();
+        let map = self.map.borrow();
+        let entry = map.get(key)?;
+        if let Some(first) = entry.element.get() {
+            return Some(first);
+        }
+        let first = scope
+            .traverse_preorder(ShadowIncluding::No)
+            .filter_map(DomRoot::downcast::<Element>)
+            .find(|element| self.index_type.get(element).as_ref() == Some(key))?;
+        entry.element.set(Some(&first));
+        Some(first)
+    }
+
     /// Get all of the entries in the map, in DOM order that share a particular `key`. If the
     /// entry for this key is unresolved, it will be resolved.
     ///

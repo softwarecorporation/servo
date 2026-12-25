@@ -25,6 +25,7 @@ use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::{
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLLabelElementBinding::HTMLLabelElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLOrSVGElementBinding::FocusOptions;
+use crate::dom::bindings::codegen::Bindings::NodeBinding::GetRootNodeOptions;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
@@ -929,49 +930,23 @@ impl HTMLElement {
         }
     }
 
-    // https://html.spec.whatwg.org/multipage/#dom-lfe-labels
-    // This gets the nth label in tree order.
-    pub(crate) fn label_at(&self, index: u32) -> Option<DomRoot<Node>> {
-        let element = self.as_element();
-
-        // Traverse entire tree for <label> elements that have
-        // this as their control.
-        // There is room for performance optimization, as we don't need
-        // the actual result of GetControl, only whether the result
-        // would match self.
-        // (Even more room for performance optimization: do what
-        // nodelist ChildrenList does and keep a mutation-aware cursor
-        // around; this may be hard since labels need to keep working
-        // even as they get detached into a subtree and reattached to
-        // a document.)
-        let root_element = element.root_element();
-        let root_node = root_element.upcast::<Node>();
-        root_node
+    /// <https://html.spec.whatwg.org/multipage/#dom-lfe-labels>
+    fn associated_labels(&self) -> impl Iterator<Item = DomRoot<HTMLLabelElement>> + '_ {
+        self.upcast::<Node>()
+            .GetRootNode(&GetRootNodeOptions::empty())
             .traverse_preorder(ShadowIncluding::No)
             .filter_map(DomRoot::downcast::<HTMLLabelElement>)
-            .filter(|elem| match elem.GetControl() {
-                Some(control) => &*control == self,
-                _ => false,
-            })
-            .nth(index as usize)
-            .map(|n| DomRoot::from_ref(n.upcast::<Node>()))
+            .filter(move |label| label.GetControl().as_deref() == Some(self))
     }
 
-    // https://html.spec.whatwg.org/multipage/#dom-lfe-labels
-    // This counts the labels of the element, to support NodeList::Length
+    pub(crate) fn label_at(&self, index: u32) -> Option<DomRoot<Node>> {
+        self.associated_labels()
+            .nth(index as usize)
+            .map(DomRoot::upcast::<Node>)
+    }
+
     pub(crate) fn labels_count(&self) -> u32 {
-        // see label_at comments about performance
-        let element = self.as_element();
-        let root_element = element.root_element();
-        let root_node = root_element.upcast::<Node>();
-        root_node
-            .traverse_preorder(ShadowIncluding::No)
-            .filter_map(DomRoot::downcast::<HTMLLabelElement>)
-            .filter(|elem| match elem.GetControl() {
-                Some(control) => &*control == self,
-                _ => false,
-            })
-            .count() as u32
+        self.associated_labels().count() as u32
     }
 
     // https://html.spec.whatwg.org/multipage/#the-directionality.
