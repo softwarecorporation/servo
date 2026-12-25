@@ -338,6 +338,42 @@ impl Range {
         self.abstract_range().Collapsed()
     }
 
+    fn text_rects(window: &Window, text: &Text, from: u32, to: u32) -> layout_api::CSSPixelRectVec {
+        let node = text.upcast::<Node>();
+        let range = if from == 0 && to == node.len() {
+            None
+        } else {
+            let data = text.upcast::<CharacterData>().data();
+            // A boundary inside a surrogate pair includes the entire character.
+            let mut units = 0;
+            let mut begin = 0;
+            let mut finish = 0;
+            for ch in data.chars() {
+                if units >= to {
+                    break;
+                }
+                units += ch.len_utf16() as u32;
+                if units <= from {
+                    begin += 1;
+                }
+                finish += 1;
+            }
+            Some(begin..finish)
+        };
+        window.layout().query_text_rects(node.to_trusted_node_address(), range)
+    }
+
+    pub(crate) fn caret_rect(cx: &mut JSContext, node: &Node, offset: u32) -> DomRoot<DOMRect> {
+        let window = node.owner_window();
+        let rects = if let Some(text) = node.downcast::<Text>() {
+            window.layout_reflow(QueryMsg::BoxAreas);
+            Self::text_rects(&window, text, offset, offset)
+        } else {
+            Vec::new()
+        };
+        Self::bounding_rect(cx, &window, rects.into_iter())
+    }
+
     fn client_rects(&self) -> impl Iterator<Item = Rect<Au, CSSPixel>> {
         let start = self.start_container();
         let end = self.end_container();
@@ -387,35 +423,12 @@ impl Range {
                 } else {
                     0
                 };
-                if from == 0 && (node != end || self.end_offset() == node.len()) {
-                    return window
-                        .layout()
-                        .query_text_rects(node.to_trusted_node_address(), None);
-                }
                 let to = if node == end {
                     self.end_offset()
                 } else {
                     node.len()
                 };
-                let data = text.upcast::<CharacterData>().data();
-                // A boundary inside a surrogate pair includes the entire character.
-                let mut units = 0;
-                let mut begin = 0;
-                let mut finish = 0;
-                for ch in data.chars() {
-                    if units >= to {
-                        break;
-                    }
-                    units += ch.len_utf16() as u32;
-                    if units <= from {
-                        begin += 1;
-                    }
-                    finish += 1;
-                }
-                drop(data);
-                return window
-                    .layout()
-                    .query_text_rects(node.to_trusted_node_address(), Some(begin..finish));
+                return Self::text_rects(&window, text, from, to);
             }
             // Count only the outermost contained element boxes. Text inside
             // them contributes independently, including overflowing lines.
@@ -1325,9 +1338,16 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
     fn GetBoundingClientRect(&self, cx: &mut JSContext) -> DomRoot<DOMRect> {
         let window = self.start_container().owner_window();
 
-        // Step 1. Let list be the result of invoking getClientRects() on the same range this method was invoked on.
-        let list = self.client_rects();
+        Self::bounding_rect(cx, &window, self.client_rects())
+    }
+}
 
+impl Range {
+    fn bounding_rect(
+        cx: &mut JSContext,
+        window: &Window,
+        list: impl Iterator<Item = Rect<Au, CSSPixel>>,
+    ) -> DomRoot<DOMRect> {
         // Step 2. If list is empty return a DOMRect object whose x, y, width and height members are zero.
         // Step 3. If all rectangles in list have zero width or height, return the first rectangle in list.
         // Step 4. Otherwise, return a DOMRect object describing the smallest rectangle that includes all

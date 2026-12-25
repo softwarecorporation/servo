@@ -9,7 +9,6 @@ use style::selector_parser::PseudoElement;
 
 use crate::dom::bindings::codegen::Bindings::CaretPositionBinding::CaretPositionMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
-use crate::dom::bindings::codegen::Bindings::RangeBinding::RangeMethods;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRootMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot};
@@ -148,9 +147,7 @@ impl CaretPositionMethods<crate::DomTypeHolder> for CaretPosition {
         if offset > node.len() {
             return None;
         }
-        let document = node.owner_doc();
-        let range = Range::new(cx, &document, &node, offset, &node, offset);
-        Some(range.GetBoundingClientRect(cx))
+        Some(Range::caret_rect(cx, &node, offset))
     }
 }
 
