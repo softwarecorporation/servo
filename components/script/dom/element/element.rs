@@ -5122,10 +5122,22 @@ impl VirtualMethods for Element {
                 rooted!(&in(cx) let slottable = Slottable(Dom::from_ref(self.upcast::<Node>())));
 
                 // Slottable name change steps from https://dom.spec.whatwg.org/#light-tree-slotables
-                if let Some(assigned_slot) = slottable.assigned_slot() {
-                    assigned_slot.assign_slottables(cx);
+                let previous = slottable.assigned_slot();
+                // An unassigned last child can only extend a named slot's list,
+                // just as if its slot attribute had been set before insertion.
+                if previous.is_none() &&
+                    node.get_next_sibling_unrooted(cx.no_gc()).is_none() &&
+                    node.GetParentElement()
+                        .and_then(|parent| parent.shadow_root())
+                        .is_some_and(|root| root.SlotAssignment() == SlotAssignmentMode::Named)
+                {
+                    slottable.assign_appended_slot(cx);
+                } else {
+                    if let Some(assigned_slot) = previous {
+                        assigned_slot.assign_slottables(cx);
+                    }
+                    slottable.assign_a_slot(cx);
                 }
-                slottable.assign_a_slot(cx);
             },
             _ => {
                 // FIXME(emilio): This is pretty dubious, and should be done in
