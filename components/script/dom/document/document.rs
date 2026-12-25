@@ -972,6 +972,10 @@ impl Document {
         self.is_html_document
     }
 
+    pub(crate) fn design_mode_enabled(&self) -> bool {
+        self.node.get_flag(NodeFlags::EDITABLE_SUBTREE)
+    }
+
     pub(crate) fn is_fragment_parser_document(&self) -> bool {
         self.is_fragment_parser_document
     }
@@ -5666,6 +5670,22 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     /// <https://dom.spec.whatwg.org/#dom-documentorshadowroot-customelementregistry>
     fn GetCustomElementRegistry(&self) -> Option<DomRoot<CustomElementRegistry>> {
         self.custom_element_registry()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-document-designmode>
+    fn DesignMode(&self) -> DOMString {
+        DOMString::from(if self.design_mode_enabled() { "on" } else { "off" })
+    }
+
+    fn SetDesignMode(&self, value: DOMString) {
+        let enabled = value.str().eq_ignore_ascii_case("on");
+        if enabled == self.design_mode_enabled() || (!enabled && !value.str().eq_ignore_ascii_case("off")) {
+            return;
+        }
+        self.node.set_flag(NodeFlags::EDITABLE_SUBTREE, enabled);
+        if let Some(root) = self.GetDocumentElement() {
+            root.upcast::<Node>().refresh_editability();
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-hasfocus>

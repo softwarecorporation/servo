@@ -69,6 +69,7 @@ use crate::dom::node::{
 use crate::dom::scrolling_box::{ScrollAxisState, ScrollRequirement};
 use crate::dom::shadowroot::ShadowRoot;
 use crate::dom::text::Text;
+use crate::dom::validation::Validatable;
 use crate::script_runtime::CanGc;
 use crate::script_thread::ScriptThread;
 
@@ -195,9 +196,10 @@ impl HTMLElement {
     /// <https://html.spec.whatwg.org/multipage/#editing-host>
     pub(crate) fn is_editing_host(&self) -> bool {
         // > An editing host is either an HTML element with its contenteditable attribute in the true state or plaintext-only state,
-        matches!(&*self.ContentEditable().str(), "true" | "plaintext-only")
-        // > or a child HTML element of a Document whose design mode enabled is true.
-        // TODO
+        matches!(&*self.ContentEditable().str(), "true" | "plaintext-only") ||
+            self.upcast::<Node>().GetParentNode().is_some_and(|parent| {
+                parent.downcast::<Document>().is_some_and(Document::design_mode_enabled)
+            })
     }
 
     pub(crate) fn previously_focused_element(&self) -> Option<DomRoot<Element>> {
@@ -1305,14 +1307,10 @@ impl VirtualMethods for HTMLElement {
                     );
                 }
             },
-            (&local_name!("readonly"), mutation) if self.is_form_associated_custom_element() => {
-                match mutation {
-                    AttributeMutation::Set(..) => {
-                        element.set_read_write_state(true);
-                    },
-                    AttributeMutation::Removed => {
-                        element.set_read_write_state(false);
-                    },
+            (&local_name!("contenteditable"), _) => self.upcast::<Node>().refresh_editability(),
+            (&local_name!("readonly"), _) if self.is_form_associated_custom_element() => {
+                if let Some(internals) = element.get_element_internals() {
+                    internals.validity_state(cx).update_pseudo_classes(cx);
                 }
             },
             (&local_name!("nonce"), mutation) => match mutation {

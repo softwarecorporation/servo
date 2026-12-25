@@ -206,6 +206,9 @@ bitflags! {
         /// The style attribute serializes its declaration block, not raw author text.
         const CANONICAL_STYLE_ATTRIBUTE = 1 << 4;
 
+        /// Document design mode or inherited content editability, independent of control mutability.
+        const EDITABLE_SUBTREE = 1 << 5;
+
         /// Specifies whether the parser has set an associated form owner for
         /// this element. Only applicable for form-associatable elements.
         const PARSER_ASSOCIATED_FORM_OWNER = 1 << 6;
@@ -337,6 +340,9 @@ impl Node {
 
         new_child.parent_node.set(Some(self));
         self.children_count.set(self.children_count.get() + 1);
+        if self.get_flag(NodeFlags::EDITABLE_SUBTREE) != new_child.get_flag(NodeFlags::EDITABLE_SUBTREE) {
+            new_child.refresh_editability();
+        }
 
         let parent_is_in_a_document_tree = self.is_in_a_document_tree();
         let parent_in_shadow_tree = self.is_in_a_shadow_tree();
@@ -392,6 +398,10 @@ impl Node {
         root: &Node,
         context: &UnbindContext,
     ) {
+        if root.get_flag(NodeFlags::EDITABLE_SUBTREE) {
+            root.refresh_editability();
+        }
+
         // Flags that reset when a node is disconnected
         const RESET_FLAGS: NodeFlags = NodeFlags::IS_IN_A_DOCUMENT_TREE
             .union(NodeFlags::IS_CONNECTED)
@@ -2198,8 +2208,35 @@ impl Node {
         None
     }
 
+    pub(crate) fn refresh_editability(&self) {
+        let mut nodes = self.traverse_preorder(ShadowIncluding::No);
+        while let Some(node) = nodes.peek() {
+            let inherited = node.GetParentNode().is_some_and(|parent| parent.get_flag(NodeFlags::EDITABLE_SUBTREE));
+            let editable = if let Some(html) = node.downcast::<HTMLElement>() &&
+                html.upcast::<Element>().has_attribute(&local_name!("contenteditable"))
+            {
+                match &*html.ContentEditable().str() {
+                    "true" | "plaintext-only" => true,
+                    "false" => false,
+                    _ => inherited,
+                }
+            } else {
+                inherited
+            };
+            if editable == node.get_flag(NodeFlags::EDITABLE_SUBTREE) {
+                nodes.next_skipping_children();
+                continue;
+            }
+            node.set_flag(NodeFlags::EDITABLE_SUBTREE, editable);
+            if let Some(element) = node.downcast::<Element>() {
+                element.update_inherited_read_write_state(editable);
+            }
+            nodes.next();
+        }
+    }
+
     pub(crate) fn is_editable_or_editing_host(&self) -> bool {
-        self.editing_host_of().is_some()
+        self.get_flag(NodeFlags::EDITABLE_SUBTREE) && !self.is::<Document>()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#editing-host>

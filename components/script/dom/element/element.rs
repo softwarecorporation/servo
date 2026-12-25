@@ -5340,8 +5340,10 @@ impl Element {
         }
     }
 
-    pub(crate) fn read_write_state(&self) -> bool {
-        self.state.get().contains(ElementState::READWRITE)
+    pub(crate) fn update_inherited_read_write_state(&self, editable: bool) {
+        if !self.is::<HTMLInputElement>() && !self.is::<HTMLTextAreaElement>() {
+            self.set_read_write_state(editable);
+        }
     }
 
     pub(crate) fn set_read_write_state(&self, value: bool) {
@@ -5434,11 +5436,6 @@ impl Element {
         let has_disabled_attrib = self.has_attribute(&local_name!("disabled"));
         self.set_disabled_state(has_disabled_attrib);
         self.set_enabled_state(!has_disabled_attrib);
-    }
-
-    pub(crate) fn update_read_write_state_from_readonly_attribute(&self) {
-        let has_readonly_attribute = self.has_attribute(&local_name!("readonly"));
-        self.set_read_write_state(has_readonly_attribute);
     }
 }
 
