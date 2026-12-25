@@ -445,6 +445,7 @@ pub(crate) fn serialize_html_fragment<S: Serializer>(
     traversal_scope: TraversalScope,
     serialize_shadow_roots: bool,
     shadow_roots: Vec<DomRoot<ShadowRoot>>,
+    mut write_data: impl FnMut(&mut S, &CharacterData) -> io::Result<bool>,
 ) -> io::Result<()> {
     let iter = SerializationIterator::new(
         cx,
@@ -468,6 +469,7 @@ pub(crate) fn serialize_html_fragment<S: Serializer>(
                     serializer.write_doctype(&doctype.name().str())?;
                 },
 
+                NodeTypeId::CharacterData(_) if write_data(serializer, n.downcast().unwrap())? => {},
                 NodeTypeId::CharacterData(CharacterDataTypeId::Text(_)) => {
                     let cdata = n.downcast::<CharacterData>().unwrap();
                     serializer.write_text(&cdata.data())?;
@@ -559,6 +561,6 @@ impl Serialize for HtmlSerialize<'_> {
         // TODO: https://github.com/servo/servo/issues/42839
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;
-        serialize_html_fragment(cx, self.node, serializer, traversal_scope, false, vec![])
+        serialize_html_fragment(cx, self.node, serializer, traversal_scope, false, vec![], |_, _| Ok(false))
     }
 }

@@ -157,6 +157,13 @@ impl CharacterData {
         Ref::map(self.data.borrow(), TextData::text)
     }
 
+    pub(crate) fn unpaired_units(&self) -> Option<Ref<'_, [u16]>> {
+        Ref::filter_map(self.data.borrow(), |data| match data {
+            TextData::Unpaired(data) => Some(data.units.as_slice()),
+            TextData::Utf8(_) => None,
+        }).ok()
+    }
+
     pub(crate) fn code_unit_at(&self, offset: u32) -> Option<u16> {
         let length = self.Length();
         if offset >= length {

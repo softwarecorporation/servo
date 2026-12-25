@@ -19,7 +19,7 @@ use dom_struct::dom_struct;
 use embedder_traits::UntrustedNodeAddress;
 use euclid::default::Size2D;
 use euclid::{Point2D, Rect};
-use html5ever::serialize::HtmlSerializer;
+use html5ever::serialize::{HtmlSerializer, Serializer};
 use html5ever::{Namespace, Prefix, QualName, ns, serialize as html_serialize};
 use js::context::{JSContext, NoGC};
 use js::jsapi::JSObject;
@@ -3425,6 +3425,7 @@ impl Node {
         serialize_shadow_roots: bool,
         shadow_roots: Vec<DomRoot<ShadowRoot>>,
     ) -> DOMString {
+        let mut wide = Vec::new();
         let mut writer = vec![];
         let mut serializer = HtmlSerializer::new(
             &mut writer,
@@ -3441,11 +3442,60 @@ impl Node {
             traversal_scope,
             serialize_shadow_roots,
             shadow_roots,
+            |serializer, data| {
+                let Some(units) = data.unpaired_units() else {
+                    // No HTML escaping is needed in any text context for this run.
+                    if data.is::<Text>() {
+                        let text = data.data();
+                        if !text.contains(['&', '<', '>', '\u{a0}']) {
+                            serializer.writer.extend_from_slice(text.as_bytes());
+                            return Ok(true);
+                        }
+                    }
+                    return Ok(false);
+                };
+                // HTML strings can contain lone UTF-16 units. Flush UTF-8 only at
+                // those boundaries and let html5ever escape the valid text runs.
+                let flush = |wide: &mut Vec<u16>, bytes: &mut Vec<u8>| {
+                    wide.extend(str::from_utf8(bytes).unwrap().encode_utf16());
+                    bytes.clear();
+                };
+                if data.is::<Text>() {
+                    let text = data.data();
+                    let mut start = 0;
+                    for ((index, _), unit) in text.char_indices().zip(char::decode_utf16(units.iter().copied())) {
+                        if let Err(error) = unit {
+                            serializer.write_text(&text[start..index])?;
+                            flush(&mut wide, serializer.writer);
+                            wide.push(error.unpaired_surrogate());
+                            start = index + char::REPLACEMENT_CHARACTER.len_utf8();
+                        }
+                    }
+                    serializer.write_text(&text[start..])?;
+                } else {
+                    flush(&mut wide, serializer.writer);
+                    if let Some(pi) = data.downcast::<ProcessingInstruction>() {
+                        wide.extend("<?".encode_utf16());
+                        wide.extend(pi.target().str().encode_utf16());
+                        wide.push(b' ' as u16);
+                        wide.extend_from_slice(&units);
+                        wide.push(b'>' as u16);
+                    } else {
+                        wide.extend("<!--".encode_utf16());
+                        wide.extend_from_slice(&units);
+                        wide.extend("-->".encode_utf16());
+                    }
+                }
+                Ok(true)
+            },
         )
         .expect("Serializing node failed");
 
-        // FIXME(ajeffrey): Directly convert UTF8 to DOMString
-        DOMString::from(String::from_utf8(writer).unwrap())
+        if wide.is_empty() {
+            return DOMString::from(String::from_utf8(writer).unwrap());
+        }
+        wide.extend(str::from_utf8(&writer).unwrap().encode_utf16());
+        DOMString::from_owned_units(wide)
     }
 
     /// <https://w3c.github.io/DOM-Parsing/#dfn-xml-serialization>

@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>HTML fragment serialization preserves CharacterData code units</title>
+<link rel=help href="https://html.spec.whatwg.org/multipage/parsing.html#serialising-html-fragments">
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<script>
+const data = '\uFFFD\uD800&<>\u00A0😀\uDC00\uFFFD';
+const escaped = '\uFFFD\uD800&amp;&lt;&gt;&nbsp;😀\uDC00\uFFFD';
+for (const tag of ['div', 'script', 'style', 'textarea']) {
+  test(() => {
+    const el = document.createElement(tag);
+    el.appendChild(document.createTextNode(data));
+    const expected = tag === 'script' || tag === 'style' ? data : escaped;
+    assert_equals(el.innerHTML, expected);
+    assert_equals(el.outerHTML, `<${tag}>${expected}</${tag}>`);
+  }, `Serialize unpaired surrogates and literal replacement characters in ${tag}`);
+}
+test(() => {
+  const root = document.createElement('div');
+  root.append('A', document.createComment(data), 'B', document.createProcessingInstruction('p', data), 'C');
+  // Compare code units independently of whether the PI ends with > or ?>.
+  const control = document.createElement('div');
+  control.appendChild(document.createProcessingInstruction('p', 'payload'));
+  assert_equals(root.innerHTML, `A<!--${data}-->B${control.innerHTML.replace('payload', data)}C`);
+}, 'Comments and processing instructions retain unescaped code units');
+test(() => {
+  const xml = document.implementation.createDocument(null, 'root');
+  assert_equals(xml.createCDATASection(data).data, data);
+  assert_equals(xml.createProcessingInstruction('p', data).data, data);
+  assert_throws_dom('InvalidCharacterError', () => xml.createCDATASection(data + ']]>'));
+  assert_throws_dom('InvalidCharacterError', () => xml.createProcessingInstruction('p', data + '?>'));
+}, 'Checking forbidden delimiters preserves the original UTF-16 data');
+test(() => {
+  const root = document.createElement('div');
+  root.innerHTML = 'a😀<b>&amp;</b>z';
+  const range = document.createRange();
+  range.setStart(root.firstChild, 1);
+  range.setEnd(root.firstChild, 2);
+  range.deleteContents();
+  assert_equals(root.firstChild.data, 'a\uDE00');
+  assert_equals(root.innerHTML, 'a\uDE00<b>&amp;</b>z');
+}, 'Range deletion can leave an isolated surrogate before markup');
+</script>

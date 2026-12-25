@@ -543,6 +543,13 @@ impl DOMString {
     }
 
     pub fn contains(&self, needle: &str) -> bool {
+        // Checking ASCII delimiters must not replace lone surrogates in the
+        // original DOMString before it becomes CharacterData.
+        if needle.is_ascii() && let Some(units) = self.wide_units() {
+            return needle.is_empty() || units.windows(needle.len()).any(|window| {
+                window.iter().copied().eq(needle.bytes().map(u16::from))
+            });
+        }
         self.str().contains(needle)
     }
 
