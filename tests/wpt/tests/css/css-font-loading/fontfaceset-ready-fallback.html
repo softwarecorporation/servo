@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Font readiness waits for fallback discovered after a failed download</title>
+<link rel="help" href="https://drafts.csswg.org/css-font-loading/#fontfaceset-pending-on-the-environment">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+promise_test(async t => {
+  const fonts = document.fonts;
+  await fonts.ready;
+  const fallback = new FontFace('Chained', 'url(/fonts/Ahem.ttf?chained)');
+  const preferred = new FontFace('Chained', 'url(/fonts/missing-chained-font.ttf)');
+  const failed = promise_rejects_dom(t, 'NetworkError', preferred.loaded);
+  fonts.add(fallback);
+  fonts.add(preferred);
+  const span = document.createElement('span');
+  span.style.font = '40px Chained, monospace';
+  span.textContent = 'iiii';
+  document.body.append(span);
+  t.add_cleanup(() => {
+    span.remove();
+    fonts.delete(preferred);
+    fonts.delete(fallback);
+  });
+  span.offsetWidth;
+  const ready = fonts.ready;
+  await ready;
+  assert_equals(preferred.status, 'error');
+  assert_equals(fallback.status, 'loaded');
+  assert_equals(fonts.status, 'loaded');
+  assert_equals(span.offsetWidth, 160);
+  assert_equals(fonts.ready, ready);
+  await failed;
+}, 'The original ready promise covers the next face selected after a network error');
+</script>

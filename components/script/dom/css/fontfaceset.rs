@@ -267,15 +267,23 @@ impl FontFaceSet {
         }
     }
 
+    fn has_loading_faces(&self) -> bool {
+        self.loading_batch
+            .borrow()
+            .iter()
+            .any(|face| face.Status() == FontFaceLoadStatus::Loading)
+    }
+
+    pub(crate) fn needs_final_layout(&self) -> bool {
+        self.selection_dirty.get() &&
+            self.status.get() == FontFaceSetLoadStatus::Loading &&
+            !self.has_loading_faces()
+    }
+
     /// Fulfill the font ready promise, returning true if it was not already fulfilled beforehand.
     pub(crate) fn fulfill_ready_promise_if_needed(&self, cx: &mut JSContext) -> bool {
         let promise = self.promise.borrow().clone();
-        if promise.is_fulfilled() ||
-            self.loading_batch
-                .borrow()
-                .iter()
-                .any(|face| face.Status() == FontFaceLoadStatus::Loading)
-        {
+        if promise.is_fulfilled() || self.has_loading_faces() {
             return false;
         }
         if self.status.replace(FontFaceSetLoadStatus::Loaded) == FontFaceSetLoadStatus::Loading {

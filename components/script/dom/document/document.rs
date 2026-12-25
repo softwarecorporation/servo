@@ -3300,6 +3300,17 @@ impl Document {
         if self.ReadyState() != DocumentReadyState::Complete {
             return false;
         }
+        // The last face can change glyph selection or require another download.
+        // Flush only this document's layout without advancing animation frames.
+        if fonts.needs_final_layout() &&
+            !self.window().throttled() &&
+            !self.window().layout_blocked() &&
+            !self.is_render_blocked() &&
+            self.script_and_layout_blockers.get() == 0 &&
+            self.restyle_reason().needs_restyle()
+        {
+            self.window().reflow_for_non_flushing_update_the_rendering_queries(cx);
+        }
         if !self.restyle_reason().is_empty() {
             return false;
         }
