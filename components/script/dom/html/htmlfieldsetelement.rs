@@ -80,6 +80,50 @@ impl HTMLFieldSetElement {
         }
     }
 
+    pub(crate) fn update_disabled_subtree(cx: &mut JSContext, root: &Node, force_disabled: bool) {
+        for node in root.traverse_preorder(ShadowIncluding::No) {
+            let custom = match node.type_id() {
+                NodeTypeId::Element(ElementTypeId::HTMLElement(
+                    HTMLElementTypeId::HTMLButtonElement |
+                    HTMLElementTypeId::HTMLInputElement |
+                    HTMLElementTypeId::HTMLSelectElement |
+                    HTMLElementTypeId::HTMLTextAreaElement,
+                )) => false,
+                NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLElement))
+                    if node.downcast::<HTMLElement>().unwrap().is_form_associated_custom_element() => true,
+                _ => continue,
+            };
+            let element = node.downcast::<Element>().unwrap();
+            let was_disabled = element.disabled_state();
+            if force_disabled {
+                if was_disabled {
+                    continue;
+                }
+                element.set_disabled_state(true);
+                element.set_enabled_state(false);
+            } else {
+                element.check_disabled_attribute();
+                element.check_ancestors_disabled_state_for_form_control();
+            }
+            if was_disabled == element.disabled_state() {
+                continue;
+            }
+            if custom {
+                if let Some(internals) = element.get_element_internals() {
+                    internals.validity_state(cx).update_pseudo_classes(cx);
+                }
+                ScriptThread::enqueue_callback_reaction(
+                    cx,
+                    element,
+                    CallbackReaction::FormDisabled(element.disabled_state()),
+                    None,
+                );
+            } else if let Some(control) = element.as_maybe_validatable() {
+                control.validity_state(cx).update_pseudo_classes(cx);
+            }
+        }
+    }
+
     pub(crate) fn update_validity(&self, cx: &mut JSContext) {
         let has_invalid_child = self
             .upcast::<Node>()
@@ -196,65 +240,8 @@ impl VirtualMethods for HTMLFieldSetElement {
                         true
                     }
                 });
-                let fields = children.flat_map(|child| {
-                    child
-                        .traverse_preorder(ShadowIncluding::No)
-                        .filter(|descendant| match descendant.type_id() {
-                            NodeTypeId::Element(ElementTypeId::HTMLElement(
-                                HTMLElementTypeId::HTMLButtonElement |
-                                HTMLElementTypeId::HTMLInputElement |
-                                HTMLElementTypeId::HTMLSelectElement |
-                                HTMLElementTypeId::HTMLTextAreaElement,
-                            )) => true,
-                            NodeTypeId::Element(ElementTypeId::HTMLElement(
-                                HTMLElementTypeId::HTMLElement,
-                            )) => descendant
-                                .downcast::<HTMLElement>()
-                                .unwrap()
-                                .is_form_associated_custom_element(),
-                            _ => false,
-                        })
-                });
-                if disabled_state {
-                    for field in fields {
-                        let element = field.downcast::<Element>().unwrap();
-                        if element.enabled_state() {
-                            element.set_disabled_state(true);
-                            element.set_enabled_state(false);
-                            if element
-                                .downcast::<HTMLElement>()
-                                .is_some_and(|h| h.is_form_associated_custom_element())
-                            {
-                                ScriptThread::enqueue_callback_reaction(
-                                    cx,
-                                    element,
-                                    CallbackReaction::FormDisabled(true),
-                                    None,
-                                );
-                            }
-                        }
-                    }
-                } else {
-                    for field in fields {
-                        let element = field.downcast::<Element>().unwrap();
-                        if element.disabled_state() {
-                            element.check_disabled_attribute();
-                            element.check_ancestors_disabled_state_for_form_control();
-                            // Fire callback only if this has actually enabled the custom element
-                            if element.enabled_state() &&
-                                element
-                                    .downcast::<HTMLElement>()
-                                    .is_some_and(|h| h.is_form_associated_custom_element())
-                            {
-                                ScriptThread::enqueue_callback_reaction(
-                                    cx,
-                                    element,
-                                    CallbackReaction::FormDisabled(false),
-                                    None,
-                                );
-                            }
-                        }
-                    }
+                for child in children {
+                    Self::update_disabled_subtree(cx, &child, disabled_state);
                 }
             },
             local_name!("form") => {
