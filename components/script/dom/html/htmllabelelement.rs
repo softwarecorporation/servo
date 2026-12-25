@@ -23,7 +23,7 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::{FormControl, FormControlElementHelpers, HTMLFormElement};
 use crate::dom::iterators::ShadowIncluding;
-use crate::dom::node::Node;
+use crate::dom::node::{BindContext, Node, UnbindContext};
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::shadowroot::ShadowRoot;
 
@@ -130,6 +130,21 @@ impl HTMLLabelElementMethods<crate::DomTypeHolder> for HTMLLabelElement {
 impl VirtualMethods for HTMLLabelElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
+    }
+
+    fn bind_to_tree(&self, cx: &mut js::context::JSContext, context: &BindContext) {
+        // An atomic move into a connected shadow tree skips unbind_from_tree.
+        if context.tree_connected || context.tree_is_in_a_document_tree {
+            self.upcast::<Node>().owner_doc().invalidate_label_candidates();
+        }
+        self.super_type().unwrap().bind_to_tree(cx, context);
+    }
+
+    fn unbind_from_tree(&self, cx: &mut js::context::JSContext, context: &UnbindContext) {
+        if context.tree_is_in_a_document_tree {
+            self.upcast::<Node>().owner_doc().invalidate_label_candidates();
+        }
+        self.super_type().unwrap().unbind_from_tree(cx, context);
     }
 
     fn parse_plain_attribute(&self, name: &LocalName, value: DOMString) -> AttrValue {

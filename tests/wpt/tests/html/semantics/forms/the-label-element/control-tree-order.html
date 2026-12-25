@@ -47,4 +47,29 @@ test(t => {
   host.append(input);
   assert_array_equals(labels, []);
 }, 'Nested labels stay in tree order as explicit associations appear and disappear');
+
+test(t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  const input = host.appendChild(document.createElement('input'));
+  input.id = 'ordered-label-target';
+  const labels = input.labels;
+  assert_array_equals(labels, []);
+  const wrapper = document.createElement('div');
+  const first = wrapper.appendChild(document.createElement('label'));
+  first.htmlFor = input.id;
+  host.append(wrapper);
+  assert_array_equals(labels, [first]);
+  const second = host.appendChild(document.createElement('label'));
+  second.htmlFor = input.id;
+  assert_array_equals(labels, [first, second]);
+  host.append(wrapper);
+  assert_array_equals(labels, [second, first]);
+  second.htmlFor = 'other';
+  assert_array_equals(labels, [first]);
+  wrapper.remove();
+  assert_array_equals(labels, []);
+  input.id = 'other';
+  assert_array_equals(labels, [second]);
+}, 'Retained labels track subtree moves and reassociation without moving the control');
 </script>

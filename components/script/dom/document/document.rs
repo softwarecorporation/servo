@@ -180,6 +180,7 @@ use crate::dom::html::htmlheadelement::HTMLHeadElement;
 use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
+use crate::dom::html::htmllabelelement::HTMLLabelElement;
 use crate::dom::html::htmlmediaelement::HTMLMediaElement;
 use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult};
 use crate::dom::html::htmltitleelement::HTMLTitleElement;
@@ -421,6 +422,7 @@ pub(crate) struct Document {
     #[no_trace]
     parsed_selectors: DomRefCell<VecDeque<(String, SelectorList<SelectorImpl>)>>,
     name_map: TreeOrderedIndexMap,
+    label_candidates: DomRefCell<Option<Vec<Dom<HTMLLabelElement>>>>,
     tag_map: DomRefCell<HashMapTracedValues<LocalName, Dom<HTMLCollection>, FxBuildHasher>>,
     tagns_map: DomRefCell<HashMapTracedValues<QualName, Dom<HTMLCollection>, FxBuildHasher>>,
     classes_map: DomRefCell<HashMapTracedValues<Vec<Atom>, Dom<HTMLCollection>>>,
@@ -3945,6 +3947,7 @@ impl Document {
             id_map: TreeOrderedIndexMap::id(),
             parsed_selectors: Default::default(),
             name_map: TreeOrderedIndexMap::name(),
+            label_candidates: Default::default(),
             // https://dom.spec.whatwg.org/#concept-document-encoding
             encoding: Cell::new(encoding),
             is_html_document: is_html_document == IsHTMLDocument::HTMLDocument,
@@ -4964,6 +4967,24 @@ impl Document {
             stylesheet,
             StylesheetSetRef::Document(&mut *self.stylesheets.borrow_mut()),
         )
+    }
+
+    pub(crate) fn invalidate_label_candidates(&self) {
+        self.label_candidates.borrow_mut().take();
+    }
+
+    // Cache only tree order. Changes to `for`, duplicate IDs, input types and
+    // custom element upgrades can change the control without moving any label.
+    pub(crate) fn label_candidate(&self, index: usize) -> Option<DomRoot<HTMLLabelElement>> {
+        let mut cache = self.label_candidates.borrow_mut();
+        let labels = cache.get_or_insert_with(|| {
+            self.upcast::<Node>()
+                .traverse_preorder(ShadowIncluding::No)
+                .filter_map(DomRoot::downcast::<HTMLLabelElement>)
+                .map(|label| Dom::from_ref(&*label))
+                .collect()
+        });
+        labels.get(index).map(Dom::as_rooted)
     }
 
     pub(crate) fn get_elements_with_id(

@@ -936,19 +936,28 @@ impl HTMLElement {
         let node = self.upcast::<Node>();
         let mut ancestors = SmallVec::<[DomRoot<HTMLLabelElement>; 1]>::new();
         let mut tree = None;
+        let mut document = None;
         if self.as_element().get_id().is_some_and(|id| !id.is_empty()) {
-            let root = node.GetRootNode(&GetRootNodeOptions::empty());
-            tree = Some(root.traverse_preorder(ShadowIncluding::No));
+            if node.is_in_a_document_tree() {
+                document = Some(node.owner_doc());
+            } else {
+                let root = node.GetRootNode(&GetRootNodeOptions::empty());
+                tree = Some(root.traverse_preorder(ShadowIncluding::No));
+            }
         } else {
             // Only wrapping labels can associate without an ID. Nested labels
             // created through the DOM must still be returned outermost first.
             ancestors.extend(node.ancestors().filter_map(DomRoot::downcast::<HTMLLabelElement>));
         }
-        let explicit = tree.into_iter().flatten().filter_map(DomRoot::downcast::<HTMLLabelElement>);
+        let scoped = tree.into_iter().flatten().filter_map(DomRoot::downcast::<HTMLLabelElement>);
+        let indexed = document.into_iter().flat_map(|doc| {
+            (0..).map_while(move |index| doc.label_candidate(index))
+        });
         ancestors
             .into_iter()
             .rev()
-            .chain(explicit)
+            .chain(scoped)
+            .chain(indexed)
             .filter(move |label| label.GetControl().as_deref() == Some(self))
     }
 
