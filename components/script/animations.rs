@@ -12,6 +12,7 @@ use indexmap::IndexSet;
 use libc::c_void;
 use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::cell::DomRefCell;
+use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use serde::{Deserialize, Serialize};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::PipelineId;
@@ -44,7 +45,7 @@ use crate::dom::css::css::CSS;
 use crate::dom::event::Event;
 use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
 use crate::dom::transitionevent::TransitionEvent;
-use crate::dom::window::Window;
+use crate::dom::window::{LayoutValue, Window};
 
 #[derive(JSTraceable, MallocSizeOf)]
 struct PendingPlaybackEvent {
@@ -70,6 +71,8 @@ pub(crate) struct Animations {
     // Sample these on rendering updates without requesting a wall-clock tick.
     progress_watch: DomRefCell<IndexSet<Dom<WebAnimation>>>,
     replacement_targets: DomRefCell<IndexSet<Dom<crate::dom::types::Element>>>,
+    logical_targets: DomRefCell<IndexSet<Dom<crate::dom::types::Element>>>,
+    logical_layout: DomRefCell<Option<LayoutValue<()>>>,
 
     /// Whether or not we have animations that are running.
     has_running_animations: Cell<bool>,
@@ -94,6 +97,8 @@ impl Animations {
             playback: Default::default(),
             progress_watch: Default::default(),
             replacement_targets: Default::default(),
+            logical_targets: Default::default(),
+            logical_layout: Default::default(),
             has_running_animations: Cell::new(false),
             rooted_nodes: Default::default(),
             pending_events: Default::default(),
@@ -107,6 +112,8 @@ impl Animations {
         self.playback.borrow_mut().clear();
         self.progress_watch.borrow_mut().clear();
         self.replacement_targets.borrow_mut().clear();
+        self.logical_targets.borrow_mut().clear();
+        self.logical_layout.take();
         self.rooted_nodes.borrow_mut().clear();
         self.pending_events.borrow_mut().clear();
         self.playback_events.borrow_mut().clear();
@@ -114,6 +121,10 @@ impl Animations {
 
     pub(crate) fn has_pending_playback_events(&self) -> bool {
         !self.playback_events.borrow().is_empty() || !self.replacement_targets.borrow().is_empty()
+    }
+
+    pub(crate) fn forget_logical_target(&self, target: &crate::dom::types::Element) {
+        self.logical_targets.borrow_mut().swap_remove(&Dom::from_ref(target));
     }
 
     pub(crate) fn check_replacement(&self, window: &Window, target: &crate::dom::types::Element) {
@@ -180,6 +191,15 @@ impl Animations {
     }
 
     pub(crate) fn tick_playback(&self, window: &Window, cx: &mut js::context::JSContext) {
+        // Inherited direction or writing mode can remap a finished effect even
+        // without a mutation on its target. A forced style read may already
+        // have consumed the document's pending restyles before this tick.
+        if !self.logical_targets.borrow().is_empty() &&
+            (self.logical_layout.borrow().as_ref().and_then(|v| v.get_for_window(window)).is_none() ||
+             window.Document().restyle_reason().needs_restyle())
+        {
+            self.replacement_targets.borrow_mut().extend(self.logical_targets.take());
+        }
         if self.playback.borrow().is_empty() && self.progress_watch.borrow().is_empty()
             && self.replacement_targets.borrow().is_empty() {
             return;
@@ -204,6 +224,14 @@ impl Animations {
         let mut removed = Vec::new();
         for target in self.replacement_targets.take() {
             target.collect_replaced_animations(&mut removed);
+            if target.has_logical_overlap() && target.upcast::<Node>().is_connected() &&
+                std::ptr::eq(target.owner_document().animations(), self)
+            {
+                self.logical_targets.borrow_mut().insert(target);
+            }
+        }
+        if !self.logical_targets.borrow().is_empty() {
+            *self.logical_layout.borrow_mut() = Some(window.cache_layout_value(()));
         }
         removed.sort_unstable_by_key(|a| a.order());
         for animation in removed {

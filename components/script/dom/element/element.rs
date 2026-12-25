@@ -405,6 +405,11 @@ impl Element {
         }
     }
 
+    pub(crate) fn has_logical_overlap(&self) -> bool {
+        self.rare_data().as_ref().and_then(|data| data.animation_data.as_ref())
+            .is_some_and(|state| state.animations.len() > 1 && state.logical_overlap.get())
+    }
+
     pub(crate) fn collect_replaced_animations(&self, removed: &mut Vec<DomRoot<Animation>>) {
         use crate::dom::bindings::codegen::Bindings::AnimationBinding::{AnimationPlayState, AnimationReplaceState};
         use style::properties::LonghandIdSet;
@@ -5255,11 +5260,17 @@ impl VirtualMethods for Element {
         }
 
         self.register_current_id_and_name_attribute(cx);
+        if self.has_logical_overlap() {
+            let doc = self.owner_document();
+            doc.animations().check_replacement(doc.window(), self);
+        }
     }
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
         self.super_type().unwrap().unbind_from_tree(cx, context);
-        self.owner_document().interrupt_scroll(self.upcast());
+        let doc = self.owner_document();
+        doc.interrupt_scroll(self.upcast());
+        doc.animations().forget_logical_target(self);
 
         // Reinsertion before the next layout would otherwise restore the old
         // box's scroll position. State-preserving moves do not unbind.
