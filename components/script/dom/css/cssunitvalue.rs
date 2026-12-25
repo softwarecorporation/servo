@@ -12,6 +12,7 @@ use style::typed_om::numeric_values::NoCalcNumeric;
 use style::values::specified::NoCalcResolution;
 
 use super::cssnumericvalue::CSSNumericValue;
+use crate::dom::bindings::codegen::Bindings::CSSNumericValueBinding::CSSNumericType;
 use crate::dom::bindings::codegen::Bindings::CSSUnitValueBinding::CSSUnitValueMethods;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::num::Finite;
@@ -34,34 +35,82 @@ impl CSSUnitValue {
         value: Finite<f64>,
         unit: &str,
     ) -> Fallible<DomRoot<Self>> {
-        // Stylo's NoCalcNumeric does not include resolution, frequency or flex.
-        // These are valid CSS units even though they cannot be animation times.
-        let unit = unit.to_ascii_lowercase();
-        if !matches!(unit.as_str(), "hz" | "khz" | "fr")
-            && NoCalcNumeric::parse_unit_value(0., &unit).is_err()
-            && NoCalcResolution::parse_dimension(0., &unit).is_err()
-        {
-            return Err(Error::Type(c"Invalid CSS unit".to_owned()));
-        }
+        let unit = Self::parse_unit(unit).ok_or_else(|| Error::Type(c"Invalid CSS unit".to_owned()))?;
+        Ok(Self::from_valid_unit(cx, window, proto, value, unit))
+    }
+
+    pub(super) fn from_valid_unit(
+        cx: &mut JSContext,
+        window: &Window,
+        proto: Option<HandleObject>,
+        value: Finite<f64>,
+        unit: String,
+    ) -> DomRoot<Self> {
         let object = Self {
             numeric: CSSNumericValue::new_inherited(),
             value: Cell::new(value),
             unit,
         };
-        Ok(reflect_dom_object_with_proto_and_cx(
-            Box::new(object),
-            window,
-            proto,
-            cx,
-        ))
+        reflect_dom_object_with_proto_and_cx(Box::new(object), window, proto, cx)
+    }
+
+    pub(super) fn parse_unit(unit: &str) -> Option<String> {
+        let unit = unit.to_ascii_lowercase();
+        (matches!(unit.as_str(), "hz" | "khz" | "fr" | "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax")
+            || NoCalcNumeric::parse_unit_value(0., &unit).is_ok()
+            || NoCalcResolution::parse_dimension(0., &unit).is_ok()).then_some(unit)
+    }
+
+    /// <https://drafts.css-houdini.org/css-typed-om-1/#create-a-type>
+    pub(super) fn numeric_type(&self) -> CSSNumericType {
+        let mut result = CSSNumericType::empty();
+        match self.unit.as_str() {
+            "number" => {},
+            "percent" => result.percent = Some(1),
+            "deg" | "grad" | "rad" | "turn" => result.angle = Some(1),
+            "ms" | "s" => result.time = Some(1),
+            "hz" | "khz" => result.frequency = Some(1),
+            "dpi" | "dpcm" | "dppx" | "x" => result.resolution = Some(1),
+            "fr" => result.flex = Some(1),
+            // All remaining validated units are lengths, even when conversion
+            // to px would require a font, viewport or container.
+            _ => result.length = Some(1),
+        }
+        result
+    }
+
+    pub(super) fn convert(&self, target: &str) -> Option<Finite<f64>> {
+        // Keep WebIDL doubles throughout. Relative lengths require layout context
+        // and can only convert to themselves, even when their value is zero.
+        fn canonical(unit: &str) -> (&str, f64) {
+            match unit {
+                "in" => ("px", 96.),
+                "cm" => ("px", 96. / 2.54),
+                "mm" => ("px", 96. / 25.4),
+                "q" => ("px", 96. / 101.6),
+                "pt" => ("px", 96. / 72.),
+                "pc" => ("px", 16.),
+                "turn" => ("deg", 360.),
+                "grad" => ("deg", 0.9),
+                "rad" => ("deg", 180. / std::f64::consts::PI),
+                "s" => ("ms", 1000.),
+                "khz" => ("hz", 1000.),
+                "x" => ("dppx", 1.),
+                "dpi" => ("dppx", 1. / 96.),
+                "dpcm" => ("dppx", 2.54 / 96.),
+                _ => (unit, 1.),
+            }
+        }
+        let (from, a) = canonical(&self.unit);
+        let (to, b) = canonical(target);
+        if from != to {
+            return None;
+        }
+        Finite::new(*self.value.get() * (a / b))
     }
 
     pub(super) fn milliseconds(&self) -> Option<Finite<f64>> {
-        match self.unit.as_str() {
-            "number" | "ms" => Some(self.value.get()),
-            "s" => Finite::new(*self.value.get() * 1000.),
-            _ => None,
-        }
+        if self.unit == "number" { Some(self.value.get()) } else { self.convert("ms") }
     }
 
     pub(super) fn serialize(&self) -> DOMString {

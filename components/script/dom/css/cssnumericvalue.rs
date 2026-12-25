@@ -9,9 +9,12 @@ use script_bindings::inheritance::Castable;
 
 use super::cssstylevalue::CSSStyleValue;
 use super::cssunitvalue::CSSUnitValue;
-use crate::dom::bindings::codegen::Bindings::CSSNumericValueBinding::CSSNumericValueMethods;
+use crate::dom::bindings::codegen::Bindings::CSSNumericValueBinding::{
+    CSSNumericType, CSSNumericValueMethods,
+};
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::num::Finite;
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::USVString;
 use crate::dom::window::Window;
@@ -36,6 +39,20 @@ impl CSSNumericValue {
 }
 
 impl CSSNumericValueMethods<crate::DomTypeHolder> for CSSNumericValue {
+    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssnumericvalue-type>
+    fn Type(&self) -> CSSNumericType {
+        self.downcast::<CSSUnitValue>().unwrap().numeric_type()
+    }
+
+    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssnumericvalue-to>
+    fn To(&self, cx: &mut JSContext, unit: USVString) -> Fallible<DomRoot<CSSUnitValue>> {
+        let value = self.downcast::<CSSUnitValue>().unwrap();
+        let target = CSSUnitValue::parse_unit(&unit.0).ok_or(Error::Syntax(None))?;
+        let number = value.convert(&target)
+            .ok_or_else(|| Error::Type(c"Incompatible CSS units".to_owned()))?;
+        Ok(CSSUnitValue::from_valid_unit(cx, self.global().as_window(), None, number, target))
+    }
+
     // Simple numeric values only. Math functions require CSSMathValue objects.
     fn Parse(cx: &mut JSContext, window: &Window, text: USVString) -> Fallible<DomRoot<Self>> {
         let mut input = ParserInput::new(&text.0);

@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>CSS unit conversions preserve precision and reject context-dependent conversions</title>
+<link rel=help href="https://drafts.css-houdini.org/css-typed-om-1/#dom-cssnumericvalue-to">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+test(() => {
+  const source = new CSSUnitValue(1.25, 'x');
+  assert_equals(source.to('dppx').value, 1.25);
+  assert_equals(source.to('dpi').value, 120);
+  assert_equals(CSS.dpi(120).to('x').value, 1.25);
+  assert_equals(source.unit, 'x');
+}, 'x and dppx represent the same resolution');
+
+test(() => {
+  const value = CSS.ms(16777217);
+  const copy = value.to('MS');
+  assert_not_equals(copy, value);
+  assert_equals(copy.value, 16777217);
+  assert_equals(copy.unit, 'ms');
+  assert_equals(CSS.kHz(2.25).to('hz').value, 2250);
+  assert_equals(CSS.turn(0.125).to('deg').value, 45);
+}, 'Unit conversion uses doubles and returns independent values');
+
+test(() => {
+  assert_throws_js(TypeError, () => CSS.em(0).to('px'));
+  assert_throws_js(TypeError, () => CSS.ms(1).to('number'));
+  assert_throws_dom('SyntaxError', () => CSS.px(1).to('lemon'));
+}, 'Incompatible dimensions and invalid unit names give distinct exceptions');
+</script>

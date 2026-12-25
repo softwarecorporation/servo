@@ -12,10 +12,12 @@ use style::stylesheets::{CssRuleType, UrlExtraData};
 use style::stylist::RegisterCustomPropertyResult;
 use style_traits::ParsingMode;
 
+use super::cssunitvalue::CSSUnitValue;
 use crate::css::parser_context_for_anonymous_content;
 use crate::dom::bindings::codegen::Bindings::CSSBinding::CSSMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::window::Window;
@@ -27,7 +29,23 @@ pub(crate) struct CSS {
     reflector_: Reflector,
 }
 
+include!(concat!(env!("OUT_DIR"), "/CSSNumericFactories.rs"));
+
+macro_rules! numeric_factory {
+    ($method:ident, $unit:literal) => {
+        fn $method(
+            cx: &mut JSContext,
+            window: &Window,
+            value: Finite<f64>,
+        ) -> DomRoot<CSSUnitValue> {
+            CSSUnitValue::from_valid_unit(cx, window, None, value, $unit.to_owned())
+        }
+    };
+}
+
 impl CSSMethods<crate::DomTypeHolder> for CSS {
+    css_numeric_factories!(numeric_factory);
+
     /// <https://drafts.csswg.org/cssom/#the-css.escape()-method>
     fn Escape(_: &Window, ident: DOMString) -> Fallible<DOMString> {
         if let Some(units) = ident.wide_units() {

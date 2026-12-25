@@ -20,6 +20,7 @@ fn main() {
         "UnionTypes.rs",
         "InterfaceObjectMapPhf.rs",
         "ContentEventHandlerNames.rs",
+        "CSSNumericFactories.rs",
     ]
     .iter()
     .map(Path::new)

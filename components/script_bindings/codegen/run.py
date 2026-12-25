@@ -18,6 +18,17 @@ SCRIPT_BINDINGS_ROOT = os.path.abspath(os.path.join(SCRIPT_PATH, ".."))
 
 FILTER_PATTERN = re.compile("// skip-unless ([A-Z_]+)\n")
 
+# https://drafts.css-houdini.org/css-typed-om-1/#numeric-factory
+# Keep the WebIDL spelling: CSS.Q, CSS.Hz and CSS.kHz are case-sensitive.
+CSS_NUMERIC_FACTORIES = """
+    number percent
+    cap ch em ex ic lh rcap rch rem rex ric rlh
+    vw vh vi vb vmin vmax svw svh svi svb svmin svmax
+    lvw lvh lvi lvb lvmin lvmax dvw dvh dvi dvb dvmin dvmax
+    cqw cqh cqi cqb cqmin cqmax cm mm Q in pt pc px
+    deg grad rad turn s ms Hz kHz dpi dpcm dppx fr
+""".split()
+
 if TYPE_CHECKING:
     from configuration import Configuration
     from WebIDL import Parser
@@ -54,8 +65,14 @@ def main() -> None:
             parser.parse(contents, filename)
 
     add_css_properties_attributes(css_properties_json, parser)
+    factories = "\n".join(
+        f'  [Pref="dom_web_animations_enabled"] CSSUnitValue {unit}(double value);'
+        for unit in CSS_NUMERIC_FACTORIES
+    )
+    parser.parse(f"partial namespace CSS {{\n{factories}\n}};", "CSS_generated.webidl")
     parser_results = parser.finish()
     config = Configuration(config_file, parser_results)
+    generate_css_numeric_factories(config, out_dir)
     make_dir(os.path.join(out_dir, "Bindings"))
     make_dir(os.path.join(out_dir, "ConcreteBindings"))
 
@@ -106,6 +123,19 @@ def generate(config: Configuration, name: str, filename: str) -> None:
     code = root.define()
     with open(filename, "wb") as f:
         f.write(code.encode("utf-8"))
+
+
+def generate_css_numeric_factories(config: Configuration, out_dir: str) -> None:
+    from configuration import MakeNativeName
+
+    css = config.getDescriptor("CSS")
+    with open(os.path.join(out_dir, "CSSNumericFactories.rs"), "w", encoding="utf-8") as output:
+        output.write("macro_rules! css_numeric_factories { ($factory:ident) => {\n")
+        for unit in CSS_NUMERIC_FACTORIES:
+            method = MakeNativeName(unit)
+            css.cxMethods.append(method)
+            output.write(f'    $factory!({method}, "{unit.lower()}");\n')
+        output.write("}; }\n")
 
 
 def add_css_properties_attributes(css_properties_json: str, parser: Parser) -> None:
