@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use html5ever::local_name;
 use js::context::JSContext;
 use script_bindings::inheritance::Castable;
 
@@ -9,14 +10,18 @@ use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterData
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::RangeBinding::RangeMethods;
+use crate::dom::bindings::codegen::Bindings::TextBinding::TextMethods;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::execcommand::commands::insertparagraph::execute_insert_paragraph_command;
+use crate::dom::execcommand::contenteditable::node::split_the_parent;
 use crate::dom::execcommand::contenteditable::selection::SelectionDeletionStripWrappers;
+use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlbrelement::HTMLBRElement;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::selection::Selection;
 use crate::dom::text::Text;
 
@@ -43,7 +48,17 @@ pub(crate) fn execute_insert_text_command(
     let Some(range) = selection.active_range() else {
         return false;
     };
+    let mut crossed_link = None;
     if !range.collapsed() {
+        let start = range.start_container();
+        let end = range.end_container();
+        if !value.is_empty() && start != end {
+            crossed_link = start.inclusive_ancestors(ShadowIncluding::No)
+                .take_while(|n| n.is_editable())
+                .find(|n| n.is::<HTMLAnchorElement>())
+                .filter(|link| !link.is_inclusive_ancestor_of(&end) && link.same_editing_host(&end) &&
+                    link.downcast::<Element>().unwrap().has_attribute(&local_name!("href")));
+        }
         selection.delete_the_selection(
             cx,
             document,
@@ -162,6 +177,29 @@ pub(crate) fn execute_insert_text_command(
     }
     if has_spaces {
         node.canonicalize_whitespace(cx, offset, false);
+    }
+    // A replacement extending beyond a link keeps inline formatting, but
+    // only the surviving prefix belongs to the link.
+    if let Some(link) = crossed_link && offset == node.len() && link.is_ancestor_of(&node) {
+        if offset > length && node.GetParentNode().as_ref() == Some(&link) &&
+            let Ok(tail) = node.downcast::<Text>().unwrap().SplitText(cx, offset - length)
+        {
+            node = DomRoot::upcast(tail);
+            offset = length;
+        }
+        if offset == length {
+            let mut child = node.clone();
+            while let Some(parent) = child.GetParentNode() {
+                if parent == link {
+                    split_the_parent(cx, &[&child]);
+                    break;
+                }
+                if parent.children_count() != 1 || !parent.is_inline_node() {
+                    break;
+                }
+                child = parent;
+            }
+        }
     }
     selection.collapse_current_range(&node, offset);
     true

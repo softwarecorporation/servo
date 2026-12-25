@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Replacing a selection that starts inside a link</title>
+<link rel=help href="https://w3c.github.io/editing/docs/execCommand/#the-inserttext-command">
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<body>
+<script>
+for (const [content, offset, inside, expectedText, linkedText] of [
+  ['bar', 0, true, 'fooXbaz', 'X'],
+  ['bar', 0, false, 'fooXY', undefined],
+  ['bar', 1, false, 'foobXY', 'b'],
+  ['<img><b>bar</b>', 0, false, 'fooXY', ''],
+  ['<span contenteditable="false">x</span>bar', 0, false, 'fooxXY', 'x'],
+]) {
+  test(t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    host.contentEditable = 'true';
+    host.innerHTML = `foo<a href="/">${content}</a>baz`;
+    host.focus();
+    let start = host.querySelector('a');
+    while (start.lastChild) start = start.lastChild;
+    const selection = getSelection();
+    selection.setBaseAndExtent(start, offset, inside ? start : host.lastChild, 3);
+    assert_true(document.execCommand('insertText', false, 'X'));
+    assert_true(selection.isCollapsed);
+    if (!inside) assert_true(document.execCommand('insertText', false, 'Y'));
+    assert_equals(host.textContent, expectedText);
+    assert_equals(host.querySelector('a[href]')?.textContent, linkedText);
+    if (content.startsWith('<img>')) {
+      assert_not_equals(host.querySelector('a > img'), null);
+      assert_equals(host.querySelector(':scope > b').textContent, 'XY');
+    }
+  }, `Replace ${content} from ${offset} to the end of the ${inside ? 'link' : 'paragraph'}`);
+}
+</script>
