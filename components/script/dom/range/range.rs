@@ -1327,12 +1327,7 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         let start = self.start_container();
         let window = start.owner_window();
 
-        let client_rects = self
-            .client_rects()
-            .map(|rect| DOMRect::from_layout(cx, window.upcast(), rect))
-            .collect();
-
-        DOMRectList::new(cx, &window, client_rects)
+        DOMRectList::new(cx, &window, self.client_rects())
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-range-getboundingclientrect>

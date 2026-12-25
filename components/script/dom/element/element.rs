@@ -3594,11 +3594,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     fn GetClientRects(&self, cx: &mut JSContext) -> DomRoot<DOMRectList> {
         let win = self.owner_window();
         let raw_rects = self.upcast::<Node>().border_boxes();
-        let rects: Vec<DomRoot<DOMRect>> = raw_rects
-            .into_iter()
-            .map(|rect| DOMRect::from_layout(cx, win.upcast(), rect))
-            .collect();
-        DOMRectList::new(cx, &win, rects)
+        DOMRectList::new(cx, &win, raw_rects.into_iter())
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-getboundingclientrect>
