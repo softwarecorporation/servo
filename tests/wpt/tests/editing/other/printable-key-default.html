@@ -31,4 +31,24 @@ for (const cancel of [null, 'keydown', 'keypress', 'beforeinput']) {
     }
   }, cancel ? `Canceling ${cancel} prevents replacement` : 'A printable key replaces the selection exactly once');
 }
+
+for (const [html, offset, expected] of [
+  ['<br>', 1, 'xy'],
+  ['abc<br><br>', 2, 'abc<br>xy'],
+  ['abc<br>def', 2, 'abc<br>xydef'],
+  ['abc<br><br>def', 2, 'abc<br>xy<br>def'],
+]) {
+  promise_test(async t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    host.contentEditable = 'true';
+    host.innerHTML = html;
+    host.focus();
+    getSelection().collapse(host, offset);
+    await test_driver.send_keys(host, 'xy');
+    assert_equals(host.innerHTML, expected);
+    assert_true(getSelection().isCollapsed);
+    assert_equals(getSelection().anchorOffset, 2);
+  }, `Typing after a break in ${html} preserves visible breaks and replaces padding`);
+}
 </script>

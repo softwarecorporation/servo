@@ -27,18 +27,18 @@ pub(crate) fn execute_insert_text_command(
     selection: &Selection,
     value: DOMString,
 ) -> bool {
-    if value.str().contains('\n') {
-        for (index, line) in value.str().split('\n').enumerate() {
-            if index != 0 && !execute_insert_paragraph_command(cx, document, selection) {
-                return false;
-            }
-            if !line.is_empty()
-                && !execute_insert_text_command(cx, document, selection, line.into())
-            {
-                return false;
-            }
+    if value.contains("\n") {
+        let insert_line = |(index, line): (usize, DOMString)| {
+            (index == 0 || execute_insert_paragraph_command(cx, document, selection)) &&
+                (line.is_empty() || execute_insert_text_command(cx, document, selection, line))
+        };
+        if let Some(units) = value.wide_units() {
+            return units.split(|&unit| unit == 0x0a)
+                .map(DOMString::from_code_units)
+                .enumerate()
+                .all(insert_line);
         }
-        return true;
+        return value.str().split('\n').map(DOMString::from).enumerate().all(insert_line);
     }
     let Some(range) = selection.active_range() else {
         return false;
@@ -58,7 +58,10 @@ pub(crate) fn execute_insert_text_command(
     let Some(range) = selection.active_range() else {
         return false;
     };
-    let has_spaces = value.str().contains([' ', '\u{a0}']);
+    let has_spaces = match value.wide_units() {
+        Some(units) => units.iter().any(|&unit| matches!(unit, 0x20 | 0xa0)),
+        None => value.str().contains([' ', '\u{a0}']),
+    };
     if has_spaces {
         range
             .start_container()
@@ -103,7 +106,17 @@ pub(crate) fn execute_insert_text_command(
     }
     if !node.is::<Text>() {
         let mut children = node.children();
-        let previous = offset.checked_sub(1).and_then(|i| children.nth(i as usize));
+        let mut previous = offset.checked_sub(1).and_then(|i| children.nth(i as usize));
+        let after_break = previous.as_ref().is_some_and(|n| n.is::<HTMLBRElement>());
+        // A terminal break holds the caret on an otherwise empty line. Between
+        // two breaks, only the second is padding; keep the actual line break.
+        if after_break && offset == node.children_count() &&
+            let Some(br) = previous.as_ref().filter(|br| br.is_editable())
+        {
+            let before = br.GetPreviousSibling();
+            br.remove_self(cx);
+            previous = before;
+        }
         if let Some(text) = previous.filter(|n| n.is::<Text>()) {
             offset = text.len();
             node = text;
@@ -111,7 +124,9 @@ pub(crate) fn execute_insert_text_command(
             if next.is::<Text>() {
                 node = next;
                 offset = 0;
-            } else if next.is::<HTMLBRElement>() && node.children_count() == 1 {
+            } else if next.is::<HTMLBRElement>() && next.is_editable() &&
+                (node.children_count() == 1 || (after_break && next.GetNextSibling().is_none()))
+            {
                 next.remove_self(cx);
             }
         }

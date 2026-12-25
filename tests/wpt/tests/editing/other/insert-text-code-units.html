@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>insertText preserves DOMString code units</title>
+<link rel=help href="https://w3c.github.io/editing/docs/execCommand/#the-inserttext-command">
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<body>
+<script>
+for (const initial of ['', 'ab']) {
+  for (const value of ['\ud800', '\udc00', '\ud800 \udc00', '\udc00\ud800', '\ud800\n\udc00', '😀\ufffd']) {
+    test(t => {
+      const host = document.body.appendChild(document.createElement('div'));
+      t.add_cleanup(() => host.remove());
+      host.contentEditable = 'true';
+      host.textContent = initial;
+      host.focus();
+      const selection = getSelection();
+      const offset = initial ? 1 : 0;
+      selection.collapse(host.firstChild || host, offset);
+      assert_true(document.execCommand('insertText', false, value));
+      const expected = initial.slice(0, offset) + value.replace('\n', '') + initial.slice(offset);
+      assert_equals(host.textContent, expected);
+      assert_true(selection.isCollapsed);
+      assert_equals(selection.anchorOffset, value.includes('\n') ? 1 : offset + value.length);
+    }, `Insert ${JSON.stringify(value)} into ${JSON.stringify(initial)} without replacing code units`);
+  }
+}
+</script>
