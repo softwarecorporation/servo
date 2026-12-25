@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Document interfaces survive creation and cloning</title>
+<link rel=help href="https://html.spec.whatwg.org/multipage/dom.html#htmldocument">
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<script>
+for (const [name, create, type] of [
+  ['navigation', () => document, HTMLDocument],
+  ['createHTMLDocument', () => document.implementation.createHTMLDocument(), HTMLDocument],
+  ['HTML parser', () => new DOMParser().parseFromString('<p>', 'text/html'), HTMLDocument],
+  ['createDocument', () => document.implementation.createDocument(null, 'root'), XMLDocument],
+  ['Document constructor', () => new Document(), Document],
+]) {
+  test(() => {
+    const doc = create();
+    for (const value of [doc, doc.cloneNode(false)]) {
+      assert_true(value instanceof Document);
+      assert_equals(Object.getPrototypeOf(value), type.prototype);
+      assert_equals(value.createElement('p').ownerDocument, value);
+    }
+  }, name + ' and its shallow clone use the corresponding document interface');
+}
+</script>

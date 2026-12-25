@@ -173,6 +173,7 @@ use crate::dom::html::htmlareaelement::HTMLAreaElement;
 use crate::dom::html::htmlbaseelement::HTMLBaseElement;
 use crate::dom::html::htmlbodyelement::HTMLBodyElement;
 use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
+use crate::dom::html::htmldocument::HTMLDocument;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlembedelement::HTMLEmbedElement;
 use crate::dom::html::htmlformelement::{FormControl, FormControlElementHelpers, HTMLFormElement};
@@ -4275,40 +4276,59 @@ impl Document {
         image_cache: StdArc<dyn ImageCache>,
     ) -> DomRoot<Document> {
         let timeline = DocumentTimeline::new(cx, window);
-        let document = reflect_dom_object_with_proto_and_cx(
-            Box::new(Document::new_inherited(
-                window,
-                has_browsing_context,
-                url,
-                about_base_url,
-                origin,
-                doctype,
-                content_type,
-                last_modified,
-                activity,
-                source,
-                doc_loader,
-                referrer,
-                status_code,
-                canceller,
-                is_initial_about_blank,
-                allow_declarative_shadow_roots,
-                inherited_insecure_requests_policy,
-                has_trustworthy_ancestor_origin,
-                custom_element_reaction_stack,
-                creation_sandboxing_flag_set,
-                &timeline,
-                pipeline_id,
-                image_cache,
-            )),
+        let document = Document::new_inherited(
             window,
-            proto,
-            cx,
+            has_browsing_context,
+            url,
+            about_base_url,
+            origin,
+            doctype,
+            content_type,
+            last_modified,
+            activity,
+            source,
+            doc_loader,
+            referrer,
+            status_code,
+            canceller,
+            is_initial_about_blank,
+            allow_declarative_shadow_roots,
+            inherited_insecure_requests_policy,
+            has_trustworthy_ancestor_origin,
+            custom_element_reaction_stack,
+            creation_sandboxing_flag_set,
+            &timeline,
+            pipeline_id,
+            image_cache,
         );
-        {
-            let node = document.upcast::<Node>();
-            node.set_owner_doc(&document);
-        }
+        Self::reflect_document(cx, window, document, proto, false)
+    }
+
+    fn reflect_document(
+        cx: &mut JSContext,
+        window: &Window,
+        document: Document,
+        proto: Option<HandleObject>,
+        xml: bool,
+    ) -> DomRoot<Document> {
+        let document = if document.is_html_document {
+            DomRoot::upcast::<Document>(reflect_dom_object_with_proto_and_cx(
+                Box::new(HTMLDocument::from_document(document)),
+                window,
+                proto,
+                cx,
+            ))
+        } else if xml {
+            DomRoot::upcast::<Document>(reflect_dom_object_with_proto_and_cx(
+                Box::new(XMLDocument::from_document(document)),
+                window,
+                proto,
+                cx,
+            ))
+        } else {
+            reflect_dom_object_with_proto_and_cx(Box::new(document), window, proto, cx)
+        };
+        document.upcast::<Node>().set_owner_doc(&document);
         document
     }
 
@@ -4344,18 +4364,7 @@ impl Document {
             self.pipeline_id(),
             self.image_cache(),
         );
-        let document = if self.is::<XMLDocument>() {
-            DomRoot::upcast::<Document>(reflect_dom_object_with_proto_and_cx(
-                Box::new(XMLDocument::from_document(copy)),
-                window,
-                None,
-                cx,
-            ))
-        } else {
-            reflect_dom_object_with_proto_and_cx(Box::new(copy), window, None, cx)
-        };
-        document.upcast::<Node>().set_owner_doc(&document);
-        document
+        Self::reflect_document(cx, window, copy, None, self.is::<XMLDocument>())
     }
 
     pub(crate) fn get_redirect_count(&self) -> u16 {
