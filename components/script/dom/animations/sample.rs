@@ -35,6 +35,7 @@ pub(crate) struct Keyframes {
     pub(super) entries: Vec<Keyframe>,
     #[ignore_malloc_size_of = "Inline bitset"]
     pub(crate) properties: LonghandIdSet,
+    sparse_tracks: Vec<Vec<usize>>,
     needs_target_style: bool,
 }
 
@@ -42,10 +43,14 @@ impl Keyframes {
     pub(super) fn new(entries: Vec<Keyframe>) -> Self {
         let mut properties = LonghandIdSet::new();
         let mut needs_target_style = false;
+        let mut counts = std::collections::HashMap::new();
         for frame in &entries {
             for declaration in frame.declarations.declarations() {
                 if let PropertyDeclarationId::Longhand(id) = declaration.id() {
                     properties.insert(id);
+                    if entries.len() >= 32 {
+                        *counts.entry(id).or_insert(0usize) += 1;
+                    }
                 }
                 needs_target_style |= match declaration {
                     PropertyDeclaration::LineHeight(_) => true,
@@ -59,7 +64,27 @@ impl Keyframes {
                 };
             }
         }
-        Self { entries, properties, needs_target_style }
+        // Keep short effects allocation-free. Index only sparse tracks, in
+        // property iteration order, so dense effects share the offset search.
+        let mut sparse_tracks = Vec::new();
+        let mut slots = std::collections::HashMap::new();
+        for (slot, property) in properties.iter().enumerate() {
+            if let Some(&count) = counts.get(&property) && count <= entries.len() / 4 {
+                slots.insert(property, slot);
+                sparse_tracks.resize_with(slot + 1, Vec::new);
+                sparse_tracks[slot].reserve_exact(count);
+            }
+        }
+        if !slots.is_empty() {
+            for (index, frame) in entries.iter().enumerate() {
+                for declaration in frame.declarations.declarations() {
+                    if let PropertyDeclarationId::Longhand(id) = declaration.id() && let Some(&slot) = slots.get(&id) {
+                        sparse_tracks[slot].push(index);
+                    }
+                }
+            }
+        }
+        Self { entries, properties, sparse_tracks, needs_target_style }
     }
 }
 
@@ -112,12 +137,13 @@ impl SampledEffect {
             ContainerSizeQuery::none(),
         );
         let split = self.frames.entries.partition_point(|frame| frame.computed_offset <= self.progress);
-        for property in self.frames.properties.iter() {
+        for (slot, property) in self.frames.properties.iter().enumerate() {
             let id = PropertyDeclarationId::Longhand(property);
             // Both endpoints see the same lower stack, never the previous tick.
             let underlying = || values.get(&id.to_owned()).cloned()
                 .or_else(|| AnimationValue::from_computed_values(id, base_style()));
-            if let Some(value) = self.sample(id, split, &mut context, parent, initial, underlying) {
+            let track = self.frames.sparse_tracks.get(slot).map(Vec::as_slice).unwrap_or_default();
+            if let Some(value) = self.sample(id, split, track, &mut context, parent, initial, underlying) {
                 values.insert(id.to_owned(), value);
             }
         }
@@ -127,6 +153,7 @@ impl SampledEffect {
         &self,
         id: PropertyDeclarationId,
         split: usize,
+        track: &[usize],
         context: &mut Context,
         parent: &ComputedValues,
         initial: &ComputedValues,
@@ -135,8 +162,13 @@ impl SampledEffect {
         // Find neighbors in this property's track, not the union of offsets.
         // At a repeated offset the last declaration starts the outgoing interval.
         let frames = &self.frames.entries;
-        let mut left = frames[..split].iter().rev().filter(|f| f.declarations.contains(id));
-        let mut right = frames[split..].iter().filter(|f| f.declarations.contains(id));
+        let (before, after) = track.split_at(track.partition_point(|i| *i < split));
+        let scan = if track.is_empty() { frames.as_slice() } else { &[] };
+        let (start, end) = scan.split_at(split.min(scan.len()));
+        let mut left = before.iter().rev().map(|&i| &frames[i])
+            .chain(start.iter().rev().filter(|f| f.declarations.contains(id)));
+        let mut right = after.iter().map(|&i| &frames[i])
+            .chain(end.iter().filter(|f| f.declarations.contains(id)));
         // A missing boundary is a neutral additive keyframe with linear easing.
         let opacity = id == PropertyDeclarationId::Longhand(LonghandId::Opacity);
         let list = matches!(id, PropertyDeclarationId::Longhand(LonghandId::Filter | LonghandId::BoxShadow));

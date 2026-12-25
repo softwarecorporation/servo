@@ -1,0 +1,31 @@
+<!doctype html>
+<title>Property-specific animation intervals survive repeated offsets and replacement</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  const a = target.animate([], {duration: 1024, fill: 'both'});
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  const style = getComputedStyle(target);
+  for (const n of [8, 64, 256, 16]) {
+    const frames = Array.from({length: n + 1}, (_, i) => ({offset: i/n, opacity: i/n}));
+    frames[0].marginLeft = '0px';
+    frames[n/2].marginLeft = '64px';
+    frames[n].marginLeft = '192px';
+    frames[0].marginTop = '128px';
+    frames[n].marginTop = '0px';
+    frames.splice(n/2 + 1, 0, {offset: 0.5, marginLeft: '128px'});
+    a.effect.setKeyframes(frames);
+    for (const [time, left] of [[768,160],[256,32],[512,128],[0,0],[1024,192],[256,32]]) {
+      a.currentTime = time;
+      assert_equals(style.marginLeft, left + 'px', `left at ${time} of ${n}`);
+      assert_equals(style.marginTop, (128 - time/8) + 'px');
+      assert_equals(+style.opacity, time/1024);
+    }
+  }
+}, 'A repeated offset selects the outgoing value only on its own track, even after backward seeks');
+</script>
