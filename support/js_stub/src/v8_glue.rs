@@ -330,14 +330,18 @@ pub(crate) fn set_string(mut rval: jsapi::MutableHandleValue, text: &str) {
     }
 }
 
-pub fn set_utf16_string(mut rval: jsapi::MutableHandleValue, units: &[u16]) {
+pub fn set_utf16_string<'a>(
+    mut rval: jsapi::MutableHandleValue,
+    units: impl Into<std::borrow::Cow<'a, [u16]>>,
+) {
+    let units = units.into();
     let slot = RETURN_SLOT.get();
     if !rval.ptr.is_null() && rval.ptr == slot.ptr {
         RETURN_SLOT.set(ReturnSlot { touched_strings: true, ..slot });
-        RETURN_STRING.set(Some(CallbackString::Utf16(units.to_vec())));
+        RETURN_STRING.set(Some(CallbackString::Utf16(units.into_owned())));
         rval.set(jsapi::JSVal::from_string(ptr::null()));
     } else {
-        rval.set(jsapi::JSVal::from_string(intern_utf16(units).as_ptr()));
+        rval.set(jsapi::JSVal::from_string(intern_utf16(&units).as_ptr()));
     }
 }
 

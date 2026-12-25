@@ -4473,6 +4473,12 @@ class CGGetterCall(CGPerSignatureCall):
                                     nativeMethodName, attr.isStatic(), descriptor,
                                     attr, getter=True)
 
+    def wrap_return_value(self) -> str:
+        if self.returnType and self.returnType.isDOMString() and not self.returnType.nullable():
+            return ("result.into_jsval(cx.raw_cx(), MutableHandleValue::from_raw(args.rval()));\n"
+                    "return true;")
+        return super().wrap_return_value()
+
 
 class FakeArgument():
     """

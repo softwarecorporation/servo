@@ -284,6 +284,18 @@ impl DOMString {
         Default::default()
     }
 
+    /// Move a getter's owned code units into the callback instead of cloning them.
+    ///
+    /// # Safety
+    /// The context and result handle must be valid for `ToJSValConvertible::to_jsval`.
+    pub unsafe fn into_jsval(mut self, cx: *mut RawJSContext, rval: MutableHandleValue) {
+        if let DOMStringType::Wide(units) = self.0.get_mut() {
+            v8_glue::set_utf16_string(rval, std::mem::take(units));
+        } else {
+            unsafe { self.to_jsval(cx, rval) };
+        }
+    }
+
     /// Keep V8 strings in the bridge's interner until a caller needs UTF-8.
     pub fn from_js_string(
         cx: &mut JSContext,
