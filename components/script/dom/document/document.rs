@@ -170,6 +170,7 @@ use crate::dom::html::htmlallcollection::HTMLAllCollection;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlareaelement::HTMLAreaElement;
 use crate::dom::html::htmlbaseelement::HTMLBaseElement;
+use crate::dom::html::htmlbodyelement::HTMLBodyElement;
 use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlembedelement::HTMLEmbedElement;
@@ -1642,7 +1643,7 @@ impl Document {
 
     pub(crate) fn get_body_attribute(&self, local_name: &LocalName) -> DOMString {
         match self.GetBody() {
-            Some(ref body) if body.is_body_element() => {
+            Some(ref body) if body.is::<HTMLBodyElement>() => {
                 body.upcast::<Element>().get_string_attribute(local_name)
             },
             _ => DOMString::new(),
@@ -1655,7 +1656,7 @@ impl Document {
         local_name: &LocalName,
         value: DOMString,
     ) {
-        if let Some(ref body) = self.GetBody().filter(|elem| elem.is_body_element()) {
+        if let Some(ref body) = self.GetBody().filter(|elem| elem.is::<HTMLBodyElement>()) {
             let body = body.upcast::<Element>();
             let value = body.parse_attribute(&ns!(), local_name, value);
             body.set_attribute(cx, local_name, value);
@@ -6517,6 +6518,30 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     /// <https://html.spec.whatwg.org/multipage/#dom-document-fgcolor>
     fn SetFgColor(&self, cx: &mut JSContext, value: DOMString) {
         self.set_body_attribute(cx, &local_name!("text"), value)
+    }
+
+    fn LinkColor(&self) -> DOMString {
+        self.get_body_attribute(&local_name!("link"))
+    }
+
+    fn SetLinkColor(&self, cx: &mut JSContext, value: DOMString) {
+        self.set_body_attribute(cx, &local_name!("link"), value)
+    }
+
+    fn VlinkColor(&self) -> DOMString {
+        self.get_body_attribute(&local_name!("vlink"))
+    }
+
+    fn SetVlinkColor(&self, cx: &mut JSContext, value: DOMString) {
+        self.set_body_attribute(cx, &local_name!("vlink"), value)
+    }
+
+    fn AlinkColor(&self) -> DOMString {
+        self.get_body_attribute(&local_name!("alink"))
+    }
+
+    fn SetAlinkColor(&self, cx: &mut JSContext, value: DOMString) {
+        self.set_body_attribute(cx, &local_name!("alink"), value)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-tree-accessors:dom-document-nameditem-filter>

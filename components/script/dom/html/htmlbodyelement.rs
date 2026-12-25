@@ -67,6 +67,13 @@ impl HTMLBodyElementMethods<crate::DomTypeHolder> for HTMLBodyElement {
     // https://html.spec.whatwg.org/multipage/#dom-body-text
     make_legacy_color_setter!(SetText, "text");
 
+    make_getter!(Link, "link");
+    make_legacy_color_setter!(SetLink, "link");
+    make_getter!(VLink, "vlink");
+    make_legacy_color_setter!(SetVLink, "vlink");
+    make_getter!(ALink, "alink");
+    make_legacy_color_setter!(SetALink, "alink");
+
     // https://html.spec.whatwg.org/multipage/#dom-body-background
     make_getter!(Background, "background");
 
@@ -134,7 +141,8 @@ impl VirtualMethods for HTMLBodyElement {
 
     fn parse_plain_attribute(&self, name: &LocalName, value: DOMString) -> AttrValue {
         match *name {
-            local_name!("bgcolor") | local_name!("text") => {
+            local_name!("bgcolor") | local_name!("text") | local_name!("link") |
+            local_name!("vlink") | local_name!("alink") => {
                 AttrValue::from_legacy_color(value.into())
             },
             _ => self
