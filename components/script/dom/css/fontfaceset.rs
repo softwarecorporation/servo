@@ -10,6 +10,7 @@ use cssparser::{Parser, ParserInput};
 use dom_struct::dom_struct;
 use fonts::{FontMatchDistanceMethod, LowercaseFontFamilyName};
 use js::context::JSContext;
+use layout_api::QueryMsg;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::FontFaceBinding::{
     FontFaceLoadStatus, FontFaceMethods,
@@ -207,10 +208,15 @@ impl FontFaceSet {
             return;
         }
         let entries = self.set_entries.borrow();
+        let mut loaded = HashMap::new();
         let pending = entries
             .iter()
             .enumerate()
             .filter_map(|(index, face)| {
+                if let Some(id) = face.template_id() {
+                    loaded.insert(id, index as u64);
+                    return None;
+                }
                 if !matches!(
                     face.Status(),
                     FontFaceLoadStatus::Unloaded | FontFaceLoadStatus::Loading
@@ -220,7 +226,7 @@ impl FontFaceSet {
                 Some((index as u64, face.family_key()?, face.layout_descriptor()))
             })
             .collect();
-        context.replace_pending_script_fonts(pending);
+        context.replace_pending_script_fonts(pending, loaded);
     }
 
     pub(crate) fn load_requested_faces(&self, cx: &mut JSContext, context: &fonts::FontContext) {
@@ -528,6 +534,16 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-ready>
     fn Ready(&self) -> Rc<Promise> {
         self.ensure_current();
+        // Newly inserted text may need a face before the next rendering update.
+        // Only a settled promise can be replaced by that layout pass.
+        if let Some(document) = &self.document &&
+            self.promise.borrow().is_fulfilled() &&
+            !self.set_entries.borrow().is_empty() &&
+            document.restyle_reason().needs_restyle() &&
+            document.is_fully_active()
+        {
+            document.window().layout_reflow(QueryMsg::FlushForUpdateTheRenderingQuery);
+        }
         self.promise.borrow().clone()
     }
 

@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Font readiness accounts for pending layout without an explicit geometry read</title>
+<link rel="help" href="https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-ready">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const kind of ['CSS', 'script']) {
+  promise_test(async t => {
+    const fonts = document.fonts;
+    const previous = fonts.ready;
+    await previous;
+    const family = kind + 'ReadyFamily';
+    const source = `url(/fonts/Ahem.ttf?ready=${kind})`;
+    if (kind === 'CSS') {
+      const style = document.createElement('style');
+      style.textContent = `@font-face {font-family: ${family}; src: ${source}}`;
+      document.head.append(style);
+      t.add_cleanup(() => style.remove());
+    } else {
+      const face = new FontFace(family, source);
+      fonts.add(face);
+      t.add_cleanup(() => { fonts.delete(face); });
+    }
+    assert_equals(fonts.ready, previous, 'Registration alone does not start loading');
+    const span = document.createElement('span');
+    span.style.font = `40px ${family}, monospace`;
+    span.textContent = 'iiii';
+    document.body.append(span);
+    t.add_cleanup(() => span.remove());
+    const current = fonts.ready;
+    assert_not_equals(current, previous, 'Inserted text requires a new loading cycle');
+    assert_equals(await current, fonts);
+    assert_equals(span.offsetWidth, 160);
+    assert_equals(fonts.ready, current);
+  }, `${kind} face: ready waits for newly inserted text before returning a fulfilled promise`);
+}
+</script>

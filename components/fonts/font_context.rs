@@ -97,6 +97,7 @@ impl PendingScriptFont {
 struct PendingScriptFonts {
     #[conditional_malloc_size_of]
     families: HashMap<LowercaseFontFamilyName, Vec<Arc<PendingScriptFont>>>,
+    loaded_order: HashMap<Uuid, u64>,
     #[conditional_malloc_size_of]
     demands: Arc<Mutex<Vec<u64>>>,
 }
@@ -230,6 +231,7 @@ impl FontContext {
     pub fn replace_pending_script_fonts(
         &self,
         faces: Vec<(u64, LowercaseFontFamilyName, FontTemplateDescriptor)>,
+        loaded_order: HashMap<Uuid, u64>,
     ) {
         let demands = Arc::new(Mutex::new(Vec::new()));
         let mut families = HashMap::<_, Vec<_>>::new();
@@ -246,7 +248,11 @@ impl FontContext {
         }
         // Old groups keep their old queue, so their indices cannot leak into
         // the new snapshot even if those groups outlive this replacement.
-        *self.pending_script_fonts.lock() = PendingScriptFonts { families, demands };
+        *self.pending_script_fonts.lock() = PendingScriptFonts {
+            families,
+            loaded_order,
+            demands,
+        };
         self.resolved_font_groups.write().clear();
     }
 
@@ -262,7 +268,7 @@ impl FontContext {
 
     /// Called only while initializing FontGroupFamily.members. Rank loaded and
     /// pending web faces together before checking coverage. None retains the
-    /// normal matching path for families without pending faces.
+    /// normal matching path for families without competing script faces.
     pub(crate) fn matching_script_font_candidates(
         &self,
         descriptor_to_match: &FontDescriptor,
@@ -275,19 +281,20 @@ impl FontContext {
             return None;
         };
         let family = LowercaseFontFamilyName::from(name.name.clone());
-        let pending = self
-            .pending_script_fonts
-            .lock()
-            .families
-            .get(&family)?
-            .clone();
-        let loaded = self
-            .web_fonts
-            .read()
+        let snapshot = self.pending_script_fonts.lock();
+        let pending = snapshot.families.get(&family);
+        if pending.is_none() && snapshot.loaded_order.len() < 2 {
+            return None;
+        }
+        let web_fonts = self.web_fonts.read();
+        let loaded = web_fonts
             .families
             .get(&family)
-            .map(|templates| templates.find_for_descriptor(None))
+            .map(|family| family.templates.as_slice())
             .unwrap_or_default();
+        if pending.is_none() && loaded.len() < 2 {
+            return None;
+        }
         let mut best = (f32::INFINITY, f32::INFINITY, f32::INFINITY);
         let mut candidates = Vec::new();
         let distance = |descriptor: &FontTemplateDescriptor| {
@@ -302,9 +309,16 @@ impl FontContext {
             )
         };
         for candidate in loaded
-            .into_iter()
+            .iter()
+            .cloned()
             .map(ScriptFontCandidate::Loaded)
-            .chain(pending.into_iter().map(ScriptFontCandidate::Pending))
+            .chain(
+                pending
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .map(ScriptFontCandidate::Pending),
+            )
         {
             let distance = match &candidate {
                 ScriptFontCandidate::Loaded(template) => distance(&template.borrow().descriptor),
@@ -318,6 +332,17 @@ impl FontContext {
                 candidates.push(candidate);
             }
         }
+        // Overlapping faces are tried in reverse registration order, even when
+        // their downloads finished in a different order (CSS Fonts §5.2).
+        candidates.sort_by_key(|candidate| {
+            std::cmp::Reverse(match candidate {
+                ScriptFontCandidate::Loaded(template) => template
+                    .borrow()
+                    .script_face_id
+                    .and_then(|id| snapshot.loaded_order.get(&id).copied()),
+                ScriptFontCandidate::Pending(face) => Some(face.id),
+            })
+        });
         Some(candidates)
     }
 

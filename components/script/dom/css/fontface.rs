@@ -397,6 +397,10 @@ impl FontFace {
         self.template.borrow().clone()
     }
 
+    pub(super) fn template_id(&self) -> Option<uuid::Uuid> {
+        self.template.borrow().as_ref()?.1.script_face_id
+    }
+
     pub(super) fn detach(&self, set: &FontFaceSet, context: Option<&FontContext>) {
         self.font_face_sets
             .borrow_mut()
