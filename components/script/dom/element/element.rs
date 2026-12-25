@@ -386,14 +386,20 @@ impl Element {
     }
 
     pub(crate) fn set_animation_relevance(&self, animation: &Animation, relevant: bool) {
-        if !relevant && self.rare_data().is_none() {
+        if !relevant && self.rare_data().as_ref().is_none_or(|d| d.animation_data.is_none()) {
             return;
         }
         let mut data = self.ensure_rare_data();
-        let list = &mut data.animations;
+        let state = data.animation_data.get_or_insert_default();
+        let list = &mut state.animations;
         match (list.binary_search_by_key(&animation.order(), |a| a.order()), relevant) {
             (Err(i), true) => list.insert(i, Dom::from_ref(animation)),
-            (Ok(i), false) => { list.remove(i); },
+            (Ok(i), false) => {
+                list.remove(i);
+                if list.is_empty() && state.samples.is_empty() {
+                    data.animation_data = None;
+                }
+            },
             _ => {},
         }
     }
@@ -403,7 +409,7 @@ impl Element {
         use style::properties::LonghandIdSet;
 
         let data = self.rare_data();
-        let Some(data) = data.as_ref() else { return };
+        let Some(data) = data.as_ref().and_then(|d| d.animation_data.as_ref()) else { return };
         if data.animations.len() < 2 { return; }
         let mut covered = rustc_hash::FxHashMap::default();
         for animation in data.animations.iter().rev() {
@@ -433,7 +439,7 @@ impl Element {
         for node in root.traverse_preorder(ShadowIncluding::No).take(if subtree { usize::MAX } else { 1 }) {
             let Some(element) = node.downcast::<Element>() else { continue };
             let data = element.rare_data();
-            let Some(data) = data.as_ref() else { continue };
+            let Some(data) = data.as_ref().and_then(|d| d.animation_data.as_ref()) else { continue };
             for animation in &data.animations {
                 if !subtree || pseudo.is_some() {
                     let Some(effect) = animation.GetEffect() else { continue };
@@ -450,8 +456,9 @@ impl Element {
     }
 
     pub(crate) fn publish_sample(&self, order: u64, effect: Option<crate::dom::animations::sample::SampledEffect>) {
-        if effect.is_none() && self.rare_data().is_none() { return; }
-        let mut data = self.ensure_rare_data();
+        let mut rare = self.rare_data_mut();
+        let Some(owner) = rare.as_mut() else { return };
+        let Some(data) = owner.animation_data.as_mut() else { return };
         let slot = data.samples.binary_search_by_key(&order, |s| s.order);
         let affects_pseudo = effect.as_ref().is_some_and(|s| s.pseudo.is_some()) ||
             slot.is_ok_and(|i| data.samples[i].pseudo.is_some());
@@ -464,7 +471,10 @@ impl Element {
         if affects_pseudo {
             *data.animated_pseudos.borrow_mut() = Default::default();
         }
-        drop(data);
+        if data.samples.is_empty() && data.animations.is_empty() {
+            owner.animation_data = None;
+        }
+        drop(rare);
         // Stylo compares underlying styles, so it cannot see the layout overlay change
         // (including the removal of the last sample from an old target).
         self.node.dirty(if affects_pseudo {
@@ -484,7 +494,7 @@ impl Element {
 
     pub(crate) fn clean_up_style_data(&self) {
         self.style_data.borrow_mut().take();
-        if let Some(data) = self.rare_data().as_ref() {
+        if let Some(data) = self.rare_data().as_ref().and_then(|d| d.animation_data.as_ref()) {
             *data.animated_pseudos.borrow_mut() = Default::default();
         }
     }
@@ -1717,13 +1727,13 @@ impl<'dom> LayoutDom<'dom, Element> {
     #[expect(unsafe_code)]
     pub(crate) fn animation_samples(self) -> &'dom [crate::dom::animations::sample::SampledEffect] {
         let data = unsafe { self.unsafe_get().rare_data.borrow_for_layout() };
-        data.as_ref().map_or(&[], |d| d.samples.as_slice())
+        data.as_ref().and_then(|d| d.animation_data.as_ref()).map_or(&[], |d| d.samples.as_slice())
     }
 
     #[expect(unsafe_code)]
     pub(crate) fn animated_pseudos(self) -> Option<&'dom atomic_refcell::AtomicRefCell<style::data::EagerPseudoStyles>> {
         let data = unsafe { self.unsafe_get().rare_data.borrow_for_layout() };
-        data.as_ref().map(|d| &d.animated_pseudos)
+        data.as_ref().and_then(|d| d.animation_data.as_ref()).map(|d| &d.animated_pseudos)
     }
 
     #[expect(unsafe_code)]

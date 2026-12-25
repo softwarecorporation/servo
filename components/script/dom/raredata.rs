@@ -68,9 +68,7 @@ pub(crate) struct NodeRareData {
 
 #[derive(Default, JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
-pub(crate) struct ElementRareData {
-    /// A retained scroll tree may still have an offset for this element.
-    pub(crate) was_scrolled: bool,
+pub(crate) struct ElementAnimations {
     #[no_trace]
     pub(crate) samples: Vec<crate::dom::animations::sample::SampledEffect>,
     /// Relevant effects can outlive playback or have no sampled properties.
@@ -79,6 +77,14 @@ pub(crate) struct ElementRareData {
     #[no_trace]
     #[ignore_malloc_size_of = "Shared computed styles"]
     pub(crate) animated_pseudos: atomic_refcell::AtomicRefCell<style::data::EagerPseudoStyles>,
+}
+
+#[derive(Default, JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+pub(crate) struct ElementRareData {
+    /// A retained scroll tree may still have an offset for this element.
+    pub(crate) was_scrolled: bool,
+    pub(crate) animation_data: Option<Box<ElementAnimations>>,
     pub(crate) tag_collections: Vec<(DOMString, Dom<HTMLCollection>)>,
     /// <https://dom.spec.whatwg.org/#dom-element-shadowroot>
     /// The ShadowRoot this element is host of.
