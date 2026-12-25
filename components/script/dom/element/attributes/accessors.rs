@@ -39,6 +39,13 @@ impl Element {
         })
     }
 
+    pub(crate) fn get_float_attribute(&self, name: &LocalName) -> Option<f64> {
+        self.with_attribute(&ns!(), name, |attr| {
+            script_bindings::domstring::parse_floating_point_number(&attr.value())
+        })
+        .flatten()
+    }
+
     pub(crate) fn get_int_attribute(&self, local_name: &LocalName, default: i32) -> i32 {
         self.with_attribute(&ns!(), local_name, |attribute| {
             if let AttrValue::Int(_, value) = *attribute.value() {

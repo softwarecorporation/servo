@@ -2,13 +2,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::Ref;
+use std::cell::{Cell, Ref};
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, QualName, local_name, ns};
 use js::context::JSContext;
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
+use stylo_dom::ElementState;
 
 use crate::dom::bindings::codegen::Bindings::HTMLProgressElementBinding::HTMLProgressElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
@@ -37,6 +38,7 @@ pub(crate) struct HTMLProgressElement {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct ShadowTree {
     progress_bar: Dom<Element>,
+    position: Cell<Option<f64>>,
 }
 
 impl HTMLProgressElement {
@@ -46,7 +48,12 @@ impl HTMLProgressElement {
         document: &Document,
     ) -> HTMLProgressElement {
         HTMLProgressElement {
-            htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
+            htmlelement: HTMLElement::new_inherited_with_state(
+                ElementState::INDETERMINATE,
+                local_name,
+                prefix,
+                document,
+            ),
             labels_node_list: MutNullableDom::new(None),
             shadow_tree: Default::default(),
         }
@@ -89,6 +96,7 @@ impl HTMLProgressElement {
 
         let _ = self.shadow_tree.borrow_mut().insert(ShadowTree {
             progress_bar: progress_bar.as_traced(),
+            position: Cell::new(None),
         });
         self.upcast::<Node>()
             .dirty(crate::dom::node::NodeDamage::Other);
@@ -104,11 +112,34 @@ impl HTMLProgressElement {
             .expect("UA shadow tree was not created")
     }
 
-    /// Update the visual width of bar
+    fn value_for_max(&self, max: f64) -> f64 {
+        self.upcast::<Element>()
+            .get_float_attribute(&local_name!("value"))
+            .unwrap_or(0.0)
+            .clamp(0.0, max)
+    }
+
     fn update_state(&self, cx: &mut JSContext) {
+        let element = self.upcast::<Element>();
+        element.set_state(
+            ElementState::INDETERMINATE,
+            !element.has_attribute(&local_name!("value")),
+        );
+        if !element.is_connected() {
+            return;
+        }
         let shadow_tree = self.shadow_tree(cx);
-        let position = (*self.Value() / *self.Max()) * 100.0;
-        let style = format!("width:{position}%;height:100%;background-color:#7a3");
+        let position = self.Position().max(0.0);
+        if let Some(previous) = shadow_tree.position.replace(Some(position)) {
+            if previous != position {
+                shadow_tree.progress_bar.set_fill_width(cx, position);
+            }
+            return;
+        }
+        let style = format!(
+            "width:{}%;height:100%;background-color:#7a3",
+            position * 100.0
+        );
 
         shadow_tree
             .progress_bar
@@ -122,22 +153,7 @@ impl HTMLProgressElementMethods<crate::DomTypeHolder> for HTMLProgressElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-progress-value>
     fn Value(&self) -> Finite<f64> {
-        // In case of missing `value`, parse error, or negative `value`, `value` should be
-        // interpreted as 0.  As `get_string_attribute` returns an empty string in case the
-        // attribute is missing, this case is handeled as the default of the `map_or` function.
-        //
-        // It is safe to wrap the number coming from `parse_floating_point_number` as it will
-        // return Err on inf and nan
-        self.upcast::<Element>()
-            .get_string_attribute(&local_name!("value"))
-            .parse_floating_point_number()
-            .map_or(Finite::wrap(0.0), |v| {
-                if v < 0.0 {
-                    Finite::wrap(0.0)
-                } else {
-                    Finite::wrap(v.min(*self.Max()))
-                }
-            })
+        Finite::wrap(self.value_for_max(*self.Max()))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-progress-value>
@@ -151,19 +167,12 @@ impl HTMLProgressElementMethods<crate::DomTypeHolder> for HTMLProgressElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-progress-max>
     fn Max(&self) -> Finite<f64> {
-        // In case of missing `max`, parse error, or negative `max`, `max` should be interpreted as
-        // 1.0. As `get_string_attribute` returns an empty string in case the attribute is missing,
-        // these cases are handeled by `map_or`
-        self.upcast::<Element>()
-            .get_string_attribute(&local_name!("max"))
-            .parse_floating_point_number()
-            .map_or(Finite::wrap(1.0), |m| {
-                if m <= 0.0 {
-                    Finite::wrap(1.0)
-                } else {
-                    Finite::wrap(m)
-                }
-            })
+        Finite::wrap(
+            self.upcast::<Element>()
+                .get_float_attribute(&local_name!("max"))
+                .filter(|max| *max > 0.0)
+                .unwrap_or(1.0),
+        )
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-progress-max>
@@ -177,22 +186,14 @@ impl HTMLProgressElementMethods<crate::DomTypeHolder> for HTMLProgressElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-progress-position>
     fn Position(&self) -> Finite<f64> {
-        let value = self
+        if !self
             .upcast::<Element>()
-            .get_string_attribute(&local_name!("value"));
-        if value.is_empty() {
+            .has_attribute(&local_name!("value"))
+        {
             Finite::wrap(-1.0)
         } else {
-            let value = self.Value();
-            let max = self.Max();
-            // An unsafe Finite constructor might be nice here, as it's unlikely for the
-            // compiler to infer the following guarantees. It is probably premature
-            // optimization though.
-            //
-            // Safety: `ret` have to be a finite, defined number. This is the case since both
-            // value and max is finite, max > 0, and a value >> max cannot exist, as
-            // Self::Value(&self) enforces value <= max.
-            Finite::wrap(*value / *max)
+            let max = *self.Max();
+            Finite::wrap(self.value_for_max(max) / max)
         }
     }
 }

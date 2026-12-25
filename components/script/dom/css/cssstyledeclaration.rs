@@ -65,6 +65,22 @@ pub(crate) enum CSSStyleOwner {
     ),
 }
 
+impl Element {
+    /// Resize a UA shadow fill without reparsing its background and height.
+    pub(crate) fn set_fill_width(&self, cx: &mut JSContext, fraction: f64) {
+        use style::properties::PropertyDeclaration;
+        use style::values::generics::NonNegative;
+        use style::values::specified::{LengthPercentage, NoCalcPercentage, Size};
+
+        let width = Size::LengthPercentage(NonNegative(LengthPercentage::Percentage(
+            NoCalcPercentage::new(fraction as f32),
+        )));
+        CSSStyleOwner::Element(Dom::from_ref(self)).mutate_associated_block(cx, |block, changed| {
+            *changed = block.push(PropertyDeclaration::Width(width), Importance::Normal);
+        });
+    }
+}
+
 impl CSSStyleOwner {
     // Mutate the declaration block associated to this style owner, and
     // optionally indicate if it has changed (assumed to be true).

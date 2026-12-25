@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::Ref;
+use std::cell::{Cell, Ref};
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, QualName, local_name, ns};
@@ -38,6 +38,7 @@ pub(crate) struct HTMLMeterElement {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct ShadowTree {
     meter_value: Dom<Element>,
+    position: Cell<Option<f64>>,
 }
 
 /// <https://html.spec.whatwg.org/multipage/#the-meter-element>
@@ -90,6 +91,7 @@ impl HTMLMeterElement {
 
         let _ = self.shadow_tree.borrow_mut().insert(ShadowTree {
             meter_value: meter_value.as_traced(),
+            position: Cell::new(None),
         });
         self.upcast::<Node>()
             .dirty(crate::dom::node::NodeDamage::Other);
@@ -105,13 +107,29 @@ impl HTMLMeterElement {
             .expect("UA shadow tree was not created")
     }
 
-    fn update_state(&self, cx: &mut JSContext) {
-        let value = *self.Value();
-        let low = *self.Low();
-        let high = *self.High();
+    fn bounds(&self) -> (f64, f64) {
         let min = *self.Min();
-        let max = *self.Max();
-        let optimum = *self.Optimum();
+        let max = self
+            .upcast::<Element>()
+            .get_float_attribute(&local_name!("max"))
+            .unwrap_or(1.0)
+            .max(min);
+        (min, max)
+    }
+
+    fn bounded(&self, name: &LocalName, default: f64, min: f64, max: f64) -> f64 {
+        self.upcast::<Element>()
+            .get_float_attribute(name)
+            .unwrap_or(default)
+            .clamp(min, max)
+    }
+
+    fn update_state(&self, cx: &mut JSContext) {
+        let (min, max) = self.bounds();
+        let value = self.bounded(&local_name!("value"), 0.0, min, max);
+        let low = self.bounded(&local_name!("low"), min, min, max);
+        let high = self.bounded(&local_name!("high"), max, low, max);
+        let optimum = self.bounded(&local_name!("optimum"), min.midpoint(max), min, max);
 
         // If the optimum point is less than the low boundary, then the region between the minimum value and
         // the low boundary must be treated as the optimum region, the region from the low boundary up to the
@@ -148,10 +166,15 @@ impl HTMLMeterElement {
             ElementState::SUB_OPTIMUM
         };
 
-        // Set the correct pseudo class
-        self.upcast::<Element>()
-            .set_state(ElementState::METER_OPTIMUM_STATES, false);
-        self.upcast::<Element>().set_state(element_state, true);
+        let element = self.upcast::<Element>();
+        let changed_region = !element.state().contains(element_state);
+        if changed_region {
+            element.set_state(ElementState::METER_OPTIMUM_STATES, false);
+            element.set_state(element_state, true);
+        }
+        if !element.is_connected() && !element.is_shadow_host() {
+            return;
+        }
 
         // Update the visual width of the meter
         let shadow_tree = self.shadow_tree(cx);
@@ -159,10 +182,18 @@ impl HTMLMeterElement {
         let position = if span == 0.0 {
             0.0
         } else if span.is_infinite() {
-            (value * 0.5 - min * 0.5) / (max * 0.5 - min * 0.5) * 100.0
+            (value * 0.5 - min * 0.5) / (max * 0.5 - min * 0.5)
         } else {
-            (value - min) / span * 100.0
+            (value - min) / span
         };
+        if let Some(previous) = shadow_tree.position.replace(Some(position))
+            && !changed_region
+        {
+            if previous != position {
+                shadow_tree.meter_value.set_fill_width(cx, position);
+            }
+            return;
+        }
         // A descendant selector on the host cannot reach the UA shadow tree.
         let stops = if element_state == ElementState::OPTIMUM {
             "#ad7, #ad7, #cea 20%, #7a3 45%, #7a3 55%"
@@ -171,7 +202,10 @@ impl HTMLMeterElement {
         } else {
             "#f77, #f77, #fcc 20%, #d44 45%, #d44 55%"
         };
-        let style = format!("width:{position}%;height:100%;background:linear-gradient({stops})");
+        let style = format!(
+            "width:{}%;height:100%;background:linear-gradient({stops})",
+            position * 100.0
+        );
         shadow_tree
             .meter_value
             .set_string_attribute(cx, &local_name!("style"), style.into());
@@ -184,17 +218,8 @@ impl HTMLMeterElementMethods<crate::DomTypeHolder> for HTMLMeterElement {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-meter-actual>
     fn Value(&self) -> Finite<f64> {
-        let min = *self.Min();
-        let max = *self.Max();
-
-        Finite::wrap(
-            self.upcast::<Element>()
-                .get_string_attribute(&local_name!("value"))
-                .parse_floating_point_number()
-                .map_or(0.0, |candidate_actual_value| {
-                    candidate_actual_value.clamp(min, max)
-                }),
-        )
+        let (min, max) = self.bounds();
+        Finite::wrap(self.bounded(&local_name!("value"), 0.0, min, max))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-meter-value>
@@ -208,8 +233,7 @@ impl HTMLMeterElementMethods<crate::DomTypeHolder> for HTMLMeterElement {
     fn Min(&self) -> Finite<f64> {
         Finite::wrap(
             self.upcast::<Element>()
-                .get_string_attribute(&local_name!("min"))
-                .parse_floating_point_number()
+                .get_float_attribute(&local_name!("min"))
                 .unwrap_or(0.0),
         )
     }
@@ -223,13 +247,7 @@ impl HTMLMeterElementMethods<crate::DomTypeHolder> for HTMLMeterElement {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-meter-maximum>
     fn Max(&self) -> Finite<f64> {
-        Finite::wrap(
-            self.upcast::<Element>()
-                .get_string_attribute(&local_name!("max"))
-                .parse_floating_point_number()
-                .unwrap_or(1.0)
-                .max(*self.Min()),
-        )
+        Finite::wrap(self.bounds().1)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-meter-maximum>
@@ -241,17 +259,8 @@ impl HTMLMeterElementMethods<crate::DomTypeHolder> for HTMLMeterElement {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-meter-low>
     fn Low(&self) -> Finite<f64> {
-        let min = *self.Min();
-        let max = *self.Max();
-
-        Finite::wrap(
-            self.upcast::<Element>()
-                .get_string_attribute(&local_name!("low"))
-                .parse_floating_point_number()
-                .map_or(min, |candidate_low_boundary| {
-                    candidate_low_boundary.clamp(min, max)
-                }),
-        )
+        let (min, max) = self.bounds();
+        Finite::wrap(self.bounded(&local_name!("low"), min, min, max))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-meter-low>
@@ -263,21 +272,9 @@ impl HTMLMeterElementMethods<crate::DomTypeHolder> for HTMLMeterElement {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-meter-high>
     fn High(&self) -> Finite<f64> {
-        let max: f64 = *self.Max();
-        let low: f64 = *self.Low();
-
-        Finite::wrap(
-            self.upcast::<Element>()
-                .get_string_attribute(&local_name!("high"))
-                .parse_floating_point_number()
-                .map_or(max, |candidate_high_boundary| {
-                    if candidate_high_boundary < low {
-                        return low;
-                    }
-
-                    candidate_high_boundary.clamp(*self.Min(), max)
-                }),
-        )
+        let (min, max) = self.bounds();
+        let low = self.bounded(&local_name!("low"), min, min, max);
+        Finite::wrap(self.bounded(&local_name!("high"), max, low, max))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-meter-high>
@@ -289,17 +286,8 @@ impl HTMLMeterElementMethods<crate::DomTypeHolder> for HTMLMeterElement {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-meter-optimum>
     fn Optimum(&self) -> Finite<f64> {
-        let max = *self.Max();
-        let min = *self.Min();
-
-        Finite::wrap(
-            self.upcast::<Element>()
-                .get_string_attribute(&local_name!("optimum"))
-                .parse_floating_point_number()
-                .map_or(max.midpoint(min), |candidate_optimum_point| {
-                    candidate_optimum_point.clamp(min, max)
-                }),
-        )
+        let (min, max) = self.bounds();
+        Finite::wrap(self.bounded(&local_name!("optimum"), min.midpoint(max), min, max))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-meter-optimum>
@@ -327,12 +315,12 @@ impl VirtualMethods for HTMLMeterElement {
 
         let is_important_attribute = matches!(
             attr.local_name(),
-            &local_name!("high") |
-                &local_name!("low") |
-                &local_name!("min") |
-                &local_name!("max") |
-                &local_name!("optimum") |
-                &local_name!("value")
+            &local_name!("high")
+                | &local_name!("low")
+                | &local_name!("min")
+                | &local_name!("max")
+                | &local_name!("optimum")
+                | &local_name!("value")
         );
         if is_important_attribute {
             self.update_state(cx);
