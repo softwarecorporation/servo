@@ -29,7 +29,7 @@ use layout_api::{
     AxesOverflow, BoxAreaType, CSSPixelRectVec, GenericLayoutData, NodeRenderingType,
     PhysicalSides, TrustedNodeAddress, with_layout_state,
 };
-use libc::{self, c_void, uintptr_t};
+use libc::{self, c_void};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use script_bindings::cell::{DomRefCell, Ref, RefMut};
 use script_bindings::codegen::GenericBindings::ElementBinding::ElementMethods;
@@ -2365,8 +2365,23 @@ impl From<bool> for CloneChildrenFlag {
     }
 }
 
-pub(super) fn as_uintptr<T>(t: &T) -> uintptr_t {
-    t as *const T as uintptr_t
+fn disconnected_position(first: &Node, second: &Node) -> u16 {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::LazyLock;
+
+    // Give each live root a stable rank without revealing allocation order.
+    static ORDER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    let rank = |node: &Node| {
+        let identity = std::ptr::from_ref(node);
+        (ORDER.hash_one(identity), identity)
+    };
+    let direction = if rank(first) < rank(second) {
+        NodeConstants::DOCUMENT_POSITION_FOLLOWING
+    } else {
+        NodeConstants::DOCUMENT_POSITION_PRECEDING
+    };
+    direction | NodeConstants::DOCUMENT_POSITION_DISCONNECTED |
+        NodeConstants::DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC
 }
 
 impl Node {
@@ -3628,6 +3643,26 @@ impl Node {
         self.parent_node.get_unrooted(no_gc)
     }
 
+    /// Compare two distinct children of this parent in document order.
+    fn compare_child_position(&self, first: &Node, second: &Node) -> u16 {
+        // Endpoints and neighbors already carry their order in the sibling links.
+        if first.next_sibling == None || first.prev_sibling == Some(second) {
+            return NodeConstants::DOCUMENT_POSITION_PRECEDING;
+        }
+        if second.next_sibling == None || second.prev_sibling == Some(first) {
+            return NodeConstants::DOCUMENT_POSITION_FOLLOWING;
+        }
+        for child in self.children() {
+            if &*child == first {
+                return NodeConstants::DOCUMENT_POSITION_FOLLOWING;
+            }
+            if &*child == second {
+                return NodeConstants::DOCUMENT_POSITION_PRECEDING;
+            }
+        }
+        unreachable!("both nodes are children of this parent")
+    }
+
     /// Compares `other` with `self` in [tree order](https://dom.spec.whatwg.org/#concept-tree-order).
     pub(crate) fn compare_dom_tree_position(
         &self,
@@ -4350,6 +4385,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
 
         // Step 6
         match (node1, node2) {
+            (None, None) => disconnected_position(self, other),
             (None, _) => {
                 // node1 is null
                 NodeConstants::DOCUMENT_POSITION_FOLLOWING +
@@ -4363,6 +4399,14 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                     NodeConstants::DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC
             },
             (Some(node1), Some(node2)) => {
+                // A shared parent proves a shared root without collecting either path.
+                // Two detached roots also have equal parent links, but no parent.
+                if node1 != node2 && node1.parent_node == node2.parent_node &&
+                    let Some(parent) = node2.GetParentNode()
+                {
+                    return parent.compare_child_position(node2, node1);
+                }
+
                 // still step 6, testing if node1 and 2 share a root
                 let mut self_and_ancestors = node2
                     .inclusive_ancestors(ShadowIncluding::No)
@@ -4372,18 +4416,10 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                     .collect::<SmallVec<[_; 20]>>();
 
                 if self_and_ancestors.last() != other_and_ancestors.last() {
-                    let random = as_uintptr(self_and_ancestors.last().unwrap()) <
-                        as_uintptr(other_and_ancestors.last().unwrap());
-                    let random = if random {
-                        NodeConstants::DOCUMENT_POSITION_FOLLOWING
-                    } else {
-                        NodeConstants::DOCUMENT_POSITION_PRECEDING
-                    };
-
-                    // Disconnected.
-                    return random +
-                        NodeConstants::DOCUMENT_POSITION_DISCONNECTED +
-                        NodeConstants::DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC;
+                    return disconnected_position(
+                        self_and_ancestors.last().unwrap(),
+                        other_and_ancestors.last().unwrap(),
+                    );
                 }
                 // steps 7-10
                 let mut parent = self_and_ancestors.pop().unwrap();
@@ -4398,21 +4434,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                     let child_2 = other_and_ancestors.pop().unwrap();
 
                     if child_1 != child_2 {
-                        // Endpoints and neighbors already carry their order in the sibling links.
-                        if child_1.next_sibling == None || child_1.prev_sibling == Some(&*child_2) {
-                            return NodeConstants::DOCUMENT_POSITION_PRECEDING;
-                        }
-                        if child_2.next_sibling == None || child_2.prev_sibling == Some(&*child_1) {
-                            return NodeConstants::DOCUMENT_POSITION_FOLLOWING;
-                        }
-                        for child in parent.children() {
-                            if child == child_1 {
-                                return NodeConstants::DOCUMENT_POSITION_FOLLOWING;
-                            }
-                            if child == child_2 {
-                                return NodeConstants::DOCUMENT_POSITION_PRECEDING;
-                            }
-                        }
+                        return parent.compare_child_position(&child_1, &child_2);
                     }
 
                     parent = child_1;
