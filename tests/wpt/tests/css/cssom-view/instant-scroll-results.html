@@ -1,0 +1,46 @@
+<!doctype html>
+<title>Instant scroll completion and WebIDL conversion errors</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#scrolling">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  body { height: 200vh; }
+  #box { height: 80px; overflow: scroll; }
+  #box div { height: 300px; }
+</style>
+<div id="box"><div></div><div></div></div>
+<script>
+const scroller = document.getElementById('box');
+for (const target of [window, scroller]) {
+  const name = target === window ? 'Window' : 'Element';
+  const position = () => target === window ? scrollY : target.scrollTop;
+  for (const method of ['scroll', 'scrollTo', 'scrollBy']) {
+    promise_test(async t => {
+      await target.scrollTo(0, 0);
+      const first = target[method]({top: 47, behavior: 'instant'});
+      assert_true(first instanceof Promise);
+      assert_equals(position(), 47);
+      const second = target[method](0, method === 'scrollBy' ? 0 : 47);
+      assert_not_equals(first, second);
+      const result = await first;
+      assert_false(result.interrupted);
+      const noop = await second;
+      assert_not_equals(result, noop);
+      assert_false(noop.interrupted);
+      const error = new Error('option getter');
+      await promise_rejects_exactly(t, error, target[method]({get top() { throw error; }}));
+      assert_equals(position(), 47);
+    }, `${name}.${method} returns fresh results for movement and no-op, and rejects getter errors`);
+  }
+}
+promise_test(async () => {
+  scroller.scrollTop = 0;
+  const pending = scroller.lastElementChild.scrollIntoView({behavior: 'instant'});
+  assert_true(pending instanceof Promise);
+  assert_equals(scroller.scrollTop, 300);
+  assert_false((await pending).interrupted);
+  const detached = document.createElement('div').scrollIntoView();
+  assert_true(detached instanceof Promise);
+  assert_false((await detached).interrupted);
+}, 'scrollIntoView resolves for rendered and detached targets');
+</script>

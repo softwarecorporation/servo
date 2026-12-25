@@ -3418,30 +3418,32 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scroll>
-    fn Scroll(&self, cx: &mut JSContext, options: &ScrollToOptions) {
+    fn Scroll(&self, cx: &mut JSContext, options: &ScrollToOptions) -> Rc<Promise> {
         // Step 1
         let left = options.left.unwrap_or_else(|| self.ScrollLeft());
         let top = options.top.unwrap_or_else(|| self.ScrollTop());
         self.scroll(cx, left, top, options.parent.behavior);
+        self.owner_window().completed_scroll(cx)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scroll>
-    fn Scroll_(&self, cx: &mut JSContext, x: f64, y: f64) {
+    fn Scroll_(&self, cx: &mut JSContext, x: f64, y: f64) -> Rc<Promise> {
         self.scroll(cx, x, y, ScrollBehavior::Auto);
+        self.owner_window().completed_scroll(cx)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollto>
-    fn ScrollTo(&self, cx: &mut JSContext, options: &ScrollToOptions) {
-        self.Scroll(cx, options);
+    fn ScrollTo(&self, cx: &mut JSContext, options: &ScrollToOptions) -> Rc<Promise> {
+        self.Scroll(cx, options)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollto>
-    fn ScrollTo_(&self, cx: &mut JSContext, x: f64, y: f64) {
-        self.Scroll_(cx, x, y);
+    fn ScrollTo_(&self, cx: &mut JSContext, x: f64, y: f64) -> Rc<Promise> {
+        self.Scroll_(cx, x, y)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollby>
-    fn ScrollBy(&self, cx: &mut JSContext, options: &ScrollToOptions) {
+    fn ScrollBy(&self, cx: &mut JSContext, options: &ScrollToOptions) -> Rc<Promise> {
         // Step 2
         let delta_left = options.left.filter(|x| x.is_finite()).unwrap_or_default();
         let delta_top = options.top.filter(|y| y.is_finite()).unwrap_or_default();
@@ -3453,14 +3455,15 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             top + delta_top,
             options.parent.behavior,
         );
+        self.owner_window().completed_scroll(cx)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollby>
-    fn ScrollBy_(&self, cx: &mut JSContext, x: f64, y: f64) {
+    fn ScrollBy_(&self, cx: &mut JSContext, x: f64, y: f64) -> Rc<Promise> {
         let mut options = ScrollToOptions::empty();
         options.left = Some(x);
         options.top = Some(y);
-        self.ScrollBy(cx, &options);
+        self.ScrollBy(cx, &options)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrolltop>
@@ -3658,7 +3661,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollintoview>
-    fn ScrollIntoView(&self, cx: &mut JSContext, arg: BooleanOrScrollIntoViewOptions) {
+    fn ScrollIntoView(&self, cx: &mut JSContext, arg: BooleanOrScrollIntoViewOptions) -> Rc<Promise> {
         let (behavior, block, inline, container) = match arg {
             // If arg is true:
             BooleanOrScrollIntoViewOptions::Boolean(true) => (
@@ -3693,7 +3696,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 7: If the element does not have any associated box, or is not
         //         available to user-agent features, then return.
         if !self.has_css_layout_box() {
-            return;
+            return self.owner_window().completed_scroll(cx);
         }
 
         // Step 8: Scroll the element into view with behavior, block, inline, and container.
@@ -3708,6 +3711,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 9: Optionally perform some other action that brings the
         // element to the user’s attention.
+        self.owner_window().completed_scroll(cx)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollwidth>

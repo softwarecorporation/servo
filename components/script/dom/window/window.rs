@@ -62,7 +62,7 @@ use profile_traits::mem::ProfilerChan as MemProfilerChan;
 use profile_traits::time::ProfilerChan as TimeProfilerChan;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use script_bindings::cell::{DomRefCell, Ref};
-use script_bindings::codegen::GenericBindings::WindowBinding::ScrollToOptions;
+use script_bindings::codegen::GenericBindings::WindowBinding::{ScrollResult, ScrollToOptions};
 use script_bindings::conversions::SafeToJSValConvertible;
 use script_bindings::interfaces::{HasOrigin, WindowHelpers};
 use script_bindings::reflector::DomObject;
@@ -2002,7 +2002,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scroll>
-    fn Scroll(&self, cx: &mut JSContext, options: &ScrollToOptions) {
+    fn Scroll(&self, cx: &mut JSContext, options: &ScrollToOptions) -> Rc<Promise> {
         // Step 1: If invoked with one argument, follow these substeps:
         // Step 1.1: Let options be the argument.
         // Step 1.2: Let x be the value of the left dictionary member of options, if
@@ -2015,34 +2015,36 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
 
         // The rest of the specification continues from `Self::scroll`.
         self.scroll(cx, x, y, options.parent.behavior);
+        self.completed_scroll(cx)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scroll>
-    fn Scroll_(&self, cx: &mut JSContext, x: f64, y: f64) {
+    fn Scroll_(&self, cx: &mut JSContext, x: f64, y: f64) -> Rc<Promise> {
         // Step 2: If invoked with two arguments, follow these substeps:
         // Step 2.1 Let options be null converted to a ScrollToOptions dictionary. [WEBIDL]
         // Step 2.2: Let x and y be the arguments, respectively.
         self.scroll(cx, x as f32, y as f32, ScrollBehavior::Auto);
+        self.completed_scroll(cx)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollto>
     ///
     /// > When the scrollTo() method is invoked, the user agent must act as if the
     /// > scroll() method was invoked with the same arguments.
-    fn ScrollTo(&self, cx: &mut JSContext, options: &ScrollToOptions) {
-        self.Scroll(cx, options);
+    fn ScrollTo(&self, cx: &mut JSContext, options: &ScrollToOptions) -> Rc<Promise> {
+        self.Scroll(cx, options)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollto>:
     ///
     /// > When the scrollTo() method is invoked, the user agent must act as if the
     /// > scroll() method was invoked with the same arguments.
-    fn ScrollTo_(&self, cx: &mut JSContext, x: f64, y: f64) {
+    fn ScrollTo_(&self, cx: &mut JSContext, x: f64, y: f64) -> Rc<Promise> {
         self.Scroll_(cx, x, y)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollby>
-    fn ScrollBy(&self, cx: &mut JSContext, options: &ScrollToOptions) {
+    fn ScrollBy(&self, cx: &mut JSContext, options: &ScrollToOptions) -> Rc<Promise> {
         // When the scrollBy() method is invoked, the user agent must run these steps:
         // Step 1: If invoked with two arguments, follow these substeps:
         //   This doesn't apply here.
@@ -2052,10 +2054,11 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         let dy = options.top.filter(|y| y.is_finite()).unwrap_or_default();
         let offset = self.scroll_offset();
         self.scroll(cx, offset.x + dx as f32, offset.y + dy as f32, options.parent.behavior);
+        self.completed_scroll(cx)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollby>
-    fn ScrollBy_(&self, cx: &mut JSContext, x: f64, y: f64) {
+    fn ScrollBy_(&self, cx: &mut JSContext, x: f64, y: f64) -> Rc<Promise> {
         // When the scrollBy() method is invoked, the user agent must run these steps:
         // Step 1: If invoked with two arguments, follow these substeps:
         // Step 1.1: Let options be null converted to a ScrollToOptions dictionary.
@@ -2069,7 +2072,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         options.top.replace(y);
 
         // Now follow the specification for the one argument option.
-        self.ScrollBy(cx, &options);
+        self.ScrollBy(cx, &options)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-resizeto>
@@ -2473,6 +2476,12 @@ impl Window {
             behavior,
             None,
         );
+    }
+
+    // Scrolls currently finish synchronously, including no-ops. Smooth scrolling
+    // will need to settle these promises when the animation finishes or aborts.
+    pub(crate) fn completed_scroll(&self, cx: &mut JSContext) -> Rc<Promise> {
+        Promise::new_resolved(cx, self.upcast(), ScrollResult { interrupted: false })
     }
 
     /// <https://drafts.csswg.org/cssom-view/#perform-a-scroll>
