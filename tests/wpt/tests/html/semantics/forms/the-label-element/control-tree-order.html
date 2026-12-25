@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Label associations follow the first ID in tree order</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/forms.html#the-label-element">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const shadow of [false, true]) {
+  test(t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    const root = shadow ? host.attachShadow({mode: 'open'}) : host;
+    root.innerHTML = '<label for="target"></label><svg id="target"></svg><input id="target">';
+    const [label, svg, input] = root.children;
+    const labels = input.labels;
+    assert_equals(label.control, null);
+    assert_equals(labels.length, 0);
+    root.append(svg);
+    assert_equals(label.control, input);
+    assert_array_equals(labels, [label]);
+    root.prepend(svg);
+    assert_equals(label.control, null);
+    assert_equals(labels.length, 0);
+    svg.removeAttribute('id');
+    assert_equals(label.control, input);
+    assert_array_equals(labels, [label]);
+  }, `A foreign element can mask a control in the ${shadow ? 'shadow' : 'document'} tree`);
+}
+</script>
