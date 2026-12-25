@@ -28,10 +28,14 @@ use style_traits::ParsingMode;
 
 use super::super::sample::Keyframes;
 use crate::css::parser_context_for_document;
+use crate::dom::bindings::codegen::Bindings::CSSNumericValueBinding::CSSNumericValueMethods;
+use crate::dom::bindings::codegen::Bindings::CSSUnitValueBinding::CSSUnitValueMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::str::{DOMString, USVString};
+use crate::dom::css::cssnumericvalue::CSSNumericValue;
 use crate::dom::window::Window;
 
 #[derive(Clone, Copy, Default, MallocSizeOf)]
@@ -66,11 +70,83 @@ pub(crate) struct UnreachableKeyframe {
     pub(super) frame: Keyframe,
 }
 
+enum Offset {
+    Scalar(UnrestrictedDoubleOrString),
+    Range(Option<TimelineRangeName>, DomRoot<CSSNumericValue>),
+}
+
+#[expect(unsafe_code)]
+impl FromJSValConvertible for Offset {
+    type Config = ();
+
+    unsafe fn from_jsval(
+        cx: *mut RawJSContext,
+        value: HandleValue,
+        (): (),
+    ) -> Result<ConversionResult<Self>, ()> {
+        // The sequence converter supplies its live context for this call.
+        let mut cx = unsafe { JSContext::from_raw_ptr(cx) };
+        if !value.get().is_object() {
+            return Ok(
+                match UnrestrictedDoubleOrString::safe_from_jsval(&mut cx, value, ())? {
+                    ConversionResult::Success(v) => ConversionResult::Success(Self::Scalar(v)),
+                    ConversionResult::Failure(message) => ConversionResult::Failure(message),
+                },
+            );
+        }
+
+        // WebIDL reads offset before rangeName. Keep the native object until
+        // processing: later getters can still change its percentage.
+        let offset = record::get(value.get(), string_to_jsval("offset"))?;
+        rooted!(&in(cx) let offset = offset);
+        let ConversionResult::Success(number) =
+            DomRoot::<CSSNumericValue>::safe_from_jsval(&mut cx, offset.handle(), ())?
+        else {
+            return Ok(ConversionResult::Failure(
+                c"Expected a CSSNumericValue offset".into(),
+            ));
+        };
+        let name = record::get(value.get(), string_to_jsval("rangeName"))?;
+        let range = if name.is_undefined() {
+            None
+        } else {
+            rooted!(&in(cx) let name = name);
+            let name = match DOMString::safe_from_jsval(
+                &mut cx,
+                name.handle(),
+                StringificationBehavior::Default,
+            )? {
+                ConversionResult::Success(name) => name,
+                ConversionResult::Failure(message) => {
+                    return Ok(ConversionResult::Failure(message));
+                },
+            };
+            // Unlike a CSS string, a dictionary uses case-sensitive enum values.
+            match &*name.str() {
+                "none" => None,
+                "cover" => Some(TimelineRangeName::Cover),
+                "contain" => Some(TimelineRangeName::Contain),
+                "entry" => Some(TimelineRangeName::Entry),
+                "exit" => Some(TimelineRangeName::Exit),
+                "entry-crossing" => Some(TimelineRangeName::EntryCrossing),
+                "exit-crossing" => Some(TimelineRangeName::ExitCrossing),
+                "scroll" => Some(TimelineRangeName::Scroll),
+                _ => {
+                    return Ok(ConversionResult::Failure(
+                        c"Invalid timeline range name".into(),
+                    ));
+                },
+            }
+        };
+        Ok(ConversionResult::Success(Self::Range(range, number)))
+    }
+}
+
 #[derive(Default)]
 struct Input {
     composites: Vec<Composite>,
     easings: Vec<DOMString>,
-    offsets: Vec<Option<UnrestrictedDoubleOrString>>,
+    offsets: Vec<Option<Offset>>,
     properties: Vec<(String, PropertyId, Vec<DOMString>)>,
 }
 
@@ -330,8 +406,17 @@ pub(super) fn process(
             let mut range = None;
             let offset = match input.offsets.get(index).and_then(Option::as_ref) {
                 None => None,
-                Some(UnrestrictedDoubleOrString::UnrestrictedDouble(n)) => Some(*n),
-                Some(UnrestrictedDoubleOrString::String(text)) => {
+                Some(Offset::Range(name, number)) => {
+                    let percent = number.To(cx, USVString("percent".into()))?.Value();
+                    if let Some(name) = name {
+                        range = Some((*name, percent));
+                        None
+                    } else {
+                        Some(*percent / 100.0)
+                    }
+                },
+                Some(Offset::Scalar(UnrestrictedDoubleOrString::UnrestrictedDouble(n))) => Some(*n),
+                Some(Offset::Scalar(UnrestrictedDoubleOrString::String(text))) => {
                     let text = text.str();
                     let mut source = ParserInput::new(&text);
                     let mut parser = Parser::new(&mut source);
