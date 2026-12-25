@@ -1108,6 +1108,21 @@ impl OffsetParentFragments {
     }
 }
 
+// Walk the flat tree for positioning, but only expose shadow-including ancestors.
+// At a slot, wait for the DOM parent (the host). At a shadow root, the flat
+// parent already is the host. Advance even for boxless elements.
+#[expect(unsafe_code)]
+fn advance_dom_parent<'a>(
+    dom_parent: &mut Option<ServoLayoutNode<'a>>,
+    ancestor: ServoLayoutNode<'a>,
+) -> bool {
+    if dom_parent.is_some_and(|dom| dom == ancestor || !dom.is_element()) {
+        *dom_parent = unsafe { ancestor.dangerous_dom_parent() };
+        return true;
+    }
+    false
+}
+
 /// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetparent>
 #[expect(unsafe_code)]
 fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFragments> {
@@ -1127,17 +1142,11 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
         .retrieve_box_fragment()
         .is_some_and(|fragment| fragment.style().get_box().position == Position::Fixed);
 
-    // Walk the flat tree for positioning, but only expose shadow-including ancestors.
-    // At a slot, wait for the DOM parent (the host). At a shadow root, the flat
-    // parent already is the host. Advance both cursors even for boxless elements.
     let mut current = node;
     let mut dom_parent = unsafe { node.dangerous_dom_parent() };
     while let Some(parent) = unsafe { current.dangerous_flat_tree_parent() } {
         current = parent;
-        let visible = dom_parent.is_some_and(|dom| dom == parent || !dom.is_element());
-        if visible {
-            dom_parent = unsafe { parent.dangerous_dom_parent() };
-        }
+        let visible = advance_dom_parent(&mut dom_parent, parent);
 
         let fragments = parent.fragments_for_pseudo(None);
         let Some(parent_fragment) = fragments.first().and_then(|f| f.retrieve_box_fragment()) else {
@@ -1382,13 +1391,17 @@ pub(crate) fn process_scroll_container_query(
     //
     // Notes: We don't follow the specification exactly below, but we follow the spirit.
     //
-    // TODO: Handle the situation where the ancestor is "closed-shadow-hidden" from the element.
+    // scrollIntoView must still scroll boxes that scrollParent cannot expose.
+    let for_scroll_parent = query_flags.contains(ScrollContainerQueryFlags::ForScrollParent);
+    #[expect(unsafe_code)]
+    let mut dom_parent = if for_scroll_parent { unsafe { node.dangerous_dom_parent() } } else { None };
     let mut current_position_value = style.clone_position();
     let mut current_ancestor = node;
 
     #[expect(unsafe_code)]
     while let Some(ancestor) = unsafe { current_ancestor.dangerous_flat_tree_parent() } {
         current_ancestor = ancestor;
+        let visible = !for_scroll_parent || advance_dom_parent(&mut dom_parent, ancestor);
 
         let Some((ancestor_style, ancestor_flags)) = style_and_flags_for_node(&ancestor) else {
             continue;
@@ -1402,7 +1415,7 @@ pub(crate) fn process_scroll_container_query(
             continue;
         }
 
-        if ancestor_style.establishes_scroll_container(ancestor_flags) {
+        if visible && ancestor_style.establishes_scroll_container(ancestor_flags) {
             return Some(ScrollContainerResponse::Element(
                 ancestor.opaque().into(),
                 ancestor_style.effective_overflow(ancestor_flags),
