@@ -540,20 +540,14 @@ impl ScrollTree {
         offset: LayoutVector2D,
         context: ScrollType,
     ) -> Option<LayoutVector2D> {
-        let result = self.nodes.iter_mut().find_map(|node| match node.info {
-            SpatialTreeNodeInfo::Scroll(ref mut scroll_info)
-                if scroll_info.external_id == external_scroll_id =>
-            {
-                scroll_info.scroll_to_offset(offset, context)
-            },
-            _ => None,
-        });
-
-        if result.is_some() {
-            self.invalidate_cached_transforms();
-        }
-
-        result
+        let id = self.node_with_external_scroll_node_id(external_scroll_id)?;
+        let SpatialTreeNodeInfo::Scroll(info) = &mut self.get_node_mut(id).info else {
+            unreachable!("only scroll nodes have external scroll ids");
+        };
+        let offset = info.scroll_to_offset(offset, context)?;
+        // Only this box and its descendants depend on the changed offset.
+        self.get_node(id).invalidate_cached_transforms(self, false);
+        Some(offset)
     }
 
     /// Given a set of all scroll offsets coming from the Servo renderer, update all of the offsets
