@@ -423,6 +423,10 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
             return Err(Error::IndexSize(None));
         }
         let removed = (count as usize).min(length - start);
+        if start == 0 && removed == length {
+            self.SetData(cx, arg);
+            return Ok(());
+        }
         let end = start + removed;
         let inserted = arg.len_utf16().0;
         self.queue_mutation_record();
