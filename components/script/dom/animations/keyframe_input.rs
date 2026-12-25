@@ -21,6 +21,7 @@ use style::properties::{
 use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::values::computed::TimingFunction;
 use style::values::generics::easing::TimingKeyword;
+use style::values::specified::NumberOrPercentage;
 use style::values::specified::easing::TimingFunction as SpecifiedTimingFunction;
 use style_traits::ParsingMode;
 
@@ -318,13 +319,11 @@ pub(super) fn process(
                     let text = text.str();
                     let mut source = ParserInput::new(&text);
                     let number = Parser::new(&mut source)
-                        .parse_entirely(|parser| {
-                            style::values::specified::Number::parse(&context, parser)
-                        })
+                        .parse_entirely(|parser| NumberOrPercentage::parse(&context, parser))
                         .ok()
-                        .and_then(|number| number.resolve())
+                        .and_then(|value| value.to_computed_value_without_context().ok())
                         .ok_or_else(|| Error::Type(c"Invalid keyframe offset".to_owned()))?;
-                    Some(f64::from(number))
+                    Some(f64::from(number.value()))
                 },
             };
             frames.push(Keyframe {

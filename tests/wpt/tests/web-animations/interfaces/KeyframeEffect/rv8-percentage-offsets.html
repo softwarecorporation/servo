@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Percentage offsets in programmatic keyframes</title>
+<link rel=help href="https://drafts.csswg.org/web-animations-2/#processing-a-keyframes-argument">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(() => {
+  for (const offset of ['0.5', '50%', 'calc(20% + 30%)']) {
+    const effect = new KeyframeEffect(document.body, [{offset, opacity: 0.5}]);
+    const [frame] = effect.getKeyframes();
+    assert_equals(frame.offset, 0.5, offset);
+    assert_equals(frame.computedOffset, 0.5, offset);
+  }
+}, 'Numbers, percentages and calculated percentages resolve to the same offset');
+
+test(() => {
+  const effect = new KeyframeEffect(document.body, []);
+  effect.setKeyframes({offset: ['0%', '25%', '100%'], opacity: [0, 0.2, 1]});
+  const offsets = () => effect.getKeyframes().map(frame => frame.offset);
+  assert_array_equals(offsets(), [0, 0.25, 1]);
+  for (const invalid of [['-10%'], ['110%'], ['50% trailing'], ['1px'], ['75%', '25%']]) {
+    assert_throws_js(TypeError, () => effect.setKeyframes(invalid.map(offset => ({offset}))));
+    assert_array_equals(offsets(), [0, 0.25, 1]);
+  }
+}, 'An invalid update preserves the previous property-indexed offsets');
+</script>
