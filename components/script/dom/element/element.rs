@@ -398,6 +398,31 @@ impl Element {
         }
     }
 
+    pub(crate) fn collect_replaced_animations(&self, removed: &mut Vec<DomRoot<Animation>>) {
+        use crate::dom::bindings::codegen::Bindings::AnimationBinding::{AnimationPlayState, AnimationReplaceState};
+        use style::properties::LonghandIdSet;
+
+        let data = self.rare_data();
+        let Some(data) = data.as_ref() else { return };
+        if data.animations.len() < 2 { return; }
+        let mut covered = rustc_hash::FxHashMap::default();
+        for animation in data.animations.iter().rev() {
+            if animation.PlayState() != AnimationPlayState::Finished || animation.GetTimeline().is_none() {
+                continue;
+            }
+            let Some(effect) = animation.GetEffect() else { continue };
+            let Some(frames) = effect.downcast::<KeyframeEffect>() else { continue };
+            let properties = frames.properties();
+            let later = covered.entry(frames.pseudo()).or_insert_with(LonghandIdSet::new);
+            if !properties.is_empty() && later.contains_all(&properties) && animation.ReplaceState() == AnimationReplaceState::Active {
+                removed.push(animation.as_rooted());
+            }
+            for property in properties.iter() {
+                later.insert(property);
+            }
+        }
+    }
+
     pub(crate) fn animations_in_tree(
         root: &Node,
         subtree: bool,

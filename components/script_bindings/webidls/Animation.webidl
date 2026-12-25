@@ -16,22 +16,23 @@ interface Animation : EventTarget {
      readonly attribute double?                  overallProgress;
               attribute double                   playbackRate;
      readonly attribute AnimationPlayState       playState;
-  // readonly attribute AnimationReplaceState    replaceState;
+     readonly attribute AnimationReplaceState    replaceState;
      readonly attribute boolean                  pending;
      readonly attribute Promise<Animation>       ready;
      readonly attribute Promise<Animation>       finished;
               attribute EventHandler             onfinish;
               attribute EventHandler             oncancel;
-  //          attribute EventHandler             onremove;
+              attribute EventHandler             onremove;
   undefined cancel();
   [Throws] undefined finish();
   [Throws] undefined play();
   [Throws] undefined pause();
   undefined updatePlaybackRate(double playbackRate);
   [Throws] undefined reverse();
-  // undefined persist();
+  undefined persist();
   // [CEReactions]
   // undefined commitStyles();
 };
 
 enum AnimationPlayState { "idle", "running", "paused", "finished" };
+enum AnimationReplaceState { "active", "removed", "persisted" };

@@ -60,6 +60,7 @@ pub(crate) struct Animations {
     #[no_trace]
     pub(crate) sets: DocumentAnimationSet,
     playback: DomRefCell<IndexSet<Dom<WebAnimation>>>,
+    replacement_targets: DomRefCell<IndexSet<Dom<crate::dom::types::Element>>>,
 
     /// Whether or not we have animations that are running.
     has_running_animations: Cell<bool>,
@@ -82,6 +83,7 @@ impl Animations {
         Animations {
             sets: Default::default(),
             playback: Default::default(),
+            replacement_targets: Default::default(),
             has_running_animations: Cell::new(false),
             rooted_nodes: Default::default(),
             pending_events: Default::default(),
@@ -93,13 +95,22 @@ impl Animations {
     pub(crate) fn clear(&self) {
         self.sets.sets.write().clear();
         self.playback.borrow_mut().clear();
+        self.replacement_targets.borrow_mut().clear();
         self.rooted_nodes.borrow_mut().clear();
         self.pending_events.borrow_mut().clear();
         self.playback_events.borrow_mut().clear();
     }
 
     pub(crate) fn has_pending_playback_events(&self) -> bool {
-        !self.playback_events.borrow().is_empty()
+        !self.playback_events.borrow().is_empty() || !self.replacement_targets.borrow().is_empty()
+    }
+
+    pub(crate) fn check_replacement(&self, window: &Window, target: &crate::dom::types::Element) {
+        let first = !self.has_pending_playback_events();
+        self.replacement_targets.borrow_mut().insert(Dom::from_ref(target));
+        if first && !self.has_running_animations.get() {
+            self.handle_animation_presence_or_pending_events_change(window);
+        }
     }
 
     pub(crate) fn queue_playback_event(
@@ -131,7 +142,7 @@ impl Animations {
     }
 
     pub(crate) fn tick_playback(&self, window: &Window, cx: &mut js::context::JSContext) {
-        if self.playback.borrow().is_empty() {
+        if self.playback.borrow().is_empty() && self.replacement_targets.borrow().is_empty() {
             return;
         }
         // Resolving promises can GC while the set is outside the document.
@@ -139,6 +150,15 @@ impl Animations {
         let mut active = self.playback.take();
         active.retain(|animation| animation.tick(cx));
         active.extend(self.playback.take());
+        // All timelines must have sampled before a later effect can cover an earlier one.
+        let mut removed = Vec::new();
+        for target in self.replacement_targets.take() {
+            target.collect_replaced_animations(&mut removed);
+        }
+        removed.sort_unstable_by_key(|a| a.order());
+        for animation in removed {
+            animation.remove_replaced();
+        }
         let running = !active.is_empty()
             || self
                 .sets

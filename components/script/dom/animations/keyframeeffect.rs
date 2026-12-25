@@ -58,6 +58,10 @@ pub(crate) struct KeyframeEffect {
 }
 
 impl KeyframeEffect {
+    pub(crate) fn properties(&self) -> style::properties::LonghandIdSet {
+        self.keyframes.borrow().properties.clone()
+    }
+
     pub(crate) fn pseudo(&self) -> Option<PseudoElement> {
         self.pseudo_element.get()
     }

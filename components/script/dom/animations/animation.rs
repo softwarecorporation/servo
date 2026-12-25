@@ -16,7 +16,7 @@ use std::rc::Rc;
 
 use crate::dom::animationeffect::AnimationEffect;
 use crate::dom::bindings::codegen::Bindings::AnimationBinding::{
-    AnimationMethods, AnimationPlayState,
+    AnimationMethods, AnimationPlayState, AnimationReplaceState,
 };
 use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::num::Finite;
@@ -52,6 +52,7 @@ pub(crate) struct Animation {
     finished: DomRefCell<Option<Rc<Promise>>>,
     finish_notified: Cell<bool>,
     finish_queued: Cell<bool>,
+    replace_state: Cell<AnimationReplaceState>,
 }
 
 impl Animation {
@@ -73,6 +74,7 @@ impl Animation {
             finished: Default::default(),
             finish_notified: Cell::new(false),
             finish_queued: Cell::new(false),
+            replace_state: Cell::new(AnimationReplaceState::Active),
         }
     }
 
@@ -140,7 +142,14 @@ impl Animation {
             .map_or(0., |effect| effect.end_time())
     }
 
+    pub(crate) fn remove_replaced(&self) {
+        self.replace_state.set(AnimationReplaceState::Removed);
+        self.publish(None);
+        self.queue_playback_event("remove".into());
+    }
+
     pub(super) fn publish(&self, time: Option<f64>) {
+        let time = time.filter(|_| self.ReplaceState() != AnimationReplaceState::Removed);
         if let Some(effect) = self.associated_effect.get() {
             if let Some(frames) = effect.downcast::<crate::dom::types::KeyframeEffect>() {
                 let rate = self.effective_rate();
@@ -149,6 +158,11 @@ impl Animation {
                 use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::KeyframeEffectMethods;
                 if let Some(target) = frames.GetTarget() {
                     target.set_animation_relevance(self, current || progress.is_some());
+                    if progress.is_some() && self.PlayState() == AnimationPlayState::Finished {
+                        let window = self.global();
+                        let window = window.as_window();
+                        window.Document().animations().check_replacement(window, &target);
+                    }
                 }
                 frames.publish(self.order, progress);
             }
@@ -487,6 +501,17 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
 
     event_handler!(finish, GetOnfinish, SetOnfinish);
     event_handler!(cancel, GetOncancel, SetOncancel);
+    event_handler!(remove, GetOnremove, SetOnremove);
+
+    fn ReplaceState(&self) -> AnimationReplaceState {
+        self.replace_state.get()
+    }
+
+    fn Persist(&self) {
+        if self.replace_state.replace(AnimationReplaceState::Persisted) == AnimationReplaceState::Removed {
+            self.publish(self.local_time());
+        }
+    }
 
     fn Cancel(&self, cx: &mut JSContext) {
         if self.PlayState() == AnimationPlayState::Idle {
