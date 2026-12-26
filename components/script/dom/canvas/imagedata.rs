@@ -30,6 +30,7 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::serializable::Serializable;
 use crate::dom::bindings::structuredclone::StructuredData;
 use crate::dom::globalscope::GlobalScope;
+use crate::realms::enter_auto_realm;
 
 #[dom_struct]
 pub(crate) struct ImageData {
@@ -62,6 +63,10 @@ impl ImageData {
             pixelFormat: ImageDataPixelFormat::Rgba_unorm8,
         };
 
+        // A borrowed canvas method can run in a different realm from the canvas.
+        // Allocate both the pixel view and its backing buffer in the ImageData realm.
+        let mut realm = enter_auto_realm(cx, global);
+        let cx = &mut *realm;
         if let Some(ref mut d) = data {
             d.resize(len as usize, 0);
 
