@@ -371,7 +371,14 @@ impl OneshotTimers {
             }
             match &timer.callback {
                 // TODO: https://github.com/servo/servo/issues/40060
-                OneshotTimerCallback::RunStepsAfterTimeout { ordering_id, .. } => {
+                OneshotTimerCallback::RunStepsAfterTimeout {
+                    ordering_id, timer_key, ..
+                } => {
+                    // Unload can clear the map after this batch was drained.
+                    if !self.map_of_active_timers.borrow().contains_key(timer_key) {
+                        continue;
+                    }
+
                     // Step 4.2 Wait until any invocations of this algorithm that had the same global and orderingIdentifier,
                     // that started before this one, and whose milliseconds is less than or equal to this one's, have completed.
                     let head_handle_opt = {
@@ -465,6 +472,26 @@ impl OneshotTimers {
 
     pub(crate) fn speed_up(&self) {
         self.js_timers.remove_min_duration();
+    }
+
+    pub(crate) fn clear_active_timers(&self) {
+        if self.js_timers.active_timers.borrow().is_empty() &&
+            self.map_of_active_timers.borrow().is_empty()
+        {
+            return;
+        }
+        self.invalidate_expected_event_id();
+        self.js_timers.active_timers.borrow_mut().clear();
+        self.map_of_active_timers.borrow_mut().clear();
+        self.runsteps_queues.borrow_mut().clear();
+        // Other users of the scheduler, such as XHR, have their own cleanup.
+        self.timers.borrow_mut().retain(|timer| {
+            !matches!(
+                timer.callback,
+                OneshotTimerCallback::JsTimer(_) | OneshotTimerCallback::RunStepsAfterTimeout { .. }
+            )
+        });
+        self.schedule_timer_call();
     }
 
     pub(crate) fn suspend(&self) {
