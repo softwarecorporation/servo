@@ -215,7 +215,15 @@ impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-contains>
     fn Contains(&self, token: DOMString) -> bool {
         match self.tokens([&token], |atoms| {
-            atoms.contains(&token.with_str_reference(|s| Atom::from(s)))
+            token.with_str_reference(|s| {
+                // Up to seven bytes fit inline in string_cache. Avoid interning longer
+                // queries on small lists, but keep word comparisons for large scans.
+                if s.len() > 7 && atoms.len() <= 8 {
+                    atoms.iter().any(|atom| &**atom == s)
+                } else {
+                    atoms.contains(&Atom::from(s))
+                }
+            })
         }) {
             Tokens::Parsed(found) => found,
             Tokens::Exact(tokens) => tokens.contains(&units(&token)),
