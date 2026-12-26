@@ -731,7 +731,24 @@ pub(crate) fn finish_native(
     } else if vp[0].is_boolean() {
         rv.set_bool(vp[0].to_boolean());
     } else if vp[0].is_string() && vp[0].to_string().is_null() {
+        #[cfg(target_endian = "little")]
+        const SHORT: usize = 64;
         if let Some(value) = v8_glue::take_return_string().and_then(|text| match text {
+            // Below 16 bytes rusty_v8 already skips its heap-backed transcode.
+            #[cfg(target_endian = "little")]
+            v8_glue::CallbackString::Utf8(text) if (16..=SHORT).contains(&text.len()) => {
+                let kind = v8::NewStringType::Normal;
+                if text.is_ascii() {
+                    return v8::String::new_from_one_byte(scope, text.as_bytes(), kind);
+                }
+                // V8 narrows Latin-1 itself. Avoid a speculative Latin-1 decode.
+                let mut units = [0u16; SHORT];
+                // SAFETY: String is valid UTF-8 and each input byte has an output slot.
+                let len = unsafe {
+                    v8::simdutf::convert_valid_utf8_to_utf16le(text.as_bytes(), &mut units)
+                };
+                v8::String::new_from_two_byte(scope, &units[..len], kind)
+            },
             v8_glue::CallbackString::Utf8(text) => v8::String::new(scope, &text),
             v8_glue::CallbackString::Utf16(units) => {
                 v8::String::new_from_two_byte(scope, &units, v8::NewStringType::Normal)
