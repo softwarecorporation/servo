@@ -289,10 +289,10 @@ impl DOMString {
     /// # Safety
     /// The context and result handle must be valid for `ToJSValConvertible::to_jsval`.
     pub unsafe fn into_jsval(mut self, cx: *mut RawJSContext, rval: MutableHandleValue) {
-        if let DOMStringType::Wide(units) = self.0.get_mut() {
-            v8_glue::set_utf16_string(rval, std::mem::take(units));
-        } else {
-            unsafe { self.to_jsval(cx, rval) };
+        match self.0.get_mut() {
+            DOMStringType::Rust(text) => v8_glue::set_string(rval, std::mem::take(text)),
+            DOMStringType::Wide(units) => v8_glue::set_utf16_string(rval, std::mem::take(units)),
+            _ => unsafe { self.to_jsval(cx, rval) },
         }
     }
 

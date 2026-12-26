@@ -242,7 +242,10 @@ mod tests {
                 write(&mut inner, "abandoned");
             });
             assert!(take_return_string().is_none());
-            write(&mut outer, "é\0界");
+            let text = String::from("é\0界");
+            let buffer = text.as_ptr();
+            // SAFETY: The slot lives through this call.
+            set_string(unsafe { MutableHandleValue::from_raw(&raw mut outer) }, text);
             with_return_slot(&mut inner, || {
                 let mut nested = JSVal::undefined();
                 with_return_slot(&mut nested, || write(&mut nested, "discarded"));
@@ -258,7 +261,8 @@ mod tests {
                 );
                 write(&mut inner, "abandoned");
             });
-            assert!(matches!(take_return_string(), Some(CallbackString::Utf8(s)) if s == "é\0界"));
+            assert!(matches!(take_return_string(), Some(CallbackString::Utf8(s))
+                if s == "é\0界" && s.as_ptr() == buffer));
             assert_eq!(sizes(), before);
         });
         assert_eq!(string_text(retained.to_string()).as_deref(), Some("saved"));

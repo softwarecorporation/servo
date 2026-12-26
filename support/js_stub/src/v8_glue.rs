@@ -341,14 +341,18 @@ pub fn take_setter_string(value: jsapi::HandleValue) -> Option<CallbackString> {
 
 /// Generated bindings write their final result directly to the callback's slot.
 /// Only that slot can use handle zero: other JSVals may outlive this call.
-pub(crate) fn set_string(mut rval: jsapi::MutableHandleValue, text: &str) {
+pub fn set_string<'a>(
+    mut rval: jsapi::MutableHandleValue,
+    text: impl Into<std::borrow::Cow<'a, str>>,
+) {
+    let text = text.into();
     let slot = RETURN_SLOT.get();
     if !rval.ptr.is_null() && rval.ptr == slot.ptr {
         RETURN_SLOT.set(ReturnSlot { touched_strings: true, ..slot });
-        RETURN_STRING.set(Some(CallbackString::Utf8(text.to_owned())));
+        RETURN_STRING.set(Some(CallbackString::Utf8(text.into_owned())));
         rval.set(jsapi::JSVal::from_string(ptr::null()));
     } else {
-        rval.set(string_to_jsval(text));
+        rval.set(string_to_jsval(&text));
     }
 }
 

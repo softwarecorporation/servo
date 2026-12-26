@@ -7106,7 +7106,7 @@ pub mod conversions {
                 _cx: *mut jsapi::JSContext,
                 rval: jsapi::MutableHandleValue,
             ) {
-                v8_glue::set_string(rval, self);
+                v8_glue::set_string(rval, *self);
             }
         }
 
