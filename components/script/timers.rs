@@ -323,7 +323,7 @@ impl OneshotTimers {
 
     /// <https://html.spec.whatwg.org/multipage/#timer-initialisation-steps>
     pub(crate) fn fire_timer(&self, id: TimerEventId, global: &GlobalScope, cx: &mut JSContext) {
-        // Step 9.2. If id does not exist in global's map of setTimeout and setInterval IDs, then abort these steps.
+        // The scheduler may have already dispatched an invalidated wakeup.
         let expected_id = self.expected_event_id.get();
         if expected_id != id {
             debug!(
@@ -424,8 +424,20 @@ impl OneshotTimers {
                     }
                 },
                 _ => {
-                    let cb = timer.callback;
-                    cb.invoke(global, &self.js_timers, cx);
+                    // Steps 9.2–9.3. An earlier callback can clear a timer already in this batch.
+                    if let OneshotTimerCallback::JsTimer(task) = &timer.callback {
+                        let mut active = self.js_timers.active_timers.borrow_mut();
+                        if active
+                            .get(&task.handle)
+                            .is_none_or(|entry| entry.oneshot_handle != timer.handle)
+                        {
+                            continue;
+                        }
+                        if task.is_interval == IsInterval::NonInterval {
+                            active.remove(&task.handle);
+                        }
+                    }
+                    timer.callback.invoke(global, &self.js_timers, cx);
                 },
             }
         }
@@ -784,9 +796,6 @@ fn clamp_duration(nesting_level: u32, unclamped: Duration) -> Duration {
 impl JsTimerTask {
     // see https://html.spec.whatwg.org/multipage/#timer-initialisation-steps
     fn invoke<T: DomObject>(self, this: &T, timers: &JsTimers, cx: &mut JSContext) {
-        // step 9.2 can be ignored, because we proactively prevent execution
-        // of this task when its scheduled execution is canceled.
-
         // prep for step ? in nested set_timeout_or_interval calls
         timers.nesting_level.set(self.nesting_level);
 
