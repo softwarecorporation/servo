@@ -1821,7 +1821,10 @@ impl InlineFormattingContextLayout<'_> {
             // The first unbreakable segment can span the entire line. Reuse its buffer.
             self.current_line.line_items = segment_items;
         } else {
-            self.current_line.line_items.extend(segment_items);
+            debug_assert!(self.current_line_segment.line_items.is_empty());
+            self.current_line.line_items.append(&mut segment_items);
+            // Keep the emptied allocation for the next unbreakable segment.
+            self.current_line_segment.line_items = segment_items;
         }
 
         self.current_line.has_content |= self.current_line_segment.has_content;
