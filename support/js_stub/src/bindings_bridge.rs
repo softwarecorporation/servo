@@ -635,8 +635,8 @@ fn invoke_native(
     };
     let argc = args.length() as usize;
     let len = 2 + argc + usize::from(constructing);
-    // Keep getters, setters and short constructor calls on the callback stack.
-    let mut inline = [jsapi::JSVal::undefined(); 5];
+    // Callee, receiver and up to six arguments (e.g. canvas setTransform).
+    let mut inline = [jsapi::JSVal::undefined(); 8];
     let mut overflow;
     let vp = if len <= inline.len() {
         &mut inline[..len]
