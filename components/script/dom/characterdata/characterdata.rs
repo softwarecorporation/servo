@@ -466,8 +466,8 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
         self.queue_mutation_record();
         {
             let mut data = self.data.borrow_mut();
-            // Walk from the closer end. Only a boundary inside a surrogate
-            // pair needs the full code-unit splice for well-formed strings.
+            // Walk from the closer end. A boundary inside a surrogate pair
+            // has no corresponding UTF-8 byte offset.
             let byte_offset = |text: &str, units: usize, offset: usize| -> Option<usize> {
                 let suffix = units - offset;
                 let from_end = suffix < offset;
@@ -514,8 +514,7 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
                     Some(first..last)
                 }
             };
-            // Decode only the inserted text. Split pairs and lone surrogates
-            // still require the exact code-unit splice below.
+            // Decode only the inserted text when both endpoints are scalar boundaries.
             let wide = arg.wide_units();
             if let TextData::Utf8(text) = &mut *data
                 && let Some(range) = byte_range(text)
@@ -537,6 +536,47 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
                 let replacement = arg.str();
                 raw.text.replace_range(range, &replacement);
                 raw.units.splice(start..end, replacement.encode_utf16());
+            } else if let TextData::Utf8(text) = &mut *data
+                && removed == 0
+                && inserted != 0
+                && wide.is_none()
+                && start > 0
+                && start < length
+                && let Some(first) = byte_offset(text, length, start - 1)
+            {
+                // A scalar insertion missed the UTF-8 path only because it split
+                // a pair. Keep the layout string and materialize exact units once.
+                let replacement = arg.str();
+                let mut units = Vec::with_capacity(length + inserted);
+                units.extend(text.encode_utf16());
+                units.splice(start..start, replacement.encode_utf16());
+                text.reserve_exact(replacement.len() + 2);
+                text.replace_range(first..first + 4, &format!("\u{fffd}{}\u{fffd}", &*replacement));
+                *data = TextData::Unpaired(Box::new(UnpairedText {
+                    text: std::mem::take(text),
+                    units,
+                    lone_surrogates: 2,
+                }));
+            } else if let TextData::Unpaired(raw) = &mut *data
+                && inserted == 0
+                && removed != 0
+                && raw.lone_surrogates == 2
+                && start > 0
+                && end < length
+                && let high @ 0xd800..=0xdbff = raw.units[start - 1]
+                && let low @ 0xdc00..=0xdfff = raw.units[end]
+                && !raw.units[start..end].iter().any(|unit| matches!(unit, 0xd800..=0xdfff))
+                && let Some(first) = byte_offset(&raw.text, length, start - 1)
+                && let Some(last) = byte_offset(&raw.text, length, end + 1)
+            {
+                // Removing a scalar gap joins the only two lone halves. Discard
+                // the exact units without cloning or decoding the entire node.
+                let pair = char::decode_utf16([high, low]).next().unwrap().unwrap();
+                raw.text.replace_range(first..last, pair.encode_utf8(&mut [0; 4]));
+                if raw.text.len() < raw.text.capacity() / 2 {
+                    raw.text.shrink_to_fit();
+                }
+                *data = TextData::Utf8(std::mem::take(&mut raw.text));
             } else {
                 let mut units = data.units();
                 if let Some(replacement) = wide {
