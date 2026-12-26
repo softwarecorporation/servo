@@ -37,6 +37,28 @@ test(t => {
   assert_array_equals(counts(), [1, 0]);
 }, 'Moving elements updates both parents and draining a fragment clears its count');
 
+test(t => {
+  const root = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => root.remove());
+  root.innerHTML = '<section><div></div></section><section><div></div></section>';
+  const [left, right] = root.children;
+  const lists = [left, right].flatMap(section => [
+    section.getElementsByTagName('moving-child'), section.getElementsByClassName('row')
+  ]);
+  const lengths = () => lists.map(list => list.length);
+  let duringMove;
+  customElements.define('moving-child', class extends HTMLElement {
+    connectedMoveCallback() { duringMove = lengths(); }
+  });
+  const child = document.createElement('moving-child');
+  child.className = 'row';
+  left.firstChild.append(child);
+  assert_array_equals(lengths(), [1, 1, 0, 0]);
+  right.firstChild.moveBefore(child, null);
+  assert_array_equals(duringMove, [0, 0, 1, 1]);
+  assert_array_equals(lengths(), [0, 0, 1, 1]);
+}, 'Both ancestor collections are live during connectedMoveCallback');
+
 for (const [kind, make] of [
   ['Element', () => document.createElement('div')],
   ['Document', () => document.implementation.createDocument(null, '')],

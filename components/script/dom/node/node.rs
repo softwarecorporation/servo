@@ -1614,6 +1614,9 @@ impl Node {
 
         // Step 13. Remove node from oldParent’s children.
         old_parent.move_child(cx, node);
+        if &*old_parent != new_parent {
+            old_parent.rev_version();
+        }
 
         // Step 14. If node is assigned, then run assign slottables for node’s assigned slot.
         if let Some(slot) = node.assigned_slot() {
