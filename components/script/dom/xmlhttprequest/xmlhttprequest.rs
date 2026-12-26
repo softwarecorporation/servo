@@ -1219,7 +1219,6 @@ impl XMLHttpRequest {
                 self.response_headers.borrow_mut().clear();
                 // XXXManishearth set response to NetworkError
                 self.change_ready_state(cx, XMLHttpRequestState::Done);
-                return_if_fetch_was_terminated!();
 
                 let errormsg = match e {
                     Error::Abort(None) => "abort",
@@ -1227,19 +1226,17 @@ impl XMLHttpRequest {
                     _ => "error",
                 };
 
-                let upload_complete = &self.upload_complete;
-                if !upload_complete.get() {
-                    upload_complete.set(true);
+                // A readystatechange handler may have started another upload. Leave its
+                // flags alone, but finish the current request's terminal events even
+                // if a handler calls open(). Request errors always report zero bytes.
+                if msg_id == self.generation_id.get() && !self.upload_complete.replace(true) {
                     if self.upload_listener.get() {
                         self.dispatch_upload_progress_event(cx, Atom::from(errormsg), Err(()));
-                        return_if_fetch_was_terminated!();
                         self.dispatch_upload_progress_event(cx, atom!("loadend"), Err(()));
-                        return_if_fetch_was_terminated!();
                     }
                 }
-                self.dispatch_response_progress_event(cx, Atom::from(errormsg));
-                return_if_fetch_was_terminated!();
-                self.dispatch_response_progress_event(cx, atom!("loadend"));
+                self.dispatch_progress_event(cx, false, Atom::from(errormsg), 0, None);
+                self.dispatch_progress_event(cx, false, atom!("loadend"), 0, None);
             },
         }
     }
