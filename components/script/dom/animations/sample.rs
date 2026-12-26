@@ -71,7 +71,7 @@ impl Keyframes {
                 needs_target_style |= match declaration {
                     PropertyDeclaration::LineHeight(_) | PropertyDeclaration::WithVariables(_) |
                     PropertyDeclaration::BackgroundPositionX(_) | PropertyDeclaration::BackgroundPositionY(_) |
-                    PropertyDeclaration::BackgroundSize(_) |
+                    PropertyDeclaration::BackgroundSize(_) | PropertyDeclaration::ClipPath(_) |
                     PropertyDeclaration::Perspective(_) | PropertyDeclaration::PerspectiveOrigin(_) |
                     PropertyDeclaration::Translate(_) => true,
                     PropertyDeclaration::Transform(list) => list.to_transform_3d_matrix(None).is_err(),
@@ -254,7 +254,7 @@ impl SampledEffect {
         let geometry = margin_or_inset || size || size_limit || edge || matches!(physical, PropertyDeclarationId::Longhand(
             LonghandId::Clip | LonghandId::Transform |
             LonghandId::Perspective | LonghandId::PerspectiveOrigin |
-            LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
+            LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale | LonghandId::ClipPath
         ));
         let accepts_wide_keywords = opacity || caret || list || geometry || matches!(id, PropertyDeclarationId::Longhand(
             LonghandId::FontStretch | LonghandId::Order | LonghandId::Display |
@@ -331,7 +331,7 @@ impl SampledEffect {
                 PropertyDeclaration::LetterSpacing(_) | PropertyDeclaration::WordSpacing(_) |
                 PropertyDeclaration::Custom(_) => {},
                 PropertyDeclaration::BackgroundPositionX(_) | PropertyDeclaration::BackgroundPositionY(_) |
-                PropertyDeclaration::BackgroundSize(_) |
+                PropertyDeclaration::BackgroundSize(_) | PropertyDeclaration::ClipPath(_) |
                 PropertyDeclaration::Perspective(_) | PropertyDeclaration::PerspectiveOrigin(_) |
                 PropertyDeclaration::Translate(_) | PropertyDeclaration::Rotate(_) | PropertyDeclaration::Scale(_) |
                 PropertyDeclaration::Opacity(_) | PropertyDeclaration::FlexGrow(_) | PropertyDeclaration::FlexShrink(_) |
@@ -475,10 +475,11 @@ impl SampledEffect {
         // The next effect can interpolate against this result. Even at an exact
         // endpoint it must see a mismatched transform suffix as a matrix, not
         // the original operations (e.g. a full turn that would rotate again).
-        // Mixed corner radii and border-image widths retain zero percentage terms.
+        // Mixed radii, border-image widths and clip shapes retain zero percentage terms.
         let interpolate_endpoints = list || physical.as_longhand().is_some_and(border_length_percentage) ||
             matches!(id, PropertyDeclarationId::Longhand(
-                LonghandId::Transform | LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
+                LonghandId::ClipPath | LonghandId::Transform |
+                LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
             ));
         if !interpolate_endpoints && progress == 0.0 {
             return Some(start);
@@ -529,7 +530,7 @@ impl SampledEffect {
             Err(()) if list || margin_or_inset || size_limit || matches!(start,
                 AnimationValue::Transform(_) | AnimationValue::Perspective(_) |
                 AnimationValue::Custom(_) | AnimationValue::Clip(_) | AnimationValue::LineHeight(_) |
-                AnimationValue::Width(_) | AnimationValue::Height(_) |
+                AnimationValue::ClipPath(_) | AnimationValue::Width(_) | AnimationValue::Height(_) |
                 AnimationValue::BorderImageWidth(_) | AnimationValue::BorderImageSlice(_) |
                 AnimationValue::BorderImageOutset(_) |
                 AnimationValue::FontVariationSettings(_) |

@@ -7,8 +7,8 @@ use std::ops::Range;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use layout_api::{
-    GenericLayoutDataTrait, LayoutDataTrait, LayoutElement, LayoutElementType, LayoutNode,
-    LayoutNodeType as ScriptLayoutNodeType, NodeRenderingType, SVGElementData,
+    GenericLayoutDataTrait, LayoutDamage, LayoutDataTrait, LayoutElement, LayoutElementType,
+    LayoutNode, LayoutNodeType as ScriptLayoutNodeType, NodeRenderingType, SVGElementData,
 };
 use malloc_size_of_derive::MallocSizeOf;
 use script::layout_dom::ServoLayoutNode;
@@ -85,9 +85,24 @@ impl InnerDOMLayoutData {
             .unwrap_or_default()
     }
 
-    fn repair_style(&self, node: &ServoLayoutNode, context: &SharedStyleContext) {
+    fn repair_style(
+        &self,
+        node: &ServoLayoutNode,
+        context: &SharedStyleContext,
+        damage: &mut LayoutDamage,
+    ) {
         if let Some(layout_object) = &*self.self_box.borrow() {
-            layout_object.repair_style(context, node, &node.style(context));
+            let style = node.style(context);
+            // Both paint and hit testing use clip geometry stored in the stacking
+            // context tree. Repairing the retained fragment style cannot update it.
+            if !damage.contains(LayoutDamage::RebuildStackingContextTree) &&
+                layout_object
+                    .with_base(|base| base.style.get_svg().clip_path != style.get_svg().clip_path)
+                    .unwrap_or(false)
+            {
+                damage.insert(LayoutDamage::RebuildStackingContextTree);
+            }
+            layout_object.repair_style(context, node, &style);
         }
 
         for pseudo_layout_data in self.pseudo_boxes.iter() {
@@ -97,7 +112,7 @@ impl InnerDOMLayoutData {
             pseudo_layout_data
                 .data
                 .borrow()
-                .repair_style(&node_with_pseudo, context);
+                .repair_style(&node_with_pseudo, context, damage);
         }
     }
 
@@ -364,7 +379,7 @@ pub(crate) trait NodeExt<'dom> {
     fn with_layout_box_base(&self, callback: impl FnMut(&LayoutBoxBase));
     fn with_layout_box_base_including_pseudos(&self, callback: impl FnMut(&LayoutBoxBase));
 
-    fn repair_style(&self, context: &SharedStyleContext);
+    fn repair_style(&self, context: &SharedStyleContext, damage: &mut LayoutDamage);
 
     /// Whether or not this node isolates downward flowing box tree rebuild damage and
     /// fragment tree layout cache damage. Roughly, this corresponds to independent
@@ -588,9 +603,9 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         }
     }
 
-    fn repair_style(&self, context: &SharedStyleContext) {
+    fn repair_style(&self, context: &SharedStyleContext, damage: &mut LayoutDamage) {
         if let Some(layout_data) = self.inner_layout_data() {
-            layout_data.repair_style(self, context);
+            layout_data.repair_style(self, context, damage);
         }
     }
 

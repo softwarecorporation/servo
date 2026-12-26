@@ -364,7 +364,7 @@ impl<'a> ElementDamageSet<'a> {
 
         let action = self.box_damage_action();
         let will_rebuild_box = action.rebuilds_box();
-        let damage_for_parent = match action {
+        let mut damage_for_parent = match action {
             BoxDamageAction::TryRebuild => {
                 discard_any_descendant_layout_roots(layout_roots);
 
@@ -477,7 +477,8 @@ impl<'a> ElementDamageSet<'a> {
         // we run fragment tree layout, we need to update any preserved layout data
         // structures' style references.
         if !self.on_element.is_empty() && !will_rebuild_box {
-            self.node.repair_style(&layout_context.style_context);
+            self.node
+                .repair_style(&layout_context.style_context, &mut damage_for_parent);
         }
 
         damage_for_parent
