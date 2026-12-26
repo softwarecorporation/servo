@@ -26,6 +26,7 @@ use style::selector_parser::PseudoElement;
 use super::ServoLayoutElement;
 use crate::dom::bindings::root::LayoutDom;
 use crate::dom::element::Element;
+use crate::dom::html::input_element::HTMLInputElement;
 use crate::dom::layout_dom::NodeTypeIdWrapper;
 use crate::dom::node::{Node, NodeFlags};
 use crate::layout_dom::{
@@ -68,6 +69,13 @@ impl<'dom> ServoLayoutNode<'dom> {
     /// The address pointed to by `address` should point to a valid node in memory.
     pub unsafe fn new(address: &TrustedNodeAddress) -> Self {
         unsafe { LayoutDom::from_trusted_node_address(*address) }.into()
+    }
+
+    /// Whether this is a text field whose client rect excludes inline padding.
+    pub fn clips_to_inline_content_box(&self) -> bool {
+        self.node
+            .downcast::<HTMLInputElement>()
+            .is_some_and(|input| input.clips_to_inline_content_box())
     }
 
     /// Get the first child of this node.

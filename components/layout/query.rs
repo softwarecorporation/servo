@@ -642,7 +642,7 @@ fn text_range_rect(text: &TextFragment, start: usize, end: usize) -> Option<Rect
 pub fn process_client_rect_request(node: ServoLayoutNode<'_>) -> Rect<i32, CSSPixel> {
     first_fragment(node)
         .as_ref()
-        .map(Fragment::client_rect)
+        .map(|fragment| fragment.client_rect(node.clips_to_inline_content_box()))
         .unwrap_or_default()
 }
 

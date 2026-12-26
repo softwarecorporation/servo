@@ -1072,6 +1072,22 @@ impl<'dom> LayoutDom<'dom, HTMLInputElement> {
         self.unsafe_get().size.get()
     }
 
+    #[expect(unsafe_code)]
+    pub(crate) fn clips_to_inline_content_box(self) -> bool {
+        // SAFETY: Script cannot change the input type during this layout query.
+        let kind = unsafe { self.unsafe_get().input_type.borrow_for_layout() };
+        matches!(
+            kind,
+            InputType::Text(_) |
+                InputType::Search(_) |
+                InputType::Tel(_) |
+                InputType::Url(_) |
+                InputType::Email(_) |
+                InputType::Password(_) |
+                InputType::Number(_)
+        )
+    }
+
     pub(crate) fn selection_for_layout(self) -> Option<SharedSelection> {
         if !self.unsafe_get().is_textual_or_password.get() {
             return None;

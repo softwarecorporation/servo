@@ -290,7 +290,7 @@ impl Fragment {
         }
     }
 
-    pub(crate) fn client_rect(&self) -> Rect<i32, CSSPixel> {
+    pub(crate) fn client_rect(&self, clip_inline_padding: bool) -> Rect<i32, CSSPixel> {
         let Some(fragment) = self.retrieve_box_fragment() else {
             return Rect::zero();
         };
@@ -303,6 +303,24 @@ impl Fragment {
         // style.
         if fragment.is_inline_box() {
             return Rect::zero();
+        }
+
+        // Text fields clip at the content edge only in the inline axis.
+        // https://github.com/w3c/csswg-drafts/issues/13502
+        if clip_inline_padding && !fragment.is_table_wrapper() {
+            let mut origin = PhysicalPoint::new(fragment.border.left, fragment.border.top);
+            let mut size = fragment.padding_rect().size;
+            if fragment.style().writing_mode.is_horizontal() {
+                origin.x += fragment.padding.left;
+                size.width = fragment.content_rect().size.width;
+            } else {
+                origin.y += fragment.padding.top;
+                size.height = fragment.content_rect().size.height;
+            }
+            return Rect::new(
+                Point2D::new(origin.x.to_nearest_px(), origin.y.to_nearest_px()),
+                Size2D::new(size.width.to_nearest_px(), size.height.to_nearest_px()),
+            );
         }
 
         let rect = if fragment.is_table_wrapper() {
