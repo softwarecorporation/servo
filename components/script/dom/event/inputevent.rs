@@ -14,9 +14,11 @@ use style_traits::CSSPixel;
 use crate::dom::bindings::codegen::Bindings::InputEventBinding::{self, InputEventMethods};
 use crate::dom::bindings::codegen::Bindings::UIEventBinding::UIEvent_Binding::UIEventMethods;
 use crate::dom::bindings::error::Fallible;
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::datatransfer::DataTransfer;
+use crate::dom::event::Event;
 use crate::dom::node::Node;
 use crate::dom::staticrange::StaticRange;
 use crate::dom::uievent::UIEvent;
@@ -85,6 +87,9 @@ impl InputEventMethods<crate::DomTypeHolder> for InputEvent {
             init.isComposing,
             init.inputType.clone(),
         );
+        event
+            .upcast::<Event>()
+            .set_composed(init.parent.parent.composed);
         Ok(event)
     }
 
