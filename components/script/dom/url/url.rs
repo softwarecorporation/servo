@@ -364,6 +364,23 @@ pub(crate) fn parse_url(
     } else {
         result?
     };
+    // In the file and file slash states a drive can replace the path but
+    // not the base host. Only two separators enter the file host state.
+    if parsed.scheme() == "file" && !parsed.has_host() &&
+        let Some(base) = base && base.scheme() == "file" &&
+        let Some(host) = base.host_str()
+    {
+        // Inspect at most the scheme and two separators after preprocessing.
+        let prefix: String = input.trim_start_matches(|c: char| c <= ' ')
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+            .take(7)
+            .map(|c| if c == '\\' { '/' } else { c.to_ascii_lowercase() })
+            .collect();
+        if !prefix.starts_with("//") && !prefix.starts_with("file://") {
+            parsed.set_host(Some(host))?;
+        }
+    }
     // The URL parser leaves the last opaque-path space before '?' or '#' literal.
     // Encode it before a later search/hash mutation can strip the whole run.
     if parsed.cannot_be_a_base() && (parsed.query().is_some() || parsed.fragment().is_some()) &&
