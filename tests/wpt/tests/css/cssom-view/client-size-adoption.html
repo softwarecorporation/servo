@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Client dimensions after adoption into another document</title>
+<link rel=help href="https://drafts.csswg.org/cssom-view/#dom-element-clientwidth">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<iframe></iframe>
+<script>
+const target = document.querySelector('iframe').contentDocument;
+
+function measuredBox(t, connected = true) {
+  const div = document.createElement('div');
+  div.style.width = '137px';
+  t.add_cleanup(() => div.remove());
+  if (connected) document.body.appendChild(div);
+  assert_equals(div.clientWidth, connected ? 137 : 0);
+  return div;
+}
+
+function move(div, doc, width) {
+  doc.body.appendChild(div);
+  div.style.width = width + 'px';
+  // Flush only the destination, leaving the old document's layout untouched.
+  assert_equals(div.offsetWidth, width);
+  assert_equals(div.clientWidth, width);
+}
+
+test(t => {
+  move(measuredBox(t), target, 251);
+}, 'An adopted box uses the destination layout without flushing the source');
+
+test(t => {
+  const div = measuredBox(t);
+  void target.body.offsetWidth;
+  target.adoptNode(div);
+  assert_equals(div.clientWidth, 0);
+}, 'An adopted box has zero client width while detached');
+
+test(t => {
+  move(measuredBox(t, false), target, 251);
+}, 'A detached measurement does not survive insertion into another document');
+
+test(t => {
+  const div = measuredBox(t);
+  target.body.appendChild(div);
+  void document.body.offsetWidth;
+  assert_equals(div.clientWidth, 137);
+  move(div, document, 319);
+}, 'A box adopted back into its original window uses its new width');
+</script>

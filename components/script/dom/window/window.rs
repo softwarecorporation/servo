@@ -436,11 +436,9 @@ pub(crate) struct Window {
 
     throttled: Cell<bool>,
 
-    /// A shared marker for the validity of any cached layout values. A value of true
-    /// indicates that any such values remain valid; any new layout that invalidates
-    /// those values will cause the marker to be set to false.
+    /// Shared only with values cached for this window's current layout.
     #[conditional_malloc_size_of]
-    layout_marker: DomRefCell<Rc<Cell<bool>>>,
+    layout_marker: DomRefCell<Rc<()>>,
 
     /// <https://dom.spec.whatwg.org/#window-current-event>
     current_event: DomRefCell<Option<Dom<Event>>>,
@@ -2672,10 +2670,8 @@ impl Window {
         document.clear_restyle_reasons();
         let restyle = if restyle_reason.needs_restyle() {
             debug!("Invalidating layout cache due to reflow condition {restyle_reason:?}",);
-            // Invalidate any existing cached layout values.
-            self.layout_marker.borrow().set(false);
-            // Create a new layout caching token.
-            *self.layout_marker.borrow_mut() = Rc::new(Cell::new(true));
+            // Change identity only if a cached value still retains this marker.
+            Rc::make_mut(&mut self.layout_marker.borrow_mut());
 
             let stylesheets_changed = document.flush_stylesheets_for_reflow();
             let pending_restyles = document.drain_pending_restyles();
@@ -3926,7 +3922,7 @@ impl Window {
             user_scripts,
             player_context,
             throttled: Cell::new(false),
-            layout_marker: DomRefCell::new(Rc::new(Cell::new(true))),
+            layout_marker: DomRefCell::new(Rc::new(())),
             current_event: DomRefCell::new(None),
             theme: Cell::new(theme),
             trusted_types: Default::default(),
@@ -3967,18 +3963,18 @@ impl Window {
     where
         T: MallocSizeOf,
     {
-        LayoutValue::new(self.layout_marker.borrow().clone(), value)
+        LayoutValue {
+            marker: self.layout_marker.borrow().clone(),
+            value,
+        }
     }
 }
 
-/// An instance of a value associated with a particular snapshot of layout. This stored
-/// value can only be read as long as the associated layout marker that is considered
-/// valid. It will automatically become unavailable when the next layout operation is
-/// performed.
+/// A cached value belongs to one window and one snapshot of its layout.
 #[derive(MallocSizeOf)]
 pub(crate) struct LayoutValue<T: MallocSizeOf> {
     #[conditional_malloc_size_of]
-    is_valid: Rc<Cell<bool>>,
+    marker: Rc<()>,
     value: T,
 }
 
@@ -3990,27 +3986,9 @@ unsafe impl<T: JSTraceable + MallocSizeOf> JSTraceable for LayoutValue<T> {
 }
 
 impl<T: MallocSizeOf> LayoutValue<T> {
-    fn new(marker: Rc<Cell<bool>>, value: T) -> Self {
-        LayoutValue {
-            is_valid: marker,
-            value,
-        }
-    }
-
     /// An adopted element may now belong to a different window whose layout is also clean.
     pub(crate) fn get_for_window(&self, window: &Window) -> Option<&T> {
-        Rc::ptr_eq(&self.is_valid, &window.layout_marker.borrow()).then_some(&self.value)
-    }
-
-    /// Retrieve the stored value if it is still valid.
-    pub(crate) fn get(&self) -> Result<T, ()>
-    where
-        T: Copy,
-    {
-        if self.is_valid.get() {
-            return Ok(self.value);
-        }
-        Err(())
+        Rc::ptr_eq(&self.marker, &window.layout_marker.borrow()).then_some(&self.value)
     }
 }
 

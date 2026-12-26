@@ -5538,7 +5538,7 @@ impl Element {
             .rare_data()
             .as_ref()
             .and_then(|data| data.client_rect.as_ref())
-            .and_then(|rect| rect.get().ok()) &&
+            .and_then(|rect| rect.get_for_window(doc.window()).copied()) &&
             doc.restyle_reason().is_empty()
         {
             return rect;
