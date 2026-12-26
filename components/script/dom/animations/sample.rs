@@ -229,7 +229,7 @@ impl SampledEffect {
             LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
         ));
         let accepts_wide_keywords = opacity || caret || list || geometry ||
-            matches!(id, PropertyDeclarationId::Longhand(LonghandId::FontStretch | LonghandId::Order));
+            matches!(id, PropertyDeclarationId::Longhand(LonghandId::FontStretch | LonghandId::Order | LonghandId::Display));
         let neutral = accepts_wide_keywords || id.is_discrete_animatable() || matches!(id,
             PropertyDeclarationId::Longhand(LonghandId::Visibility | LonghandId::FontStyle)
         );
@@ -295,14 +295,13 @@ impl SampledEffect {
                 PropertyDeclaration::Opacity(_) | PropertyDeclaration::FlexGrow(_) | PropertyDeclaration::FlexShrink(_) |
                 PropertyDeclaration::Visibility(_) | PropertyDeclaration::FontStyle(_) |
                 PropertyDeclaration::FontStretch(_) | PropertyDeclaration::Order(_) => {},
-                // Display has special endpoint rules. Leave resource, generated content
-                // and relative track resolution to the normal style cascade for now.
+                // Leave resource, generated content and relative track resolution
+                // to the normal style cascade for now.
                 PropertyDeclaration::Cursor(cursor) if !cursor.images.is_empty() => return None,
                 PropertyDeclaration::BackgroundImage(images) if !images.0.iter().all(simple_image) => return None,
                 PropertyDeclaration::ListStyleImage(image) | PropertyDeclaration::BorderImageSource(image)
                     if !simple_image(image) => return None,
-                PropertyDeclaration::Display(_) | PropertyDeclaration::Content(_) |
-                PropertyDeclaration::MaskImage(_) |
+                PropertyDeclaration::Content(_) | PropertyDeclaration::MaskImage(_) |
                 PropertyDeclaration::GridAutoColumns(_) | PropertyDeclaration::GridAutoRows(_) => return None,
                 _ if id.is_discrete_animatable() => {},
                 PropertyDeclaration::Clip(clip) => {
@@ -442,6 +441,16 @@ impl SampledEffect {
         };
         if !interpolate_endpoints && progress == 1.0 {
             return Some(end);
+        }
+        // CSS Display keeps the non-none value throughout the open interval.
+        // Two non-none values still switch at the usual discrete midpoint.
+        if let (AnimationValue::Display(a), AnimationValue::Display(b)) = (&start, &end) {
+            if a.is_none() && progress > 0.0 {
+                return Some(end);
+            }
+            if b.is_none() && progress < 1.0 {
+                return Some(start);
+            }
         }
         match animate(&start, &end, Procedure::Interpolate { progress }) {
             Ok(mut value) => {
