@@ -23,9 +23,11 @@ use style::values::computed::Context;
 use style::values::computed::transform::{Matrix3D, TransformOperation};
 use style::values::generics::easing::BeforeFlag;
 use style::values::specified::calc::{CalcNode, Leaf};
+use style::values::specified::length::NonNegativeLengthPercentageOrNormal;
+use style::values::specified::text::Spacing;
 use style::values::specified::{
-    ClipRectOrAuto, Color, ColorPropertyValue, Filter, Inset, Length, LengthOrAuto,
-    LengthPercentage, Margin, SimpleShadow, Size,
+    ClipRectOrAuto, Color, ColorPropertyValue, Filter, FlexBasis, Inset, Length, LengthOrAuto,
+    LengthPercentage, LetterSpacing, Margin, SimpleShadow, Size, WordSpacing,
 };
 
 use crate::dom::animations::keyframeeffect::keyframe_input::{Composite, Keyframe, UnreachableKeyframe};
@@ -70,8 +72,14 @@ impl Keyframes {
                     PropertyDeclaration::BackgroundPositionX(_) | PropertyDeclaration::BackgroundPositionY(_) |
                     PropertyDeclaration::Translate(_) => true,
                     PropertyDeclaration::Transform(list) => list.to_transform_3d_matrix(None).is_err(),
+                    PropertyDeclaration::FlexBasis(basis) => matches!(&**basis,
+                        FlexBasis::Size(Size::LengthPercentage(value)) if !independent(&value.0)),
+                    PropertyDeclaration::ColumnGap(NonNegativeLengthPercentageOrNormal::LengthPercentage(value)) |
+                    PropertyDeclaration::RowGap(NonNegativeLengthPercentageOrNormal::LengthPercentage(value)) |
                     PropertyDeclaration::Width(Size::LengthPercentage(value)) |
                     PropertyDeclaration::Height(Size::LengthPercentage(value)) => !independent(&value.0),
+                    PropertyDeclaration::LetterSpacing(LetterSpacing(Spacing::Value(value))) |
+                    PropertyDeclaration::WordSpacing(WordSpacing(Spacing::Value(value))) |
                     PropertyDeclaration::MarginTop(Margin::LengthPercentage(value)) |
                     PropertyDeclaration::MarginRight(Margin::LengthPercentage(value)) |
                     PropertyDeclaration::MarginBottom(Margin::LengthPercentage(value)) |
@@ -265,6 +273,11 @@ impl SampledEffect {
                     CSSWideKeyword::Initial | CSSWideKeyword::Inherit | CSSWideKeyword::Unset) => {},
                 PropertyDeclaration::WithVariables(_) if opacity || margin => {},
                 PropertyDeclaration::CSSWideKeyword(_) | PropertyDeclaration::WithVariables(_) => return None,
+                PropertyDeclaration::FlexBasis(basis) if matches!(&**basis,
+                    FlexBasis::Content | FlexBasis::Size(Size::Auto | Size::MinContent | Size::MaxContent |
+                        Size::FitContent | Size::Stretch | Size::LengthPercentage(_))) => {},
+                PropertyDeclaration::ColumnGap(_) | PropertyDeclaration::RowGap(_) |
+                PropertyDeclaration::LetterSpacing(_) | PropertyDeclaration::WordSpacing(_) |
                 PropertyDeclaration::Custom(_) => {},
                 PropertyDeclaration::BackgroundPositionX(_) | PropertyDeclaration::BackgroundPositionY(_) |
                 PropertyDeclaration::Translate(_) | PropertyDeclaration::Rotate(_) | PropertyDeclaration::Scale(_) |
@@ -444,6 +457,7 @@ impl SampledEffect {
             Err(()) if list || matches!(start,
                 AnimationValue::Custom(_) | AnimationValue::Clip(_) | AnimationValue::LineHeight(_) |
                 AnimationValue::Width(_) | AnimationValue::Height(_) |
+                AnimationValue::FlexBasis(_) | AnimationValue::ColumnGap(_) | AnimationValue::RowGap(_) |
                 AnimationValue::Visibility(_) | AnimationValue::FontStyle(_)
             ) => Some(if progress < 0.5 { start } else { end }),
             Err(()) => None,
