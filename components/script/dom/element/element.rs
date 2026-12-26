@@ -208,9 +208,6 @@ pub struct Element {
     attrs: AttributeStorage,
     #[no_trace]
     id_attribute: DomRefCell<Option<Atom>>,
-    /// <https://dom.spec.whatwg.org/#concept-element-is-value>
-    #[no_trace]
-    is: DomRefCell<Option<LocalName>>,
     #[conditional_malloc_size_of]
     #[no_trace]
     style_attribute: DomRefCell<Option<ServoArc<Locked<PropertyDeclarationBlock>>>>,
@@ -345,7 +342,6 @@ impl Element {
             prefix: DomRefCell::new(prefix),
             attrs: Default::default(),
             id_attribute: DomRefCell::new(None),
-            is: DomRefCell::new(None),
             style_attribute: DomRefCell::new(None),
             attr_list: Default::default(),
             class_list: Default::default(),
@@ -590,12 +586,12 @@ impl Element {
     }
 
     pub(crate) fn set_is(&self, is: LocalName) {
-        *self.is.borrow_mut() = Some(is);
+        self.ensure_rare_data().is_value = Some(is);
     }
 
     /// <https://dom.spec.whatwg.org/#concept-element-is-value>
     pub(crate) fn get_is(&self) -> Option<LocalName> {
-        self.is.borrow().clone()
+        self.rare_data().as_ref().and_then(|data| data.is_value.clone())
     }
 
     /// This is a performance optimization. `Element::create` can simply call

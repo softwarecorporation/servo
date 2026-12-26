@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use euclid::Rect;
+use html5ever::LocalName;
 use style::selector_parser::PseudoElement;
 use style_traits::CSSPixel;
 
@@ -99,6 +100,9 @@ pub(crate) struct ElementRareData {
     pub(crate) custom_element_definition: Option<Rc<CustomElementDefinition>>,
     /// <https://dom.spec.whatwg.org/#concept-element-custom-element-state>
     pub(crate) custom_element_state: CustomElementState,
+    /// <https://dom.spec.whatwg.org/#concept-element-is-value>
+    #[no_trace]
+    pub(crate) is_value: Option<LocalName>,
     /// <https://dom.spec.whatwg.org/#dom-element-customelementregistry>
     /// No override follows the document's global registry. Some(None) means null.
     pub(crate) custom_element_registry: Option<Option<Dom<CustomElementRegistry>>>,
