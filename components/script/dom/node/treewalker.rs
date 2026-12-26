@@ -456,7 +456,7 @@ impl TreeWalker {
                 // Step 5.
                 self.active.set(true);
                 // Step 6.
-                let result = callback.AcceptNode_(cx, self, node, Rethrow);
+                let result = callback.AcceptNode__(cx, node, Rethrow);
                 // Step 7.
                 self.active.set(false);
                 // Step 8.

@@ -214,7 +214,7 @@ impl NodeIterator {
                 // but resume from its adjusted position, even when skipped.
                 self.candidate.set(Some(&node));
                 self.candidate_before.set(before);
-                let result = callback.AcceptNode_(cx, self, &node, Rethrow);
+                let result = callback.AcceptNode__(cx, &node, Rethrow);
                 let position = self.candidate.take().unwrap();
                 before = self.candidate_before.get();
                 if result? != NodeFilterConstants::FILTER_ACCEPT {
