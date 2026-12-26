@@ -118,3 +118,45 @@ async fn test_skip_incomplete_cache_for_range_request_with_no_end_bound() {
         "Should not construct response from incomplete response!"
     );
 }
+
+#[tokio::test]
+async fn test_wildcard_vary_does_not_retain_response_body() {
+    let url = ServoUrl::parse("https://servo.org").unwrap();
+    let request = RequestBuilder::new(
+        None,
+        UrlWithBlobClaim::new(url.clone(), None),
+        Referrer::NoReferrer,
+    )
+    .pipeline_id(Some(TEST_PIPELINE_ID))
+    .origin(url.origin())
+    .build();
+    let cache = HttpCache::default();
+    let make_response = |fields: &[&str], byte| {
+        let timing = ResourceFetchTiming::new(ResourceTimingType::Navigation);
+        let mut response = Response::new(url.clone(), timing);
+        response
+            .headers
+            .insert("cache-control", HeaderValue::from_static("max-age=3600"));
+        for field in fields {
+            response
+                .headers
+                .append("vary", HeaderValue::from_str(field).unwrap());
+        }
+        *response.body.lock() = ResponseBody::Done(vec![byte]);
+        response
+    };
+    for fields in [
+        &["*"][..],
+        &["Accept, *"],
+        &["Accept", "*"],
+        &["*", "Accept"],
+    ] {
+        let response = make_response(fields, 1);
+        cache.store(&request, &response).await;
+        // A cache miss alone cannot distinguish rejection from an unusable retained body.
+        assert!(response.body.is_unique(), "retained Vary: {fields:?}");
+    }
+    cache.store(&request, &make_response(&["Accept"], 2)).await;
+    let cached = cache.construct_response(&request, &mut None).await.unwrap();
+    assert_eq!(*cached.body.lock(), ResponseBody::Done(vec![2]));
+}

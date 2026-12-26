@@ -147,6 +147,10 @@ fn response_is_cacheable(metadata: &Metadata) -> bool {
     // 2. check for absence of the Authorization header field.
     let mut is_cacheable = false;
     let headers = metadata.headers.as_ref().unwrap();
+    // construct_response cannot select a response with a wildcard Vary member.
+    if headers.typed_get::<Vary>().is_some_and(|vary| vary.is_any()) {
+        return false;
+    }
     if headers.contains_key(header::EXPIRES) ||
         headers.contains_key(header::LAST_MODIFIED) ||
         headers.contains_key(header::ETAG)
