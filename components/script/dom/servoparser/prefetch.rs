@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::ops::Deref;
 
 use html5ever::buffer_queue::BufferQueue;
+use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::states::RawKind;
 use html5ever::tokenizer::{
     Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer as HtmlTokenizer,
@@ -15,8 +16,8 @@ use js::jsapi::JSTracer;
 use markup5ever::TokenizerResult;
 use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
-    CorsSettings, CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, Referrer,
-    RequestClient,
+    CorsSettings, CredentialsMode, Destination, Initiator, InsecureRequestsPolicy, ParserMetadata,
+    Referrer, RequestClient,
 };
 use net_traits::{CoreResourceMsg, FetchChannels, ReferrerPolicy, ResourceThreads};
 use servo_base::generic_channel::GenericSend;
@@ -24,10 +25,14 @@ use servo_base::id::{PipelineId, WebViewId};
 use servo_url::{ImmutableOrigin, ServoUrl};
 
 use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::root::Dom;
 use crate::dom::bindings::trace::{CustomTraceable, JSTraceable};
 use crate::dom::document::Document;
-use crate::dom::html::htmlimageelement::{create_source_set, select_best_source};
+use crate::dom::html::htmlimageelement::{
+    create_source_set, is_supported_image_mime_type, parse_a_srcset_attribute, select_best_source,
+};
 use crate::dom::html::htmlscriptelement::script_fetch_request;
+use crate::dom::medialist::MediaList;
 use crate::dom::processingoptions::determine_cors_settings_for_token;
 use crate::fetch::create_a_potential_cors_request;
 use crate::script_module::ScriptFetchOptions;
@@ -78,8 +83,10 @@ impl Tokenizer {
             // true after the first script tag, since that is what will
             // block the main parser.
             prefetching: Cell::new(false),
+            inert_template_depth: Cell::new(0),
             picture_depth: Cell::new(0),
-            device_pixel_ratio: Cell::new(0.),
+            picture_sources: RefCell::new(None),
+            document: Dom::from_ref(document),
             insecure_requests_policy: document.insecure_requests_policy(),
             has_trustworthy_ancestor_origin: document.has_trustworthy_ancestor_or_current_origin(),
             policy_container: global.policy_container(),
@@ -90,9 +97,7 @@ impl Tokenizer {
         Tokenizer { inner }
     }
 
-    pub(crate) fn feed(&self, input: &BufferQueue, document: &Document) {
-        let scale = document.window().viewport_details().hidpi_scale_factor;
-        self.inner.sink.device_pixel_ratio.set(scale.get() as f64);
+    pub(crate) fn feed(&self, input: &BufferQueue) {
         while let TokenizerResult::Script(PrefetchHandle) = self.inner.feed(input) {}
     }
 }
@@ -116,8 +121,11 @@ struct PrefetchSink {
     #[no_trace]
     resource_threads: ResourceThreads,
     prefetching: Cell<bool>,
+    inert_template_depth: Cell<usize>,
     picture_depth: Cell<usize>,
-    device_pixel_ratio: Cell<f64>,
+    #[no_trace]
+    picture_sources: RefCell<Option<PendingPicture>>,
+    document: Dom<Document>,
     #[no_trace]
     insecure_requests_policy: InsecureRequestsPolicy,
     has_trustworthy_ancestor_origin: bool,
@@ -125,6 +133,17 @@ struct PrefetchSink {
     policy_container: PolicyContainer,
     #[no_trace]
     request_client: RequestClient,
+}
+
+#[derive(Default)]
+struct PendingPicture {
+    sources: Vec<PictureSource>,
+    bytes: usize,
+}
+
+struct PictureSource {
+    media: Option<StrTendril>,
+    srcset: StrTendril,
 }
 
 /// The prefetch tokenizer produces trivial results
@@ -139,13 +158,67 @@ impl TokenSink for PrefetchSink {
             _ => return TokenSinkResult::Continue,
         };
         match (tag.kind, &tag.name) {
+            // A template's contents are not siblings of the surrounding picture's img.
+            (TagKind::StartTag, &local_name!("template")) => {
+                if self.inert_template_depth.get() > 0 ||
+                    !self.get_attr(tag, local_name!("shadowrootmode")).is_some_and(|a| {
+                        a.value.eq_ignore_ascii_case("open") || a.value.eq_ignore_ascii_case("closed")
+                    })
+                {
+                    self.inert_template_depth.set(self.inert_template_depth.get() + 1);
+                }
+                TokenSinkResult::Continue
+            },
+            (TagKind::EndTag, &local_name!("template")) => {
+                self.inert_template_depth.set(self.inert_template_depth.get().saturating_sub(1));
+                TokenSinkResult::Continue
+            },
+            (TagKind::StartTag, &local_name!("script")) if self.inert_template_depth.get() > 0 =>
+            {
+                TokenSinkResult::RawData(RawKind::ScriptData)
+            },
+            (TagKind::StartTag, &local_name!("style")) => TokenSinkResult::RawData(RawKind::Rawtext),
+            (TagKind::StartTag, &local_name!("title") | &local_name!("textarea")) => {
+                TokenSinkResult::RawData(RawKind::Rcdata)
+            },
+            _ if self.inert_template_depth.get() > 0 => TokenSinkResult::Continue,
             // The first blocking script may itself be inside a picture.
             (TagKind::StartTag, &local_name!("picture")) => {
+                if self.picture_depth.get() == 0 {
+                    self.picture_sources.replace(Some(PendingPicture::default()));
+                }
                 self.picture_depth.set(self.picture_depth.get() + 1);
                 TokenSinkResult::Continue
             },
             (TagKind::EndTag, &local_name!("picture")) => {
                 self.picture_depth.set(self.picture_depth.get().saturating_sub(1));
+                if self.picture_depth.get() == 0 {
+                    self.picture_sources.take();
+                }
+                TokenSinkResult::Continue
+            },
+            // The media environment can change between source and img in streamed HTML.
+            (TagKind::StartTag, &local_name!("source")) if self.picture_depth.get() == 1 => {
+                let mut pending = self.picture_sources.borrow_mut();
+                if let Some(picture) = pending.as_mut() &&
+                    let Some(set) = self.get_attr(tag, local_name!("srcset")) &&
+                    self.get_attr(tag, local_name!("type"))
+                        .is_none_or(|a| is_supported_image_mime_type(&a.value))
+                {
+                    let media = self.get_attr(tag, local_name!("media"));
+                    // Bound speculative storage, including pictures with no closing tag.
+                    // Leave the entire choice to the DOM if it exceeds the budget.
+                    picture.bytes += size_of::<PictureSource>() + set.value.len() +
+                        media.map_or(0, |attr| attr.value.len());
+                    if picture.bytes > 64 * 1024 {
+                        *pending = None;
+                    } else {
+                        picture.sources.push(PictureSource {
+                            media: media.map(|attr| attr.value.clone()),
+                            srcset: set.value.clone(),
+                        });
+                    }
+                }
                 TokenSinkResult::Continue
             },
             (TagKind::StartTag, &local_name!("script")) if self.prefetching.get() => {
@@ -186,15 +259,27 @@ impl TokenSink for PrefetchSink {
                 }
                 TokenSinkResult::RawData(RawKind::ScriptData)
             },
-            (TagKind::StartTag, &local_name!("img")) if self.prefetching.get() => {
+            (TagKind::StartTag, &local_name!("img")) => {
+                // Only speculate for the first img; let the DOM handle malformed pictures.
+                let sources = match self.picture_depth.get() {
+                    0 => Some(Vec::new()),
+                    1 => self.picture_sources.take().map(|picture| picture.sources),
+                    _ => None,
+                };
+                let Some(sources) = sources else {
+                    return TokenSinkResult::Continue;
+                };
+                if !self.prefetching.get() {
+                    return TokenSinkResult::Continue;
+                }
                 if let Some(loading) = self.get_attr(tag, local_name!("loading")) &&
                     loading.value.eq_ignore_ascii_case("lazy")
                 {
                     return TokenSinkResult::Continue;
                 }
-                if let Some(url) = self.image_url(tag) {
+                if let Some(url) = self.image_url(tag, sources) {
                     debug!("Prefetch {} {}", tag.name, url);
-                    let request = create_a_potential_cors_request(
+                    let mut request = create_a_potential_cors_request(
                         Some(self.webview_id),
                         url,
                         Destination::Image,
@@ -209,6 +294,9 @@ impl TokenSink for PrefetchSink {
                     .origin(self.origin.clone())
                     .pipeline_id(Some(self.pipeline_id))
                     .referrer_policy(self.get_referrer_policy(tag, local_name!("referrerpolicy")));
+                    if self.picture_depth.get() > 0 || self.get_attr(tag, local_name!("srcset")).is_some() {
+                        request = request.initiator(Initiator::ImageSet);
+                    }
 
                     let _ = self
                         .resource_threads
@@ -281,23 +369,31 @@ impl PrefetchSink {
         tag.attrs.iter().find(|attr| attr.name.local == name)
     }
 
-    fn image_url(&self, tag: &Tag) -> Option<ServoUrl> {
-        // Preserve existing fallback readiness inside picture. Only the element
-        // can tell which preceding source matches its media and type.
-        if self.picture_depth.get() == 0 &&
-            let Some(srcset) = self.get_attr(tag, local_name!("srcset"))
-        {
-            let dpr = self.device_pixel_ratio.get();
-            if !dpr.is_finite() || dpr <= 0. {
+    fn image_url(&self, tag: &Tag, picture: Vec<PictureSource>) -> Option<ServoUrl> {
+        let selected = picture.into_iter().find_map(|source| {
+            if let Some(media) = source.media &&
+                !MediaList::matches_environment(&self.document, &media)
+            {
                 return None;
             }
-            let sources = create_source_set(&srcset.value, || {
+            let candidates = parse_a_srcset_attribute(&source.srcset);
+            (!candidates.is_empty()).then_some(candidates)
+        });
+        let sources = if let Some(selected) = selected {
+            selected
+        } else if let Some(srcset) = self.get_attr(tag, local_name!("srcset")) {
+            create_source_set(&srcset.value, || {
                 self.get_attr(tag, local_name!("src")).map(|attr| attr.value.to_string())
-            });
-            let (winner, _) = select_best_source(sources, dpr, || None)?;
-            return self.resolve_url(&winner).filter(|url| matches!(url.scheme(), "http" | "https"));
+            })
+        } else {
+            return self.get_url(tag, local_name!("src"));
+        };
+        let dpr = self.document.window().viewport_details().hidpi_scale_factor.get() as f64;
+        if !dpr.is_finite() || dpr <= 0. {
+            return None;
         }
-        self.get_url(tag, local_name!("src"))
+        let (winner, _) = select_best_source(sources, dpr, || None)?;
+        self.resolve_url(&winner).filter(|url| matches!(url.scheme(), "http" | "https"))
     }
 
     fn get_url(&self, tag: &Tag, name: LocalName) -> Option<ServoUrl> {
