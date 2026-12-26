@@ -41,13 +41,8 @@ pub(crate) struct InlineFormattingContextBuilder {
     /// the [`InlineFormattingContext`], but the styles they provide do style their children.
     pub shared_inline_styles_stack: Vec<SharedInlineStyles>,
 
-    /// The collection of text strings that make up this [`InlineFormattingContext`] under
-    /// construction.
-    pub text_segments: Vec<String>,
-
-    /// The current offset in the final text string of this [`InlineFormattingContext`],
-    /// used to properly set the text range of new [`InlineItem::TextRun`]s.
-    current_text_offset: usize,
+    /// Transformed text and control characters in inline item order.
+    pub text_content: String,
 
     /// The current character offset in the final text string of this [`InlineFormattingContext`],
     /// used to properly set the text range of new [`InlineItem::TextRun`]s. Note that this is
@@ -144,8 +139,7 @@ impl InlineFormattingContextBuilder {
     }
 
     fn push_control_character_string(&mut self, string_to_push: &str) {
-        self.text_segments.push(string_to_push.to_owned());
-        self.current_text_offset += string_to_push.len();
+        self.text_content.push_str(string_to_push);
         self.current_character_offset += string_to_push.chars().count();
     }
 
@@ -172,7 +166,7 @@ impl InlineFormattingContextBuilder {
 
         let inline_level_box = InlineItem::Atomic(
             independent_formatting_context,
-            self.current_text_offset,
+            self.text_content.len(),
             Level::ltr(), /* This will be assigned later if necessary. */
         );
         self.inline_items.push(inline_level_box.clone());
@@ -206,10 +200,10 @@ impl InlineFormattingContextBuilder {
             })
             .unwrap_or_else(absolutely_positioned_box_creator);
 
-        // We cannot just reuse the old inline item, because the `current_text_offset` may have changed.
+        // We cannot just reuse the old inline item, because its byte offset may have changed.
         let inline_level_box = InlineItem::OutOfFlowAbsolutelyPositionedBox(
             absolutely_positioned_box,
-            self.current_text_offset,
+            self.text_content.len(),
         );
 
         self.inline_items.push(inline_level_box.clone());
@@ -394,8 +388,9 @@ impl InlineFormattingContextBuilder {
         let bidi_class_map = icu_properties::maps::bidi_class();
         let white_space_collapse = info.style.clone_white_space_collapse();
         let mut character_count = 0;
-        let new_text: String = char_iterator
-            .inspect(|&character| {
+        let start = self.text_content.len();
+        self.text_content
+            .extend(char_iterator.inspect(|&character| {
                 character_count += 1;
 
                 // If this character has a strong right-to-left class the new inline formatting context will
@@ -419,27 +414,22 @@ impl InlineFormattingContextBuilder {
                         },
                         WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => false,
                     };
-            })
-            .collect();
+            }));
 
-        if new_text.is_empty() {
+        let new_range = start..self.text_content.len();
+        if new_range.is_empty() {
             return;
         }
 
-        if let Some(last_character) = new_text.chars().next_back() {
+        if let Some(last_character) = self.text_content.chars().next_back() {
             self.on_word_boundary = last_character.is_whitespace();
             self.last_inline_box_ended_with_collapsible_white_space =
                 self.on_word_boundary && white_space_collapse != WhiteSpaceCollapse::Preserve;
         }
 
-        let new_range = self.current_text_offset..self.current_text_offset + new_text.len();
-        self.current_text_offset = new_range.end;
-
         let new_character_range =
             self.current_character_offset..self.current_character_offset + character_count;
         self.current_character_offset = new_character_range.end;
-
-        self.text_segments.push(new_text);
 
         let current_inline_styles = self.shared_inline_styles();
 

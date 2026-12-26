@@ -1886,8 +1886,7 @@ impl InlineFormattingContext {
         is_single_line_text_input: bool,
         starting_bidi_level: Level,
     ) -> Self {
-        // This is to prevent a double borrow.
-        let text_content: String = builder.text_segments.into_iter().collect();
+        let text_content = builder.text_content;
 
         let bidi_levels = BidiLevels {
             info: builder
