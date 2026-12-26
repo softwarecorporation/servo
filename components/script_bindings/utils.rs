@@ -36,7 +36,6 @@ use malloc_size_of::MallocSizeOfOps;
 
 use crate::DomTypes;
 use crate::codegen::Globals::Globals;
-use crate::codegen::InheritTypes::TopTypeId;
 use crate::codegen::PrototypeList::{self, MAX_PROTO_CHAIN_LENGTH, PROTO_OR_IFACE_LENGTH};
 use crate::conversions::{PrototypeCheck, private_from_proto_check};
 use crate::error::throw_invalid_this;
@@ -56,9 +55,6 @@ pub struct DOMClass {
 
     /// The last valid index of `interface_chain`.
     pub depth: u8,
-
-    /// The type ID of that interface.
-    pub type_id: TopTypeId,
 
     /// The MallocSizeOf function wrapper for that interface.
     pub malloc_size_of: unsafe fn(ops: &mut MallocSizeOfOps, *const c_void) -> usize,

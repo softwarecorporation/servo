@@ -2615,22 +2615,6 @@ class CGNamespace(CGWrapper):
         return CGNamespace(namespaces[0], inner, public=public)
 
 
-def DOMClassTypeId(desc: Descriptor) -> str:
-    protochain = desc.prototypeChain
-    inner = ""
-    if desc.hasDescendants():
-        if desc.interface.getExtendedAttribute("Abstract"):
-            return "crate::codegen::InheritTypes::TopTypeId { abstract_: () }"
-        name = desc.interface.identifier.name
-        inner = f"(crate::codegen::InheritTypes::{name}TypeId::{name})"
-    elif len(protochain) == 1:
-        return "crate::codegen::InheritTypes::TopTypeId { alone: () }"
-    reversed_protochain = list(reversed(protochain))
-    for (child, parent) in zip(reversed_protochain, reversed_protochain[1:]):
-        inner = f"(crate::codegen::InheritTypes::{parent}TypeId::{child}{inner})"
-    return f"crate::codegen::InheritTypes::TopTypeId {{ {protochain[0].lower()}: {inner} }}"
-
-
 def DOMClass(descriptor: Descriptor) -> str:
     protoList = [f'PrototypeList::ID::{proto}' for proto in descriptor.prototypeChain]
     # Pad out the list to the right length with ID::Last so we
@@ -2648,7 +2632,6 @@ def DOMClass(descriptor: Descriptor) -> str:
 DOMClass {{
     interface_chain: [ {prototypeChainString} ],
     depth: {descriptor.prototypeDepth},
-    type_id: {DOMClassTypeId(descriptor)},
     malloc_size_of: {mallocSizeOf} as unsafe fn(&mut _, _) -> _,
     global: Globals::{globals_},
 }}"""
@@ -9318,20 +9301,27 @@ class GlobalGenRoots():
         descriptors = config.getDescriptors(register=True, isCallback=False)
         imports = [CGGeneric("use crate::dom::types::*;\n"),
                    CGGeneric("use script_bindings::codegen::InheritTypes::*;\n"),
-                   CGGeneric("use crate::dom::bindings::conversions::{DerivedFrom, get_dom_class};\n"),
+                   CGGeneric("use crate::dom::bindings::conversions::DerivedFrom;\n"),
                    CGGeneric("use crate::dom::bindings::inheritance::Castable;\n"),
                    CGGeneric("use script_bindings::reflector::DomObject;\n\n")]
         allprotos = []
-        topTypes = []
-        hierarchy = defaultdict(list)
+        # PrototypeList assigns a contiguous range to each inheritance tree.
+        # Leave holes for abstract interfaces, which have no native instances.
+        type_ids = {}
         for descriptor in descriptors:
             name = descriptor.name
             chain = descriptor.prototypeChain
             upcast = descriptor.hasDescendants()
-            downcast = len(chain) != 1
-
-            if upcast and not downcast:
-                topTypes.append(name)
+            if descriptor.concrete and (upcast or len(chain) > 1):
+                base = chain[0]
+                first, last = _proto_ranges[base]
+                if base not in type_ids:
+                    type_ids[base] = ['None'] * (last - first + 1)
+                value = f"{name}TypeId::{name}" if upcast else ""
+                for parent, child in reversed(list(zip(chain, chain[1:]))):
+                    suffix = f"({value})" if value else ""
+                    value = f"{parent}TypeId::{child}{suffix}"
+                type_ids[base][_proto_ranges[name][0] - first] = f"Some({value})"
 
             if not upcast:
                 # No other interface will implement DeriveFrom<Foo> for this Foo, so avoid
@@ -9346,24 +9336,19 @@ class GlobalGenRoots():
             if chain:
                 allprotos.append(CGGeneric("\n"))
 
-            if downcast:
-                assert descriptor.interface.parent is not None
-                hierarchy[descriptor.interface.parent.identifier.name].append(name)
-
         typeIdCode = []
-
-        for base, derived in hierarchy.items():
-            if base in topTypes:
-                typeIdCode.append(CGGeneric(f"""
+        for base, variants in type_ids.items():
+            entries = ",\n            ".join(variants)
+            typeIdCode.append(CGGeneric(f"""
 impl {base} {{
     #[allow(dead_code)]
+    #[inline]
     pub(crate) fn type_id(&self) -> &'static {base}TypeId {{
-        unsafe {{
-            &get_dom_class(self.reflector().get_jsobject().get())
-                .unwrap()
-                .type_id
-                .{base.lower()}
-        }}
+        static TYPES: [Option<{base}TypeId>; {len(variants)}] = [
+            {entries},
+        ];
+        let index = self.reflector().proto_id() - {_proto_ranges[base][0]};
+        TYPES[index as usize].as_ref().expect("abstract {base} prototype")
     }}
 }}
 
@@ -9376,41 +9361,14 @@ impl {base} {{
     @staticmethod
     def InheritTypes(config: Configuration) -> CGThing:
         descriptors = config.getDescriptors(register=True, isCallback=False)
-        topTypes = []
         hierarchy = defaultdict(list)
         for descriptor in descriptors:
             name = descriptor.name
-            upcast = descriptor.hasDescendants()
-            downcast = len(descriptor.prototypeChain) != 1
-
-            if upcast and not downcast:
-                topTypes.append(name)
-
-            if downcast:
+            if len(descriptor.prototypeChain) != 1:
                 assert descriptor.interface.parent is not None
                 hierarchy[descriptor.interface.parent.identifier.name].append(name)
 
         typeIdCode: list = []
-        topTypeVariants = [
-            ("ID used by abstract interfaces.", "pub abstract_: ()"),
-            ("ID used by interfaces that are not castable.", "pub alone: ()"),
-        ]
-        topTypeVariants += [
-            (f"ID used by interfaces that derive from {typeName}.",
-             f"pub {typeName.lower()}: {typeName}TypeId")
-            for typeName in topTypes
-        ]
-        topTypeVariantsAsStrings = [CGGeneric(f"/// {variant[0]}\n{variant[1]},") for variant in topTypeVariants]
-        typeIdCode.append(CGWrapper(CGIndenter(CGList(topTypeVariantsAsStrings, "\n"), 4),
-                                    pre="#[derive(Copy)]\npub union TopTypeId {\n",
-                                    post="\n}\n\n"))
-
-        typeIdCode.append(CGGeneric("""\
-impl Clone for TopTypeId {
-    fn clone(&self) -> Self { *self }
-}
-
-"""))
 
         def type_id_variant(name: str) -> str:
             # If `name` is present in the hierarchy keys', that means some other interfaces
