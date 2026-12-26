@@ -229,7 +229,7 @@ impl SampledEffect {
             LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
         ));
         let accepts_wide_keywords = opacity || caret || list || geometry ||
-            id == PropertyDeclarationId::Longhand(LonghandId::FontStretch);
+            matches!(id, PropertyDeclarationId::Longhand(LonghandId::FontStretch | LonghandId::Order));
         let neutral = accepts_wide_keywords || id.is_discrete_animatable() || matches!(id,
             PropertyDeclarationId::Longhand(LonghandId::Visibility | LonghandId::FontStyle)
         );
@@ -294,7 +294,7 @@ impl SampledEffect {
                 PropertyDeclaration::Translate(_) | PropertyDeclaration::Rotate(_) | PropertyDeclaration::Scale(_) |
                 PropertyDeclaration::Opacity(_) | PropertyDeclaration::FlexGrow(_) | PropertyDeclaration::FlexShrink(_) |
                 PropertyDeclaration::Visibility(_) | PropertyDeclaration::FontStyle(_) |
-                PropertyDeclaration::FontStretch(_) => {},
+                PropertyDeclaration::FontStretch(_) | PropertyDeclaration::Order(_) => {},
                 // Display has special endpoint rules. Leave resource, generated content
                 // and relative track resolution to the normal style cascade for now.
                 PropertyDeclaration::Cursor(cursor) if !cursor.images.is_empty() => return None,

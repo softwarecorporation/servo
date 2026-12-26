@@ -88,4 +88,22 @@ test(t => {
   a.currentTime = 499;
   assert_equals(style.pointerEvents, 'none');
 }, 'Perspective resolves against the target font and omitted endpoints use the underlying style');
+
+test(t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  target.style.order = '-1';
+  const a = target.animate({order: [-2, 2]}, {duration: 1000, composite: 'add'});
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  const style = getComputedStyle(target);
+  a.currentTime = 125;
+  assert_equals(style.order, '-2');
+  target.style.order = '7';
+  assert_equals(style.order, '6');
+  a.currentTime = 750;
+  assert_equals(style.order, '8');
+  a.cancel();
+  assert_equals(style.order, '7');
+}, 'Additive order rounds negative ties up and tracks the underlying integer');
 </script>
