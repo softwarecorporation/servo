@@ -485,7 +485,7 @@ impl Element {
     pub(crate) fn animations_in_tree(
         root: &Node,
         subtree: bool,
-        pseudo: Option<style::selector_parser::PseudoElement>,
+        pseudo: Option<crate::dom::window::ParsedPseudo>,
     ) -> Vec<DomRoot<Animation>> {
         root.owner_window().layout_reflow(QueryMsg::StyleQuery);
         let mut animations = Vec::new();
@@ -4935,7 +4935,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     fn GetAnimations(&self, options: &GetAnimationsOptions) -> Fallible<Vec<DomRoot<Animation>>> {
         let pseudo = options.pseudoElement.as_ref().map(|name| {
-            crate::dom::window::computed_style_pseudo(&name.str(), self.owner_window().get_url())
+            crate::dom::window::parse_pseudo(&name.str(), self.owner_window().get_url())
                 .ok_or(Error::Syntax(None))
         }).transpose()?;
         Ok(Self::animations_in_tree(self.upcast(), options.subtree, pseudo))

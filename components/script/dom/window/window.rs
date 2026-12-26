@@ -1104,7 +1104,14 @@ pub(crate) fn base64_atob(input: DOMString) -> Fallible<DOMString> {
     Ok(data.iter().map(|&b| b as char).collect::<String>().into())
 }
 
-pub(crate) fn computed_style_pseudo(input: &str, url: ServoUrl) -> Option<PseudoElement> {
+/// Animation targets retain valid pseudo-elements even when Stylo cannot style them.
+#[derive(Clone, Copy, Eq, Hash, MallocSizeOf, PartialEq)]
+pub(crate) enum ParsedPseudo {
+    Style(PseudoElement),
+    FirstLine,
+}
+
+pub(crate) fn parse_pseudo(input: &str, url: ServoUrl) -> Option<ParsedPseudo> {
     let mut input = ParserInput::new(input);
     let mut tokens = Parser::new(&mut input);
     tokens.expect_colon().ok()?;
@@ -1122,6 +1129,9 @@ pub(crate) fn computed_style_pseudo(input: &str, url: ServoUrl) -> Option<Pseudo
     if tokens.next_including_whitespace().is_ok() {
         return None;
     }
+    if name.eq_ignore_ascii_case("first-line") {
+        return Some(ParsedPseudo::FirstLine);
+    }
     let parser = SelectorParser {
         stylesheet_origin: Origin::Author,
         namespaces: &Namespaces::default(),
@@ -1129,7 +1139,8 @@ pub(crate) fn computed_style_pseudo(input: &str, url: ServoUrl) -> Option<Pseudo
         for_supports_rule: false,
     };
     let pseudo = selectors::Parser::parse_pseudo_element(&parser, location, name).ok()?;
-    (double || pseudo.is_before_or_after() || pseudo == PseudoElement::FirstLetter).then_some(pseudo)
+    (double || pseudo.is_before_or_after() || pseudo == PseudoElement::FirstLetter)
+        .then_some(ParsedPseudo::Style(pseudo))
 }
 
 impl WindowMethods<crate::DomTypeHolder> for Window {
@@ -1932,7 +1943,11 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         let selector = pseudo.filter(|s| s.starts_with(':'));
         let pseudo = selector
             .as_ref()
-            .and_then(|s| computed_style_pseudo(&s.str(), self.get_url()));
+            .and_then(|s| parse_pseudo(&s.str(), self.get_url()))
+            .and_then(|pseudo| match pseudo {
+                ParsedPseudo::Style(pseudo) => Some(pseudo),
+                ParsedPseudo::FirstLine => None,
+            });
 
         // Step 4. Let decls be an empty list of CSS declarations.
         // Step 5: If obj is not null, and elt is connected, part of the flat tree, and

@@ -19,7 +19,6 @@ use script_bindings::codegen::GenericUnionTypes::{
 };
 use script_bindings::reflector::{DomObject, reflect_dom_object_with_proto_and_cx};
 use script_bindings::root::{Dom, DomRoot};
-use style::selector_parser::PseudoElement;
 use style_traits::ToCss as _;
 
 use super::sample::Keyframes;
@@ -33,7 +32,7 @@ use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::element::Element;
-use crate::dom::window::{Window, computed_style_pseudo};
+use crate::dom::window::{ParsedPseudo, Window, parse_pseudo};
 
 #[path = "keyframe_input.rs"]
 pub(crate) mod keyframe_input;
@@ -51,7 +50,7 @@ pub(crate) struct KeyframeEffect {
 
     /// <https://drafts.csswg.org/web-animations-1/#effect-target-target-pseudo-selector>
     #[no_trace]
-    pseudo_element: Cell<Option<PseudoElement>>,
+    pseudo_element: Cell<Option<ParsedPseudo>>,
     composite: Cell<CompositeOperation>,
     iteration_composite: Cell<IterationCompositeOperation>,
 
@@ -108,28 +107,30 @@ impl KeyframeEffect {
         resolved
     }
 
-    pub(crate) fn pseudo(&self) -> Option<PseudoElement> {
+    pub(crate) fn pseudo(&self) -> Option<ParsedPseudo> {
         self.pseudo_element.get()
     }
 
     pub(crate) fn publish(&self, order: u64, progress: Option<(f64, f64)>) {
-        let pseudo = self.pseudo_element.get();
-        if pseudo.is_some_and(|p| !p.is_before_or_after()) {
-            return;
-        }
         if let Some(target) = self.target_element.get() {
             target.publish_sample(order, progress.and_then(|p| self.sample(order, p)));
         }
     }
 
     pub(super) fn sample(&self, order: u64, (iteration, progress): (f64, f64)) -> Option<super::sample::SampledEffect> {
+        // An unsupported pseudo must never fall back to styling its host.
+        let pseudo = match self.pseudo() {
+            None => None,
+            Some(ParsedPseudo::Style(p)) if p.is_before_or_after() => Some(p),
+            Some(_) => return None,
+        };
         let frames = self.sampling_frames();
         if frames.properties.is_empty() && frames.custom.is_empty() {
             return None;
         }
         Some(super::sample::SampledEffect {
             order,
-            pseudo: self.pseudo(),
+            pseudo,
             progress,
             accumulate: match self.iteration_composite.get() {
                 IterationCompositeOperation::Replace => 0,
@@ -191,13 +192,16 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-pseudoelement>
     fn GetPseudoElement(&self) -> Option<DOMString> {
-        self.pseudo_element.get().map(|p| p.to_css_string().into())
+        self.pseudo().map(|p| match p {
+            ParsedPseudo::Style(p) => p.to_css_string().into(),
+            ParsedPseudo::FirstLine => "::first-line".into(),
+        })
     }
 
     fn SetPseudoElement(&self, value: Option<DOMString>) -> ErrorResult {
         let pseudo = value
             .map(|s| {
-                computed_style_pseudo(&s.str(), self.window.get_url()).ok_or(Error::Syntax(None))
+                parse_pseudo(&s.str(), self.window.get_url()).ok_or(Error::Syntax(None))
             })
             .transpose()?;
         if self.pseudo_element.get() != pseudo {
