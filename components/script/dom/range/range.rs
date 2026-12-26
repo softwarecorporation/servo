@@ -1466,9 +1466,6 @@ impl WeakRangeVec {
         child: &Node,
         new_offset: u32,
     ) {
-        let child_ranges = child.ranges();
-        let mut child_ranges = child_ranges.cell.borrow_mut();
-
         self.cell.borrow_mut().update(|entry| {
             let range = entry.root().unwrap();
 
@@ -1487,10 +1484,10 @@ impl WeakRangeVec {
             if remove_from_node {
                 let ref_ = entry.remove();
                 if push_to_child {
-                    child_ranges.push(ref_);
+                    child.ranges().push(ref_);
                 }
             } else if push_to_child {
-                child_ranges.push(WeakRef::new(&range));
+                child.ranges().push(WeakRef::new(&range));
             }
 
             if move_start {
