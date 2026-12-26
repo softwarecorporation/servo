@@ -595,7 +595,13 @@ impl TextRun {
                         next_character,
                         language,
                     ),
-                    Script::from(character),
+                    if character.is_ascii_alphabetic() {
+                        Script::Latin
+                    } else if character.is_ascii() {
+                        Script::Common
+                    } else {
+                        Script::from(character)
+                    },
                     bidi_levels.level(current_byte_index),
                 )
             };
