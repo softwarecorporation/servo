@@ -3,7 +3,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use html5ever::LocalName;
+use html5ever::{LocalName, local_name, ns};
+use indexmap::IndexSet;
 use js::context::JSContext;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 use style::str::HTML_SPACE_CHARACTERS;
@@ -15,6 +16,51 @@ use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::element::Element;
 use crate::dom::node::NodeTraits;
+
+enum Tokens<R> {
+    Parsed(R),
+    Exact(IndexSet<Vec<u16>>),
+}
+
+fn units(value: &DOMString) -> Vec<u16> {
+    if let Some(wide) = value.wide_units() {
+        return wide.to_vec();
+    }
+    value.str().encode_utf16().collect()
+}
+
+fn is_space(unit: &u16) -> bool {
+    matches!(*unit, 9 | 10 | 12 | 13 | 32)
+}
+
+#[cold]
+fn exact_tokens(text: &DOMString) -> IndexSet<Vec<u16>> {
+    let encoded;
+    let wide = text.wide_units();
+    let slice = match wide.as_deref() {
+        Some(units) => units,
+        None => {
+            encoded = text.str().encode_utf16().collect::<Vec<_>>();
+            &encoded[..]
+        },
+    };
+    slice
+        .split(is_space)
+        .filter(|s| !s.is_empty())
+        .map(<[u16]>::to_vec)
+        .collect()
+}
+
+fn checked_units(token: &DOMString) -> Fallible<Vec<u16>> {
+    let token = units(token);
+    if token.is_empty() {
+        return Err(Error::Syntax(None));
+    }
+    if token.iter().any(is_space) {
+        return Err(Error::InvalidCharacter(None));
+    }
+    Ok(token)
+}
 
 #[dom_struct]
 pub(crate) struct DOMTokenList {
@@ -55,6 +101,53 @@ impl DOMTokenList {
             &*element.owner_window(),
             cx,
         )
+    }
+
+    // Inspect arguments before string conversion: a lone surrogate must not match
+    // a literal replacement character even when the attribute itself is scalar.
+    fn tokens<'a, R>(
+        &self,
+        args: impl IntoIterator<Item = &'a DOMString>,
+        parsed: impl Fn(&[Atom]) -> R,
+    ) -> Tokens<R> {
+        let class = self.local_name == local_name!("class");
+        let wide_arg = class
+            && args.into_iter().any(|arg| {
+                arg.wide_units()
+                    .is_some_and(|s| char::decode_utf16(s.iter().copied()).any(|c| c.is_err()))
+            });
+        self.element
+            .with_attribute(&ns!(), &self.local_name, |attr| {
+                if class {
+                    let original = attr.as_attr().and_then(|a| a.original_units());
+                    if original.is_some() || wide_arg {
+                        let text = original.map_or_else(|| attr.to_dom_string(), |s| *s);
+                        return Tokens::Exact(exact_tokens(&text));
+                    }
+                }
+                Tokens::Parsed(parsed(attr.value().as_tokens()))
+            })
+            .unwrap_or_else(|| {
+                if wide_arg {
+                    Tokens::Exact(IndexSet::new())
+                } else {
+                    Tokens::Parsed(parsed(&[]))
+                }
+            })
+    }
+
+    fn update_exact(&self, cx: &mut JSContext, tokens: IndexSet<Vec<u16>>) {
+        if tokens.is_empty() && !self.element.has_attribute(&self.local_name) {
+            return;
+        }
+        let mut text = Vec::new();
+        for token in tokens {
+            if !text.is_empty() {
+                text.push(32);
+            }
+            text.extend(token);
+        }
+        self.SetValue(cx, DOMString::from_owned_units(text));
     }
 
     fn check_token_exceptions(&self, token: &DOMString) -> Fallible<Atom> {
@@ -99,26 +192,48 @@ impl DOMTokenList {
 impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-length>
     fn Length(&self) -> u32 {
-        self.element
-            .with_tokenlist_attribute(&self.local_name, |tokens| tokens.len() as u32)
+        match self.tokens([], |atoms| atoms.len()) {
+            Tokens::Parsed(len) => len as u32,
+            Tokens::Exact(tokens) => tokens.len() as u32,
+        }
     }
 
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-item>
     fn Item(&self, index: u32) -> Option<DOMString> {
-        self.element.with_tokenlist_attribute(&self.local_name, |tokens| {
-            tokens.get(index as usize).map(|token| DOMString::from(&**token))
-        })
+        match self.tokens([], |tokens| {
+            tokens
+                .get(index as usize)
+                .map(|token| DOMString::from(&**token))
+        }) {
+            Tokens::Parsed(item) => item,
+            Tokens::Exact(tokens) => tokens
+                .get_index(index as usize)
+                .map(|s| DOMString::from_code_units(s)),
+        }
     }
 
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-contains>
     fn Contains(&self, token: DOMString) -> bool {
-        self.element
-            .with_tokenlist_attribute(&self.local_name, |tokens| tokens.contains(&Atom::from(token)))
+        match self.tokens([&token], |atoms| {
+            atoms.contains(&token.with_str_reference(|s| Atom::from(s)))
+        }) {
+            Tokens::Parsed(found) => found,
+            Tokens::Exact(tokens) => tokens.contains(&units(&token)),
+        }
     }
 
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-add>
     fn Add(&self, cx: &mut JSContext, tokens: Vec<DOMString>) -> ErrorResult {
-        let mut atoms = self.element.get_tokenlist_attribute(&self.local_name);
+        let mut atoms = match self.tokens(&tokens, <[Atom]>::to_vec) {
+            Tokens::Parsed(atoms) => atoms,
+            Tokens::Exact(mut set) => {
+                for token in &tokens {
+                    set.insert(checked_units(token)?);
+                }
+                self.update_exact(cx, set);
+                return Ok(());
+            },
+        };
         for token in &tokens {
             let token = self.check_token_exceptions(token)?;
             if !atoms.contains(&token) {
@@ -131,7 +246,16 @@ impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
 
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-remove>
     fn Remove(&self, cx: &mut JSContext, tokens: Vec<DOMString>) -> ErrorResult {
-        let mut atoms = self.element.get_tokenlist_attribute(&self.local_name);
+        let mut atoms = match self.tokens(&tokens, <[Atom]>::to_vec) {
+            Tokens::Parsed(atoms) => atoms,
+            Tokens::Exact(mut set) => {
+                for token in &tokens {
+                    set.shift_remove(&checked_units(token)?);
+                }
+                self.update_exact(cx, set);
+                return Ok(());
+            },
+        };
         for token in &tokens {
             let token = self.check_token_exceptions(token)?;
             atoms
@@ -145,10 +269,28 @@ impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
 
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-toggle>
     fn Toggle(&self, cx: &mut JSContext, token: DOMString, force: Option<bool>) -> Fallible<bool> {
-        let token = self.check_token_exceptions(&token)?;
-        let position = self.element.with_tokenlist_attribute(&self.local_name, |atoms| {
-            atoms.iter().position(|atom| *atom == token)
-        });
+        let (token, position) = match self.tokens([&token], |atoms| {
+            self.check_token_exceptions(&token).map(|token| {
+                let position = atoms.iter().position(|atom| *atom == token);
+                (token, position)
+            })
+        }) {
+            Tokens::Parsed(result) => result?,
+            Tokens::Exact(mut set) => {
+                let token = checked_units(&token)?;
+                let present = set.contains(&token);
+                if force == Some(present) {
+                    return Ok(present);
+                }
+                if present {
+                    set.shift_remove(&token);
+                } else {
+                    set.insert(token);
+                }
+                self.update_exact(cx, set);
+                return Ok(!present);
+            },
+        };
         if force == Some(position.is_some()) {
             return Ok(position.is_some());
         }
@@ -184,15 +326,31 @@ impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
             // Step 1.
             return Err(Error::Syntax(None));
         }
-        if token.contains_html_space_characters() || new_token.contains_html_space_characters() {
-            // Step 2.
-            return Err(Error::InvalidCharacter(None));
-        }
-        // Steps 3-4.
-        let token = Atom::from(token);
-        let replacement = self.element.with_tokenlist_attribute(&self.local_name, |atoms| {
-            atoms.iter().position(|atom| *atom == token).map(|pos| (pos, atoms.to_vec()))
-        });
+        let replacement = match self.tokens([&token, &new_token], |atoms| {
+            if token.contains_html_space_characters() || new_token.contains_html_space_characters()
+            {
+                return Err(Error::InvalidCharacter(None));
+            }
+            let token = token.with_str_reference(|s| Atom::from(s));
+            Ok(atoms
+                .iter()
+                .position(|atom| *atom == token)
+                .map(|pos| (pos, atoms.to_vec())))
+        }) {
+            Tokens::Parsed(result) => result?,
+            Tokens::Exact(mut set) => {
+                let old = checked_units(&token)?;
+                let new = checked_units(&new_token)?;
+                let Some((pos, _)) = set.shift_remove_full(&old) else {
+                    return Ok(false);
+                };
+                if set.get_index_of(&new).is_none_or(|idx| idx >= pos) {
+                    set.shift_insert(pos, new);
+                }
+                self.update_exact(cx, set);
+                return Ok(true);
+            },
+        };
         let mut result = false;
         if let Some((pos, mut atoms)) = replacement {
             let new_token = Atom::from(new_token);

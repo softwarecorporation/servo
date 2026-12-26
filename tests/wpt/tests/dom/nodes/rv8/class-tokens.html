@@ -1,0 +1,92 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>classList preserves distinct UTF-16 tokens</title>
+<link rel=help href="https://dom.spec.whatwg.org/#interface-domtokenlist">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+const h = 'x\ud800', l = 'x\udc00', r = 'x\ufffd', pair = 'x\ud800\udc00';
+function probe(name, initial, run) {
+  test(() => {
+    const el = document.createElement('div'), list = el.classList;
+    if (initial !== null) el.setAttribute('class', initial);
+    const observer = new MutationObserver(() => {});
+    observer.observe(el, {attributeOldValue: true});
+    run(list, () => el.getAttribute('class'), () => observer.takeRecords().map(r => r.oldValue), el);
+  }, name);
+}
+probe('ordered set and ASCII whitespace', ` ${h}\t${r}\n${l}\f${h}\r${pair} a\u00a0b`, t => {
+  assert_equals(t.length, 5);
+  assert_array_equals([t[0], t.item(1), t[2], t.item(3), t[4], t.item(5)], [h, r, l, pair, 'a\u00a0b', null]);
+});
+probe('iterators and forEach', `${h} ${l} ${r}`, t => {
+  const seen = [];
+  t.forEach(value => seen.push(value));
+  for (const values of [seen, [...t], [...t.values()], [...t.entries()].map(e => e[1])])
+    assert_array_equals(values, [h, l, r]);
+});
+probe('scalar replacement does not match a surrogate', r, t => {
+  assert_array_equals([t.contains(h), t.contains(l), t.contains(r)], [false, false, true]);
+});
+probe('variadic add, duplicate add and snapshots', null, (t, read, old) => {
+  t.add(h, r, l, h); t.add(r);
+  assert_equals(read(), `${h} ${r} ${l}`);
+  assert_array_equals(old(), [null, `${h} ${r} ${l}`]);
+});
+probe('remove normalizes even when missing', ` ${h}  ${h} ${r} `, (t, read, old) => {
+  t.remove(l); t.remove('absent'); t.remove(h, r);
+  assert_equals(read(), '');
+  assert_array_equals(old(), [` ${h}  ${h} ${r} `, `${h} ${r}`, `${h} ${r}`]);
+});
+probe('remove on absent attribute stays absent', null, (t, read, old) => {
+  t.remove(h); assert_equals(read(), null); assert_array_equals(old(), []);
+});
+probe('remove surrogate from scalar attribute', r, (t, read, old) => {
+  t.remove(h); assert_equals(read(), r); assert_array_equals(old(), [r]);
+});
+probe('forced toggle skips update, toggle changes one token', h, (t, read, old) => {
+  assert_true(t.toggle(h, true)); assert_false(t.toggle(l, false));
+  assert_array_equals(old(), []);
+  assert_true(t.toggle(l)); assert_false(t.toggle(h));
+  assert_equals(read(), l); assert_array_equals(old(), [h, `${h} ${l}`]);
+});
+probe('replace earlier, later and missing', `${h} mid ${l} ${r}`, (t, read, old) => {
+  assert_true(t.replace(h, l)); assert_equals(read(), `${l} mid ${r}`);
+  assert_true(t.replace(r, l)); assert_false(t.replace(h, r));
+  assert_equals(read(), `${l} mid`); assert_array_equals(old(), [`${h} mid ${l} ${r}`, `${l} mid ${r}`]);
+});
+probe('replace scalar with lone surrogate', `alpha ${r}`, (t, read) => {
+  assert_true(t.replace('alpha', h)); assert_equals(read(), `${h} ${r}`);
+});
+probe('retained list, iterator and Attr across writes', `a ${h}`, (t, read, old, el) => {
+  const a = el.getAttributeNode('class'), iterator = t.values();
+  assert_equals(iterator.next().value, 'a');
+  a.value = `z ${l}`; assert_equals(iterator.next().value, l);
+  t.value = h; assert_equals(t.value, h); assert_equals(a.value, h);
+  el.className = 'ok'; assert_equals(t[0], 'ok'); assert_equals(el.classList, t);
+});
+probe('validation is atomic', h, (t, read, old) => {
+  assert_throws_dom('InvalidCharacterError', () => t.add(l, 'bad token'));
+  assert_throws_dom('SyntaxError', () => t.remove(h, ''));
+  assert_throws_dom('SyntaxError', () => t.replace('bad token', ''));
+  assert_equals(read(), h); assert_array_equals(old(), []);
+});
+probe('cached value and iterator after removal', `${h} ${l} ${r}`, (t, read, old, el) => {
+  const before = t.value, first = t.item(0), iter = t.values();
+  iter.next(); t.remove(h);
+  assert_equals(iter.next().value, r);
+  assert_equals(before, `${h} ${l} ${r}`); assert_equals(first, h);
+  assert_equals(t.value, `${l} ${r}`);
+  el.removeAttribute('class'); assert_equals(t.length, 0);
+  t.add('fresh'); assert_equals(t.item(0), 'fresh');
+});
+probe('empty remove and self-replacement serialize', ` ${l}  ${l}`, (t, read, old) => {
+  t.remove(); assert_true(t.replace(l, l));
+  assert_equals(read(), l); assert_array_equals(old(), [` ${l}  ${l}`, l]);
+});
+probe('scalar and paired control', ` ${pair}  a a`, (t, read, old) => {
+  t.remove('absent'); t.add('b'); assert_true(t.replace('b', 'a'));
+  assert_equals(read(), `${pair} a`);
+  assert_array_equals(old(), [` ${pair}  a a`, `${pair} a`, `${pair} a b`]);
+});
+</script>
