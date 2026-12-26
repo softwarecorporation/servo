@@ -1237,7 +1237,11 @@ impl ScriptThread {
             // > 11. For each doc of docs, update animations and send events for doc, passing
             // > in relative high resolution time given frameTimestamp and doc's relevant
             // > global object as the timestamp [WEBANIMATIONS]
-            document.update_animations_and_send_events(cx);
+            // Timers may still dirty a hidden document. Flush those changes without
+            // turning the resulting layout into a visual animation tick.
+            if !document.webview_hidden() {
+                document.update_animations_and_send_events(cx);
+            }
 
             // TODO(#31866): Implement "run the fullscreen steps" from
             // https://fullscreen.spec.whatwg.org/multipage/#run-the-fullscreen-steps.
@@ -1248,7 +1252,9 @@ impl ScriptThread {
             // > 14. For each doc of docs, run the animation frame callbacks for doc, passing
             // > in the relative high resolution time given frameTimestamp and doc's
             // > relevant global object as the timestamp.
-            document.run_the_animation_frame_callbacks(cx);
+            if !document.webview_hidden() {
+                document.run_the_animation_frame_callbacks(cx);
+            }
 
             // Run the resize observer steps.
             let mut depth = Default::default();
@@ -1326,6 +1332,7 @@ impl ScriptThread {
             .any(|(_, document)| document.needs_rendering_update());
         let running_animations = self.documents.borrow().iter().any(|(_, document)| {
             document.is_fully_active() &&
+                !document.webview_hidden() &&
                 !document.window().throttled() &&
                 (document.animations().running_animation_count() != 0 ||
                     document.animations().has_pending_playback_events() ||

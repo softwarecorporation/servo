@@ -70,6 +70,9 @@ enum CachedAnimation {
     Deferred(embedder_traits::AnimationPlayer),
 }
 
+// Content pipeline IDs start at (1, 1); (0, 0) is WebRender's dummy pipeline.
+const ROOT_PIPELINE: WebRenderPipelineId = WebRenderPipelineId(0, 1);
+
 /// A [`Painter`] is responsible for all of the painting to a particular [`RenderingContext`].
 /// This holds all of the WebRender specific data structures and state necessary for painting
 /// and handling events that happen to `WebView`s that use a particular [`RenderingContext`].
@@ -106,6 +109,9 @@ pub(crate) struct Painter {
 
     /// The active webrender document.
     pub(crate) webrender_document: DocumentId,
+
+    /// A rendered content pipeline may still belong to a scene that omits the view.
+    visibility_epoch: WebRenderEpoch,
 
     /// The webrender renderer.
     pub(crate) webrender_renderer: Option<webrender::Renderer>,
@@ -280,6 +286,7 @@ impl Painter {
             webrender_renderer: Some(webrender_renderer),
             webrender_api,
             webrender_document,
+            visibility_epoch: WebRenderEpoch(0),
             webrender_gl,
             last_mouse_move_position: None,
             frame_delayer: Default::default(),
@@ -348,11 +355,13 @@ impl Painter {
         let Some(root) = self.webview_renderer(id).and_then(|view| view.root_pipeline_id) else {
             return false;
         };
+        let Some(wr) = self.webrender_renderer.as_ref() else {
+            return false;
+        };
         // Epoch zero is the empty transaction installed before the first layout.
-        self.webrender_renderer
-            .as_ref()
-            .and_then(|wr| wr.current_epoch(self.webrender_document, root.into()))
-            .is_some_and(|epoch| epoch.0 != 0)
+        wr.current_epoch(self.webrender_document, ROOT_PIPELINE) == Some(self.visibility_epoch) &&
+            wr.current_epoch(self.webrender_document, root.into())
+                .is_some_and(|epoch| epoch.0 != 0)
     }
 
     pub(crate) fn webview_renderer_mut(
@@ -606,10 +615,7 @@ impl Painter {
     /// for each visible top-level browsing context, applying a transformation on the root for
     /// pinch zoom, page zoom, and HiDPI scaling.
     fn send_root_pipeline_display_list_in_transaction(&self, transaction: &mut Transaction) {
-        // Every display list needs a pipeline, but we'd like to choose one that is unlikely
-        // to conflict with our content pipelines, which start at (1, 1). (0, 0) is WebRender's
-        // dummy pipeline, so we choose (0, 1).
-        let root_pipeline = WebRenderPipelineId(0, 1);
+        let root_pipeline = ROOT_PIPELINE;
         transaction.set_root_pipeline(root_pipeline);
 
         let mut builder = webrender_api::DisplayListBuilder::new(root_pipeline);
@@ -675,10 +681,7 @@ impl Painter {
 
         let built_display_list = builder.end();
 
-        // NB: We are always passing 0 as the epoch here, but this doesn't seem to
-        // be an issue. WebRender will still update the scene and generate a new
-        // frame even though the epoch hasn't changed.
-        transaction.set_display_list(WebRenderEpoch(0), built_display_list);
+        transaction.set_display_list(self.visibility_epoch, built_display_list);
         self.update_transaction_with_all_scroll_offsets(transaction);
     }
 
@@ -1289,6 +1292,7 @@ impl Painter {
         if !webview_renderer.set_hidden(hidden) {
             return Ok(());
         }
+        self.visibility_epoch.0 = self.visibility_epoch.0.wrapping_add(1);
         if !hidden && self.animation_refresh_driver_observer.notify_animation_state_changed(webview_renderer) {
             self.refresh_driver.add_observer(self.animation_refresh_driver_observer.clone());
         }
