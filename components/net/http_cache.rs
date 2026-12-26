@@ -91,8 +91,21 @@ struct CachedMetadata {
 pub(crate) struct CachedResponse {
     /// The response constructed from the cached resource
     pub response: Response,
-    /// The revalidation flag for the stored response
-    pub needs_validation: bool,
+    /// The entry whose validators will be sent, if stale.
+    pub revalidation: Option<Revalidation>,
+}
+
+// Each insertion owns a distinct request header map. Range slices share it
+// with their source. Keep that identity, not a vector index, across the fetch.
+pub(crate) struct Revalidation(Arc<ParkingLotMutex<HeaderMap>>);
+
+impl Revalidation {
+    pub(crate) fn find(self, resources: &mut [CachedResource]) -> Option<&mut CachedResource> {
+        resources.iter_mut().find(|resource| {
+            Arc::ptr_eq(&self.0, &resource.request_headers) &&
+                !resource.aborted.load(Ordering::Acquire)
+        })
+    }
 }
 
 type CacheEntry = std::sync::Arc<TokioRwLock<Vec<CachedResource>>>;
@@ -331,7 +344,7 @@ fn create_cached_response(
     let has_expired = adjusted_expires <= time_since_validated;
     let cached_response = CachedResponse {
         response,
-        needs_validation: has_expired,
+        revalidation: has_expired.then(|| Revalidation(cached_resource.request_headers.clone())),
     };
     Some(cached_response)
 }
@@ -354,6 +367,23 @@ fn create_resource_with_bytes_from_resource(
         expires: resource.expires,
         last_validated: resource.last_validated,
     }
+}
+
+// Describe the returned slice without changing the stored representation.
+fn with_range_headers(
+    mut cached: CachedResponse,
+    start: u64,
+    length: usize,
+    total: u64,
+) -> Option<CachedResponse> {
+    let end = start.checked_add(length as u64)?;
+    if length == 0 || end > total {
+        return None;
+    }
+    let headers = &mut cached.response.headers;
+    headers.typed_insert(ContentRange::bytes(start..end, total).ok()?);
+    headers.typed_insert(headers::ContentLength(length as u64));
+    Some(cached)
 }
 
 /// Support for range requests <https://tools.ietf.org/html/rfc7233>.
@@ -382,10 +412,7 @@ fn handle_range_request(
             ResponseBody::Done(ref body) => body.len(),
             _ => 0,
         };
-        let bound = range_spec
-            .satisfiable_ranges(body_len.try_into().unwrap())
-            .next()
-            .unwrap();
+        let bound = range_spec.satisfiable_ranges(body_len as u64).next()?;
         match bound {
             (Bound::Included(beginning), Bound::Included(end)) => {
                 if let ResponseBody::Done(ref body) = *complete_resource.body.lock() {
@@ -407,7 +434,12 @@ fn handle_range_request(
                             done_chan,
                         );
                         if let Some(cached_response) = cached_response {
-                            return Some(cached_response);
+                            return with_range_headers(
+                                cached_response,
+                                beginning,
+                                bytes.len(),
+                                body_len as u64,
+                            );
                         }
                     }
                 }
@@ -427,7 +459,12 @@ fn handle_range_request(
                             done_chan,
                         );
                         if let Some(cached_response) = cached_response {
-                            return Some(cached_response);
+                            return with_range_headers(
+                                cached_response,
+                                beginning,
+                                bytes.len(),
+                                body_len as u64,
+                            );
                         }
                     }
                 }
@@ -442,7 +479,7 @@ fn handle_range_request(
             let Some(body_len) = content_range.as_ref().and_then(|range| range.bytes_len()) else {
                 continue;
             };
-            match range_spec.satisfiable_ranges(body_len - 1).next().unwrap() {
+            match range_spec.satisfiable_ranges(body_len).next()? {
                 (Bound::Included(beginning), Bound::Included(end)) => {
                     let (res_beginning, res_end) = match content_range {
                         Some(range) => {
@@ -470,7 +507,12 @@ fn handle_range_request(
                             let cached_response =
                                 create_cached_response(request, &new_resource, &headers, done_chan);
                             if let Some(cached_response) = cached_response {
-                                return Some(cached_response);
+                                return with_range_headers(
+                                    cached_response,
+                                    beginning,
+                                    bytes.len(),
+                                    body_len,
+                                );
                             }
                         }
                     }
@@ -510,7 +552,12 @@ fn handle_range_request(
                             let cached_response =
                                 create_cached_response(request, &new_resource, &headers, done_chan);
                             if let Some(cached_response) = cached_response {
-                                return Some(cached_response);
+                                return with_range_headers(
+                                    cached_response,
+                                    beginning,
+                                    bytes.len(),
+                                    body_len,
+                                );
                             }
                         }
                     }
@@ -548,55 +595,24 @@ pub(crate) fn construct_response(
         .filter(|r| !r.aborted.load(Ordering::Relaxed));
     let mut candidates = vec![];
     for cached_resource in resources {
-        let mut can_be_constructed = true;
         let cached_headers = cached_resource.metadata.headers.lock();
-        let original_request_headers = cached_resource.request_headers.lock();
-        if let Some(vary_value) = cached_headers.typed_get::<Vary>() {
-            if vary_value.is_any() {
-                debug!("vary value is any, not caching");
-                can_be_constructed = false
-            } else {
-                // For every header name found in the Vary header of the stored response.
-                // Calculating Secondary Keys with Vary <https://tools.ietf.org/html/rfc7234#section-4.1>
-                for vary_val in vary_value.iter_strs() {
-                    match request.headers.get(vary_val) {
-                        Some(header_data) => {
-                            // If the header is present in the request.
-                            if let Some(original_header_data) =
-                                original_request_headers.get(vary_val)
-                            {
-                                // Check that the value of the nominated header field,
-                                // in the original request, matches the value in the current request.
-                                if original_header_data != header_data {
-                                    debug!("headers don't match, not caching");
-                                    can_be_constructed = false;
-                                    break;
-                                }
-                            }
-                        },
-                        None => {
-                            // If a header field is absent from a request,
-                            // it can only match a stored response if those headers,
-                            // were also absent in the original request.
-                            can_be_constructed = original_request_headers.get(vary_val).is_none();
-                            if !can_be_constructed {
-                                debug!("vary header present, not caching");
-                            }
-                        },
-                    }
-                    if !can_be_constructed {
-                        break;
-                    }
-                }
+        if let Some(vary) = cached_headers.typed_get::<Vary>() {
+            // RFC 9111 §4.1: absence only matches absence. Compare all field lines.
+            let original = cached_resource.request_headers.lock();
+            if vary.is_any() ||
+                vary.iter_strs()
+                    .any(|name| original.get_all(name) != request.headers.get_all(name))
+            {
+                continue;
             }
         }
-        if can_be_constructed {
-            candidates.push(cached_resource);
-        }
+        candidates.push(cached_resource);
     }
     // Support for range requests
     if let Some(range_spec) = request.headers.typed_get::<Range>() {
-        return handle_range_request(request, candidates.as_slice(), &range_spec, done_chan);
+        // Do not fall back to an older representation when the newest match
+        // cannot cover the requested bytes. Fetch the range instead.
+        return handle_range_request(request, &[candidates.pop()?], &range_spec, done_chan);
     }
     while let Some(cached_resource) = candidates.pop() {
         // Not a Range request.
@@ -613,7 +629,9 @@ pub(crate) fn construct_response(
         match cached_resource.status.try_code() {
             Some(ref code) => {
                 if *code == StatusCode::PARTIAL_CONTENT {
-                    continue;
+                    // A newer matching 206 may supersede an older full body.
+                    // Fetch the whole representation instead of mixing versions.
+                    return None;
                 }
             },
             None => continue,
@@ -639,11 +657,9 @@ pub fn refresh(
     request: &Request,
     response: Response,
     done_chan: &mut DoneChannel,
-    cached_resources: &mut [CachedResource],
+    cached_resource: &mut CachedResource,
 ) -> Option<Response> {
     assert_eq!(response.status, StatusCode::NOT_MODIFIED);
-
-    let cached_resource = cached_resources.iter_mut().next()?;
 
     let mut constructed_response = if let Some(range_spec) = request.headers.typed_get::<Range>() {
         handle_range_request(request, &[cached_resource], &range_spec, done_chan)
@@ -689,10 +705,20 @@ pub fn refresh(
 
     // Update cached Resource with response and constructed response.
     if let Some(constructed_response) = constructed_response.as_mut() {
-        cached_resource.expires = get_response_expiry(constructed_response);
         let mut stored_headers = cached_resource.metadata.headers.lock();
         stored_headers.extend(response.headers);
-        constructed_response.headers = stored_headers.clone();
+        let mut merged = stored_headers.clone();
+        if constructed_response.status == StatusCode::PARTIAL_CONTENT {
+            // The 304 updates the source, not the dimensions of this slice.
+            for name in [header::CONTENT_RANGE, header::CONTENT_LENGTH] {
+                if let Some(value) = constructed_response.headers.get(&name) {
+                    merged.insert(name, value.clone());
+                }
+            }
+        }
+        constructed_response.headers = merged;
+        cached_resource.expires = get_response_expiry(constructed_response);
+        cached_resource.last_validated = Instant::now();
     }
 
     constructed_response
@@ -714,6 +740,58 @@ fn resolve_location_url(
         .get(header_name)
         .and_then(|value| value.to_str().ok())
         .and_then(|location| request.current_url().join(location).ok())
+}
+
+// The loader inserts at headers, before a transfer can fail. Only a completed
+// full response at the end of this bucket may supersede earlier full bodies.
+fn retire_superseded(resources: &mut Vec<CachedResource>, response: &Response) {
+    let Some(latest) = resources.last() else {
+        return;
+    };
+    if latest.status != StatusCode::OK ||
+        !Arc::ptr_eq(&latest.body, &response.body) ||
+        latest.aborted.load(Ordering::Acquire) ||
+        !latest.body.try_lock().is_some_and(|body| body.is_done())
+    {
+        return;
+    }
+
+    let headers = latest.metadata.headers.clone();
+    let headers = headers.lock();
+    let vary = headers.typed_get::<Vary>();
+    if headers.contains_key(header::VARY) &&
+        vary.as_ref().is_none_or(|v| {
+            v.is_any() || v.iter_strs().next().is_none() ||
+                v.iter_strs()
+                    .any(|name| http::HeaderName::from_bytes(name.as_bytes()).is_err())
+        })
+    {
+        return;
+    }
+    let selected = latest.request_headers.clone();
+    let selected = selected.lock();
+    resources.retain(|old| {
+        // A pending revalidation pins request_headers. Completed readers hold
+        // their own body Arc, so dropping the cache reference preserves them.
+        if Arc::ptr_eq(&old.body, &response.body) ||
+            !old.request_headers.is_unique() ||
+            old.status != StatusCode::OK ||
+            old.aborted.load(Ordering::Acquire) ||
+            !old.awaiting_body.lock().is_empty() ||
+            !old.body.try_lock().is_some_and(|body| body.is_done())
+        {
+            return true;
+        }
+        let old_headers = old.metadata.headers.lock();
+        if old_headers.get_all(header::VARY) != headers.get_all(header::VARY) {
+            return true;
+        }
+        vary.as_ref().is_some_and(|v| {
+            let original = old.request_headers.lock();
+            v.iter_strs()
+                .any(|name| original.get_all(name) != selected.get_all(name))
+        })
+    });
 }
 
 impl HttpCache {
@@ -761,6 +839,15 @@ impl HttpCache {
             };
             for done_sender in awaiting_consumers.drain(..) {
                 let _ = done_sender.send(to_send.clone());
+            }
+        }
+
+        if lock.len() > 1 &&
+            matches!(actual_response.cache_state, net_traits::response::CacheState::None)
+        {
+            drop(lock);
+            if let Ok(mut resources) = cached_resources.try_write() {
+                retire_superseded(&mut resources, actual_response);
             }
         }
     }

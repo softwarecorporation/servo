@@ -91,8 +91,8 @@ use crate::fetch::headers::{SecFetchDest, SecFetchMode, SecFetchSite, SecFetchUs
 use crate::fetch::methods::{Data, DoneChannel, FetchContext, Target, main_fetch};
 use crate::hsts::HstsList;
 use crate::http_cache::{
-    CacheKey, CachedResourcesOrGuard, HttpCache, construct_response, invalidate_cached_resources,
-    refresh,
+    CacheKey, CachedResourcesOrGuard, HttpCache, Revalidation, construct_response,
+    invalidate_cached_resources, refresh,
 };
 use crate::resource_thread::{AuthCache, AuthCacheEntry};
 use crate::websocket_loader::start_websocket;
@@ -1247,7 +1247,7 @@ async fn http_network_or_cache_fetch(
     let mut response: Option<Response> = None;
 
     // Step 7. Let the revalidatingFlag be unset.
-    let mut revalidating_flag = false;
+    let mut revalidation = None;
 
     // TODO(#33616): Step 8. Run these steps, but abort when fetchParams is canceled:
     // Step 8.1. If request’s traversable for user prompts is "no-traversable"
@@ -1467,7 +1467,7 @@ async fn http_network_or_cache_fetch(
             context,
             http_request,
             done_chan,
-            &mut revalidating_flag,
+            &mut revalidation,
             &mut response,
         )
         .await;
@@ -1511,13 +1511,20 @@ async fn http_network_or_cache_fetch(
             }
 
             // Step 10.4 If the revalidatingFlag is set and forwardResponse’s status is 304, then:
-            if revalidating_flag && forward_response.status == StatusCode::NOT_MODIFIED {
+            if let Some(selected) = revalidation &&
+                forward_response.status == StatusCode::NOT_MODIFIED
+            {
                 // Ensure done_chan is None,
                 // since the network response will be replaced by the revalidated stored one.
                 *done_chan = None;
-                if let Some(guard) = cache_guard.try_as_mut() {
-                    response = refresh(http_request, forward_response.clone(), done_chan, guard);
-                }
+                let Some(resource) = cache_guard
+                    .try_as_mut()
+                    .and_then(|guard| selected.find(guard))
+                else {
+                    // The entry was evicted or aborted while the cache lock was released.
+                    return Response::network_error(NetworkError::CacheError);
+                };
+                response = refresh(http_request, forward_response.clone(), done_chan, resource);
 
                 if let Some(response) = &mut response {
                     response.cache_state = CacheState::Validated;
@@ -1709,7 +1716,7 @@ async fn block_for_cache_ready<'a>(
     context: &'a FetchContext,
     http_request: &mut Request,
     done_chan: &mut DoneChannel,
-    revalidating_flag: &mut bool,
+    revalidation: &mut Option<Revalidation>,
     response: &mut Option<Response>,
 ) -> CachedResourcesOrGuard<'a> {
     let entry_key = CacheKey::new(http_request);
@@ -1730,23 +1737,23 @@ async fn block_for_cache_ready<'a>(
             if let Some(response_from_cache) = stored_response {
                 let response_headers = response_from_cache.response.headers.clone();
                 // Substep 1, 2, 3, 4
-                let (cached_response, needs_revalidation) =
+                let (cached_response, selected) =
                     match (http_request.cache_mode, &http_request.mode) {
-                        (CacheMode::ForceCache, _) => (Some(response_from_cache.response), false),
+                        (CacheMode::ForceCache, _) => (Some(response_from_cache.response), None),
                         (CacheMode::OnlyIfCached, &RequestMode::SameOrigin) => {
-                            (Some(response_from_cache.response), false)
+                            (Some(response_from_cache.response), None)
                         },
                         (CacheMode::OnlyIfCached, _) |
                         (CacheMode::NoStore, _) |
-                        (CacheMode::Reload, _) => (None, false),
+                        (CacheMode::Reload, _) => (None, None),
                         (_, _) => (
                             Some(response_from_cache.response),
-                            response_from_cache.needs_validation,
+                            response_from_cache.revalidation,
                         ),
                     };
 
-                if needs_revalidation {
-                    *revalidating_flag = true;
+                if let Some(selected) = selected {
+                    *revalidation = Some(selected);
                     // Substep 5
                     if let Some(http_date) = response_headers.typed_get::<LastModified>() {
                         let http_date: SystemTime = http_date.into();

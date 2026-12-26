@@ -52,7 +52,7 @@ async fn test_refreshing_resource_sets_done_chan_the_appropriate_value() {
             &request,
             response.clone(),
             &mut done_chan,
-            resource.try_as_mut().unwrap(),
+            &mut resource.try_as_mut().unwrap()[0],
         );
         // Ensure a resource was found, and refreshed.
         assert!(refreshed_response.is_some());
