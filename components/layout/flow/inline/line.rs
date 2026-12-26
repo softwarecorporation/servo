@@ -226,37 +226,31 @@ impl LineItemLayout<'_, '_> {
         &self,
         mut line_items: Vec<LineItem>,
     ) -> impl Iterator<Item = LineItem> + use<> {
-        let iterator = |mut line_items: Vec<LineItem>| {
-            // `BidiInfo::reorder_visual` will reorder the contents of the line so that they
-            // are in the correct order as if one was looking at the line from left-to-right.
-            // During this layout we do not lay out from left to right. Instead we lay out
-            // from inline-start to inline-end. If the overall line contents have been flipped
-            // for BiDi, flip them again so that they are in line start-to-end order rather
-            // than left-to-right order.
-            // However, other browsers seem to avoid flipping leading and trailing abspos boxes.
-            // TODO: This logic doesn't make much sense.
-            if !self.containing_block().style.writing_mode.is_bidi_ltr() {
-                let is_not_abspos =
-                    |item: &LineItem| !matches!(item, LineItem::AbsolutelyPositioned(..));
-                if let Some(reverse_start) = line_items.iter().position(is_not_abspos) {
-                    let reverse_end = line_items
-                        .iter()
-                        .rposition(is_not_abspos)
-                        .expect("We already know that there is some non-abspos");
-                    line_items[reverse_start..reverse_end + 1].reverse()
-                }
-            }
-            line_items.into_iter()
+        let rtl = !self.containing_block().style.writing_mode.is_bidi_ltr();
+        // Identify logical edges before visual reordering: a trailing abspos can
+        // inherit an odd level and move to the front along with its RTL run.
+        let items = if rtl {
+            let in_line = |item: &LineItem| !matches!(item, LineItem::AbsolutelyPositioned(..));
+            let Some(start) = line_items.iter().position(in_line) else {
+                return line_items.into_iter();
+            };
+            let end = line_items.iter().rposition(in_line).unwrap();
+            &mut line_items[start..=end]
+        } else {
+            &mut line_items[..]
         };
 
-        if !self.layout.ifc.has_right_to_left_content {
-            // Even if the actual content of the inline formatting context does not
-            // contain internal right-to-left text, the overall direction of the inline
-            // formatting context might be right-to-left. In that case we still want to
-            // return a reverse iterator.
-            return iterator(line_items);
+        if self.layout.ifc.has_right_to_left_content {
+            Self::reorder_visual(items);
         }
+        // Visual order is left to right; layout advances from inline-start.
+        if rtl {
+            items.reverse();
+        }
+        line_items.into_iter()
+    }
 
+    fn reorder_visual(line_items: &mut [LineItem]) {
         let mut last_level = Level::ltr();
         let levels: Vec<_> = line_items
             .iter()
@@ -283,8 +277,7 @@ impl LineItemLayout<'_, '_> {
             })
             .collect();
 
-        sort_by_indices_in_place(&mut line_items, BidiInfo::reorder_visual(&levels));
-        iterator(line_items)
+        sort_by_indices_in_place(line_items, BidiInfo::reorder_visual(&levels));
     }
 
     pub(super) fn layout(&mut self, line_items: Vec<LineItem>) -> Vec<Fragment> {
