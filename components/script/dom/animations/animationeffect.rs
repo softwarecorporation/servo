@@ -38,6 +38,8 @@ struct Timing {
     iterations: f64,
     /// None represents the specified duration "auto", not a computed duration of zero.
     duration: Option<f64>,
+    /// Exact active span when the iterations fill a finite timeline range.
+    active_span: Option<f64>,
     direction: PlaybackDirection,
     #[no_trace]
     #[ignore_malloc_size_of = "Stylo timing function"]
@@ -53,6 +55,7 @@ impl Default for Timing {
             iteration_start: Default::default(),
             iterations: 1.0,
             duration: None,
+            active_span: None,
             direction: PlaybackDirection::Normal,
             easing: ComputedEasing::Keyword(TimingKeyword::Linear),
         }
@@ -109,6 +112,7 @@ impl Timing {
             iteration_start: input.iterationStart,
             iterations: input.iterations,
             duration,
+            active_span: None,
             direction: input.direction,
             easing,
         })
@@ -135,7 +139,7 @@ impl Timing {
         if self.iterations == 0. || duration == 0. {
             0.
         } else {
-            self.iterations * duration
+            self.active_span.unwrap_or(self.iterations * duration)
         }
     }
 
@@ -166,6 +170,7 @@ impl Timing {
                 0.
             });
         }
+        timing.active_span = (*timing.delay == 0. && *timing.end_delay == 0.).then_some(span);
         std::borrow::Cow::Owned(timing)
     }
 
@@ -189,6 +194,9 @@ impl Timing {
         let overall = *self.iteration_start
             + if duration == 0. {
                 if before { 0. } else { self.iterations }
+            } else if elapsed == active {
+                // Dividing by the rounded iteration duration can start a spurious next iteration.
+                self.iterations
             } else {
                 elapsed / duration
             };
