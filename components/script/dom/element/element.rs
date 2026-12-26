@@ -1985,13 +1985,17 @@ impl Element {
         &self.local_name
     }
 
-    pub(crate) fn parsed_name(&self, mut name: DOMString) -> LocalName {
+    fn normalized_attribute_name(&self, mut name: DOMString) -> DOMString {
         if self.html_element_in_html_document() &&
             name.encoded_bytes().bytes().iter().any(u8::is_ascii_uppercase)
         {
             name.make_ascii_lowercase();
         }
-        LocalName::from(name)
+        name
+    }
+
+    pub(crate) fn parsed_name(&self, name: DOMString) -> LocalName {
+        LocalName::from(self.normalized_attribute_name(name))
     }
 
     pub(crate) fn namespace(&self) -> &Namespace {
@@ -2419,6 +2423,27 @@ impl Element {
     /// Qualified names can match prefixed attributes, unlike a null-namespace lookup.
     fn attribute_index_by_name(&self, name: &LocalName) -> Option<usize> {
         self.attrs.borrow().iter().position(|attr| attr.name() == name)
+    }
+
+    fn with_qualified_attribute<R>(
+        &self,
+        name: DOMString,
+        read: impl FnOnce(AttrRef<'_>) -> R,
+    ) -> Option<R> {
+        let attrs = self.attrs.borrow();
+        if attrs.is_empty() {
+            return None;
+        }
+        // Fold only the query: setAttributeNS can store uppercase qualified names in HTML.
+        let name = self.normalized_attribute_name(name);
+        if attrs.len() <= 4 {
+            let name = name.str();
+            attrs.iter().find(|attr| &**attr.name() == &*name).map(read)
+        } else {
+            // Keep atom comparisons for longer scans.
+            let name = LocalName::from(name);
+            attrs.iter().find(|attr| attr.name() == &name).map(read)
+        }
     }
 
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-get-by-name>
@@ -3387,8 +3412,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://dom.spec.whatwg.org/#dom-element-getattribute>
     fn GetAttribute(&self, _cx: &mut JSContext, name: DOMString) -> Option<DOMString> {
-        let index = self.attribute_index_by_name(&self.parsed_name(name))?;
-        self.attrs.borrow().get(index).map(|attr| attr.to_dom_string())
+        self.with_qualified_attribute(name, |attr| attr.to_dom_string())
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-getattributens>
@@ -3600,7 +3624,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://dom.spec.whatwg.org/#dom-element-hasattribute>
     fn HasAttribute(&self, _cx: &mut JSContext, name: DOMString) -> bool {
-        self.attribute_index_by_name(&self.parsed_name(name)).is_some()
+        self.with_qualified_attribute(name, |_| ()).is_some()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-hasattributens>
