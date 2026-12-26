@@ -35,4 +35,70 @@ promise_test(async t => {
   assert_equals(img.currentSrc, img.src);
   assert_array_equals(events, ['load']);
 }, 'An invalid source cannot overwrite a replacement selected in the next microtask');
+
+async function warmRasters() {
+  return Promise.all(['green', 'blue'].map(async color => {
+    const img = new Image();
+    img.src = `/images/${color}.png`;
+    await img.decode();
+    return img;
+  }));
+}
+
+function checkDecode(img, expected) {
+  return img.decode().then(() => {
+    assert_equals(img.currentSrc, expected.src);
+    assert_equals(img.naturalWidth, expected.naturalWidth);
+  });
+}
+
+promise_test(async t => {
+  const [a, b] = await warmRasters();
+  const keep = new Image(), swap = new Image();
+  keep.src = swap.src = a.src;
+  assert_true(keep.complete && swap.complete, 'both must hit the cache');
+  const first = checkDecode(keep, a);
+  const obsolete = promise_rejects_dom(t, 'EncodingError', swap.decode());
+  await Promise.resolve();
+  keep.src = a.src;
+  swap.src = b.src;
+  const second = checkDecode(keep, a);
+  const middle = promise_rejects_dom(t, 'EncodingError', swap.decode());
+  keep.width = 41;
+  swap.src = a.src;
+  await Promise.all([first, second, obsolete, middle, checkDecode(keep, a), checkDecode(swap, a)]);
+}, 'Only replaced decodes reject across interleaved cached A to A and A to B to A requests');
+
+promise_test(async t => {
+  const [a, b] = await warmRasters();
+  const img = new Image();
+  const events = [];
+  for (const type of ['error', 'load', 'loadend']) {
+    img.addEventListener(type, () => events.push(type));
+  }
+  img.src = a.src;
+  const old = promise_rejects_dom(t, 'EncodingError', img.decode());
+  img.src = 'http://[bad';
+  const invalid = promise_rejects_dom(t, 'EncodingError', img.decode());
+  await Promise.resolve();
+  img.src = b.src;
+  await Promise.all([old, invalid, checkDecode(img, b)]);
+  await new Promise(resolve => t.step_timeout(resolve, 0));
+  assert_equals(img.currentSrc, b.src);
+  assert_array_equals(events, ['load']);
+}, 'A malformed selection between cached rasters cannot settle the replacement or fire a stale error');
+
+promise_test(async t => {
+  const [a, b] = await warmRasters();
+  const img = new Image();
+  const replacement = new Promise(resolve => {
+    img.onload = () => {
+      img.onload = null;
+      img.src = b.src;
+      resolve(checkDecode(img, b));
+    };
+  });
+  img.src = a.src;
+  await Promise.all([promise_rejects_dom(t, 'EncodingError', img.decode()), replacement]);
+}, 'Replacing a cached raster in load rejects the old decode and preserves the new one');
 </script>

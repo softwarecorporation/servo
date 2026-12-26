@@ -175,6 +175,8 @@ pub(crate) struct HTMLImageElement {
     last_selected_source: DomRefCell<Option<USVString>>,
     #[conditional_malloc_size_of]
     image_decode_promises: DomRefCell<Vec<Rc<Promise>>>,
+    /// Cached raster data is available before its load task publishes currentSrc.
+    cache_hit_pending: Cell<bool>,
     /// Line number this element was created on
     line_number: u64,
 }
@@ -987,6 +989,7 @@ impl HTMLImageElement {
     pub(crate) fn update_the_image_data(&self, cx: &mut js::context::JSContext) {
         // Cancel any outstanding tasks that were queued before.
         self.generation.set(self.generation.get() + 1);
+        let was_cache_hit = self.cache_hit_pending.replace(false);
         self.cancel_lazy_load(&self.owner_document());
 
         // An SVG loader updates only for a new effective href or owner document.
@@ -1004,6 +1007,9 @@ impl HTMLImageElement {
         // Adopting the image into a live document restarts selection in adopting_steps.
         if !self.owner_document().has_browsing_context() {
             self.pending_source_error.set(false);
+            if was_cache_hit {
+                self.reject_image_decode_promises();
+            }
             return;
         }
         if !self.owner_document().is_active() {
@@ -1070,7 +1076,18 @@ impl HTMLImageElement {
 
                     // Step 7.4.2. Abort the image request for the current request and the pending
                     // request.
-                    self.abort_request(State::CompletelyAvailable, ImageRequestPhase::Current, cx);
+                    // Reassigning the same cached raster or changing width can reschedule
+                    // publication without replacing the resource being decoded.
+                    let same_raster = was_cache_hit && matches!(
+                        (&self.current_request.borrow().image, &image),
+                        (Some(Image::Raster(old)), Image::Raster(new)) if Arc::ptr_eq(old, new)
+                    );
+                    if same_raster {
+                        self.current_request.borrow_mut().state = State::CompletelyAvailable;
+                    } else {
+                        self.abort_request(State::CompletelyAvailable, ImageRequestPhase::Current, cx);
+                    }
+                    self.cache_hit_pending.set(matches!(&image, Image::Raster(_)));
                     self.abort_request(State::Unavailable, ImageRequestPhase::Pending, cx);
 
                     // Step 7.4.3. Set the pending request to null.
@@ -1120,6 +1137,17 @@ impl HTMLImageElement {
                             // equal to urlString, then fire an event named load at the img element.
                             // TODO: Add missing `maybe omit events` flag and previousURL.
                             this.upcast::<EventTarget>().fire_event(cx, atom!("load"));
+
+                            // A load listener can replace the request and start its own decodes.
+                            if this.generation_id() == generation &&
+                                this.cache_hit_pending.replace(false)
+                            {
+                                if this.owner_document().is_fully_active() {
+                                    this.resolve_image_decode_promises();
+                                } else {
+                                    this.reject_image_decode_promises();
+                                }
+                            }
                         }));
 
                     // Step 7.4.8. Abort the update the image data algorithm.
@@ -1128,6 +1156,9 @@ impl HTMLImageElement {
             }
         }
 
+        if was_cache_hit {
+            self.reject_image_decode_promises();
+        }
         // Step 8. Queue a microtask to perform the rest of this algorithm, allowing the task that
         // invoked this algorithm to continue.
         let task = ImageElementMicrotask::UpdateImageData {
@@ -1459,6 +1490,7 @@ impl HTMLImageElement {
             dimension_attribute_source: Default::default(),
             last_selected_source: DomRefCell::new(None),
             image_decode_promises: DomRefCell::new(vec![]),
+            cache_hit_pending: Cell::new(false),
             line_number: creator.return_line_number(),
         }
     }
@@ -1920,6 +1952,12 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
     fn Decode(&self, cx: &mut JSContext) -> Rc<Promise> {
         // Step 1. Let promise be a new promise.
         let promise = Promise::new(cx, &self.global());
+
+        // Bind to this cache hit before a synchronous replacement can supersede it.
+        if self.cache_hit_pending.get() && self.owner_document().is_fully_active() {
+            self.image_decode_promises.borrow_mut().push(promise.clone());
+            return promise;
+        }
 
         // Step 2. Queue a microtask to perform the following steps:
         let task = ImageElementMicrotask::Decode {
