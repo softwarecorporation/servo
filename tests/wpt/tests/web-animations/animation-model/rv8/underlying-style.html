@@ -106,4 +106,53 @@ test(t => {
   a.cancel();
   assert_equals(style.order, '7');
 }, 'Additive order rounds negative ties up and tracks the underlying integer');
+
+test(t => {
+  const parent = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => parent.remove());
+  const target = parent.appendChild(document.createElement('div'));
+  parent.style.cssText = 'list-style: inside circle; pointer-events: none; font-variant-caps: small-caps';
+  target.style.cssText = 'list-style: square; pointer-events: auto; font-variant-caps: normal';
+  const a = target.animate({
+    listStyle: ['unset', 'initial'], pointerEvents: ['inherit', 'auto'], fontVariantCaps: ['inherit', 'normal']
+  }, 1000);
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  a.currentTime = 499;
+  const style = getComputedStyle(target);
+  assert_equals(style.listStylePosition, 'inside');
+  assert_equals(style.listStyleType, 'circle');
+  assert_equals(style.pointerEvents, 'none');
+  assert_equals(style.fontVariantCaps, 'small-caps');
+  parent.style.listStyleType = 'decimal';
+  assert_equals(style.listStyleType, 'decimal');
+  a.currentTime = 500;
+  assert_equals(style.listStyleType, 'disc');
+}, 'A paused discrete effect follows the parent until list-style switches from unset to initial');
+
+test(t => {
+  const parent = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => parent.remove());
+  const target = parent.appendChild(document.createElement('div'));
+  const image = `url("${location.origin}/images/green.png")`;
+  parent.style.cssText = `background: ${image} fixed; border-image-source: ${image}; list-style-image: ${image}`;
+  target.style.cssText = 'background-image: url(/images/red.png); list-style-image: none';
+  const a = target.animate({
+    backgroundImage: ['inherit', 'unset'], backgroundAttachment: ['inherit', 'unset'],
+    borderImageSource: ['inherit', 'unset'], listStyleImage: ['initial', 'unset']
+  }, 1000);
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  const style = getComputedStyle(target);
+  a.currentTime = 499;
+  assert_equals(style.backgroundImage, image);
+  assert_equals(style.backgroundAttachment, 'fixed');
+  assert_equals(style.borderImageSource, image);
+  assert_equals(style.listStyleImage, 'none');
+  a.currentTime = 500;
+  assert_equals(style.backgroundImage, 'none');
+  assert_equals(style.backgroundAttachment, 'scroll');
+  assert_equals(style.borderImageSource, 'none');
+  assert_equals(style.listStyleImage, image);
+}, 'Unset inherits the list marker image but resets the background and border images');
 </script>

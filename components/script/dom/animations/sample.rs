@@ -228,8 +228,12 @@ impl SampledEffect {
             LonghandId::Perspective | LonghandId::PerspectiveOrigin |
             LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
         ));
-        let accepts_wide_keywords = opacity || caret || list || geometry ||
-            matches!(id, PropertyDeclarationId::Longhand(LonghandId::FontStretch | LonghandId::Order | LonghandId::Display));
+        let accepts_wide_keywords = opacity || caret || list || geometry || matches!(id, PropertyDeclarationId::Longhand(
+            LonghandId::FontStretch | LonghandId::Order | LonghandId::Display |
+            LonghandId::ListStyleImage | LonghandId::ListStylePosition | LonghandId::ListStyleType |
+            LonghandId::BackgroundImage | LonghandId::BorderImageSource | LonghandId::Cursor |
+            LonghandId::BackgroundAttachment | LonghandId::FontVariantCaps | LonghandId::PointerEvents
+        ));
         let neutral = accepts_wide_keywords || id.is_discrete_animatable() || matches!(id,
             PropertyDeclarationId::Longhand(LonghandId::Visibility | LonghandId::FontStyle)
         );
@@ -260,14 +264,16 @@ impl SampledEffect {
         if !neutral && (from.is_none() || to.is_none()) {
             return None;
         }
+        // Inherited and neutral endpoints can supply images absent from the declaration.
+        let supported_resource = |value: &AnimationValue| match value {
+            AnimationValue::Cursor(cursor) => cursor.images.is_empty(),
+            AnimationValue::BackgroundImage(images) => images.0.iter().all(simple_image),
+            AnimationValue::ListStyleImage(image) | AnimationValue::BorderImageSource(image) => simple_image(image),
+            _ => true,
+        };
         let mut endpoint = |frame: Option<&Keyframe>| {
             let Some(frame) = frame else {
-                return underlying().filter(|value| match value {
-                    AnimationValue::Cursor(cursor) => cursor.images.is_empty(),
-                    AnimationValue::BackgroundImage(images) => images.0.iter().all(simple_image),
-                    AnimationValue::ListStyleImage(image) | AnimationValue::BorderImageSource(image) => simple_image(image),
-                    _ => true,
-                });
+                return underlying().filter(supported_resource);
             };
             let (declaration, _) = frame.declarations.get(id)?;
             let composite = match frame.composite {
@@ -364,6 +370,9 @@ impl SampledEffect {
                 initial,
                 &mut AttributeTracker::new_dummy(),
             )?;
+            if matches!(declaration, PropertyDeclaration::CSSWideKeyword(_)) && !supported_resource(&value) {
+                return None;
+            }
             if let AnimationValue::Opacity(number) = value {
                 let number = if composite == CompositeOperation::Replace { number } else {
                     let AnimationValue::Opacity(base) = underlying()? else { return None };
