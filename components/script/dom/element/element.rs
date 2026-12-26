@@ -2316,8 +2316,8 @@ impl Element {
         let mutation = LazyCell::new(|| Mutation::Attribute {
             name: name.clone(),
             namespace: namespace.clone(),
-            old_value: old_units.as_deref().cloned()
-                .or_else(|| old_value.map(|value| DOMString::from(&**value))),
+            old_value,
+            old_units: old_units.as_deref(),
         });
         MutationObserver::queue_a_mutation_record(&self.node, MutationKind::Attribute, mutation);
 

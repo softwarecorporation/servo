@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::rc::Rc;
+
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Namespace};
 use script_bindings::reflector::{Reflector, reflect_dom_object};
@@ -13,6 +15,12 @@ use crate::dom::node::{Node, NodeTraits};
 use crate::dom::nodelist::NodeList;
 use crate::script_runtime::CanGc;
 
+#[derive(JSTraceable, MallocSizeOf)]
+pub(crate) enum OldValue {
+    Owned(DOMString),
+    Shared(#[conditional_malloc_size_of] Rc<DOMString>),
+}
+
 #[dom_struct]
 pub(crate) struct MutationRecord {
     reflector_: Reflector,
@@ -20,7 +28,7 @@ pub(crate) struct MutationRecord {
     target: Dom<Node>,
     attribute_name: Option<DOMString>,
     attribute_namespace: Option<DOMString>,
-    old_value: Option<DOMString>,
+    old_value: Option<OldValue>,
     added_nodes: MutNullableDom<NodeList>,
     removed_nodes: MutNullableDom<NodeList>,
     next_sibling: Option<Dom<Node>>,
@@ -33,7 +41,7 @@ impl MutationRecord {
         target: &Node,
         attribute_name: &LocalName,
         attribute_namespace: Option<&Namespace>,
-        old_value: Option<DOMString>,
+        old_value: Option<OldValue>,
         can_gc: CanGc,
     ) -> DomRoot<MutationRecord> {
         let record = Box::new(MutationRecord::new_inherited(
@@ -52,7 +60,7 @@ impl MutationRecord {
 
     pub(crate) fn character_data_mutated(
         target: &Node,
-        old_value: Option<DOMString>,
+        old_value: Option<OldValue>,
         can_gc: CanGc,
     ) -> DomRoot<MutationRecord> {
         reflect_dom_object(
@@ -109,7 +117,7 @@ impl MutationRecord {
         target: &Node,
         attribute_name: Option<DOMString>,
         attribute_namespace: Option<DOMString>,
-        old_value: Option<DOMString>,
+        old_value: Option<OldValue>,
         added_nodes: Option<&NodeList>,
         removed_nodes: Option<&NodeList>,
         next_sibling: Option<&Node>,
@@ -153,7 +161,10 @@ impl MutationRecordMethods<crate::DomTypeHolder> for MutationRecord {
 
     /// <https://dom.spec.whatwg.org/#dom-mutationrecord-oldvalue>
     fn GetOldValue(&self) -> Option<DOMString> {
-        self.old_value.clone()
+        self.old_value.as_ref().map(|old| match old {
+            OldValue::Owned(value) => value.clone(),
+            OldValue::Shared(value) => value.as_ref().clone(),
+        })
     }
 
     /// <https://dom.spec.whatwg.org/#dom-mutationrecord-addednodes>

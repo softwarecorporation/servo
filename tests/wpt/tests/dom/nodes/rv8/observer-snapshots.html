@@ -1,0 +1,38 @@
+<!doctype html>
+<title>Overlapping observers retain independent old-value requests</title>
+<link rel=help href="https://dom.spec.whatwg.org/#queue-a-mutation-record">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+for (const kind of ["attributes", "characterData"]) {
+  test(t => {
+    const parent = document.createElement("div");
+    const attribute = kind === "attributes";
+    const target = parent.appendChild(attribute ? document.createElement("span") : new Text());
+    const set = value => {
+      if (attribute) target.setAttribute("data-value", value);
+      else target.data = value;
+    };
+    const option = attribute ? "attributeOldValue" : "characterDataOldValue";
+    const observers = [0, 1, 2, 3].map(flags => {
+      const observer = new MutationObserver(t.unreached_func("records already taken"));
+      t.add_cleanup(() => observer.disconnect());
+      observer.observe(target, {[kind]: true, [option]: !!(flags & 1)});
+      observer.observe(parent, {[kind]: true, [option]: !!(flags & 2), subtree: true});
+      return observer;
+    });
+    const original = "\uD800a\uDC00";
+    set(original);
+    set("");
+    set("last");
+    const batches = observers.map(observer => observer.takeRecords());
+    observers.forEach(observer => observer.disconnect());
+    set("after disconnect");
+    for (const [index, records] of batches.entries()) {
+      assert_array_equals(records.map(r => r.oldValue),
+        index ? [attribute ? null : "", original, ""] : [null, null, null]);
+      for (const record of records) assert_equals(record.target, target);
+    }
+  }, `${kind}: either registration may request the pre-edit value, once per observer`);
+}
+</script>

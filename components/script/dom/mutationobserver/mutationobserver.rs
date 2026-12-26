@@ -12,6 +12,7 @@ use js::context::JSContext;
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx};
+use style::attr::AttrValue;
 
 use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterDataMethods;
 use crate::dom::bindings::codegen::Bindings::MutationObserverBinding::MutationObserver_Binding::MutationObserverMethods;
@@ -24,7 +25,7 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::iterators::ShadowIncluding;
-use crate::dom::mutationrecord::MutationRecord;
+use crate::dom::mutationrecord::{MutationRecord, OldValue};
 use crate::dom::node::Node;
 use crate::dom::window::Window;
 use crate::script_mutation_observers::ScriptMutationObservers;
@@ -54,7 +55,8 @@ pub(crate) enum Mutation<'a> {
     Attribute {
         name: LocalName,
         namespace: Namespace,
-        old_value: Option<DOMString>,
+        old_value: Option<&'a AttrValue>,
+        old_units: Option<&'a DOMString>,
     },
     CharacterData {
         data: &'a CharacterData,
@@ -212,8 +214,8 @@ impl MutationObserver {
             return;
         }
         // Step 1 Let interestedObservers be an empty map.
-        let mut interested_observers: HashMap<DomRoot<MutationObserver>, Option<DOMString>> =
-            HashMap::new();
+        let mut interested_observers: HashMap<DomRoot<MutationObserver>, bool> = HashMap::new();
+        let mut requesters = 0usize;
 
         // Step 2 Let nodes be the inclusive ancestors of target.
         // Step 3 For each node in nodes ...
@@ -239,12 +241,12 @@ impl MutationObserver {
                     continue;
                 }
 
-                match *attr_type {
+                let wants_old = match *attr_type {
                     // 3.2 "2", "3"
                     Mutation::Attribute {
                         ref name,
                         ref namespace,
-                        ref old_value,
+                        ..
                     } => {
                         // 3.1.2 "2": type is "attributes" and options["attributes"] either does not exist or is false
                         if !registered.options.attributes {
@@ -260,30 +262,15 @@ impl MutationObserver {
                                 continue;
                             }
                         }
-                        // 3.2.1 Let mo be registered’s observer.
-                        let mo = registered.observer.as_rooted();
-                        // 3.2.2 If interestedObservers[mo] does not exist, then set interestedObservers[mo] to null.
-                        if registered.options.attribute_old_value {
-                            // 3.2.3 ... type is "attributes" and options["attributeOldValue"] is true ...
-                            interested_observers.insert(mo, old_value.clone());
-                        } else {
-                            // 3.2.2 If interestedObservers[mo] does not exist, then set interestedObservers[mo] to null.
-                            interested_observers.entry(mo).or_insert(None);
-                        }
+                        registered.options.attribute_old_value
                     },
                     // 3.2 "4"
-                    Mutation::CharacterData { data } => {
+                    Mutation::CharacterData { .. } => {
                         // 3.2 "4": type is "characterData" and options["characterData"] either does not exist or is false
                         if !registered.options.character_data {
                             continue;
                         }
-                        // 3.2.1 Let mo be registered’s observer.
-                        let mo = registered.observer.as_rooted();
-                        let old = interested_observers.entry(mo).or_insert(None);
-                        if registered.options.character_data_old_value {
-                            // Snapshot before this edit, once per observer even for overlapping registrations.
-                            old.get_or_insert_with(|| data.Data());
-                        }
+                        registered.options.character_data_old_value
                     },
                     // 3.2 "5"
                     Mutation::ChildList { .. } => {
@@ -291,11 +278,15 @@ impl MutationObserver {
                         if !registered.options.child_list {
                             continue;
                         }
-                        // 3.2.1 Let mo be registered’s observer.
-                        let mo = registered.observer.as_rooted();
-                        // 3.2.2 If interestedObservers[mo] does not exist, then set interestedObservers[mo] to null.
-                        interested_observers.entry(mo).or_insert(None);
+                        false
                     },
+                };
+                // Overlapping registrations still enqueue one record per observer.
+                let mo = registered.observer.as_rooted();
+                let requested = interested_observers.entry(mo).or_default();
+                if wants_old && !*requested {
+                    *requested = true;
+                    requesters += 1;
                 }
             }
         }
@@ -303,8 +294,30 @@ impl MutationObserver {
         if interested_observers.is_empty() {
             return;
         }
+        let mut snapshot = match *attr_type {
+            _ if requesters == 0 => None,
+            Mutation::Attribute {
+                old_value, old_units, ..
+            } => old_units.cloned().or_else(|| old_value.map(|value| DOMString::from(&**value))),
+            Mutation::CharacterData { data } => Some(data.Data()),
+            Mutation::ChildList { .. } => None,
+        };
+        // Only distinct requesters share the pre-edit string. A sole requester
+        // takes the snapshot directly, without a reference-counted allocation.
+        let shared = if requesters > 1 {
+            snapshot.take().map(Rc::new)
+        } else {
+            None
+        };
         // Step 4 For each observer → mappedOldValue of interestedObservers:
-        for (observer, mapped_old_value) in interested_observers {
+        for (observer, wants_old) in interested_observers {
+            let old = if !wants_old {
+                None
+            } else if let Some(value) = &shared {
+                Some(OldValue::Shared(Rc::clone(value)))
+            } else {
+                snapshot.take().map(OldValue::Owned)
+            };
             // Step 4.1 Let record be a new MutationRecord object ...
             let record = match *attr_type {
                 Mutation::Attribute {
@@ -321,13 +334,13 @@ impl MutationObserver {
                         target,
                         name,
                         namespace,
-                        mapped_old_value,
+                        old,
                         CanGc::deprecated_note(),
                     )
                 },
                 Mutation::CharacterData { .. } => MutationRecord::character_data_mutated(
                     target,
-                    mapped_old_value,
+                    old,
                     CanGc::deprecated_note(),
                 ),
                 Mutation::ChildList {
