@@ -2683,9 +2683,10 @@ impl Window {
                 !stylesheets_changed &&
                 (RestyleReason::DOMChanged | RestyleReason::PendingRestyles | RestyleReason::LayoutPending)
                     .contains(restyle_reason);
-            if may_defer_layout {
-                // A later mutation can be in a different branch. Keep the path to
-                // today's damage reachable even if that mutation widens the root.
+            if may_defer_layout || restyle_reason.contains(RestyleReason::ViewportChanged) {
+                // A viewport change can affect the whole document, and deferred
+                // layout can resume after a mutation in another branch. Widen the
+                // root while preserving the path to already dirty descendants.
                 document.upcast::<Node>().note_dirty_descendants();
             }
             let dirty_root = document
