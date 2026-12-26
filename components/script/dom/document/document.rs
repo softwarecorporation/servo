@@ -3538,8 +3538,13 @@ impl Document {
             // Callbacks can add observers or change sizes. Gather afresh at each
             // depth and release the registry borrow before calling into JS.
             let mut has_skipped = false;
+            let mut previous = None;
             for observer in self.resize_observers.borrow().iter() {
-                if observer.gather_active_resize_observations_at_depth(&depth, &mut has_skipped) {
+                if observer.gather_active_resize_observations_at_depth(
+                    &depth,
+                    &mut has_skipped,
+                    &mut previous,
+                ) {
                     active.push(DomRoot::from_ref(&**observer));
                 }
             }

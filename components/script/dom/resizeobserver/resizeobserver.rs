@@ -14,6 +14,7 @@ use js::rust::HandleObject;
 use layout_api::BoxAreaType;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx};
+use style::dom::OpaqueNode;
 use style_traits::CSSPixel;
 
 use crate::dom::bindings::callback::ExceptionHandling;
@@ -80,6 +81,7 @@ impl ResizeObserver {
         &self,
         depth: &ResizeObservationDepth,
         has_skipped: &mut bool,
+        previous: &mut Option<GatheredSize>,
     ) -> bool {
         let mut has_active = false;
         // Step 2.1 Clear observer’s [[activeTargets]], and [[skippedTargets]].
@@ -90,7 +92,7 @@ impl ResizeObserver {
             observation.active = false;
 
             // Step 2.2.1 If observation.isActive() is true
-            if observation.is_active(target) {
+            if observation.is_active(target, previous) {
                 // Step 2.2.1.1 Let targetDepth be result of calculate depth for node for observation.target.
                 let target_depth = calculate_depth_for_node(target);
 
@@ -162,8 +164,7 @@ fn create_and_populate_a_resizeobserverentry(
     let content_box_size = calculate_box_size(target, &ResizeObserverBoxOptions::Content_box);
 
     // Step 5. Set this.devicePixelContentBoxSize slot to result of calculating box size given target and observedBox of "device-pixel-content-box".
-    let device_pixel_content_box =
-        calculate_box_size(target, &ResizeObserverBoxOptions::Device_pixel_content_box);
+    let device_pixel_content_box = device_pixel_box(window, content_box_size);
 
     // Note: this is safe because an observation is
     // initialized with one reported size (zero).
@@ -306,6 +307,14 @@ struct ResizeObservation {
     active: bool,
 }
 
+/// Only consecutive matching reads in one gather can share a size. A callback
+/// may change layout before the next observer's entry is created.
+pub(crate) struct GatheredSize {
+    target: OpaqueNode,
+    observed_box: ResizeObserverBoxOptions,
+    size: Rect<f64, CSSPixel>,
+}
+
 impl ResizeObservation {
     /// <https://drafts.csswg.org/resize-observer/#dom-resizeobservation-resizeobservation>
     pub(crate) fn new(observed_box: ResizeObserverBoxOptions) -> ResizeObservation {
@@ -317,11 +326,26 @@ impl ResizeObservation {
     }
 
     /// <https://drafts.csswg.org/resize-observer/#dom-resizeobservation-isactive>
-    fn is_active(&self, target: &Element) -> bool {
+    fn is_active(&self, target: &Element, previous: &mut Option<GatheredSize>) -> bool {
         let Some(last_reported_size) = self.last_reported_sizes.first() else {
             return true;
         };
-        let box_size = calculate_box_size(target, &self.observed_box);
+        let id = target.upcast::<Node>().to_opaque();
+        let box_size = if let Some(last) = previous.as_ref() &&
+            last.target == id &&
+            last.observed_box == self.observed_box &&
+            target.owner_document().restyle_reason().is_empty()
+        {
+            last.size
+        } else {
+            let size = calculate_box_size(target, &self.observed_box);
+            *previous = Some(GatheredSize {
+                target: id,
+                observed_box: self.observed_box,
+                size,
+            });
+            size
+        };
         box_size.width() != last_reported_size.inline_size() ||
             box_size.height() != last_reported_size.block_size()
     }
@@ -344,54 +368,32 @@ fn calculate_box_size(
     target: &Element,
     observed_box: &ResizeObserverBoxOptions,
 ) -> Rect<f64, CSSPixel> {
-    match observed_box {
-        ResizeObserverBoxOptions::Content_box => {
-            // Note: only taking first fragment,
-            // but the spec will expand to cover all fragments.
-            let content_box = target
-                .owner_window()
-                .box_area_query(target.upcast(), BoxAreaType::Content, true)
-                .unwrap_or_else(Rect::zero);
-
-            Rect::new(
-                content_box.origin.map(|coordinate| coordinate.to_f64_px()),
-                Size2D::new(
-                    content_box.size.width.to_f64_px(),
-                    content_box.size.height.to_f64_px(),
-                ),
-            )
+    let area = match observed_box {
+        ResizeObserverBoxOptions::Border_box => BoxAreaType::Border,
+        ResizeObserverBoxOptions::Content_box | ResizeObserverBoxOptions::Device_pixel_content_box => {
+            BoxAreaType::Content
         },
-        ResizeObserverBoxOptions::Border_box => {
-            // Note: only taking first fragment,
-            // but the spec will expand to cover all fragments.
-            let border_box = target
-                .owner_window()
-                .box_area_query(target.upcast(), BoxAreaType::Border, true)
-                .unwrap_or_else(Rect::zero);
-
-            Rect::new(
-                border_box.origin.map(|coordinate| coordinate.to_f64_px()),
-                Size2D::new(
-                    border_box.size.width.to_f64_px(),
-                    border_box.size.height.to_f64_px(),
-                ),
-            )
-        },
-        ResizeObserverBoxOptions::Device_pixel_content_box => {
-            let device_pixel_ratio = target.owner_window().device_pixel_ratio().get() as f64;
-            let content_box = target
-                .owner_window()
-                .box_area_query(target.upcast(), BoxAreaType::Content, true)
-                .unwrap_or_else(Rect::zero);
-
-            let to_device_px = |length: Au| (length.to_f64_px() * device_pixel_ratio).round();
-            Rect::new(
-                content_box.origin.map(to_device_px),
-                Size2D::new(
-                    to_device_px(content_box.size.width),
-                    to_device_px(content_box.size.height),
-                ),
-            )
-        },
+    };
+    let window = target.owner_window();
+    let rect = window
+        .box_area_query(target.upcast(), area, true)
+        .unwrap_or_else(Rect::zero);
+    let css_box = Rect::new(
+        rect.origin.map(|coordinate| coordinate.to_f64_px()),
+        Size2D::new(rect.size.width.to_f64_px(), rect.size.height.to_f64_px()),
+    );
+    if *observed_box == ResizeObserverBoxOptions::Device_pixel_content_box {
+        device_pixel_box(&window, css_box)
+    } else {
+        css_box
     }
+}
+
+fn device_pixel_box(window: &Window, content: Rect<f64, CSSPixel>) -> Rect<f64, CSSPixel> {
+    let ratio = window.device_pixel_ratio().get() as f64;
+    let round = |length: f64| (length * ratio).round();
+    Rect::new(
+        content.origin.map(round),
+        Size2D::new(round(content.width()), round(content.height())),
+    )
 }
