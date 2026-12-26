@@ -213,7 +213,10 @@ impl SampledEffect {
             LonghandId::Width | LonghandId::Height | LonghandId::Transform |
             LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
         ));
-        let neutral = opacity || list || geometry || matches!(id, PropertyDeclarationId::Custom(_));
+        let neutral = opacity || list || geometry || matches!(id,
+            PropertyDeclarationId::Custom(_) |
+            PropertyDeclarationId::Longhand(LonghandId::Visibility | LonghandId::FontStyle)
+        );
         // Named offsets can extend beyond the attachment. Extrapolate only
         // after exhausting real neighbors on this property's track.
         let (from, to) = if self.progress >= 1.0 && right.peek().is_none() {
@@ -262,6 +265,7 @@ impl SampledEffect {
                 PropertyDeclaration::BackgroundPositionX(_) | PropertyDeclaration::BackgroundPositionY(_) |
                 PropertyDeclaration::Translate(_) | PropertyDeclaration::Rotate(_) | PropertyDeclaration::Scale(_) |
                 PropertyDeclaration::Opacity(_) | PropertyDeclaration::FlexGrow(_) |
+                PropertyDeclaration::Visibility(_) | PropertyDeclaration::FontStyle(_) |
                 PropertyDeclaration::AlignContent(_) => {},
                 PropertyDeclaration::Clip(clip) => {
                     let ClipRectOrAuto::Rect(rect) = &**clip else { return None };
@@ -411,7 +415,11 @@ impl SampledEffect {
                 }
                 renderable(value)
             },
-            Err(()) if list || matches!(start, AnimationValue::Custom(_) | AnimationValue::LineHeight(_) | AnimationValue::Width(_) | AnimationValue::Height(_)) => Some(if progress < 0.5 { start } else { end }),
+            Err(()) if list || matches!(start,
+                AnimationValue::Custom(_) | AnimationValue::LineHeight(_) |
+                AnimationValue::Width(_) | AnimationValue::Height(_) |
+                AnimationValue::Visibility(_) | AnimationValue::FontStyle(_)
+            ) => Some(if progress < 0.5 { start } else { end }),
             Err(()) => None,
         }
     }
