@@ -19,4 +19,19 @@ test(t => {
     assert_equals(+getComputedStyle(target).flexGrow, grow);
   }
 }, 'Exact boundaries, midpoints and backward seeks use the sampled iteration');
+
+test(t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  target.style.cssText = 'width:20px;transform:scale(2)';
+  const animation = target.animate({transform: ['scale(3)', 'scale(5)']}, 1000);
+  t.add_cleanup(() => animation.cancel());
+  animation.pause();
+  animation.currentTime = 500;
+  for (const [mode, factor] of [['replace', 4], ['add', 8], ['accumulate', 5],
+                                ['add', 8], ['replace', 4]]) {
+    animation.effect.composite = mode;
+    assert_equals(target.getBoundingClientRect().width, 20 * factor, mode);
+  }
+}, 'Changing composite at a fixed time distinguishes concatenation from scale accumulation');
 </script>

@@ -110,4 +110,22 @@ test(t => {
   first.cancel();
   assert_equals(margin(host, '::before'), '13px');
 }, 'Script effects compose in order above CSS animation values on the same pseudo');
+
+test(t => {
+  const host = fixture(t, 'row');
+  host.textContent = 'sample';
+  const animation = host.animate({opacity: [0, 0]}, 1000);
+  t.add_cleanup(() => animation.cancel());
+  animation.pause();
+  animation.currentTime = 500;
+  assert_equals(getComputedStyle(host).opacity, '0');
+  animation.effect.pseudoElement = ':FIRST-line';
+  assert_equals(animation.effect.pseudoElement, '::first-line');
+  assert_equals(new KeyframeEffect(animation.effect).pseudoElement, '::first-line');
+  assert_equals(getComputedStyle(host).opacity, '1');
+  assert_throws_dom('SyntaxError', () => animation.effect.pseudoElement = '::first-line()');
+  assert_equals(animation.effect.pseudoElement, '::first-line');
+  animation.effect.pseudoElement = null;
+  assert_equals(getComputedStyle(host).opacity, '0');
+}, 'A first-line target keeps its identity without affecting the host');
 </script>
