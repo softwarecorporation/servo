@@ -6,7 +6,7 @@
 //! Array indexing and enumeration. Servo validates edits before they take effect.
 
 use super::{
-    array_index, in_caller_scope, object_handle, object_local, realm_reflect, reflect_set,
+    array_index, in_caller_scope, object_handle, object_local, realm_function, reflect_set,
     store_object, thread_js_context, with_scope,
 };
 use crate::context::JSContext;
@@ -116,7 +116,7 @@ fn define(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv:
     let key = args.get(1);
     let length = key.strict_equals(v8::String::new(scope, "length").unwrap().into());
     if !length && array_index(scope, key).is_none() {
-        if let Some(result) = realm_reflect(scope, |r| r.reflect_define)
+        if let Some(result) = realm_function(scope, |r| r.reflect_define)
             .and_then(|f| f.call(scope, args.get(0), &[args.get(0), key, args.get(2)]))
         {
             rv.set(result);

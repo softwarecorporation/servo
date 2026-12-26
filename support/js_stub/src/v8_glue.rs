@@ -689,6 +689,13 @@ pub fn create_agent_global(
         let function_proto = prototype("Function");
         let error_proto = prototype("Error");
         let iterator_proto = prototype("Iterator");
+        // WebIDL installs value iterables lazily, after script may have changed Array.prototype.
+        let array = v8::Array::new(cs, 0).get_prototype(cs).unwrap().to_object(cs).unwrap();
+        let array_methods = ARRAY_METHODS.map(|name| {
+            let key = v8::String::new(cs, name).unwrap();
+            let method = array.get(cs, key.into()).unwrap().to_object(cs).unwrap();
+            store_object(cs, method) as usize
+        });
         let error_prototype = object_local(cs, error_proto).unwrap();
         install_error_stack(cs, error_prototype);
         let reflect_get = store_object(cs, reflect_function(cs, "get").unwrap().into());
@@ -719,6 +726,7 @@ pub fn create_agent_global(
                     function_proto: function_proto as usize,
                     error_proto: error_proto as usize,
                     iterator_proto: iterator_proto as usize,
+                    array_methods,
                     reflect_get: reflect_get as usize,
                     reflect_set: reflect_set as usize,
                     reflect_define: reflect_define as usize,
@@ -1259,6 +1267,8 @@ pub(crate) fn has_host_world() -> bool {
         RETIRED_HOST_RECEIVERS.with_borrow(|receivers| !receivers.is_empty())
 }
 
+const ARRAY_METHODS: [&str; 4] = ["values", "keys", "entries", "forEach"];
+
 /// A realm: the V8 context its scripts run in, the prototypes its objects
 /// take and its principals.
 #[derive(Clone, Copy)]
@@ -1268,6 +1278,7 @@ struct Realm {
     function_proto: usize,
     error_proto: usize,
     iterator_proto: usize,
+    array_methods: [usize; ARRAY_METHODS.len()],
     reflect_get: usize,
     reflect_set: usize,
     reflect_define: usize,
@@ -1688,17 +1699,25 @@ pub(crate) fn reflect_get<'s>(
     if let Ok(receiver) = v8::Local::<v8::Object>::try_from(receiver) {
         return target.get_with_receiver(scope, key, receiver);
     }
-    let get = realm_reflect(scope, |realm| realm.reflect_get)?;
+    let get = realm_function(scope, |realm| realm.reflect_get)?;
     get.call(scope, target.into(), &[target.into(), key, receiver])
 }
 
-fn realm_reflect<'s>(
+fn realm_function<'s>(
     scope: &v8::PinScope<'s, '_>,
     member: impl FnOnce(&Realm) -> usize,
 ) -> Option<v8::Local<'s, v8::Function>> {
     let global = current_global_object() as usize;
     let handle = REALMS.with_borrow(|realms| realms.get(&global).map(member))?;
     v8::Local::try_from(v8::Local::new(scope, lookup_object(handle as *mut jsapi::JSObject)?)).ok()
+}
+
+pub(crate) fn realm_array_method<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    name: &str,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let index = ARRAY_METHODS.iter().position(|key| *key == name)?;
+    Some(realm_function(scope, |realm| realm.array_methods[index])?.into())
 }
 
 /// `Reflect.set(target, key, value, receiver)`: whether the assignment took.
@@ -1711,7 +1730,7 @@ fn reflect_set<'s>(
 ) -> Option<v8::Local<'s, v8::Value>> {
     // V8's SetWithReceiver reports success even for rejected non-strict writes.
     // Proxy [[Set]] needs the actual boolean, including for frozen properties.
-    realm_reflect(scope, |realm| realm.reflect_set)?.call(
+    realm_function(scope, |realm| realm.reflect_set)?.call(
         scope,
         target.into(),
         &[target.into(), key, value, receiver],
@@ -2162,7 +2181,7 @@ fn proxy_define(
                 return Some(());
             }
         }
-        let define = realm_reflect(scope, |realm| realm.reflect_define)?;
+        let define = realm_function(scope, |realm| realm.reflect_define)?;
         rv.set(define.call(scope, target.into(), &[target.into(), key.into(), descriptor.into()])?);
         Some(())
     });
@@ -2401,7 +2420,7 @@ pub fn set_prototype(
             v8::tc_scope!(scope, hs);
             // Object::SetPrototype suppresses exceptions thrown by proxy traps.
             let result = if object.is_proxy() {
-                realm_reflect(scope, |realm| realm.reflect_set_proto)?
+                realm_function(scope, |realm| realm.reflect_set_proto)?
                     .call(scope, object.into(), &[object.into(), parent.into()])
                     .map(|value| value.is_true())
             } else {

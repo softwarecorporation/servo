@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>NodeList uses the realm's original Array methods</title>
+<link rel="help" href="https://webidl.spec.whatwg.org/#es-iterable">
+<script>
+// Resolve NodeList before testharness or its reporter can touch the interface.
+const observed = (() => {
+  const names = ['values', 'keys', 'entries', 'forEach'];
+  const saved = names.map(name => Object.getOwnPropertyDescriptor(Array.prototype, name));
+  let reads = 0;
+  function replacement() { return saved[0].value.call(['wrong']); }
+  try {
+    for (const name of names) {
+      Object.defineProperty(Array.prototype, name, {
+        configurable: true, get() { ++reads; return replacement; }
+      });
+    }
+    void NodeList.prototype;
+  } finally {
+    for (let i = 0; i < names.length; i++) Object.defineProperty(Array.prototype, names[i], saved[i]);
+  }
+  const parent = document.createElement('div');
+  const child = parent.appendChild(document.createTextNode('real'));
+  let first;
+  for (const node of parent.childNodes) { first = node; break; }
+  return { reads, first, child, names };
+})();
+</script>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+test(() => {
+  assert_equals(observed.reads, 0);
+  for (const name of observed.names) assert_equals(NodeList.prototype[name], Array.prototype[name]);
+  assert_equals(NodeList.prototype[Symbol.iterator], Array.prototype.values);
+}, 'Resolving NodeList does not consult mutable Array methods');
+test(() => assert_equals(observed.first, observed.child), 'Early exit yields the actual first child');
+</script>

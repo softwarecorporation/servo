@@ -806,10 +806,7 @@ fn define_array_method(obj: *mut jsapi::JSObject, method: &jsapi::JSFunctionSpec
     };
     let attrs = attributes(method.flags.into());
     v8_glue::with_scope(|cs| {
-        // Use the current realm's Array.prototype, not the global Array binding.
-        let prototype = v8::Array::new(cs, 0).get_prototype(cs)?;
-        let prototype = v8::Local::<v8::Object>::try_from(prototype).ok()?;
-        let value = prototype.get(cs, v8::String::new(cs, builtin)?.into())?;
+        let value = v8_glue::realm_array_method(cs, builtin)?;
         // Codegen encodes well-known symbols as SymbolCode + 1, not C strings.
         let name = unsafe { method.name.string_ } as *const u8;
         if name as usize == jsapi::SymbolCode::iterator as usize + 1 {
