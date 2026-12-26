@@ -30,6 +30,7 @@ use super::super::sample::Keyframes;
 use crate::css::parser_context_for_document;
 use crate::dom::bindings::codegen::Bindings::CSSNumericValueBinding::CSSNumericValueMethods;
 use crate::dom::bindings::codegen::Bindings::CSSUnitValueBinding::CSSUnitValueMethods;
+pub(crate) use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::CompositeOperationOrAuto as Composite;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::num::Finite;
@@ -37,15 +38,6 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::css::cssnumericvalue::CSSNumericValue;
 use crate::dom::window::Window;
-
-#[derive(Clone, Copy, Default, MallocSizeOf)]
-pub(crate) enum Composite {
-    #[default]
-    Auto,
-    Replace,
-    Add,
-    Accumulate,
-}
 
 /// Specified CSS values stay unresolved until layout supplies the target style.
 #[derive(Clone, MallocSizeOf)]
@@ -210,17 +202,8 @@ impl Input {
         let mut input = Self::default();
         let composite = member("composite")?;
         if !composite.is_undefined() {
-            for item in
-                values::<DOMString>(cx, composite, indexed, StringificationBehavior::Default)?
-            {
-                input.composites.push(match &*item.str() {
-                    "auto" => Composite::Auto,
-                    "replace" => Composite::Replace,
-                    "add" => Composite::Add,
-                    "accumulate" => Composite::Accumulate,
-                    _ => return Err(Error::Type(c"Invalid keyframe composite".to_owned())),
-                });
-            }
+            // Convert each enum before requesting the next observable iterator value.
+            input.composites = values(cx, composite, indexed, ())?;
         }
         let easing = member("easing")?;
         if !easing.is_undefined() {

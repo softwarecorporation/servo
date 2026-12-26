@@ -1,0 +1,43 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Property-indexed composite conversion stops at the first invalid enum</title>
+<link rel=help href="https://drafts.csswg.org/web-animations-1/#processing-a-keyframes-argument">
+<link rel=help href="https://webidl.spec.whatwg.org/#es-sequence">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const api of ['animate', 'setKeyframes']) {
+  for (const first of ['invalid', 'add']) {
+    test(() => {
+      const reads = [];
+      const sentinel = new Error('second entry');
+      const composite = ['replace', 'auto'];
+      Object.defineProperty(composite, 0, {
+        get() {
+          reads.push(0);
+          Object.defineProperty(composite, 1, {
+            get() { reads.push(1); throw sentinel; }
+          });
+          return first;
+        }
+      });
+      const input = {opacity: [0, 1], composite};
+      const effect = new KeyframeEffect(null, [{opacity: 0.4}]);
+      const apply = api === 'animate'
+        ? () => document.createElement('div').animate(input, 1000)
+        : () => effect.setKeyframes(input);
+      if (first === 'invalid') {
+        assert_throws_js(TypeError, apply);
+        assert_array_equals(reads, [0]);
+      } else {
+        assert_throws_exactly(sentinel, apply);
+        assert_array_equals(reads, [0, 1]);
+      }
+      if (api === 'setKeyframes') {
+        assert_equals(effect.getKeyframes()[0].opacity, '0.4');
+      }
+    }, `${api}: first composite getter returns ${first} and installs a throwing second getter`);
+  }
+}
+</script>
