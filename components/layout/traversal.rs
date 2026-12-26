@@ -218,6 +218,16 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
 
     if is_display_none {
         node.unset_all_boxes();
+        // A boxless element cannot repaint itself. Keep incoming damage and
+        // stronger changes (including changes of display) intact. Exclude
+        // canvas background sources and non-HTML resources such as SVG.
+        if element_damage == LayoutDamage::Repaint &&
+            element.is_html_element_in_html_document() &&
+            !element.is_root() &&
+            !element.is_body_element_of_html_element_root()
+        {
+            return damage_from_parent;
+        }
         return element_damage | damage_from_parent;
     }
 
