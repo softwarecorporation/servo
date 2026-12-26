@@ -693,12 +693,16 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                         {
                             return false;
                         }
-                        let mut children = self.flat_tree_children();
-                        let Some(text) = children.next() else {
-                            return false;
-                        };
-                        if !text.is_text_node() || children.next().is_some() ||
-                            text.layout_data().is_some() || text.text_content().trim().is_empty() ||
+                        // Adjacent text nodes can share one run. A dirty node has no
+                        // layout data, so rebuilding the run discards its old shaping.
+                        let mut has_dirty_text = false;
+                        for text in self.flat_tree_children() {
+                            if !text.is_text_node() || text.text_content().trim().is_empty() {
+                                return false;
+                            }
+                            has_dirty_text |= text.layout_data().is_none();
+                        }
+                        if !has_dirty_text ||
                             [PseudoElement::Before, PseudoElement::After, PseudoElement::FirstLetter]
                                 .into_iter()
                                 .any(|pseudo| info.with_pseudo_element(layout_context, pseudo).is_some())
