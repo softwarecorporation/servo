@@ -88,10 +88,11 @@ impl HTMLOptionElement {
     }
 
     pub(crate) fn set_selectedness(&self, selected: bool) {
-        self.selectedness.set(selected);
-        // Bump the tree version so that any live HTMLCollection (e.g. selectedOptions)
-        // rooted at an ancestor invalidates its cached length and cursor.
-        self.upcast::<Node>().rev_version();
+        if self.selectedness.replace(selected) != selected &&
+            let Some(select) = self.owner_select_element()
+        {
+            select.invalidate_selected_options();
+        }
     }
 
     pub(crate) fn set_dirtiness(&self, dirtiness: bool) {

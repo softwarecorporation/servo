@@ -194,6 +194,12 @@ impl HTMLSelectElement {
         n
     }
 
+    pub(crate) fn invalidate_selected_options(&self) {
+        if let Some(collection) = self.selected_options.get() {
+            collection.invalidate_membership();
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#concept-select-option-list>
     pub(crate) fn list_of_options<'b>(
         &self,
@@ -400,10 +406,12 @@ impl HTMLSelectElement {
             format!("{selected_options_count} selected")
         };
 
-        shadow_tree
-            .selected_option
-            .upcast::<CharacterData>()
-            .SetData(cx, displayed_text.trim().into());
+        let label = shadow_tree.selected_option.upcast::<CharacterData>();
+        let displayed_text = displayed_text.trim();
+        // Even an equal SetData write advances the document's XPath revision.
+        if label.data().as_str() != displayed_text {
+            label.SetData(cx, displayed_text.into());
+        }
     }
 
     pub(crate) fn selected_option<'b>(
