@@ -138,6 +138,18 @@ pub(super) struct CanvasContextState {
 impl CanvasContextState {
     const DEFAULT_FONT_STYLE: &'static str = "10px sans-serif";
 
+    fn text_anchor_x(&self, width: f64) -> f64 {
+        // TODO: Resolve inherited direction from the canvas element.
+        let is_rtl = self.direction == CanvasDirection::Rtl;
+        match self.text_align {
+            CanvasTextAlign::Start if is_rtl => width,
+            CanvasTextAlign::End if !is_rtl => width,
+            CanvasTextAlign::Right => width,
+            CanvasTextAlign::Center => width / 2.,
+            _ => 0.,
+        }
+    }
+
     pub(super) fn new() -> CanvasContextState {
         CanvasContextState {
             global_alpha: 1.0,
@@ -1601,12 +1613,7 @@ impl CanvasState {
         let hanging_baseline = baseline.hanging_baseline as f64;
 
         let state = self.state.borrow();
-        let anchor_x = match state.text_align {
-            CanvasTextAlign::End => total_advance,
-            CanvasTextAlign::Center => total_advance / 2.,
-            CanvasTextAlign::Right => total_advance,
-            _ => 0.,
-        } as f64;
+        let anchor_x = state.text_anchor_x(total_advance as f64);
         let anchor_y = match state.text_baseline {
             CanvasTextBaseline::Top => ascent,
             CanvasTextBaseline::Hanging => hanging_baseline,
@@ -1622,10 +1629,10 @@ impl CanvasState {
             total_advance as f64,
             anchor_x - bounding_box.min_x(),
             bounding_box.max_x() - anchor_x,
-            bounding_box.max_y() - anchor_y,
-            anchor_y - bounding_box.min_y(),
             ascent - anchor_y,
             descent + anchor_y,
+            bounding_box.max_y() - anchor_y,
+            anchor_y - bounding_box.min_y(),
             ascent - anchor_y,
             descent + anchor_y,
             hanging_baseline - anchor_y,
@@ -2487,24 +2494,7 @@ impl CanvasState {
         width: f64,
     ) -> Point2D<f64> {
         let state = self.state.borrow();
-        let is_rtl = match state.direction {
-            CanvasDirection::Ltr => false,
-            CanvasDirection::Rtl => true,
-            CanvasDirection::Inherit => false, // TODO: resolve direction wrt to canvas element
-        };
-
-        let text_align = match self.text_align() {
-            CanvasTextAlign::Start if is_rtl => CanvasTextAlign::Right,
-            CanvasTextAlign::Start => CanvasTextAlign::Left,
-            CanvasTextAlign::End if is_rtl => CanvasTextAlign::Left,
-            CanvasTextAlign::End => CanvasTextAlign::Right,
-            text_align => text_align,
-        };
-        let anchor_x = match text_align {
-            CanvasTextAlign::Center => -width / 2.,
-            CanvasTextAlign::Right => -width,
-            _ => 0.,
-        };
+        let anchor_x = -state.text_anchor_x(width);
 
         let ascent = metrics.ascent.to_f64_px();
         let descent = metrics.descent.to_f64_px();
