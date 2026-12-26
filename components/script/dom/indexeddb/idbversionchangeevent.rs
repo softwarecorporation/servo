@@ -133,7 +133,7 @@ impl IDBVersionChangeEventMethods<crate::DomTypeHolder> for IDBVersionChangeEven
         type_: DOMString,
         init: &IDBVersionChangeEventInit,
     ) -> DomRoot<Self> {
-        Self::new_with_proto(
+        let event = Self::new_with_proto(
             cx,
             global,
             proto,
@@ -142,7 +142,9 @@ impl IDBVersionChangeEventMethods<crate::DomTypeHolder> for IDBVersionChangeEven
             init.parent.cancelable,
             init.oldVersion,
             init.newVersion,
-        )
+        );
+        event.upcast::<Event>().set_composed(init.parent.composed);
+        event
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbversionchangeevent-oldversion>

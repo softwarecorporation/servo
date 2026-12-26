@@ -1,0 +1,43 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Event subclasses honor EventInit.composed across a shadow boundary</title>
+<link rel="help" href="https://dom.spec.whatwg.org/#concept-event-constructor">
+<link rel="help" href="https://dom.spec.whatwg.org/#concept-event-dispatch">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+const requiredMembers = {
+  FormDataEvent: () => ({formData: new FormData()}),
+  OfflineAudioCompletionEvent: () => ({renderedBuffer: new AudioBuffer({length: 1, sampleRate: 44100})}),
+  PromiseRejectionEvent: () => ({promise: Promise.resolve()})
+};
+
+for (const name of [
+  'AnimationEvent', 'CloseEvent', 'CommandEvent', 'FormDataEvent', 'HashChangeEvent',
+  'MediaQueryListEvent', 'MessageEvent', 'OfflineAudioCompletionEvent',
+  'PageTransitionEvent', 'PointerEvent', 'PopStateEvent', 'ProgressEvent',
+  'PromiseRejectionEvent', 'StorageEvent', 'SubmitEvent', 'ToggleEvent',
+  'TrackEvent', 'TransitionEvent', 'UIEvent', 'WebGLContextEvent', 'WheelEvent'
+]) {
+  for (const init of [{}, {bubbles: true, composed: false}, {composed: true},
+                      {bubbles: true, composed: true}]) {
+    test(() => {
+      assert_implements(typeof self[name] === 'function', `${name} is exposed`);
+      const event = new self[name]('test', {...requiredMembers[name]?.(), ...init});
+      const host = document.createElement('div');
+      const root = host.attachShadow({mode: 'open'});
+      const child = root.appendChild(document.createElement('span'));
+      const seen = [];
+      for (const node of [child, root, host]) {
+        node.addEventListener('test', e => seen.push(e.currentTarget, e.target));
+      }
+      child.dispatchEvent(event);
+      const expected = [child, child];
+      if (init.bubbles) expected.push(root, child);
+      if (init.composed) expected.push(host, host);
+      assert_array_equals(seen, expected, 'Listener order and retargeting');
+      assert_equals(event.composed, !!init.composed);
+    }, `${name} with ${JSON.stringify(init)}`);
+  }
+}
+</script>

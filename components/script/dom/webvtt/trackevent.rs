@@ -102,7 +102,7 @@ impl TrackEventMethods<crate::DomTypeHolder> for TrackEvent {
         type_: DOMString,
         init: &TrackEventBinding::TrackEventInit,
     ) -> Fallible<DomRoot<TrackEvent>> {
-        Ok(TrackEvent::new_with_proto(
+        let event = TrackEvent::new_with_proto(
             cx,
             window,
             proto,
@@ -110,7 +110,9 @@ impl TrackEventMethods<crate::DomTypeHolder> for TrackEvent {
             init.parent.bubbles,
             init.parent.cancelable,
             &init.track,
-        ))
+        );
+        event.upcast::<Event>().set_composed(init.parent.composed);
+        Ok(event)
     }
 
     // https://html.spec.whatwg.org/multipage/#dom-trackevent-track

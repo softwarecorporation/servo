@@ -18,10 +18,11 @@ use crate::dom::bindings::codegen::Bindings::MouseEventBinding::MouseEventMethod
 use crate::dom::bindings::codegen::Bindings::PointerEventBinding::{
     PointerEventInit, PointerEventMethods,
 };
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
-use crate::dom::event::{EventBubbles, EventCancelable};
+use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::mouseevent::MouseEvent;
 use crate::dom::window::Window;
@@ -239,7 +240,7 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
             scroll_offset.x as i32 + init.parent.clientX,
             scroll_offset.y as i32 + init.parent.clientY,
         );
-        PointerEvent::new_with_proto(
+        let event = PointerEvent::new_with_proto(
             cx,
             window,
             proto,
@@ -270,7 +271,11 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
             init.isPrimary,
             init.coalescedEvents.clone(),
             init.predictedEvents.clone(),
-        )
+        );
+        event
+            .upcast::<Event>()
+            .set_composed(init.parent.parent.parent.parent.composed);
+        event
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-pointerevent-pointerid>

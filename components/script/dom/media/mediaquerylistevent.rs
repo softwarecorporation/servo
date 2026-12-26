@@ -87,7 +87,7 @@ impl MediaQueryListEventMethods<crate::DomTypeHolder> for MediaQueryListEvent {
         type_: DOMString,
         init: &MediaQueryListEventInit,
     ) -> Fallible<DomRoot<MediaQueryListEvent>> {
-        Ok(MediaQueryListEvent::new_with_proto(
+        let event = MediaQueryListEvent::new_with_proto(
             cx,
             window.as_global_scope(),
             proto,
@@ -96,7 +96,9 @@ impl MediaQueryListEventMethods<crate::DomTypeHolder> for MediaQueryListEvent {
             init.parent.cancelable,
             init.media.clone(),
             init.matches,
-        ))
+        );
+        event.upcast::<Event>().set_composed(init.parent.composed);
+        Ok(event)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mediaquerylistevent-media>

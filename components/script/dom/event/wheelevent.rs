@@ -239,7 +239,9 @@ impl WheelEventMethods<crate::DomTypeHolder> for WheelEvent {
             init.deltaZ,
             init.deltaMode,
         );
-
+        event
+            .upcast::<Event>()
+            .set_composed(init.parent.parent.parent.parent.composed);
         Ok(event)
     }
 

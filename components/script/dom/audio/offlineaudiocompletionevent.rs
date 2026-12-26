@@ -83,7 +83,7 @@ impl OfflineAudioCompletionEventMethods<crate::DomTypeHolder> for OfflineAudioCo
     ) -> Fallible<DomRoot<OfflineAudioCompletionEvent>> {
         let bubbles = EventBubbles::from(init.parent.bubbles);
         let cancelable = EventCancelable::from(init.parent.cancelable);
-        Ok(OfflineAudioCompletionEvent::new_with_proto(
+        let event = OfflineAudioCompletionEvent::new_with_proto(
             cx,
             window,
             proto,
@@ -91,7 +91,9 @@ impl OfflineAudioCompletionEventMethods<crate::DomTypeHolder> for OfflineAudioCo
             bubbles,
             cancelable,
             &init.renderedBuffer,
-        ))
+        );
+        event.upcast::<Event>().set_composed(init.parent.composed);
+        Ok(event)
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-offlineaudiocompletionevent-renderedbuffer>

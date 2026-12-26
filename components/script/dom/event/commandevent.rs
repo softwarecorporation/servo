@@ -90,7 +90,7 @@ impl CommandEventMethods<crate::DomTypeHolder> for CommandEvent {
     ) -> Fallible<DomRoot<CommandEvent>> {
         let bubbles = EventBubbles::from(init.parent.bubbles);
         let cancelable = EventCancelable::from(init.parent.cancelable);
-        Ok(CommandEvent::new_with_proto(
+        let event = CommandEvent::new_with_proto(
             cx,
             window,
             proto,
@@ -99,7 +99,9 @@ impl CommandEventMethods<crate::DomTypeHolder> for CommandEvent {
             cancelable,
             init.source.as_ref().map(|s| DomRoot::from_ref(&**s)),
             init.command.clone(),
-        ))
+        );
+        event.upcast::<Event>().set_composed(init.parent.composed);
+        Ok(event)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>

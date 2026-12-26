@@ -78,13 +78,15 @@ impl TransitionEventMethods<crate::DomTypeHolder> for TransitionEvent {
         type_: DOMString,
         init: &TransitionEventInit,
     ) -> Fallible<DomRoot<TransitionEvent>> {
-        Ok(TransitionEvent::new_with_proto(
+        let event = TransitionEvent::new_with_proto(
             cx,
             window,
             proto,
             Atom::from(type_),
             init,
-        ))
+        );
+        event.upcast::<Event>().set_composed(init.parent.composed);
+        Ok(event)
     }
 
     /// <https://drafts.csswg.org/css-transitions/#Events-TransitionEvent-propertyName>

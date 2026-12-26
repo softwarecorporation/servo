@@ -75,7 +75,7 @@ impl SubmitEventMethods<crate::DomTypeHolder> for SubmitEvent {
         type_: DOMString,
         init: &SubmitEventBinding::SubmitEventInit,
     ) -> DomRoot<SubmitEvent> {
-        SubmitEvent::new_with_proto(
+        let event = SubmitEvent::new_with_proto(
             cx,
             window,
             proto,
@@ -83,7 +83,9 @@ impl SubmitEventMethods<crate::DomTypeHolder> for SubmitEvent {
             init.parent.bubbles,
             init.parent.cancelable,
             init.submitter.as_ref().map(|s| DomRoot::from_ref(&**s)),
-        )
+        );
+        event.upcast::<Event>().set_composed(init.parent.composed);
+        event
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>

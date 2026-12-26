@@ -85,7 +85,7 @@ impl FormDataEventMethods<crate::DomTypeHolder> for FormDataEvent {
             cancelable,
             &init.formData.clone(),
         );
-
+        event.upcast::<Event>().set_composed(init.parent.composed);
         Ok(event)
     }
 

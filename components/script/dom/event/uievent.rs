@@ -171,6 +171,7 @@ impl UIEventMethods<crate::DomTypeHolder> for UIEvent {
             init.detail,
             init.which,
         );
+        event.upcast::<Event>().set_composed(init.parent.composed);
         Ok(event)
     }
 

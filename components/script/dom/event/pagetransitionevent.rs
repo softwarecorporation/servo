@@ -83,7 +83,7 @@ impl PageTransitionEventMethods<crate::DomTypeHolder> for PageTransitionEvent {
         type_: DOMString,
         init: &PageTransitionEventBinding::PageTransitionEventInit,
     ) -> Fallible<DomRoot<PageTransitionEvent>> {
-        Ok(PageTransitionEvent::new_with_proto(
+        let event = PageTransitionEvent::new_with_proto(
             cx,
             window,
             proto,
@@ -91,7 +91,9 @@ impl PageTransitionEventMethods<crate::DomTypeHolder> for PageTransitionEvent {
             init.parent.bubbles,
             init.parent.cancelable,
             init.persisted,
-        ))
+        );
+        event.upcast::<Event>().set_composed(init.parent.composed);
+        Ok(event)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-pagetransitionevent-persisted>

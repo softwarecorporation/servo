@@ -77,7 +77,9 @@ impl AnimationEventMethods<crate::DomTypeHolder> for AnimationEvent {
         type_: DOMString,
         init: &AnimationEventInit,
     ) -> DomRoot<AnimationEvent> {
-        AnimationEvent::new_with_proto(cx, window, proto, Atom::from(type_), init)
+        let event = AnimationEvent::new_with_proto(cx, window, proto, Atom::from(type_), init);
+        event.upcast::<Event>().set_composed(init.parent.composed);
+        event
     }
 
     /// <https://drafts.csswg.org/css-animations/#interface-animationevent-attributes>
