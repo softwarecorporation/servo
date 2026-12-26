@@ -36,7 +36,7 @@ use unicode_properties::{EmojiStatus, UnicodeEmoji, emoji};
 
 /// Whether or not font fallback selection prefers the emoji or text representation
 /// of a character. If `None` then either presentation is acceptable.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, malloc_size_of_derive::MallocSizeOf, PartialEq)]
 pub(crate) enum EmojiPresentationPreference {
     None,
     Text,

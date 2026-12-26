@@ -638,6 +638,7 @@ pub struct FallbackKey {
     script: Script,
     unicode_block: Option<UnicodeBlock>,
     language: Language,
+    presentation_preference: EmojiPresentationPreference,
 }
 
 impl FallbackKey {
@@ -646,6 +647,7 @@ impl FallbackKey {
             script: Script::from(options.character),
             unicode_block: options.character.block(),
             language: options.language,
+            presentation_preference: options.presentation_preference,
         }
     }
 }
