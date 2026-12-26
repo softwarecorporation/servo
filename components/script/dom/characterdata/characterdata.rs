@@ -465,15 +465,22 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
                 let rest = chars.as_str().len();
                 Some(if from_end { rest } else { text.len() - rest })
             };
+            // Decode only the inserted text. Split pairs and lone surrogates
+            // still require the exact code-unit splice below.
+            let wide = arg.wide_units();
             if let TextData::Utf8(text) = &mut *data
-                && arg.wide_units().is_none()
                 && let Some(byte_start) = byte_offset(text, start)
                 && let Some(byte_end) = byte_offset(text, end)
+                && let Ok(decoded) = wide.as_deref().map(String::from_utf16).transpose()
             {
-                text.replace_range(byte_start..byte_end, &arg.str());
+                if let Some(decoded) = decoded {
+                    text.replace_range(byte_start..byte_end, &decoded);
+                } else {
+                    text.replace_range(byte_start..byte_end, &arg.str());
+                }
             } else {
                 let mut units = data.units();
-                if let Some(replacement) = arg.wide_units() {
+                if let Some(replacement) = wide {
                     units.splice(start..end, replacement.iter().copied());
                 } else {
                     units.splice(start..end, arg.str().encode_utf16());
