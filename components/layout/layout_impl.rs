@@ -748,7 +748,10 @@ impl Layout for LayoutThread {
         })
     }
 
-    fn exit_now(&mut self) {}
+    fn exit_now(&mut self) {
+        // CSS image resolutions can keep raster pixels alive until the Window is collected.
+        self.resolved_images_cache.write().clear();
+    }
 
     fn collect_reports(&self, reports: &mut Vec<Report>, ops: &mut MallocSizeOfOps) {
         // TODO: Measure more than just display list, stylist, and font context.
