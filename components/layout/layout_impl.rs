@@ -1605,6 +1605,14 @@ impl LayoutThread {
         {
             return false;
         }
+        // A synchronous scroll before the first rendering update needs a scroll tree,
+        // but publishing it at the registration epoch would consume the pending paint.
+        if reflow_request.epoch == Epoch(0) &&
+            !self.have_ever_generated_display_list.get() &&
+            matches!(reflow_request.reflow_goal, ReflowGoal::UpdateScrollNode(..))
+        {
+            return false;
+        }
         let Some(fragment_tree) = &*self.fragment_tree.borrow() else {
             return false;
         };
@@ -1699,6 +1707,10 @@ impl LayoutThread {
                 ScrollType::Script,
             )
         {
+            // The first display list carries the offset. Paint has no node to scroll yet.
+            if !self.have_ever_generated_display_list.get() {
+                return true;
+            }
             self.paint_api.scroll_node_by_delta(
                 self.webview_id,
                 self.id.into(),
