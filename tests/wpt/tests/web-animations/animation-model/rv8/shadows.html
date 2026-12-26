@@ -10,6 +10,7 @@ test(t => {
   target.style.fontSize = '10px';
   const a = target.animate({
     boxShadow: ['0 0 red', '2em 4px 1em calc(max(2em, 16px) / 2) red'],
+    textShadow: ['0 0 red', '2em 4px 1em red'],
     filter: ['drop-shadow(0 0 blue)', 'drop-shadow(1em 2em 4px blue)']
   }, 1000);
   t.add_cleanup(() => a.cancel());
@@ -17,9 +18,11 @@ test(t => {
   a.currentTime = 500;
   const style = getComputedStyle(target);
   assert_equals(style.boxShadow, 'rgb(255, 0, 0) 10px 2px 5px 5px');
+  assert_equals(style.textShadow, 'rgb(255, 0, 0) 10px 2px 5px');
   assert_equals(style.filter, 'drop-shadow(rgb(0, 0, 255) 5px 10px 2px)');
   target.style.fontSize = '24px';
   assert_equals(style.boxShadow, 'rgb(255, 0, 0) 24px 2px 12px 12px');
+  assert_equals(style.textShadow, 'rgb(255, 0, 0) 24px 2px 12px');
   assert_equals(style.filter, 'drop-shadow(rgb(0, 0, 255) 12px 24px 2px)');
 }, 'Changing the target font resamples offsets, blur and spread at a fixed time');
 </script>

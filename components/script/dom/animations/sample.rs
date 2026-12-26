@@ -87,6 +87,7 @@ impl Keyframes {
                     PropertyDeclaration::BoxShadow(list) => list.0.iter().any(|shadow| {
                         !independent_shadow(&shadow.base) || shadow.spread.as_ref().is_some_and(|v| !absolute(v))
                     }),
+                    PropertyDeclaration::TextShadow(list) => list.0.iter().any(|shadow| !independent_shadow(shadow)),
                     PropertyDeclaration::Filter(list) => list.0.iter().any(|item| {
                         matches!(item, Filter::DropShadow(shadow) if !independent_shadow(shadow))
                     }),
@@ -206,9 +207,9 @@ impl SampledEffect {
             .chain(end.iter().filter(|f| f.declarations.contains(id))).peekable();
         // A missing boundary is a neutral additive keyframe with linear easing.
         let opacity = id == PropertyDeclarationId::Longhand(LonghandId::Opacity);
-        // Stylo repeats position layers to a common length even at exact endpoints.
+        // Stylo repeats position layers and pads shadow lists even at exact endpoints.
         let list = matches!(id, PropertyDeclarationId::Longhand(
-            LonghandId::Filter | LonghandId::BoxShadow |
+            LonghandId::Filter | LonghandId::BoxShadow | LonghandId::TextShadow |
             LonghandId::BackgroundPositionX | LonghandId::BackgroundPositionY
         ));
         let physical = match id {
@@ -304,7 +305,7 @@ impl SampledEffect {
                     Filter::DropShadow(_) => true,
                     _ => item.to_computed_value_without_context().is_ok(),
                 }) => {},
-                PropertyDeclaration::BoxShadow(_) => {},
+                PropertyDeclaration::BoxShadow(_) | PropertyDeclaration::TextShadow(_) => {},
                 PropertyDeclaration::Color(ColorPropertyValue(Color::Absolute(_))) |
                 PropertyDeclaration::OutlineColor(Color::Absolute(_)) |
                 PropertyDeclaration::TextDecorationColor(Color::Absolute(_)) |

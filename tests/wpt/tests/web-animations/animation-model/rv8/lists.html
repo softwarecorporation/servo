@@ -13,15 +13,24 @@ test(t => {
     filter: ['blur(2px)', 'blur(6px) brightness(2)'],
     clip: ['rect(0px, 20px, 18px, 2px)', 'rect(4px, 24px, 14px, 6px)'],
     boxShadow: ['2px 4px 6px red', '6px 8px 10px blue'],
+    placeSelf: ['start end', 'end start'],
+    gap: ['8px 4px', '12px 20px'],
     alignContent: ['flex-start', 'flex-end']
   }, {duration: 1000, fill: 'both'});
   t.add_cleanup(() => a.cancel());
   a.pause();
   const style = getComputedStyle(target);
+  assert_array_equals(a.effect.getKeyframes().map(f => f.placeSelf), ['start end', 'end start']);
   a.currentTime = 499;
   assert_equals(style.alignContent, 'flex-start');
+  assert_equals(style.alignSelf, 'start');
+  assert_equals(style.justifySelf, 'end');
   a.currentTime = 500;
   assert_equals(style.alignContent, 'flex-end');
+  assert_equals(style.alignSelf, 'end');
+  assert_equals(style.justifySelf, 'start');
+  assert_equals(style.rowGap, '10px');
+  assert_equals(style.columnGap, '12px');
   assert_equals(style.filter, 'blur(4px) brightness(1.5)');
   assert_equals(style.clip, 'rect(2px, 22px, 16px, 4px)');
   assert_equals(style.boxShadow, 'rgb(128, 0, 128) 4px 6px 8px 0px');
