@@ -1727,6 +1727,20 @@ where
             return;
         };
 
+        // A link can replace the top-level document before the next response
+        // reaches script. Do not route a host command to the outgoing page.
+        if self.pending_approval_navigations.contains_key(&pipeline.id) ||
+            self.pending_changes
+                .iter()
+                .any(|change| change.browsing_context_id == browsing_context_id)
+        {
+            self.handle_finish_javascript_evaluation(
+                evaluation_id,
+                Err(JavaScriptEvaluationError::WebViewNotReady),
+            );
+            return;
+        }
+
         let message = if host_world {
             ScriptThreadMessage::EvaluateJavaScriptInHostWorld(
                 webview_id,
