@@ -340,9 +340,22 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
     fn SetData(&self, cx: &mut JSContext, data: DOMString) {
         self.queue_mutation_record();
         let length = data.known_utf16_length().map(|len| len.0 as u32);
-        *self.data.borrow_mut() = data.into();
+        let data = TextData::from(data);
         let node = self.upcast::<Node>();
-        if !node.ranges_is_empty() {
+        let has_ranges = !node.ranges_is_empty();
+        // Equal writes still notify the parent (e.g. a style block). A live
+        // range may move the selection, so keep normal damage in that case.
+        if !has_ranges && node.is_connected() && self.is::<Text>() &&
+            *self.data.borrow() == data
+        {
+            node.rev_version();
+            if let Some(parent) = node.GetParentNode() {
+                vtable_for(&parent).children_changed(cx, &ChildrenMutation::UnchangedText);
+            }
+            return;
+        }
+        *self.data.borrow_mut() = data;
+        if has_ranges {
             node.ranges().reset_offsets(node);
         }
         self.content_changed(cx, length);

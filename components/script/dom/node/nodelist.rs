@@ -226,7 +226,9 @@ impl ChildrenList {
     pub(crate) fn children_changed(&self, mutation: &ChildrenMutation) {
         match mutation {
             // Appending preserves every cached index, even for a fragment.
-            ChildrenMutation::Append { .. } | ChildrenMutation::ChangeText => {},
+            ChildrenMutation::Append { .. } |
+            ChildrenMutation::ChangeText |
+            ChildrenMutation::UnchangedText => {},
             ChildrenMutation::Insert { .. } |
             ChildrenMutation::Prepend { .. } |
             ChildrenMutation::Replace { .. } |

@@ -4657,7 +4657,9 @@ impl VirtualMethods for Node {
             list.as_children_list().children_changed(mutation);
         }
 
-        self.owner_doc().content_and_heritage_changed(self);
+        if !matches!(mutation, ChildrenMutation::UnchangedText) {
+            self.owner_doc().content_and_heritage_changed(self);
+        }
     }
 
     // This handles the ranges mentioned in steps 2-3 when removing a node.
