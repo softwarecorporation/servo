@@ -348,16 +348,32 @@ impl FlexContainerConfig {
         )
     }
 
-    fn resolve_justify_content_for_child(&self) -> AlignFlags {
+    fn logical_justify_content(&self) -> AlignFlags {
         let alignment = self.justify_content.primary();
-        // Physical left and right behave as start on a vertical main axis.
-        if self.flex_axis == FlexAxis::Column &&
-            self.writing_mode.is_horizontal() &&
-            matches!(alignment.value(), AlignFlags::LEFT | AlignFlags::RIGHT)
-        {
-            return AlignFlags::START | alignment.flags();
+        let left = match alignment.value() {
+            AlignFlags::LEFT => true,
+            AlignFlags::RIGHT => false,
+            _ => return alignment,
+        };
+        // Rows use line-left/right. Columns use physical left/right when horizontal,
+        // otherwise both keywords fall back to block-start. Reversal happens later.
+        let start = match self.flex_axis {
+            FlexAxis::Row => left == self.writing_mode.is_bidi_ltr(),
+            FlexAxis::Column if self.writing_mode.is_horizontal() => true,
+            FlexAxis::Column => left == self.writing_mode.is_vertical_lr(),
+        };
+        if start {
+            AlignFlags::START | alignment.flags()
+        } else {
+            AlignFlags::END | alignment.flags()
         }
-        self.resolve_reversable_flex_alignment(alignment, self.flex_direction_is_reversed)
+    }
+
+    fn resolve_justify_content_for_child(&self) -> AlignFlags {
+        self.resolve_reversable_flex_alignment(
+            self.logical_justify_content(),
+            self.flex_direction_is_reversed,
+        )
     }
 
     fn sides_to_flex_relative<T>(&self, sides: LogicalSides<T>) -> FlexRelativeSides<T> {
@@ -1643,7 +1659,7 @@ impl InitialFlexLineLayout<'_> {
         // In addition to the spec at https://www.w3.org/TR/css-align-3/ this implementation follows
         // the resolution of https://github.com/w3c/csswg-drafts/issues/10154
         let resolved_justify_content: AlignFlags = {
-            let justify_content_style = flex_context.config.justify_content.primary();
+            let justify_content_style = flex_context.config.logical_justify_content();
 
             // Inital values from the style system
             let mut resolved_justify_content = justify_content_style.value();
