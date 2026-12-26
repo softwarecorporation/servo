@@ -319,9 +319,7 @@ impl CharacterData {
 
     // Queue a MutationObserver record before changing the content.
     fn queue_mutation_record(&self) {
-        let mutation = LazyCell::new(|| Mutation::CharacterData {
-            old_value: self.Data(),
-        });
+        let mutation = LazyCell::new(|| Mutation::CharacterData { data: self });
         MutationObserver::queue_a_mutation_record(
             self.upcast::<Node>(),
             MutationKind::CharacterData,
