@@ -19,20 +19,22 @@ use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
-use crate::dom::element::Element;
+use crate::dom::element::attributes::storage::AttrRef;
+use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::htmlbuttonelement::{CommandState, HTMLButtonElement};
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeTraits};
+use crate::dom::node::{Node, NodeTraits, UnbindContext};
 use crate::dom::toggleevent::ToggleEvent;
 
 #[dom_struct]
 pub(crate) struct HTMLDialogElement {
     htmlelement: HTMLElement,
     return_value: DomRefCell<DOMString>,
+    requesting_close: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#dialog-toggle-task-tracker>
     toggle_counter: Cell<u64>,
     #[no_trace]
@@ -49,6 +51,7 @@ impl HTMLDialogElement {
         HTMLDialogElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
             return_value: DomRefCell::new(DOMString::new()),
+            requesting_close: Cell::new(false),
             toggle_counter: Cell::new(0),
             pending_toggle_old_state: Cell::new(None),
         }
@@ -175,6 +178,33 @@ impl HTMLDialogElement {
         Ok(())
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dialog-request-close>
+    fn request_close(
+        &self,
+        cx: &mut JSContext,
+        result: Option<DOMString>,
+        source: Option<DomRoot<Element>>,
+    ) {
+        let element = self.upcast::<Element>();
+        if !element.has_attribute(&local_name!("open")) ||
+            !element.is_connected() ||
+            !element.owner_document().is_fully_active() ||
+            self.requesting_close.replace(true)
+        {
+            return;
+        }
+
+        // A programmatic request is cancelable regardless of closedby. Removing
+        // the dialog or its open attribute during cancel retires this request.
+        if self.upcast::<EventTarget>().fire_cancelable_event(cx, "cancel".into()) &&
+            self.requesting_close.get() &&
+            element.owner_document().is_fully_active()
+        {
+            self.close_the_dialog(cx, result, source);
+        }
+        self.requesting_close.set(false);
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#close-the-dialog>
     pub fn close_the_dialog(
         &self,
@@ -226,10 +256,6 @@ impl HTMLDialogElement {
         if let Some(new_value) = result {
             *self.return_value.borrow_mut() = new_value;
         }
-
-        // TODO: Step 10. Set subject's request close return value to null.
-
-        // TODO: Step 11. Set subject's request close source element to null.
 
         // Step 12. If subject's previously focused element is not null, then:
         if let Some(element) = self.upcast::<HTMLElement>().previously_focused_element() {
@@ -449,6 +475,11 @@ impl HTMLDialogElementMethods<crate::DomTypeHolder> for HTMLDialogElement {
         // Step 2. Close the dialog this with returnValue and null.
         self.close_the_dialog(cx, return_value, None);
     }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-dialog-requestclose>
+    fn RequestClose(&self, cx: &mut JSContext, return_value: Option<DOMString>) {
+        self.request_close(cx, return_value, None);
+    }
 }
 
 impl VirtualMethods for HTMLDialogElement {
@@ -456,15 +487,23 @@ impl VirtualMethods for HTMLDialogElement {
         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
     }
 
+    fn attribute_mutated(&self, cx: &mut JSContext, attr: AttrRef<'_>, mutation: AttributeMutation) {
+        if *attr.namespace() == ns!() && attr.local_name() == &local_name!("open") &&
+            matches!(mutation, AttributeMutation::Removed)
+        {
+            self.requesting_close.set(false);
+        }
+        self.super_type().unwrap().attribute_mutated(cx, attr, mutation);
+    }
+
+    fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
+        self.requesting_close.set(false);
+        self.super_type().unwrap().unbind_from_tree(cx, context);
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#the-dialog-element:is-valid-command-steps>
     fn is_valid_command_steps(&self, command: CommandState) -> bool {
-        // Step 1. If command is in the Close state, the Request Close state (TODO), or the
-        // ShowModal state, then return true.
-        if command == CommandState::Close || command == CommandState::ShowModal {
-            return true;
-        }
-        // Step 2. Return false.
-        false
+        matches!(command, CommandState::Close | CommandState::RequestClose | CommandState::ShowModal)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-dialog-element:command-steps>
@@ -485,16 +524,18 @@ impl VirtualMethods for HTMLDialogElement {
         // TODO Step 1. If element is in the popover showing state, then return.
         let element = self.upcast::<Element>();
 
-        // Step 2. If command is in the Close state and element has an open attribute, then
-        // close the dialog element with source's optional value and source.
-        if command == CommandState::Close && element.has_attribute(&local_name!("open")) {
-            let button_element = DomRoot::from_ref(source.upcast::<Element>());
-            self.close_the_dialog(cx, source.optional_value(), Some(button_element));
+        // Steps 2–3. Both commands forward the button's optional value and source.
+        if matches!(command, CommandState::Close | CommandState::RequestClose) &&
+            element.has_attribute(&local_name!("open"))
+        {
+            let button = Some(DomRoot::from_ref(source.upcast::<Element>()));
+            if command == CommandState::RequestClose {
+                self.request_close(cx, source.optional_value(), button);
+            } else {
+                self.close_the_dialog(cx, source.optional_value(), button);
+            }
             return true;
         }
-
-        // TODO Step 3. If command is in the Request Close state and element has an open attribute,
-        // then request to close the dialog element with source's optional value and source.
 
         // Step 4. If command is the Show Modal state and element does not have an open attribute,
         // then show a modal dialog given element and source.

@@ -114,6 +114,7 @@ impl HTMLButtonElementMethods<crate::DomTypeHolder> for HTMLButtonElement {
             CommandState::Unknown => DOMString::default(),
             // Step 4. Return the keyword corresponding to the value of command.
             CommandState::Close => DOMString::from("close"),
+            CommandState::RequestClose => DOMString::from("request-close"),
             CommandState::ShowModal => DOMString::from("show-modal"),
         }
     }
@@ -311,6 +312,9 @@ impl HTMLButtonElement {
         let value = command.to_ascii_lowercase();
         if value == "close" {
             return CommandState::Close;
+        }
+        if value == "request-close" {
+            return CommandState::RequestClose;
         }
         if value == "show-modal" {
             return CommandState::ShowModal;
@@ -592,4 +596,5 @@ pub(crate) enum CommandState {
     Custom,
     ShowModal,
     Close,
+    RequestClose,
 }
