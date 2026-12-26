@@ -1,0 +1,70 @@
+<!doctype html>
+<title>Equal attribute writes and exact attribute selectors</title>
+<link rel=help href="https://dom.spec.whatwg.org/#handle-attribute-changes">
+<link rel=help href="https://drafts.csswg.org/selectors-4/#attribute-selectors">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  #classes { width: 11px }
+  #classes[class="a b"] { width: 22px }
+  #classes[class="a  b"] { width: 33px }
+  x-equal-write > div { width: 17px }
+  x-equal-write[data-k=wide] > div { width: 41px }
+</style>
+<div id=classes class="a  a b"></div>
+<script>
+test(t => {
+  const el = document.getElementById('classes');
+  const observer = new MutationObserver(() => {});
+  t.add_cleanup(() => observer.disconnect());
+  observer.observe(el, {attributeOldValue: true});
+  assert_equals(el.offsetWidth, 11);
+  el.setAttribute('class', 'a  a b');
+  el.classList.add('a');
+  assert_equals(el.getAttribute('class'), 'a b');
+  assert_equals(el.offsetWidth, 22);
+  el.classList.remove('absent');
+  el.className = 'a  b';
+  assert_equals(el.offsetWidth, 33);
+  el.classList.remove('absent');
+  assert_equals(el.offsetWidth, 22);
+  assert_array_equals(observer.takeRecords().map(r => r.oldValue),
+                      ['a  a b', 'a  a b', 'a b', 'a b', 'a  b']);
+}, 'Equal class writes still notify and token normalization invalidates exact selectors');
+
+test(t => {
+  const calls = [];
+  customElements.define('x-equal-write', class extends HTMLElement {
+    static get observedAttributes() { return ['data-k']; }
+    attributeChangedCallback(name, old, value) {
+      calls.push([name, old, value]);
+      if (old === 'small' && value === 'small') this.setAttribute(name, 'wide');
+    }
+  });
+  const el = document.body.appendChild(document.createElement('x-equal-write'));
+  t.add_cleanup(() => el.remove());
+  const child = el.appendChild(document.createElement('div'));
+  el.setAttribute('data-k', 'small');
+  assert_equals(child.offsetWidth, 17);
+  const observer = new MutationObserver(() => {});
+  t.add_cleanup(() => observer.disconnect());
+  observer.observe(el, {attributeOldValue: true});
+  el.setAttribute('data-k', 'small');
+  assert_equals(child.offsetWidth, 41);
+  const attr = el.getAttributeNode('data-k');
+  el.setAttribute('data-k', 'wide');
+  el.setAttribute('data-k', 'small');
+  assert_equals(el.getAttributeNode('data-k'), attr);
+  assert_equals(attr.ownerElement, el);
+  assert_equals(attr.value, 'small');
+  assert_equals(child.offsetWidth, 17);
+  el.setAttribute('data-k', 'small');
+  assert_equals(attr.value, 'wide');
+  assert_equals(child.offsetWidth, 41);
+  const oldValues = ['small', 'small', 'wide', 'wide', 'small', 'small'];
+  assert_array_equals(observer.takeRecords().map(r => r.oldValue), oldValues);
+  assert_array_equals(calls.map(c => c[0]), Array(7).fill('data-k'));
+  assert_array_equals(calls.map(c => c[1]), [null, ...oldValues]);
+  assert_array_equals(calls.map(c => c[2]), [...oldValues, 'wide']);
+}, 'A same-value data write can reenter and change descendant style before and after Attr exposure');
+</script>

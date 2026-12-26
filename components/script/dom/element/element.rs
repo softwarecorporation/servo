@@ -2643,7 +2643,36 @@ impl Element {
                 self.change_attribute(cx, &attr, value, None);
             },
             AttrRef::Raw(data) => {
-                self.will_mutate_attr(attr);
+                // Skip only the style snapshot. Equal writes still notify observers
+                // and custom elements, and their callbacks can mutate the attribute.
+                let unchanged = data.namespace() == &ns!() && match (&data.value, &value) {
+                    (AttrValue::String(old), AttrValue::String(new)) => {
+                        // Inline CSS is reparsed against the document's current base URL.
+                        data.local_name() != &local_name!("style") && old == new
+                    },
+                    (AttrValue::TokenList(a, old), AttrValue::TokenList(b, new))
+                        if data.local_name() == &local_name!("class") && self.is_html_element() => {
+                        // Exact selectors distinguish whitespace and duplicates.
+                        // Compare against a lazy token list without allocating its join.
+                        let matches_join = |text: &str, tokens: &[Atom]| {
+                            if tokens.is_empty() {
+                                text.is_empty()
+                            } else {
+                                text.split(' ').eq(tokens.iter().map(|token| &**token))
+                            }
+                        };
+                        match (a.get(), b.get()) {
+                            (Some(a), Some(b)) => a == b,
+                            (None, None) => old == new,
+                            (Some(text), None) => matches_join(text, new),
+                            (None, Some(text)) => matches_join(text, old),
+                        }
+                    },
+                    _ => false,
+                };
+                if !unchanged {
+                    self.will_mutate_attr(attr);
+                }
                 let updated = ContentAttributeData {
                     identifier: data.identifier.clone(),
                     value,
