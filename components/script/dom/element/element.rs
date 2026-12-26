@@ -2776,29 +2776,24 @@ impl Element {
             return Err(Error::InUseAttribute(None));
         }
 
-        let vtable = vtable_for(self.upcast());
-
-        // Step 5. Set attr’s value to verifiedValue.
-        //
-        // This ensures that the attribute is of the expected kind for this
-        // specific element. This is inefficient and should probably be done
-        // differently.
-        attr.swap_value(
-            &mut vtable.parse_plain_attribute(attr.local_name(), verified_value.clone()),
-        );
-
         // Step 3. Let oldAttr be the result of getting an attribute given attr’s namespace, attr’s local name, and element.
         let position = self.attrs.borrow().iter().position(|old_attr| {
             attr.namespace() == old_attr.namespace() && attr.local_name() == old_attr.local_name()
         });
 
+        let vtable = vtable_for(self.upcast());
         let old_attr = if let Some(position) = position {
             let old_attr = self.attrs.ensure_dom(cx, position, self);
 
             // Step 4. If oldAttr is attr, return attr.
             if &*old_attr == attr {
-                return Ok(Some(DomRoot::from_ref(attr)));
+                return Ok(Some(old_attr));
             }
+
+            // Step 5. Replacement also needs the verified string for change reactions.
+            attr.swap_value(
+                &mut vtable.parse_plain_attribute(attr.local_name(), verified_value.clone()),
+            );
 
             // Step 6. If oldAttr is non-null, then replace oldAttr with attr.
             //
@@ -2829,6 +2824,9 @@ impl Element {
 
             Some(old_attr)
         } else {
+            // Step 5. Append reads the new value from the Attr itself.
+            attr.swap_value(&mut vtable.parse_plain_attribute(attr.local_name(), verified_value));
+
             // Step 7. Otherwise, append attr to element.
             attr.set_owner(cx, Some(self));
             attr.upcast::<Node>().set_owner_doc(&self.node.owner_doc());
