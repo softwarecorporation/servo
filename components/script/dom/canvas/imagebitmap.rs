@@ -137,12 +137,12 @@ impl ImageBitmap {
             (Some(width), None) => {
                 let height =
                     source_rect.size.height as f64 * width as f64 / source_rect.size.width as f64;
-                Size2D::new(width, height.round() as u32)
+                Size2D::new(width, height.ceil() as u32)
             },
             (None, Some(height)) => {
                 let width =
                     source_rect.size.width as f64 * height as f64 / source_rect.size.height as f64;
-                Size2D::new(width.round() as u32, height)
+                Size2D::new(width.ceil() as u32, height)
             },
             (None, None) => source_rect.size.to_u32(),
         };
