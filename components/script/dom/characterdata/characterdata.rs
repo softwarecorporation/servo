@@ -449,14 +449,26 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
             let mut data = self.data.borrow_mut();
             // Walk from the closer end. Only a boundary inside a surrogate
             // pair needs the full code-unit splice for well-formed strings.
-            let byte_offset = |text: &str, offset: usize| -> Option<usize> {
-                let suffix = length - offset;
+            let byte_offset = |text: &str, units: usize, offset: usize| -> Option<usize> {
+                let suffix = units - offset;
                 let from_end = suffix < offset;
-                if text.len() == length || (!from_end && text.as_bytes()[..offset].is_ascii()) {
+                if text.len() == units || (!from_end && text.as_bytes()[..offset].is_ascii()) {
                     return Some(offset);
                 }
                 if from_end && text.as_bytes()[text.len() - suffix..].is_ascii() {
                     return Some(text.len() - suffix);
+                }
+                // On the second lookup, keep the original ASCII flank shortcut
+                // if using the nearer boundary reversed the walk direction.
+                if units < length && start <= length / 2 && end > length / 2 {
+                    if start <= length - end && !from_end &&
+                        text.as_bytes()[text.len() - suffix..].is_ascii()
+                    {
+                        return Some(text.len() - suffix);
+                    }
+                    if start > length - end && from_end && text.as_bytes()[..offset].is_ascii() {
+                        return Some(offset);
+                    }
                 }
                 let mut remaining = offset.min(suffix);
                 let mut chars = text.chars();
@@ -467,30 +479,44 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
                 let rest = chars.as_str().len();
                 Some(if from_end { rest } else { text.len() - rest })
             };
+            // Resolve the nearer boundary first. On the remaining slice the
+            // second walk spans at most the removed units, even at the midpoint.
+            let byte_range = |text: &str| -> Option<std::ops::Range<usize>> {
+                if text.len() == length {
+                    return Some(start..end);
+                }
+                if start <= length - end {
+                    let first = byte_offset(text, length, start)?;
+                    let width = byte_offset(&text[first..], length - start, removed)?;
+                    Some(first..first + width)
+                } else {
+                    let last = byte_offset(text, length, end)?;
+                    let first = byte_offset(&text[..last], end, start)?;
+                    Some(first..last)
+                }
+            };
             // Decode only the inserted text. Split pairs and lone surrogates
             // still require the exact code-unit splice below.
             let wide = arg.wide_units();
             if let TextData::Utf8(text) = &mut *data
-                && let Some(byte_start) = byte_offset(text, start)
-                && let Some(byte_end) = byte_offset(text, end)
+                && let Some(range) = byte_range(text)
                 && let Ok(decoded) = wide.as_deref().map(String::from_utf16).transpose()
             {
                 if let Some(decoded) = decoded {
-                    text.replace_range(byte_start..byte_end, &decoded);
+                    text.replace_range(range, &decoded);
                 } else {
-                    text.replace_range(byte_start..byte_end, &arg.str());
+                    text.replace_range(range, &arg.str());
                 }
             } else if let TextData::Unpaired(raw) = &mut *data
                 && wide.is_none()
                 && inserted != 0
                 && !raw.units[start..end].iter().any(|unit| matches!(unit, 0xd800..=0xdfff))
-                && let Some(byte_start) = byte_offset(&raw.text, start)
-                && let Some(byte_end) = byte_offset(&raw.text, end)
+                && let Some(range) = byte_range(&raw.text)
             {
                 // Replacing scalar text with nonempty UTF-8 cannot join two lone
                 // surrogates or change their count. Update both views in place.
                 let replacement = arg.str();
-                raw.text.replace_range(byte_start..byte_end, &replacement);
+                raw.text.replace_range(range, &replacement);
                 raw.units.splice(start..end, replacement.encode_utf16());
             } else {
                 let mut units = data.units();
