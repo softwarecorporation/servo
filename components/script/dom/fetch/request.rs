@@ -92,7 +92,7 @@ impl Request {
         cx: &mut js::context::JSContext,
         global: &GlobalScope,
         proto: Option<HandleObject>,
-        mut input: RequestInfo,
+        input: RequestInfo,
         init: &RequestInit,
     ) -> Fallible<DomRoot<Request>> {
         // Step 1. Let request be null.
@@ -418,13 +418,8 @@ impl Request {
         r.request.borrow_mut().headers = r.Headers(cx).get_headers_list();
 
         // Step 34. Let inputBody be input’s request’s body if input is a Request object; otherwise null.
-        let input_body = if let RequestInfo::Request(ref mut input_request) = input {
-            let mut input_request_request = input_request.request.borrow_mut();
-            r.body_stream.set(input_request.body().as_deref());
-            input_request_request.body.take()
-        } else {
-            None
-        };
+        // Validate against the step 6 snapshot without taking the input's upload channel.
+        let input_body = temporary_request.body.as_ref();
 
         // Step 35. If either init["body"] exists and is non-null or inputBody is non-null,
         // and request’s method is `GET` or `HEAD`, then throw a TypeError.
@@ -489,18 +484,10 @@ impl Request {
         }
 
         // Step 38. Let inputOrInitBody be initBody if it is non-null; otherwise inputBody.
-        // Step 40. Let finalBody be inputOrInitBody.
-        // Step 41.2. Set finalBody to the result of creating a proxy for inputBody.
-        //
-        // There are multiple reassignments to similar values. In the end, all end up as
-        // final_body. Therefore, final_body is equivalent to inputOrInitBody
-        let final_body = init_body.or(input_body);
+        let input_or_init_body = init_body.as_ref().or(input_body);
 
         // Step 39. If inputOrInitBody is non-null and inputOrInitBody’s source is null, then:
-        if final_body
-            .as_ref()
-            .is_some_and(|body| body.source_is_null())
-        {
+        if input_or_init_body.is_some_and(|body| body.source_is_null()) {
             // Step 39.1. If initBody is non-null and init["duplex"] does not exist, then throw a TypeError.
             // TODO
             // Step 39.2. If this’s request’s mode is neither "same-origin" nor "cors", then throw a TypeError.
@@ -518,16 +505,18 @@ impl Request {
 
         // Step 41. If initBody is null and inputBody is non-null, then:
         // Step 41.1. If inputBody is unusable, then throw a TypeError.
-        //
-        // We only perform this check on input_body. However, we already
-        // processed the input body. Therefore, we check it all the way
-        // above and throw the error at the last possible moment
-        if input_body_is_unusable {
+        if init_body.is_none() && input_body_is_unusable {
             return Err(Error::Type(c"Input body is unusable".to_owned()));
         }
 
-        // Step 42. Set this’s request’s body to finalBody.
-        r.request.borrow_mut().body = final_body;
+        // Steps 41.2 and 42. Transfer only an inherited body, after validation succeeds.
+        r.request.borrow_mut().body = init_body.or_else(|| {
+            let RequestInfo::Request(input_request) = &input else {
+                return None;
+            };
+            r.body_stream.set(input_request.body().as_deref());
+            input_request.request.borrow_mut().body.take()
+        });
 
         Ok(r)
     }
