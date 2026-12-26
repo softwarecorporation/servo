@@ -95,10 +95,14 @@ impl TextMethods<crate::DomTypeHolder> for Text {
                 .InsertBefore(cx, new_node.upcast(), node.GetNextSibling().as_deref())
                 .unwrap();
             // Steps 7.2-3.
-            node.ranges()
-                .move_to_following_text_sibling_above(node, offset, new_node.upcast());
+            if !node.ranges_is_empty() {
+                node.ranges()
+                    .move_to_following_text_sibling_above(node, offset, new_node.upcast());
+            }
             // Steps 7.4-5.
-            parent.ranges().increment_at(parent, node.index() + 1);
+            if !parent.ranges_is_empty() {
+                parent.ranges().increment_at(parent, node.index() + 1);
+            }
         }
         // Step 8.
         cdata.DeleteData(cx, offset, count).unwrap();
