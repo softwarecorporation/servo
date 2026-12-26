@@ -1,7 +1,8 @@
 <!doctype html>
 <meta charset=utf-8>
-<title>Replacing a decoding image with a cached resource</title>
+<title>Replacing image requests before completion</title>
 <link rel=help href="https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode">
+<link rel=help href="https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data">
 <script src=/resources/testharness.js></script>
 <script src=/resources/testharnessreport.js></script>
 <body>
@@ -18,4 +19,20 @@ promise_test(async t => {
   assert_true(img.complete, 'replacement must be cached');
   await Promise.all([promise_rejects_dom(t, 'EncodingError', old), img.decode()]);
 }, 'A synchronous cache hit cannot fulfill an earlier request’s decode');
+
+promise_test(async t => {
+  const img = new Image();
+  const events = [];
+  for (const type of ['error', 'load', 'loadend']) {
+    img.addEventListener(type, () => events.push(type));
+  }
+  const loaded = new Promise(resolve => img.onload = resolve);
+  img.src = 'http://[bad';
+  await Promise.resolve();
+  img.src = '/images/green.png?replacement-' + Math.random();
+  await Promise.all([loaded, img.decode()]);
+  await new Promise(resolve => t.step_timeout(resolve, 0));
+  assert_equals(img.currentSrc, img.src);
+  assert_array_equals(events, ['load']);
+}, 'An invalid source cannot overwrite a replacement selected in the next microtask');
 </script>

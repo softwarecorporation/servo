@@ -166,6 +166,8 @@ pub(crate) struct HTMLImageElement {
     lazy_load: DomRefCell<Option<LazyImageLoad>>,
     form_owner: MutNullableDom<HTMLFormElement>,
     generation: Cell<u32>,
+    /// A failed HTML selection still owes one error if the source is removed before dispatch.
+    pending_source_error: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#concept-img-dimension-attribute-source>
     /// Always non-null after construction.
     dimension_attribute_source: MutNullableDom<Element>,
@@ -565,19 +567,12 @@ impl HTMLImageElement {
             return;
         }
 
-        // Fire image.onload and loadend
         if trigger_image_load {
-            // TODO: https://html.spec.whatwg.org/multipage/#fire-a-progress-event-or-event
             self.upcast::<EventTarget>().fire_event(cx, atom!("load"));
-            self.upcast::<EventTarget>()
-                .fire_event(cx, atom!("loadend"));
         }
 
-        // Fire image.onerror
         if trigger_image_error {
             self.upcast::<EventTarget>().fire_event(cx, atom!("error"));
-            self.upcast::<EventTarget>()
-                .fire_event(cx, atom!("loadend"));
         }
     }
 
@@ -892,6 +887,9 @@ impl HTMLImageElement {
     fn queue_empty_source_error(&self) {
         let image = Trusted::new(self);
         let generation = self.generation_id();
+        if self.upcast::<Element>().has_attribute(&local_name!("src")) {
+            self.pending_source_error.set(true);
+        }
         self.owner_global().task_manager().dom_manipulation_task_source().queue(
             task!(image_null_source_error: move |cx| {
                 let image = image.root();
@@ -903,7 +901,7 @@ impl HTMLImageElement {
                     request.source_url = None;
                     request.parsed_url = None;
                 }
-                if image.upcast::<Element>().has_attribute(&local_name!("src")) {
+                if image.pending_source_error.replace(false) {
                     image.upcast::<EventTarget>().fire_event(cx, atom!("error"));
                 }
             }),
@@ -951,15 +949,17 @@ impl HTMLImageElement {
             // element and the following steps:
             let this = Trusted::new(self);
             let generation = self.generation_id();
+            self.pending_source_error.set(true);
 
             self.owner_global()
                 .task_manager()
                 .dom_manipulation_task_source()
                 .queue(task!(image_selected_source_error: move |cx| {
                     let this = this.root();
-                    if this.svg_owner.get().is_some() && generation != this.generation_id() {
+                    if generation != this.generation_id() {
                         return;
                     }
+                    this.pending_source_error.set(false);
 
                     // Step 13.4.1. Change the current request's current URL to selected source.
                     {
@@ -979,6 +979,7 @@ impl HTMLImageElement {
             return;
         };
 
+        self.pending_source_error.set(false);
         self.prepare_image_request(&selected_source, selected_pixel_density, &image_url, cx);
     }
 
@@ -992,6 +993,7 @@ impl HTMLImageElement {
         // Retire the old request before an inert document can skip selection or
         // a cache hit can fulfill promises belonging to the previous source.
         if self.svg_owner.get().is_some() {
+            self.pending_source_error.set(false);
             self.abort_request(State::Broken, ImageRequestPhase::Current, cx);
             self.abort_request(State::Unavailable, ImageRequestPhase::Pending, cx);
             self.image_request.set(ImageRequestPhase::Current);
@@ -1001,6 +1003,7 @@ impl HTMLImageElement {
         // Parser-created documents and template contents have no browsing context.
         // Adopting the image into a live document restarts selection in adopting_steps.
         if !self.owner_document().has_browsing_context() {
+            self.pending_source_error.set(false);
             return;
         }
         if !self.owner_document().is_active() {
@@ -1062,6 +1065,7 @@ impl HTMLImageElement {
 
                 // Step 7.4. If the list of available images contains an entry for key, then:
                 if let Some(image) = response {
+                    self.pending_source_error.set(false);
                     // TODO Step 7.4.1. Set the ignore higher-layer caching flag for that entry.
 
                     // Step 7.4.2. Abort the image request for the current request and the pending
@@ -1451,6 +1455,7 @@ impl HTMLImageElement {
             }),
             form_owner: Default::default(),
             generation: Default::default(),
+            pending_source_error: Cell::new(false),
             dimension_attribute_source: Default::default(),
             last_selected_source: DomRefCell::new(None),
             image_decode_promises: DomRefCell::new(vec![]),
