@@ -195,11 +195,6 @@ impl KeyboardEventMethods<crate::DomTypeHolder> for KeyboardEvent {
         event_type: DOMString,
         init: &KeyboardEventBinding::KeyboardEventInit,
     ) -> Fallible<DomRoot<KeyboardEvent>> {
-        let mut modifiers = Modifiers::empty();
-        modifiers.set(Modifiers::CONTROL, init.parent.ctrlKey);
-        modifiers.set(Modifiers::ALT, init.parent.altKey);
-        modifiers.set(Modifiers::SHIFT, init.parent.shiftKey);
-        modifiers.set(Modifiers::META, init.parent.metaKey);
         let event = KeyboardEvent::new_with_proto(
             cx,
             window,
@@ -215,7 +210,7 @@ impl KeyboardEventMethods<crate::DomTypeHolder> for KeyboardEvent {
             init.location,
             init.repeat,
             init.isComposing,
-            modifiers,
+            init.parent.modifiers(),
             init.charCode,
             init.keyCode,
         );
@@ -295,21 +290,7 @@ impl KeyboardEventMethods<crate::DomTypeHolder> for KeyboardEvent {
 
     /// <https://w3c.github.io/uievents/#dom-keyboardevent-getmodifierstate>
     fn GetModifierState(&self, key_arg: DOMString) -> bool {
-        self.modifiers.get().contains(match &*key_arg.str() {
-            "Alt" => Modifiers::ALT,
-            "AltGraph" => Modifiers::ALT_GRAPH,
-            "CapsLock" => Modifiers::CAPS_LOCK,
-            "Control" => Modifiers::CONTROL,
-            "Fn" => Modifiers::FN,
-            "FnLock" => Modifiers::FN_LOCK,
-            "Meta" => Modifiers::META,
-            "NumLock" => Modifiers::NUM_LOCK,
-            "ScrollLock" => Modifiers::SCROLL_LOCK,
-            "Shift" => Modifiers::SHIFT,
-            "Symbol" => Modifiers::SYMBOL,
-            "SymbolLock" => Modifiers::SYMBOL_LOCK,
-            _ => return false,
-        })
+        crate::dom::uievent::modifier_state(self.modifiers.get(), key_arg)
     }
 
     /// <https://w3c.github.io/uievents/#dom-keyboardevent-charcode>

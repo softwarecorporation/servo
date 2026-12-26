@@ -12,7 +12,6 @@ use js::context::JSContext;
 use js::rust::HandleObject;
 use keyboard_types::Modifiers;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
-use script_bindings::match_domstring_ascii;
 use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
 use script_traits::ConstellationInputEvent;
 use style::Atom;
@@ -743,22 +742,6 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
 
     /// <https://w3c.github.io/pointerevents/#dfn-getmodifierstate-keyarg>
     fn GetModifierState(&self, key_arg: DOMString) -> bool {
-        self.modifiers
-            .get()
-            .contains(match_domstring_ascii!(key_arg,
-                "Alt" => Modifiers::ALT,
-                "AltGraph" => Modifiers::ALT_GRAPH,
-                "CapsLock" => Modifiers::CAPS_LOCK,
-                "Control" => Modifiers::CONTROL,
-                "Fn" => Modifiers::FN,
-                "FnLock" => Modifiers::FN_LOCK,
-                "Meta" => Modifiers::META,
-                "NumLock" => Modifiers::NUM_LOCK,
-                "ScrollLock" => Modifiers::SCROLL_LOCK,
-                "Shift" => Modifiers::SHIFT,
-                "Symbol" => Modifiers::SYMBOL,
-                "SymbolLock" => Modifiers::SYMBOL_LOCK,
-                    _ => { return false; },
-            ))
+        crate::dom::uievent::modifier_state(self.modifiers.get(), key_arg)
     }
 }

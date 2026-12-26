@@ -8,6 +8,8 @@ use std::default::Default;
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::rust::HandleObject;
+use keyboard_types::Modifiers;
+use script_bindings::match_domstring_ascii;
 use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
 use servo_config::pref;
 use stylo_atoms::Atom;
@@ -25,6 +27,28 @@ use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::node::NodeTraits;
 use crate::dom::window::Window;
+
+/// <https://w3c.github.io/uievents/#dom-keyboardevent-getmodifierstate>
+#[allow(deprecated)] // EventModifierInit still includes Hyper and Super.
+pub(crate) fn modifier_state(modifiers: Modifiers, key: DOMString) -> bool {
+    modifiers.contains(match_domstring_ascii!(key,
+        "Alt" => Modifiers::ALT,
+        "AltGraph" => Modifiers::ALT_GRAPH,
+        "CapsLock" => Modifiers::CAPS_LOCK,
+        "Control" => Modifiers::CONTROL,
+        "Fn" => Modifiers::FN,
+        "FnLock" => Modifiers::FN_LOCK,
+        "Hyper" => Modifiers::HYPER,
+        "Meta" => Modifiers::META,
+        "NumLock" => Modifiers::NUM_LOCK,
+        "ScrollLock" => Modifiers::SCROLL_LOCK,
+        "Shift" => Modifiers::SHIFT,
+        "Super" => Modifiers::SUPER,
+        "Symbol" => Modifiers::SYMBOL,
+        "SymbolLock" => Modifiers::SYMBOL_LOCK,
+        _ => { return false; },
+    ))
+}
 
 // https://w3c.github.io/uievents/#interface-uievent
 #[dom_struct]
