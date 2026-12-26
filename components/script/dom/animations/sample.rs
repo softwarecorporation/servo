@@ -380,18 +380,19 @@ impl SampledEffect {
         let Some(start) = endpoint(from) else {
             return if progress == 1.0 { endpoint(to) } else { None };
         };
-        // Endpoint interpolation supplies missing identities, normalizes rotation
-        // axes and preserves mixed percentage/length components.
+        // The next effect can interpolate against this result. Even at an exact
+        // endpoint it must see a mismatched transform suffix as a matrix, not
+        // the original operations (e.g. a full turn that would rotate again).
         let interpolate_endpoints = list || matches!(id, PropertyDeclarationId::Longhand(
-            LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
+            LonghandId::Transform | LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
         ));
-        if !interpolate_endpoints && progress == 0.0 && !matches!(&start, AnimationValue::Transform(t) if t.0.is_empty()) {
+        if !interpolate_endpoints && progress == 0.0 {
             return Some(start);
         }
         let Some(end) = endpoint(to) else {
             return (progress == 0.0).then_some(start);
         };
-        if !interpolate_endpoints && progress == 1.0 && !matches!(&end, AnimationValue::Transform(t) if t.0.is_empty()) {
+        if !interpolate_endpoints && progress == 1.0 {
             return Some(end);
         }
         match start.animate(&end, Procedure::Interpolate { progress }) {
