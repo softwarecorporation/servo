@@ -44,20 +44,19 @@ fn test_0001() {
 fn test_0002() {
     let r = run(
         "http://home.example.org:8888/cookie-parser?0002",
-        &["foo=bar; Expires=Fri, 07 Aug 2019 08:04:19 GMT"],
+        &["foo=bar; Expires=Fri, 07 Aug 2099 08:04:19 GMT"],
         "http://home.example.org:8888/cookie-parser-result?0002",
     );
     assert_eq!(&r, "foo=bar");
 }
 
 #[test]
-#[should_panic] // Look at cookie_http_state_utils.py if this test fails
 fn test_0003() {
     let r = run(
         "http://home.example.org:8888/cookie-parser?0003",
         &[
             "foo=bar; Expires=Fri, 07 Aug 2007 08:04:19 GMT",
-            "foo2=bar2; Expires=Fri, 07 Aug 2017 08:04:19 GMT",
+            "foo2=bar2; Expires=Fri, 07 Aug 2099 08:04:19 GMT",
         ],
         "http://home.example.org:8888/cookie-parser-result?0003",
     );
@@ -85,7 +84,6 @@ fn test_0005() {
 }
 
 #[test]
-#[should_panic] // Look at cookie_http_state_utils.py if this test fails
 fn test_0006() {
     let r = run(
         "http://home.example.org:8888/cookie-parser?0006",
@@ -1021,7 +1019,7 @@ fn test_comma0005() {
 fn test_comma0006() {
     let r = run(
         "http://home.example.org:8888/cookie-parser?comma0006",
-        &["foo=bar; Expires=Fri, 07 Aug 2019 08:04:19 GMT"],
+        &["foo=bar; Expires=Fri, 07 Aug 2099 08:04:19 GMT"],
         "http://home.example.org:8888/cookie-parser-result?comma0006",
     );
     assert_eq!(&r, "foo=bar");
@@ -1031,7 +1029,7 @@ fn test_comma0006() {
 fn test_comma0007() {
     let r = run(
         "http://home.example.org:8888/cookie-parser?comma0007",
-        &["foo=bar; Expires=Fri 07 Aug 2019 08:04:19 GMT, baz=qux"],
+        &["foo=bar; Expires=Fri 07 Aug 2099 08:04:19 GMT, baz=qux"],
         "http://home.example.org:8888/cookie-parser-result?comma0007",
     );
     assert_eq!(&r, "foo=bar");
@@ -1456,7 +1454,6 @@ fn test_domain0042() {
 }
 
 #[test]
-#[should_panic] // Look at cookie_http_state_utils.py if this test fails
 fn test_mozilla0001() {
     let r = run(
         "http://home.example.org:8888/cookie-parser?mozilla0001",
@@ -1467,7 +1464,6 @@ fn test_mozilla0001() {
 }
 
 #[test]
-#[should_panic] // Look at cookie_http_state_utils.py if this test fails
 fn test_mozilla0002() {
     let r = run(
         "http://home.example.org:8888/cookie-parser?mozilla0002",
@@ -1478,7 +1474,6 @@ fn test_mozilla0002() {
 }
 
 #[test]
-#[should_panic] // Look at cookie_http_state_utils.py if this test fails
 fn test_mozilla0003() {
     let r = run(
         "http://home.example.org:8888/cookie-parser?mozilla0003",
@@ -1499,7 +1494,6 @@ fn test_mozilla0004() {
 }
 
 #[test]
-#[should_panic] // Look at cookie_http_state_utils.py if this test fails
 fn test_mozilla0005() {
     let r = run(
         "http://home.example.org:8888/cookie-parser?mozilla0005",
@@ -1520,7 +1514,6 @@ fn test_mozilla0006() {
 }
 
 #[test]
-#[should_panic] // Look at cookie_http_state_utils.py if this test fails
 fn test_mozilla0007() {
     let r = run(
         "http://home.example.org:8888/cookie-parser?mozilla0007",
@@ -1541,7 +1534,6 @@ fn test_mozilla0008() {
 }
 
 #[test]
-#[should_panic] // Look at cookie_http_state_utils.py if this test fails
 fn test_mozilla0009() {
     let r = run(
         "http://home.example.org:8888/cookie-parser?mozilla0009",
@@ -1556,7 +1548,6 @@ fn test_mozilla0009() {
 }
 
 #[test]
-#[should_panic] // Look at cookie_http_state_utils.py if this test fails
 fn test_mozilla0010() {
     let r = run(
         "http://home.example.org:8888/cookie-parser?mozilla0010",
@@ -1598,7 +1589,6 @@ fn test_mozilla0012() {
 }
 
 #[test]
-#[should_panic] // Look at cookie_http_state_utils.py if this test fails
 fn test_mozilla0013() {
     let r = run(
         "http://home.example.org:8888/cookie-parser?mozilla0013",
