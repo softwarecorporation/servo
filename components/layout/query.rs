@@ -1728,11 +1728,15 @@ fn rendered_text_collection_steps(
             }
         },
         Some(LayoutNodeType::Element(LayoutElementType::HTMLBRElement)) => {
-            // Step 5: If node is a br element, then append a string containing a single U+000A
-            // LF code point to items.
-            state.did_truncate_trailing_white_space = false;
-            state.may_start_with_whitespace = true;
-            items.push(InnerOrOuterTextItem::Text(String::from("\u{000A}")));
+            // Steps 2–5: Only a visible br with its own box contributes a break.
+            // A suppressed or display:contents br must not consume a pending space.
+            node.with_layout_box_base(|base| {
+                if base.style.get_inherited_box().visibility == Visibility::Visible {
+                    state.did_truncate_trailing_white_space = false;
+                    state.may_start_with_whitespace = true;
+                    items.push(InnerOrOuterTextItem::Text(String::from("\u{000A}")));
+                }
+            });
         },
         _ => {
             // First we need to gather some infos to setup the various flags
