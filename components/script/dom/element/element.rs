@@ -4320,13 +4320,26 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         let traced_self = Dom::from_ref(self);
         let quirks_mode = document.quirks_mode();
         let closest_element = with_layout_state(|| {
+            use selectors::Element as _;
+            use selectors::parser::Component;
+
             #[expect(unsafe_code)]
             let layout_element: LayoutDom<'_, _> = unsafe { traced_self.to_layout() };
-            dom_apis::element_closest(
-                ServoDangerousStyleElement::from(layout_element.upcast()),
-                &selectors,
-                quirks_mode,
-            )
+            let element = ServoDangerousStyleElement::from(layout_element.upcast());
+            if let [selector] = selectors.slice() &&
+                let [Component::Class(class)] = selector.iter_raw_match_order().as_slice()
+            {
+                let sensitivity = quirks_mode.classes_and_ids_case_sensitivity();
+                let mut current = Some(element);
+                while let Some(candidate) = current {
+                    if candidate.has_class(class, sensitivity) {
+                        return Some(candidate);
+                    }
+                    current = candidate.parent_element();
+                }
+                return None;
+            }
+            dom_apis::element_closest(element, &selectors, quirks_mode)
         });
         Ok(closest_element.map(ServoDangerousStyleElement::rooted))
     }
