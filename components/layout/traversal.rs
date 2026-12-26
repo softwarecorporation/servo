@@ -358,18 +358,15 @@ impl<'a> ElementDamageSet<'a> {
             BoxDamageAction::TryRebuild => {
                 discard_any_descendant_layout_roots(layout_roots);
 
-                if self
-                    .node
-                    .rebuild_box_tree_from_independent_formatting_context(layout_context)
-                {
+                let local_content_damage = self.from_parent.is_empty() &&
+                    self.on_element == LayoutDamage::DescendantHasBoxDamage &&
+                    self.from_children.is_empty();
+                if self.node.try_rebuild_box_tree(layout_context, local_content_damage) {
                     // In this case, we have rebuilt the box tree from this point and we do not
                     // have to propagate rebuild box tree damage up the tree any further.
                     LayoutDamage::Relayout | LayoutDamage::RecomputeInlineContentSizes
                 } else {
-                    // A descendant needs to be rebuilt, but couldn't be rebuilt here,
-                    // because this node was an not a rebuild-compatible independent
-                    // formatting context. In this case do the same thing as if we needed
-                    // to rebuild an ancestor.
+                    // This box cannot isolate reconstruction from its ancestors.
                     invalidate_for_rebuild()
                 }
             },

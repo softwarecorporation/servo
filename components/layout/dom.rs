@@ -15,6 +15,7 @@ use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
 use smallvec::SmallVec;
 use style::context::SharedStyleContext;
+use style::dom::NodeInfo;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 use style::values::specified::box_::DisplayOutside as StyloDisplayOutside;
@@ -26,13 +27,14 @@ use crate::dom_traversal::{Contents, NodeAndStyleInfo};
 use crate::flexbox::FlexLevelBox;
 use crate::flow::inline::text_run::TextRun;
 use crate::flow::inline::{InlineItem, SharedInlineStyles, WeakInlineItem};
-use crate::flow::{BlockLevelBox, BlockLevelCreator};
+use crate::flow::{BlockContainer, BlockLevelBox, BlockLevelCreator};
 use crate::fragment_tree::{Fragment, FragmentFlags};
 use crate::geom::PhysicalSize;
 use crate::layout_box_base::LayoutBoxBase;
 use crate::replaced::{CanvasInfo, IFrameInfo, ImageInfo, VideoInfo};
 use crate::style_ext::{
-    ComputedValuesExt, Display, DisplayGeneratingBox, DisplayLayoutInternal, DisplayOutside,
+    ComputedValuesExt, Display, DisplayGeneratingBox, DisplayInside, DisplayLayoutInternal,
+    DisplayOutside,
 };
 use crate::table::{TableLevelBox, WeakTableLevelBox};
 use crate::taffy::TaffyItemBox;
@@ -382,9 +384,10 @@ pub(crate) trait NodeExt<'dom> {
     /// that no ancestors have box damage.
     ///
     /// Returns `true` if box tree reconstruction was sucessful and `false` otherwise.
-    fn rebuild_box_tree_from_independent_formatting_context(
+    fn try_rebuild_box_tree(
         &self,
         layout_context: &LayoutContext,
+        local_content_damage: bool,
     ) -> bool;
 
     /// Whether or not the style of this node indicates that it should be absolutely
@@ -631,9 +634,10 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         }
     }
 
-    fn rebuild_box_tree_from_independent_formatting_context(
+    fn try_rebuild_box_tree(
         &self,
         layout_context: &LayoutContext,
+        local_content_damage: bool,
     ) -> bool {
         // Do not run incremental box tree layout at the `<body>` or root element as there
         // is some special processing that must happen for these elements and it currently
@@ -674,6 +678,52 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
             LayoutBox::BlockLevel(block_level) => {
                 let mut block_level = block_level.borrow_mut();
                 match &mut *block_level {
+                    BlockLevelBox::SameFormattingContextBlock(block) if local_content_damage => {
+                        // Keep the parent's block sequence and float summary unchanged. A
+                        // restyle can allocate fresh computed values even for a text edit.
+                        if !matches!(display, DisplayGeneratingBox::OutsideInside {
+                            outside: DisplayOutside::Block,
+                            inside: DisplayInside::Flow { is_list_item: false },
+                        }) || block.contains_floats ||
+                            box_style.float.is_floating() ||
+                            info.style.clone_position().is_absolutely_positioned() ||
+                            info.style.establishes_block_formatting_context(FragmentFlags::empty()) ||
+                            !matches!(&block.contents, BlockContainer::InlineFormattingContext(inline)
+                                if inline.is_single_text_run())
+                        {
+                            return false;
+                        }
+                        let mut children = self.flat_tree_children();
+                        let Some(text) = children.next() else {
+                            return false;
+                        };
+                        if !text.is_text_node() || children.next().is_some() ||
+                            text.layout_data().is_some() || text.text_content().trim().is_empty() ||
+                            [PseudoElement::Before, PseudoElement::After, PseudoElement::FirstLetter]
+                                .into_iter()
+                                .any(|pseudo| info.with_pseudo_element(layout_context, pseudo).is_some())
+                        {
+                            return false;
+                        }
+                        let Contents::NonReplaced(contents) = contents() else {
+                            return false;
+                        };
+                        // No descendant tables can consume propagated column constraints.
+                        // Rebuild all text and layout state; retain only the parent link.
+                        let contents = BlockContainer::construct(
+                            layout_context,
+                            &info,
+                            contents,
+                            Default::default(),
+                            false,
+                        );
+                        let mut base = LayoutBoxBase::new((&info).into(), info.style.clone());
+                        base.set_subtree_size(contents.subtree_size() + 1);
+                        base.parent_box = block.base.parent_box.take();
+                        block.base = base;
+                        block.contents = contents;
+                        true
+                    },
                     BlockLevelBox::Independent(independent_formatting_context) => {
                         let DisplayGeneratingBox::OutsideInside {
                             outside: DisplayOutside::Block,

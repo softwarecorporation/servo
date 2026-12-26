@@ -2119,6 +2119,10 @@ impl InlineFormattingContext {
         }
     }
 
+    pub(crate) fn is_single_text_run(&self) -> bool {
+        matches!(self.inline_items.as_slice(), [InlineItem::TextRun(_)])
+    }
+
     pub(crate) fn subtree_size(&self) -> usize {
         self.inline_items
             .iter()
