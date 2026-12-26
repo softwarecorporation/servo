@@ -2288,7 +2288,7 @@ impl Document {
             cx,
             &self.window,
             atom!("beforeunload"),
-            EventBubbles::Bubbles,
+            EventBubbles::DoesNotBubble,
             EventCancelable::Cancelable,
         );
         let event = beforeunload_event.upcast::<Event>();
@@ -2365,8 +2365,8 @@ impl Document {
                 cx,
                 self.window.upcast(),
                 atom!("unload"),
-                EventBubbles::Bubbles,
-                EventCancelable::Cancelable,
+                EventBubbles::DoesNotBubble,
+                EventCancelable::NotCancelable,
             );
             event.set_trusted(true);
             let event_target = self.window.upcast::<EventTarget>();

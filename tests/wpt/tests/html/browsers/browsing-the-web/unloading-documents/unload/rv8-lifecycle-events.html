@@ -1,0 +1,53 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Window lifecycle events during same-origin iframe navigation</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/document-lifecycle.html#unload-a-document">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+const types = ['beforeunload', 'pagehide', 'unload'];
+const events = [];
+
+promise_setup(async () => {
+  const frame = document.createElement('iframe');
+  async function navigate(query) {
+    const loaded = new Promise(resolve => frame.onload = resolve);
+    frame.src = '001-2.html?' + query;
+    if (!frame.isConnected) document.body.appendChild(frame);
+    await loaded;
+    assert_equals(frame.contentDocument.body.textContent.trim(), 'Filler', query);
+  }
+
+  await navigate('first');
+  const doc = frame.contentDocument;
+  const win = frame.contentWindow;
+  for (const type of types) {
+    win.addEventListener(type, e => {
+      if (e.type === 'unload') e.preventDefault();
+      events.push({type: e.type, bubbles: e.bubbles, cancelable: e.cancelable,
+                   prevented: e.defaultPrevented, trusted: e.isTrusted,
+                   target: e.target === doc, current: e.currentTarget === win});
+    });
+  }
+  await navigate('second');
+  assert_not_equals(frame.contentDocument, doc);
+});
+
+promise_test(async () => {
+  assert_array_equals(events.map(e => e.type), types);
+}, 'Navigation dispatches beforeunload, pagehide and unload exactly once in order');
+
+for (const type of types) {
+  promise_test(async () => {
+    const event = events.find(e => e.type === type);
+    assert_true(!!event, 'event dispatched');
+    assert_true(event.trusted, 'isTrusted');
+    assert_true(event.target, 'target is the old Document');
+    assert_true(event.current, 'currentTarget is its Window');
+    assert_equals(event.bubbles, type === 'pagehide', 'bubbles');
+    assert_equals(event.cancelable, type !== 'unload', 'cancelable');
+    assert_false(event.prevented, 'defaultPrevented');
+  }, `${type} has the expected target and flags`);
+}
+</script>
