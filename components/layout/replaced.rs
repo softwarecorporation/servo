@@ -35,6 +35,7 @@ use webrender_api::ImageKey;
 
 use crate::context::{LayoutContext, LayoutImageCacheResult};
 use crate::dom::NodeExt;
+use crate::dom_traversal::NodeAndStyleInfo;
 use crate::fragment_tree::{
     BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, IFrameFragment, ImageFragment,
 };
@@ -151,7 +152,8 @@ pub(crate) enum ReplacedContentKind {
 }
 
 impl ReplacedContents {
-    pub fn for_element(node: ServoLayoutNode<'_>, context: &LayoutContext) -> Option<Self> {
+    pub fn for_element(info: &NodeAndStyleInfo<'_>, context: &LayoutContext) -> Option<Self> {
+        let node = info.node;
         if let Some(ref data_attribute_string) = node.as_typeless_object_with_data_attribute() &&
             let Some(url) = try_to_parse_image_data_url(data_attribute_string)
         {
@@ -160,7 +162,7 @@ impl ReplacedContents {
 
         let (kind, natural_size) = {
             if let Some((image_info, natural_size_in_dots)) = node.as_image() {
-                if let Some(content_image) = Self::from_content_property(node, context) {
+                if let Some(content_image) = Self::from_content_property(info, context) {
                     return Some(content_image);
                 }
                 (
@@ -198,7 +200,7 @@ impl ReplacedContents {
                 };
                 (ReplacedContentKind::Audio, natural_size)
             } else {
-                return Self::from_content_property(node, context);
+                return Self::from_content_property(info, context);
             }
         };
 
@@ -312,17 +314,20 @@ impl ReplacedContents {
         )
     }
 
-    fn from_content_property(node: ServoLayoutNode<'_>, context: &LayoutContext) -> Option<Self> {
+    pub(crate) fn from_content_property(
+        info: &NodeAndStyleInfo<'_>,
+        context: &LayoutContext,
+    ) -> Option<Self> {
         // If the `content` property is a single image URL, non-replaced boxes
         // and images get replaced with the given image.
         if let Content::Items(GenericContentItems { items, .. }) =
-            node.style(&context.style_context).clone_content() &&
+            &info.style.get_counters().content &&
             let [GenericContentItem::Image(image)] = items.as_slice()
         {
             // Invalid images are treated as zero-sized.
             return Some(
-                Self::from_image(node, context, image)
-                    .unwrap_or_else(|| Self::zero_sized_invalid_image(node)),
+                Self::from_image(info.node, context, image)
+                    .unwrap_or_else(|| Self::zero_sized_invalid_image(info.node)),
             );
         }
         None

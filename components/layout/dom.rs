@@ -667,7 +667,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                 self.pseudo_element_chain().is_empty(),
                 "Shouldn't try to rebuild box tree from a pseudo-element"
             );
-            Contents::for_element(info.node, layout_context)
+            Contents::for_element(&info, layout_context)
         };
         let rebuilt = match layout_box {
             LayoutBox::DisplayContents(..) => false,

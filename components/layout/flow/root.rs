@@ -136,7 +136,7 @@ fn construct_for_root_element(
         Display::GeneratingBox(display_generating_box) => display_generating_box.display_inside(),
     };
 
-    let contents = Contents::for_element(root_element, context);
+    let contents = Contents::for_element(&info, context);
 
     let propagated_data = PropagatedBoxTreeData::default();
     let root_box = if box_style.position.is_absolutely_positioned() {

@@ -119,7 +119,7 @@ impl IndependentFormattingContext {
         layout_context: &LayoutContext,
         node_and_style_info: &NodeAndStyleInfo,
     ) {
-        let contents = Contents::for_element(node_and_style_info.node, layout_context);
+        let contents = Contents::for_element(node_and_style_info, layout_context);
         let display = match Display::from(node_and_style_info.style.get_box().display) {
             Display::None | Display::Contents => {
                 unreachable!("Should never try to rebuild IndependentFormattingContext with no box")

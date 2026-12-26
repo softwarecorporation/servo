@@ -142,7 +142,7 @@ fn traverse_element<'dom>(
     match Display::from(info.style.get_box().display) {
         Display::None => {},
         Display::Contents => {
-            if ReplacedContents::for_element(element, context).is_some() {
+            if ReplacedContents::for_element(&info, context).is_some() {
                 // `display: content` on a replaced element computes to `display: none`
                 // <https://drafts.csswg.org/css-display-3/#valdef-display-contents>
                 element.unset_all_boxes()
@@ -159,7 +159,7 @@ fn traverse_element<'dom>(
             }
         },
         Display::GeneratingBox(display) => {
-            let contents = Contents::for_element(element, context);
+            let contents = Contents::for_element(&info, context);
             let display = display.used_value_for_contents(&contents);
             let box_slot = element.box_slot();
             handler.handle_element(&info, display, contents, box_slot);
@@ -250,22 +250,21 @@ impl Contents {
         matches!(self, Contents::Replaced(_))
     }
 
-    pub(crate) fn for_element(node: ServoLayoutNode<'_>, context: &LayoutContext) -> Self {
-        let is_widget = matches!(
-            node.type_id(),
+    pub(crate) fn for_element(info: &NodeAndStyleInfo<'_>, context: &LayoutContext) -> Self {
+        let replaced = match info.node.type_id() {
             Some(LayoutNodeType::Element(
                 LayoutElementType::HTMLInputElement |
                     LayoutElementType::HTMLSelectElement |
-                    LayoutElementType::HTMLTextAreaElement
-            ))
-        );
-        if is_widget {
-            Self::Widget(NonReplacedContents::OfElement)
-        } else if let Some(replaced) = ReplacedContents::for_element(node, context) {
-            Self::Replaced(replaced)
-        } else {
-            Self::NonReplaced(NonReplacedContents::OfElement)
-        }
+                    LayoutElementType::HTMLTextAreaElement,
+            )) => return Self::Widget(NonReplacedContents::OfElement),
+            // Generic elements cannot supply native media, but CSS can still
+            // replace them with an image. Reuse the style from traversal.
+            Some(LayoutNodeType::Element(LayoutElementType::Element)) => {
+                ReplacedContents::from_content_property(info, context)
+            },
+            _ => ReplacedContents::for_element(info, context),
+        };
+        replaced.map_or(Self::NonReplaced(NonReplacedContents::OfElement), Self::Replaced)
     }
 
     pub(crate) fn for_pseudo_element(contents: Vec<PseudoElementContentItem>) -> Self {
