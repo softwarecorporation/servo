@@ -28,4 +28,26 @@ test(t => {
   a.cancel();
   assert_equals(target.offsetWidth, 400);
 }, 'A paused animation reacts to parent resizing and releases geometry on cancellation');
+
+test(t => {
+  const parent = document.body.appendChild(document.createElement('section'));
+  t.add_cleanup(() => parent.remove());
+  parent.style.width = '283px';
+  const target = parent.appendChild(document.createElement('div'));
+  target.style.cssText = 'width:100px; margin-left:17px';
+  const a = target.animate({marginLeft: ['80px', 'auto']}, {duration: 1000, composite: 'add'});
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  const style = getComputedStyle(target);
+  a.currentTime = 499;
+  assert_equals(style.marginLeft, '97px');
+  a.currentTime = 500;
+  assert_equals(style.marginLeft, '183px');
+  parent.style.width = '320px';
+  assert_equals(style.marginLeft, '220px');
+  a.currentTime = 499;
+  assert_equals(style.marginLeft, '97px');
+  a.cancel();
+  assert_equals(style.marginLeft, '17px');
+}, 'An additive margin switches to live auto sizing at the midpoint');
 </script>

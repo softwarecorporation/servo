@@ -351,7 +351,7 @@ impl SampledEffect {
                 | PropertyDeclaration::MarginBlockEnd(margin)
                 | PropertyDeclaration::MarginRight(margin)
                 | PropertyDeclaration::MarginBottom(margin)
-                | PropertyDeclaration::MarginLeft(margin) if matches!(margin, Margin::LengthPercentage(_)) => {},
+                | PropertyDeclaration::MarginLeft(margin) if matches!(margin, Margin::Auto | Margin::LengthPercentage(_)) => {},
                 PropertyDeclaration::Transform(_) => {},
                 // In particular, don't resolve var() or revert against a parent
                 // masquerading as the target's underlying style.
@@ -479,7 +479,7 @@ impl SampledEffect {
                 }
                 renderable(value)
             },
-            Err(()) if list || matches!(start,
+            Err(()) if list || margin || matches!(start,
                 AnimationValue::Transform(_) | AnimationValue::Perspective(_) |
                 AnimationValue::Custom(_) | AnimationValue::Clip(_) | AnimationValue::LineHeight(_) |
                 AnimationValue::Width(_) | AnimationValue::Height(_) |
