@@ -3507,13 +3507,26 @@ impl Node {
     }
 
     fn collect_text_contents(&self, descendants: bool) -> DOMString {
-        let mut content = TextBuffer::default();
+        enum Content<'a> {
+            Empty,
+            First(&'a CharacterData),
+            Joined(TextBuffer),
+        }
+        let mut content = Content::Empty;
         // This walk neither runs script nor mutates the tree. Borrow light-DOM
         // links from the live root instead of rooting every intermediate node.
         let mut next = self.first_child.if_is_some(|child| child);
         while let Some(mut node) = next {
             if let Some(text) = node.downcast::<Text>() {
-                text.upcast::<CharacterData>().append_to(&mut content);
+                let data = text.upcast::<CharacterData>();
+                match &mut content {
+                    Content::Joined(buffer) => data.append_to(buffer),
+                    _ if data.data().is_empty() => {},
+                    Content::Empty => content = Content::First(data),
+                    Content::First(first) => {
+                        content = Content::Joined(TextBuffer::from_pair(first, data));
+                    },
+                }
             } else if descendants && let Some(child) = node.first_child.if_is_some(|child| child) {
                 next = Some(child);
                 continue;
@@ -3528,7 +3541,11 @@ impl Node {
                 next = node.next_sibling.if_is_some(|sibling| sibling);
             }
         }
-        content.into_dom_string()
+        match content {
+            Content::Empty => DOMString::new(),
+            Content::First(data) => data.Data(),
+            Content::Joined(buffer) => buffer.into_dom_string(),
+        }
     }
 
     /// <https://dom.spec.whatwg.org/#string-replace-all>

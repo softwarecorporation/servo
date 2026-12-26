@@ -65,6 +65,25 @@ impl Default for TextBuffer {
 }
 
 impl TextBuffer {
+    pub(crate) fn from_pair(first: &CharacterData, second: &CharacterData) -> Self {
+        let mut buffer = if first.unpaired_units().is_some() || second.unpaired_units().is_some() {
+            // Use a known code-unit count without scanning either string for length.
+            // For uncached UTF-8 the byte length is an upper bound.
+            let units = |node: &CharacterData| match &*node.data.borrow() {
+                TextData::Unpaired(data) => data.units.len(),
+                TextData::Utf8(s) => node.utf16_length.get().map_or(s.len(), |n| n as usize),
+            };
+            Self::Wide(Vec::with_capacity(units(first) + units(second)))
+        } else {
+            let mut text = String::new();
+            text.reserve(first.data().len() + second.data().len());
+            Self::Utf8(text)
+        };
+        first.append_to(&mut buffer);
+        second.append_to(&mut buffer);
+        buffer
+    }
+
     fn push_str(&mut self, text: &str) {
         match self {
             Self::Utf8(s) => s.push_str(text),
