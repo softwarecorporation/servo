@@ -46,4 +46,45 @@ test(t => {
   child.className = 'cold';
   assert_equals(child.offsetHeight, 0);
 }, 'Slotted elements pick up detached mutations and still invalidate while connected');
+
+promise_test(async t => {
+  const parent = document.createElement('div');
+  const branch = parent.appendChild(document.createElement('span'));
+  const leaf = branch.appendChild(document.createElement('i'));
+  leaf.id = 'old';
+  const batches = [];
+  const observer = new MutationObserver(records => {
+    batches.push(records.map(record => record.oldValue));
+    leaf.id = 'inside-callback';
+  });
+  t.add_cleanup(() => observer.disconnect());
+  observer.observe(parent, {subtree: true, attributeOldValue: true});
+  parent.replaceChildren();
+  leaf.remove();
+  leaf.id = 'new';
+  await Promise.resolve();
+  assert_equals(batches.length, 1);
+  assert_array_equals(batches[0], ['old']);
+  assert_equals(leaf.id, 'inside-callback');
+  assert_array_equals(observer.takeRecords(), []);
+}, 'Removed descendants stay observed until delivery, including across a second removal');
+
+test(t => {
+  const parent = document.createElement('div');
+  const branch = parent.appendChild(document.createElement('span'));
+  const leaf = branch.appendChild(document.createElement('i'));
+  const observer = new MutationObserver(() => {});
+  t.add_cleanup(() => observer.disconnect());
+  observer.observe(parent, {subtree: true, attributeFilter: ['id']});
+  observer.observe(branch, {subtree: true, attributeFilter: ['title']});
+  branch.remove();
+  leaf.remove();
+  observer.observe(parent, {childList: true});
+  leaf.id = 'ignored';
+  leaf.title = 'kept';
+  assert_array_equals(observer.takeRecords().map(record => record.attributeName), ['title']);
+  observer.disconnect();
+  leaf.title = 'ignored';
+  assert_array_equals(observer.takeRecords(), []);
+}, 'Replacing one registration preserves detached observations from a different source');
 </script>

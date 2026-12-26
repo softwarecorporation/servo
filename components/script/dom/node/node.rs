@@ -3182,7 +3182,8 @@ impl Node {
             node.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Force);
         }
 
-        // TODO: Step 15. transient registered observers
+        // Step 15 also applies when the caller queues a combined childList record.
+        MutationObserver::register_transients(parent, node);
 
         // Step 16.
         if let SuppressObserver::Unsuppressed = suppress_observers {

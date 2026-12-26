@@ -37,6 +37,7 @@ pub(crate) struct MutationObserver {
     pending: Cell<bool>,
     creation_index: u64,
     node_list: DomRefCell<Vec<Dom<Node>>>,
+    transient_nodes: DomRefCell<Vec<Dom<Node>>>,
 }
 
 pub(crate) enum Mutation<'a> {
@@ -61,9 +62,11 @@ pub(crate) enum Mutation<'a> {
 pub(crate) struct RegisteredObserver {
     pub(crate) observer: Dom<MutationObserver>,
     options: ObserverOptions,
+    // The original observe() target, even after another removal inside a detached tree.
+    transient_source: Option<Dom<Node>>,
 }
 
-#[derive(JSTraceable, MallocSizeOf)]
+#[derive(Clone, JSTraceable, MallocSizeOf)]
 pub(crate) struct ObserverOptions {
     attribute_old_value: bool,
     attributes: bool,
@@ -71,7 +74,9 @@ pub(crate) struct ObserverOptions {
     character_data_old_value: bool,
     child_list: bool,
     subtree: bool,
-    attribute_filter: Option<Vec<DOMString>>,
+    // Transient registrations share the filter snapshot until delivery.
+    #[conditional_malloc_size_of]
+    attribute_filter: Option<Rc<Vec<DOMString>>>,
 }
 
 impl MutationObserver {
@@ -93,7 +98,58 @@ impl MutationObserver {
             pending: Cell::new(false),
             creation_index: ScriptThread::mutation_observers().allocate_creation_index(),
             node_list: DomRefCell::new(vec![]),
+            transient_nodes: DomRefCell::new(vec![]),
         }
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-remove step 15
+    pub(crate) fn register_transients(parent: &Node, removed: &Node) {
+        let observers = ScriptThread::mutation_observers();
+        if observers.registrations.get() == 0 {
+            return;
+        }
+        let mut added = false;
+        let cx = GlobalScope::get_cx();
+        for ancestor in parent.inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No) {
+            let Some(list) = ancestor.registered_mutation_observers() else {
+                continue;
+            };
+            for entry in list.iter().filter(|entry| entry.options.subtree) {
+                let source = entry.transient_source.as_deref().unwrap_or(&**ancestor);
+                let mut registrations = removed.registered_mutation_observers_mut();
+                if registrations.iter().any(|r| {
+                    r.observer == entry.observer && r.transient_source.as_deref() == Some(source)
+                }) {
+                    continue;
+                }
+                let observer = &*entry.observer;
+                if !registrations.iter().any(|r| r.observer == observer && r.transient_source.is_some()) {
+                    observer.transient_nodes.borrow_mut().push(Dom::from_ref(removed));
+                }
+                registrations.push(RegisteredObserver {
+                    observer: entry.observer.clone(),
+                    options: entry.options.clone(),
+                    transient_source: Some(Dom::from_ref(source)),
+                });
+                observers.add_mutation_observer(observer);
+                added = true;
+            }
+        }
+        // Even an attributes-only observer needs cleanup without a childList record.
+        if added {
+            observers.queue_mutation_observer_microtask();
+        }
+    }
+
+    pub(crate) fn clear_transients(&self, source: Option<&Node>) {
+        self.transient_nodes.borrow_mut().retain(|node| {
+            let mut registrations = node.registered_mutation_observers_mut();
+            registrations.retain(|r| {
+                r.observer != self || r.transient_source.is_none() ||
+                    (source.is_some() && r.transient_source.as_deref() != source)
+            });
+            registrations.iter().any(|r| r.observer == self && r.transient_source.is_some())
+        });
     }
 
     pub(crate) fn creation_index(&self) -> u64 {
@@ -276,7 +332,6 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
 
     /// <https://dom.spec.whatwg.org/#dom-mutationobserver-observe>
     fn Observe(&self, target: &Node, options: &MutationObserverInit) -> Fallible<()> {
-        let attribute_filter = options.attributeFilter.clone();
         let attribute_old_value = options.attributeOldValue.unwrap_or(false);
         let mut attributes = options.attributes.unwrap_or(false);
         let mut character_data = options.characterData.unwrap_or(false);
@@ -325,13 +380,13 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
         }
 
         // Step 7
+        let attribute_filter = options.attributeFilter.clone().map(Rc::new);
         let add_new_observer = {
             let mut replaced = false;
             for registered in &mut *target.registered_mutation_observers_mut() {
-                if !std::ptr::eq(&*registered.observer, self) {
+                if registered.transient_source.is_some() || registered.observer != self {
                     continue;
                 }
-                // TODO: remove matching transient registered observers
                 registered.options.attribute_old_value = attribute_old_value;
                 registered.options.attributes = attributes;
                 registered.options.character_data = character_data;
@@ -351,6 +406,7 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
         if add_new_observer {
             target.add_mutation_observer(RegisteredObserver {
                 observer: Dom::from_ref(self),
+                transient_source: None,
                 options: ObserverOptions {
                     attributes,
                     attribute_old_value,
@@ -365,6 +421,10 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
             self.node_list.borrow_mut().push(Dom::from_ref(target));
             let observers = ScriptThread::mutation_observers();
             observers.registrations.set(observers.registrations.get() + 1);
+        } else {
+            // Only a replaced registration can have transients. Release the target's
+            // registration borrow first: it may itself carry another source's transient.
+            self.clear_transients(Some(target));
         }
 
         Ok(())
@@ -385,6 +445,7 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
     /// <https://dom.spec.whatwg.org/#dom-mutationobserver-disconnect>
     fn Disconnect(&self) {
         // Step 1
+        self.clear_transients(None);
         let mut nodes = self.node_list.borrow_mut();
         let observers = ScriptThread::mutation_observers();
         observers.registrations.set(observers.registrations.get() - nodes.len());
