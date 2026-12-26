@@ -59,7 +59,7 @@ impl Keyframes {
             for declaration in frame.declarations.declarations() {
                 if let PropertyDeclarationId::Longhand(id) = declaration.id() {
                     properties.insert(id);
-                    needs_target_style |= id.is_logical();
+                    needs_target_style |= id.is_logical() || border_or_outline_length(id);
                     if entries.len() >= 32 {
                         *counts.entry(id).or_insert(0usize) += 1;
                     }
@@ -151,7 +151,7 @@ impl SampledEffect {
         }
         let device = shared.stylist.device();
         let initial = device.default_computed_values();
-        // Only font-dependent tracks need the target's own unanimated font.
+        // Resolve dependent tracks against the target's unanimated style.
         let base = if self.frames.needs_target_style {
             base_style()
         } else {
@@ -207,6 +207,7 @@ impl SampledEffect {
             .chain(end.iter().filter(|f| f.declarations.contains(id))).peekable();
         // A missing boundary is a neutral additive keyframe with linear easing.
         let opacity = id == PropertyDeclarationId::Longhand(LonghandId::Opacity);
+        let caret = id == PropertyDeclarationId::Longhand(LonghandId::CaretColor);
         // Stylo repeats position layers and pads shadow lists even at exact endpoints.
         let list = matches!(id, PropertyDeclarationId::Longhand(
             LonghandId::Filter | LonghandId::BoxShadow | LonghandId::TextShadow |
@@ -219,11 +220,15 @@ impl SampledEffect {
         let margin = matches!(physical, PropertyDeclarationId::Longhand(
             LonghandId::MarginTop | LonghandId::MarginBottom | LonghandId::MarginLeft | LonghandId::MarginRight
         ));
-        let geometry = margin || matches!(physical, PropertyDeclarationId::Longhand(
+        let edge = matches!(physical, PropertyDeclarationId::Longhand(id) if border_or_outline_length(id));
+        let geometry = margin || edge || matches!(physical, PropertyDeclarationId::Longhand(
             LonghandId::Width | LonghandId::Height | LonghandId::Transform |
             LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
         ));
-        let neutral = opacity || list || geometry || matches!(id,
+        let additive = opacity || caret || margin || edge ||
+            physical == PropertyDeclarationId::Longhand(LonghandId::Transform);
+        let accepts_wide_keywords = opacity || caret || list || geometry;
+        let neutral = accepts_wide_keywords || matches!(id,
             PropertyDeclarationId::Custom(_) |
             PropertyDeclarationId::Longhand(LonghandId::Visibility | LonghandId::FontStyle)
         );
@@ -266,14 +271,16 @@ impl SampledEffect {
                 Composite::Accumulate => CompositeOperation::Accumulate,
             };
             let replace = composite == CompositeOperation::Replace;
-            if !replace && !opacity && !margin && physical != PropertyDeclarationId::Longhand(LonghandId::Transform) {
+            if !replace && !additive {
                 return None;
             }
             match declaration {
-                PropertyDeclaration::CSSWideKeyword(keyword) if (opacity || list || geometry) && matches!(keyword.keyword,
+                PropertyDeclaration::CSSWideKeyword(keyword) if accepts_wide_keywords && matches!(keyword.keyword,
                     CSSWideKeyword::Initial | CSSWideKeyword::Inherit | CSSWideKeyword::Unset) => {},
-                PropertyDeclaration::WithVariables(_) if opacity || margin => {},
+                PropertyDeclaration::WithVariables(_) if opacity || caret || margin || edge => {},
                 PropertyDeclaration::CSSWideKeyword(_) | PropertyDeclaration::WithVariables(_) => return None,
+                _ if edge => {},
+                PropertyDeclaration::CaretColor(_) => {},
                 PropertyDeclaration::FlexBasis(basis) if matches!(&**basis,
                     FlexBasis::Content | FlexBasis::Size(Size::Auto | Size::MinContent | Size::MaxContent |
                         Size::FitContent | Size::Stretch | Size::LengthPercentage(_))) => {},
@@ -459,11 +466,19 @@ impl SampledEffect {
                 AnimationValue::Custom(_) | AnimationValue::Clip(_) | AnimationValue::LineHeight(_) |
                 AnimationValue::Width(_) | AnimationValue::Height(_) |
                 AnimationValue::FlexBasis(_) | AnimationValue::ColumnGap(_) | AnimationValue::RowGap(_) |
-                AnimationValue::Visibility(_) | AnimationValue::FontStyle(_)
+                AnimationValue::Visibility(_) | AnimationValue::FontStyle(_) | AnimationValue::CaretColor(_)
             ) => Some(if progress < 0.5 { start } else { end }),
             Err(()) => None,
         }
     }
+}
+
+fn border_or_outline_length(id: LonghandId) -> bool {
+    matches!(id,
+        LonghandId::BorderTopWidth | LonghandId::BorderRightWidth |
+        LonghandId::BorderBottomWidth | LonghandId::BorderLeftWidth |
+        LonghandId::BorderSpacing | LonghandId::OutlineWidth | LonghandId::OutlineOffset
+    )
 }
 
 fn absolute(value: &Length) -> bool {
