@@ -4915,6 +4915,16 @@ class CGMemberJITInfo(CGThing):
                             and not any(self.member.getExtendedAttribute(key) for key in
                                         ("PutForwards", "Replaceable", "LegacyLenientSetter")))
             stringArgument = "Some(0)" if stringSetter else "None"
+            # Function.length counts required arguments only. Include optional
+            # slots and all overloads, but never truncate a variadic signature.
+            maxArguments = "None"
+            if opType == "Getter":
+                maxArguments = "Some(0)"
+            elif opType == "Setter":
+                maxArguments = "Some(1)"
+            elif opType == "Method" and not any(
+                    arg.variadic for _, params in self.member.signatures() for arg in params):
+                maxArguments = f"Some({self.member.maxArgCount})"
             # A string must reach DOMString conversion in its original slot.
             # Interface unions only test objects first. Overloads, defaults and
             # nullable branches could inspect the placeholder instead.
@@ -4935,6 +4945,7 @@ class CGMemberJITInfo(CGThing):
                     __bindgen_anon_1: JSJitInfo__bindgen_ty_1 {
                         ${opKind}: ${opValue},
                         dom_string_argument: ${stringArgument},
+                        max_arguments: ${maxArguments},
                         ..Default::default()
                     },
                     __bindgen_anon_2: JSJitInfo__bindgen_ty_2 {
@@ -4960,6 +4971,7 @@ class CGMemberJITInfo(CGThing):
                 """,
                 opValue=f"Some({CGDictionary.makeMemberName(opName)}::<D>)",
                 stringArgument=stringArgument,
+                maxArguments=maxArguments,
                 name=self.descriptor.name,
                 depth=str(self.descriptor.interface.inheritanceDepth()),
                 opType=opType,

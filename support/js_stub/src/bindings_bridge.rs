@@ -383,9 +383,8 @@ fn binding_callback(
     // calls can enter another realm before the outer callback returns.
     let previous = ACTIVE_BINDING.replace((callee, info));
     // SAFETY: generated binding metadata is static, or null for plain callbacks.
-    let string_argument = unsafe { info.as_ref() }
-        .and_then(|info| info.__bindgen_anon_1.dom_string_argument);
-    invoke_native(scope, args, rv, op, callee, None, string_argument);
+    let binding = unsafe { info.as_ref() }.map(|info| &info.__bindgen_anon_1);
+    invoke_native(scope, args, rv, op, callee, None, binding);
     ACTIVE_BINDING.set(previous);
 }
 
@@ -620,7 +619,7 @@ fn invoke_native(
     op: Native,
     callee: *mut jsapi::JSObject,
     construct: Option<Native>,
-    string_argument: Option<u8>,
+    binding: Option<&jsapi::JSJitInfo__bindgen_ty_1>,
 ) {
     let constructing = args.is_construct_call();
     let receiver = if constructing {
@@ -634,6 +633,10 @@ fn invoke_native(
         jsapi::JSVal::from_object(this)
     };
     let argc = args.length() as usize;
+    // Converting an ignored extra argument can permanently root its object.
+    let argc = binding.and_then(|info| info.max_arguments)
+        .map_or(argc, |max| argc.min(usize::from(max)));
+    let string_argument = binding.and_then(|info| info.dom_string_argument);
     let len = 2 + argc + usize::from(constructing);
     // Callee, receiver and up to six arguments (e.g. canvas setTransform).
     let mut inline = [jsapi::JSVal::undefined(); 8];
