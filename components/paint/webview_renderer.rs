@@ -191,6 +191,9 @@ impl WebViewRenderer {
             return false;
         }
         self.hidden = new_value;
+        let _ = self.embedder_to_constellation_sender.send(
+            EmbedderToConstellationMessage::SetWebViewHidden(self.id, new_value),
+        );
         self.update_animation_state();
         true
     }

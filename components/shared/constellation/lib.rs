@@ -55,6 +55,8 @@ pub enum EmbedderToConstellationMessage {
     ChangeViewportDetails(WebViewId, ViewportDetails, WindowSizeType),
     /// Inform the constellation of a theme change.
     ThemeChange(WebViewId, Theme),
+    /// The embedder showed or hid this WebView, independently of timer throttling.
+    SetWebViewHidden(WebViewId, bool),
     /// Requests that the constellation instruct script/layout to try to layout again and tick
     /// animations.
     TickAnimation(Vec<WebViewId>),

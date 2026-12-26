@@ -633,6 +633,8 @@ pub(crate) struct Document {
     fonts: MutNullableDom<FontFaceSet>,
     /// <https://html.spec.whatwg.org/multipage/#visibility-state>
     visibility_state: Cell<DocumentVisibilityState>,
+    /// Retain the host state while an inactive document is hidden by pagehide.
+    webview_hidden: Cell<bool>,
     /// <https://www.iana.org/assignments/http-status-codes/http-status-codes.xhtml>
     status_code: Option<u16>,
     /// <https://html.spec.whatwg.org/multipage/#is-initial-about:blank>
@@ -1053,8 +1055,8 @@ impl Document {
                 }
                 // Step 4.6.2 Set document's page showing flag to true.
                 document.page_showing.set(true);
-                // Step 4.6.3 Update the visibility state of document to "visible".
-                document.update_visibility_state(cx, DocumentVisibilityState::Visible);
+                // Restore the containing WebView's visibility before pageshow.
+                document.update_visibility_state(cx, document.webview_visibility());
                 // Step 4.6.4 Fire a page transition event named pageshow at document's relevant
                 // global object with true.
                 PageTransitionEvent::fire(cx, window, atom!("pageshow"), true);
@@ -2338,7 +2340,12 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/#unload-a-document
-    pub(crate) fn unload(&self, cx: &mut JSContext, recursive_flag: bool) {
+    pub(crate) fn unload(&self, cx: &mut JSContext) {
+        // A local frame may already have unloaded synchronously before its
+        // WindowProxy changed. A restored document can show and hide again.
+        if self.fired_unload.get() && !self.page_showing.get() {
+            return;
+        }
         // TODO: Step 1, increase the event loop's termination nesting level by 1.
         // Step 2
         self.incr_ignore_opens_during_unload_counter();
@@ -2374,17 +2381,21 @@ impl Document {
         // TODO: Step 8, decrease the event loop's termination nesting level by 1.
 
         // Step 13
-        if !recursive_flag {
-            // `unload` might cause futher modifications to the DOM so collecting here prevents
-            // a double borrow if the `IFrameCollection` needs to be validated again.
-            let iframes: Vec<_> = self.iframes().iter().collect();
-            for iframe in &iframes {
-                // TODO: handle the case of cross origin iframes.
-                let document = iframe.owner_document();
-                document.unload(cx, true);
-                if !document.salvageable() {
-                    self.salvageable.set(false);
-                }
+        // Release the collection borrow before child handlers can mutate the tree.
+        // TODO: handle cross-origin iframes.
+        let children: Vec<_> = self
+            .iframes()
+            .iter()
+            .filter_map(|iframe| iframe.GetContentDocument())
+            .collect();
+        for child in children {
+            if !child.fired_unload.get() && !child.is_prompting_or_unloading() &&
+                child.window().is_alive() && child.window().undiscarded_window_proxy().is_some()
+            {
+                child.unload(cx);
+            }
+            if !child.salvageable() {
+                self.salvageable.set(false);
             }
         }
 
@@ -2519,6 +2530,9 @@ impl Document {
                 );
                 load_event.set_trusted(true);
                 debug!("About to dispatch load for {:?}", document.url());
+                // Run step 9.10 before dispatch: a load handler can synchronously
+                // remove its iframe, and unload must hide the document in that case.
+                document.page_showing.set(true);
                 window.dispatch_event_with_target_override(cx, &load_event);
 
                 // Step 9.6. Invoke WebDriver BiDi load complete with the Document's browsing context,
@@ -2532,17 +2546,18 @@ impl Document {
                 // Step 9.8. Set the Document's load timing info's load event end time to the current high resolution time given window.
                 update_with_current_instant(&document.navigation_timing.load_event_end);
 
-                // Step 9.9. Assert: Document's page showing is false.
-                // TODO: Adding this assert fails a lot of tests
-
-                // Step 9.10. Set the Document's page showing to true.
-                document.page_showing.set(true);
+                // Unload clears the flag. Do not show or finish a removed document.
+                if !document.page_showing.get() || document.browsing_context().is_none() {
+                    return;
+                }
 
                 // Step 9.11. Fire a page transition event named pageshow at window with false.
                 PageTransitionEvent::fire(cx, window, atom!("pageshow"), false);
 
                 // Step 9.12. Completely finish loading the Document.
-                document.completely_finish_loading();
+                if document.browsing_context().is_some() {
+                    document.completely_finish_loading();
+                }
 
                 // Step 9.13. Queue the navigation timing entry for the Document.
                 // TODO
@@ -2572,7 +2587,24 @@ impl Document {
         self.completely_loaded.get()
     }
 
-    pub(crate) fn start_the_end_loading_phase(&self) {
+    pub(crate) fn start_the_end_loading_phase(&self, cx: &mut JSContext) {
+        // The initial iframe document is populated during browsing context creation,
+        // before the synchronous iframe load. A later navigation can use the same URL.
+        if self.is_initial_about_blank() &&
+            let Some(proxy) = self.window().undiscarded_window_proxy() &&
+            let Some(frame) = proxy.frame_element().and_then(Element::downcast::<HTMLIFrameElement>) &&
+            frame.is_pending_pipeline(self.pipeline_id()) &&
+            frame.is_initial_blank_document()
+        {
+            self.current_the_end_loading_phase.set(TheEndLoadingPhase::Done);
+            self.loader.borrow_mut().inhibit_events();
+            self.set_ready_state(cx, DocumentReadyState::Complete);
+            // Removal in the iframe load handler must hide this document on unload.
+            self.page_showing.set(true);
+            self.completely_finish_loading();
+            return;
+        }
+
         self.current_the_end_loading_phase
             .set(TheEndLoadingPhase::ProcessingDeferredScripts);
     }
@@ -4191,6 +4223,7 @@ impl Document {
             resize_observers: Default::default(),
             fonts: Default::default(),
             visibility_state: Cell::new(DocumentVisibilityState::Hidden),
+            webview_hidden: Cell::new(true),
             status_code,
             is_initial_about_blank: Cell::new(is_initial_about_blank),
             allow_declarative_shadow_roots: Cell::new(allow_declarative_shadow_roots),
@@ -5403,6 +5436,44 @@ impl Document {
         *self.declarative_refresh.borrow_mut() = Some(refresh);
     }
 
+    pub(crate) fn webview_hidden(&self) -> bool {
+        self.webview_hidden.get()
+    }
+
+    fn webview_visibility(&self) -> DocumentVisibilityState {
+        if self.webview_hidden() {
+            DocumentVisibilityState::Hidden
+        } else {
+            DocumentVisibilityState::Visible
+        }
+    }
+
+    /// Initial visibility is observable by parser scripts, without a change event.
+    pub(crate) fn initialize_visibility(&self, cx: &mut JSContext, hidden: bool) {
+        self.webview_hidden.set(hidden);
+        self.visibility_state.set(self.webview_visibility());
+        self.queue_visibility_entry(cx, self.window.Performance().time_origin());
+    }
+
+    pub(crate) fn set_webview_hidden(&self, cx: &mut JSContext, hidden: bool) {
+        self.webview_hidden.set(hidden);
+        if self.is_fully_active() && !self.fired_unload.get() {
+            self.update_visibility_state(cx, self.webview_visibility());
+        }
+    }
+
+    fn queue_visibility_entry(&self, cx: &mut JSContext, timestamp: CrossProcessInstant) {
+        let entry = VisibilityStateEntry::new(
+            &self.global(),
+            self.visibility_state.get(),
+            timestamp,
+            CanGc::from_cx(cx),
+        );
+        self.window
+            .Performance()
+            .queue_entry(entry.upcast::<PerformanceEntry>());
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#visibility-state>
     fn update_visibility_state(
         &self,
@@ -5417,15 +5488,7 @@ impl Document {
         self.visibility_state.set(visibility_state);
         // Step 3 Queue a new VisibilityStateEntry whose visibility state is visibilityState and whose timestamp is
         // the current high resolution time given document's relevant global object.
-        let entry = VisibilityStateEntry::new(
-            &self.global(),
-            visibility_state,
-            CrossProcessInstant::now(),
-            CanGc::from_cx(cx),
-        );
-        self.window
-            .Performance()
-            .queue_entry(entry.upcast::<PerformanceEntry>());
+        self.queue_visibility_entry(cx, CrossProcessInstant::now());
 
         // Step 4 Run the screen orientation change steps with document.
         // TODO ScreenOrientation hasn't implemented yet
@@ -6992,6 +7055,13 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         readystatechange,
         GetOnreadystatechange,
         SetOnreadystatechange
+    );
+
+    // https://html.spec.whatwg.org/multipage/#handler-onvisibilitychange
+    event_handler!(
+        visibilitychange,
+        GetOnvisibilitychange,
+        SetOnvisibilitychange
     );
 
     /// <https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint>

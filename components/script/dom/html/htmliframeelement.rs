@@ -337,6 +337,7 @@ impl HTMLIFrameElement {
                     load_data,
                     viewport_details,
                     user_content_manager_id: None,
+                    webview_hidden: self.owner_document().webview_hidden(),
                     theme: window.theme(),
                     target_snapshot_params,
                 };
@@ -613,12 +614,7 @@ impl HTMLIFrameElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#create-a-new-child-navigable>
-    /// Synchronously create a new browsing context(This is not a navigation).
-    /// The pipeline started here should remain unnoticeable to script, but this is not easy
-    /// to refactor because it appears other features have come to rely on the current behavior.
-    /// For now only the iframe load event steps are skipped in some cases for this initial document,
-    /// and we still fire load and pageshow events as part of `maybe_queue_document_completion`.
-    /// Also, some controversy spec-wise remains: <https://github.com/whatwg/html/issues/4965>
+    /// Synchronously create a browsing context before processing iframe attributes.
     fn create_nested_browsing_context(&self, cx: &mut JSContext) {
         let url = ServoUrl::parse("about:blank").unwrap();
         let document = self.owner_document();
@@ -674,17 +670,25 @@ impl HTMLIFrameElement {
         reason: UpdatePipelineIdReason,
         cx: &mut JSContext,
     ) -> bool {
+        match reason {
+            UpdatePipelineIdReason::StartTraversalReload => {
+                self.pending_pipeline_id.set(Some(new_pipeline_id));
+                return false;
+            },
+            UpdatePipelineIdReason::Traversal => {
+                self.pending_pipeline_id.set(Some(new_pipeline_id));
+            },
+            UpdatePipelineIdReason::Navigation if !self.is_pending_pipeline(new_pipeline_id) => {
+                return false;
+            },
+            UpdatePipelineIdReason::Navigation => {},
+        }
         // For all updates except the one for the initial blank document,
         // we need to set the flag back to false because the navigation is complete,
         // because the goal is to, when a navigation is pending, to skip the async load
         // steps of the initial blank document.
         if !self.is_initial_blank_document() {
             self.pending_navigation.set(false);
-        }
-        if self.pending_pipeline_id.get() != Some(new_pipeline_id) &&
-            reason == UpdatePipelineIdReason::Navigation
-        {
-            return false;
         }
 
         self.pipeline_id.set(Some(new_pipeline_id));
@@ -746,6 +750,10 @@ impl HTMLIFrameElement {
         self.pipeline_id.get()
     }
 
+    pub(crate) fn is_pending_pipeline(&self, id: PipelineId) -> bool {
+        self.pending_pipeline_id.get() == Some(id)
+    }
+
     #[inline]
     pub(crate) fn browsing_context_id(&self) -> Option<BrowsingContextId> {
         self.browsing_context_id.get()
@@ -780,7 +788,7 @@ impl HTMLIFrameElement {
     pub(crate) fn iframe_load_event_steps(&self, loaded_pipeline: PipelineId, cx: &mut JSContext) {
         // TODO(#9592): assert that the load blocker is present at all times when we
         //              can guarantee that it's created for the case of iframe.reload().
-        if Some(loaded_pipeline) != self.pending_pipeline_id.get() {
+        if !self.is_pending_pipeline(loaded_pipeline) {
             return;
         }
 
@@ -941,7 +949,26 @@ impl HTMLIFrameElement {
             return;
         };
         if let Some(exited_document) = ScriptThread::find_document(pipeline_id) {
-            exited_document.destroy_document_and_its_descendants(cx);
+            // Unbinding runs under the parent's script/layout blocker. Run before
+            // removal returns, but only once the tree and iframe list are stable.
+            // A handler can reinsert this element with an entirely new document.
+            self.owner_document().add_delayed_task(
+                task!(UnloadRemovedFrame: |cx, exited_document: DomRoot<Document>| {
+                    let window = exited_document.window();
+                    let live = || window.is_alive() && window.undiscarded_window_proxy().is_some();
+                    if !live() {
+                        return;
+                    }
+                    if exited_document.is_fully_active() &&
+                        !exited_document.is_prompting_or_unloading()
+                    {
+                        exited_document.unload(cx);
+                    }
+                    if live() {
+                        exited_document.destroy_document_and_its_descendants(cx);
+                    }
+                }),
+            );
         }
 
         // Step 6. Let parentDocState be container's node navigable's active session history entry's document state.

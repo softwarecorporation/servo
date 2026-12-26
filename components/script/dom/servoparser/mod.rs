@@ -798,7 +798,7 @@ impl ServoParser {
         // Step 4. Pop all the nodes off the stack of open elements.
         self.document.set_current_parser(None);
         // Step 5. While the list of scripts that will execute when the document has finished parsing is not empty:
-        self.document.start_the_end_loading_phase();
+        self.document.start_the_end_loading_phase(cx);
         let url = self.tokenizer.url().clone();
         self.document.finish_load(LoadType::PageSource(url), cx);
 

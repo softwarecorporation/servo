@@ -79,6 +79,8 @@ pub struct NewPipelineInfo {
     pub user_content_manager_id: Option<UserContentManagerId>,
     /// The [`Theme`] of the new layout.
     pub theme: Theme,
+    /// Visibility of the containing WebView at pipeline creation.
+    pub webview_hidden: bool,
     /// A snapshot of the navigation parameters of the target of this navigation.
     pub target_snapshot_params: TargetSnapshotParams,
 }
@@ -144,6 +146,8 @@ pub enum UpdatePipelineIdReason {
     Navigation,
     /// The pipeline id is being updated due to a history traversal.
     Traversal,
+    /// A discarded history entry is loading. Keep the outgoing document active until commit.
+    StartTraversalReload,
 }
 
 /// Messages sent to the `ScriptThread` event loop from the `Constellation`, `Paint`, and (for
@@ -162,6 +166,8 @@ pub enum ScriptThreadMessage {
     Resize(PipelineId, ViewportDetails, WindowSizeType),
     /// Theme changed.
     ThemeChange(PipelineId, Theme),
+    /// Update the containing WebView's visibility for this pipeline.
+    SetWebViewHidden(PipelineId, bool),
     /// Notifies script that window has been resized but to not take immediate action.
     ResizeInactive(PipelineId, ViewportDetails),
     /// Window switched from fullscreen mode.

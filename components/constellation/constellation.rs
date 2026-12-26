@@ -1028,14 +1028,12 @@ where
         }
 
         debug!("Creating new pipeline ({new_pipeline_id:?}) in {browsing_context_id}");
-        let Some(theme) = self
-            .webviews
-            .get(&webview_id)
-            .map(ConstellationWebView::theme)
-        else {
+        let Some(webview) = self.webviews.get(&webview_id) else {
             warn!("Tried to create Pipeline for uknown WebViewId: {webview_id:?}");
             return;
         };
+        let theme = webview.theme();
+        let webview_hidden = webview.hidden;
 
         let event_loop = match self.get_or_create_event_loop_for_new_pipeline(
             webview_id,
@@ -1062,6 +1060,7 @@ where
             load_data,
             viewport_details: initial_viewport_details,
             user_content_manager_id,
+            webview_hidden,
             theme,
             target_snapshot_params,
         };
@@ -1217,6 +1216,23 @@ where
             },
         );
         self.pending_changes.push(change);
+    }
+
+    /// A later navigation replaces any loads still waiting to commit in this context.
+    fn close_pending_pipelines(&mut self, browsing_context_id: BrowsingContextId) {
+        let pending: Vec<_> = self
+            .pending_changes
+            .iter()
+            .filter(|change| change.browsing_context_id == browsing_context_id)
+            .map(|change| change.new_pipeline_id)
+            .collect();
+        for pipeline_id in pending {
+            self.close_pipeline(
+                pipeline_id,
+                DiscardBrowsingContext::No,
+                ExitPipelineMode::Normal,
+            );
+        }
     }
 
     /// Handles loading pages, navigation, and granting access to `Paint`.
@@ -1474,6 +1490,17 @@ where
             },
             EmbedderToConstellationMessage::ThemeChange(webview_id, theme) => {
                 self.handle_theme_change(webview_id, theme);
+            },
+            EmbedderToConstellationMessage::SetWebViewHidden(webview_id, hidden) => {
+                if let Some(webview) = self.webviews.get_mut(&webview_id) {
+                    webview.hidden = hidden;
+                    for pipeline in self.pipelines.values().filter(|p| p.webview_id == webview_id) {
+                        let message = ScriptThreadMessage::SetWebViewHidden(pipeline.id, hidden);
+                        if let Err(error) = pipeline.event_loop.send(message) {
+                            warn!("{}: Failed to send visibility change: {error:?}", pipeline.id);
+                        }
+                    }
+                }
             },
             EmbedderToConstellationMessage::TickAnimation(webview_ids) => {
                 self.handle_tick_animation(webview_ids)
@@ -3561,6 +3588,7 @@ where
             );
         }
 
+        self.close_pending_pipelines(browsing_context_id);
         // Create the new pipeline, attached to the parent and push to pending changes
         self.new_pipeline(
             new_pipeline_id,
@@ -3956,19 +3984,7 @@ where
                 // off the pending changes. The new navigation used to be dropped
                 // here, so a page whose load never finished kept its webview from
                 // loading anything else.
-                let pending: Vec<PipelineId> = self
-                    .pending_changes
-                    .iter()
-                    .filter(|change| change.browsing_context_id == browsing_context_id)
-                    .map(|change| change.new_pipeline_id)
-                    .collect();
-                for pending_pipeline_id in pending {
-                    self.close_pipeline(
-                        pending_pipeline_id,
-                        DiscardBrowsingContext::No,
-                        ExitPipelineMode::Normal,
-                    );
-                }
+                self.close_pending_pipelines(browsing_context_id);
 
                 if self.get_activity(source_id) == DocumentActivity::Inactive {
                     // Disregard this load if the navigating pipeline is not actually
@@ -4285,6 +4301,19 @@ where
                     None => None,
                 };
                 let new_pipeline_id = PipelineId::new();
+                if let Some(parent) = parent_pipeline_id {
+                    // Unlike ordinary iframe navigation, a history reload allocates
+                    // its pipeline here. Tell the frame which response to accept.
+                    self.close_pending_pipelines(browsing_context_id);
+                    let msg = ScriptThreadMessage::UpdatePipelineId(
+                        parent,
+                        browsing_context_id,
+                        webview_id,
+                        new_pipeline_id,
+                        UpdatePipelineIdReason::StartTraversalReload,
+                    );
+                    self.send_message_to_pipeline(parent, msg, "Child traversed after closure");
+                }
                 self.new_pipeline(
                     new_pipeline_id,
                     browsing_context_id,
@@ -5709,6 +5738,19 @@ where
     // Discard the pipeline for a given document, udpdate the joint session history.
     #[servo_tracing::instrument(skip_all)]
     fn handle_discard_document(&mut self, webview_id: WebViewId, pipeline_id: PipelineId) {
+        // Replacing an entry or removing the frame may already have sent ExitPipeline.
+        if let Some(pipeline) = self.pipelines.get(&pipeline_id)
+            && !self
+                .browsing_contexts
+                .get(&pipeline.browsing_context_id)
+                .is_some_and(|context| context.pipelines.contains(&pipeline_id))
+            && !self
+                .pending_changes
+                .iter()
+                .any(|change| change.new_pipeline_id == pipeline_id)
+        {
+            return;
+        }
         let Some(load_data) = self.refresh_load_data(pipeline_id) else {
             return warn!("{}: Discarding closed pipeline", pipeline_id);
         };

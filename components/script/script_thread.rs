@@ -1428,6 +1428,14 @@ impl ScriptThread {
 
             // https://html.spec.whatwg.org/multipage/#event-loop-processing-model step 7
             match event {
+                // Register the pending id before SpawnPipeline can synchronously
+                // commit a restored about:blank or srcdoc document.
+                MixedMessage::FromConstellation(
+                    msg @ ScriptThreadMessage::UpdatePipelineId(
+                        ..,
+                        UpdatePipelineIdReason::StartTraversalReload,
+                    ),
+                ) => self.handle_msg_from_constellation(msg, cx),
                 // This has to be handled before the ResizeMsg below,
                 // otherwise the page may not have been added to the
                 // child list yet, causing the find() to fail.
@@ -1815,6 +1823,20 @@ impl ScriptThread {
             },
             ScriptThreadMessage::ThemeChange(_, theme) => {
                 self.handle_theme_change_msg(theme);
+            },
+            ScriptThreadMessage::SetWebViewHidden(id, hidden) => {
+                let document = self.documents.borrow().find_document(id);
+                if let Some(document) = document {
+                    let mut realm = enter_auto_realm(cx, &*document);
+                    document.set_webview_hidden(&mut realm, hidden);
+                } else if let Some(load) = self
+                    .incomplete_loads
+                    .borrow_mut()
+                    .iter_mut()
+                    .find(|load| load.pipeline_id == id)
+                {
+                    load.webview_hidden = hidden;
+                }
             },
             ScriptThreadMessage::GetDocumentOrigin(pipeline_id, result_sender) => {
                 self.handle_get_document_origin(pipeline_id, result_sender);
@@ -3073,7 +3095,7 @@ impl ScriptThread {
     fn handle_unload_document(&self, cx: &mut js::context::JSContext, pipeline_id: PipelineId) {
         let document = self.documents.borrow().find_document(pipeline_id);
         if let Some(document) = document {
-            document.unload(cx, false);
+            document.unload(cx);
         }
     }
 
@@ -3182,7 +3204,18 @@ impl ScriptThread {
             _ => false,
         };
 
-        if is_204_205 {
+        // A local parent can replace or detach the frame before the old
+        // pipeline's exit message arrives. Do not run the obsolete document.
+        let mut load = self.incomplete_loads.borrow_mut().remove(idx);
+        let superseded = load.parent_info.is_some_and(|parent| {
+            let documents = self.documents.borrow();
+            documents.find_document(parent).is_some()
+                && documents
+                    .find_iframe(parent, load.browsing_context_id)
+                    .is_none_or(|frame| !frame.is_pending_pipeline(pipeline_id))
+        });
+        if is_204_205 || superseded {
+            load.canceller.abort();
             // If we have an existing window that is being navigated:
             if let Some(window) = self.documents.borrow().find_window(pipeline_id) {
                 let window_proxy = window.window_proxy();
@@ -3208,8 +3241,7 @@ impl ScriptThread {
             return None;
         };
 
-        let load = self.incomplete_loads.borrow_mut().remove(idx);
-        metadata.map(|meta| self.load(meta, load, origin, cx))
+        self.load(metadata?, load, origin, cx)
     }
 
     /// Handles a request for the window title.
@@ -3267,6 +3299,19 @@ impl ScriptThread {
 
             debug!("{pipeline_id}: Clearing JavaScript runtime");
             window.clear_js_runtime();
+        } else {
+            // A superseded navigation may not even have received its headers.
+            let mut loads = self.incomplete_loads.borrow_mut();
+            if let Some(index) = loads
+                .iter()
+                .position(|load| load.pipeline_id == pipeline_id)
+            {
+                loads.swap_remove(index).canceller.abort();
+            }
+            self.incomplete_parser_contexts
+                .0
+                .borrow_mut()
+                .retain(|(id, _)| *id != pipeline_id);
         }
 
         // Prevent any further work for this Pipeline.
@@ -3428,7 +3473,7 @@ impl ScriptThread {
         incomplete: InProgressLoad,
         origin: MutableOrigin,
         cx: &mut js::context::JSContext,
-    ) -> DomRoot<ServoParser> {
+    ) -> Option<DomRoot<ServoParser>> {
         let script_to_constellation_chan = ScriptToConstellationChan {
             sender: self.senders.pipeline_to_constellation_sender.clone(),
             webview_id: incomplete.webview_id,
@@ -3667,6 +3712,13 @@ impl ScriptThread {
         }
         window.init_window_proxy(&window_proxy);
         crate::dom::bindings::utils::install_window_interfaces(cx, window.as_global_scope());
+        document.initialize_visibility(cx, incomplete.webview_hidden);
+
+        // Queue the history change before unload can send DiscardDocument for
+        // the outgoing entry. The local frame and its proxy still point to it.
+        script_to_constellation_chan
+            .send(ScriptToConstellationMessage::ActivateDocument)
+            .unwrap();
 
         // For any similar-origin iframe, ensure that the contentWindow/contentDocument
         // APIs resolve to the new window/document as soon as parsing starts.
@@ -3674,6 +3726,21 @@ impl ScriptThread {
             .frame_element()
             .and_then(|e| e.downcast::<HTMLIFrameElement>())
         {
+            if let Some(outgoing) = window_proxy.document()
+                && outgoing.pipeline_id() != incomplete.pipeline_id
+                && outgoing.is_fully_active()
+                && !outgoing.is_prompting_or_unloading()
+            {
+                // A child navigating independently of its parent reloads on
+                // traversal. Whole-page restoration still keeps its children.
+                outgoing.make_document_unsalvageable();
+                let mut realm = enter_auto_realm(cx, &*outgoing);
+                outgoing.unload(&mut realm);
+                // An event listener may have removed or reinserted the frame.
+                if !frame.is_pending_pipeline(incomplete.pipeline_id) {
+                    return None;
+                }
+            }
             let parent_pipeline = frame.global().pipeline_id();
             self.handle_update_pipeline_id(
                 parent_pipeline,
@@ -3684,15 +3751,6 @@ impl ScriptThread {
                 cx,
             );
         }
-
-        self.senders
-            .pipeline_to_constellation_sender
-            .send((
-                incomplete.webview_id,
-                incomplete.pipeline_id,
-                ScriptToConstellationMessage::ActivateDocument,
-            ))
-            .unwrap();
 
         // Notify devtools that a new script global exists.
         let incomplete_browsing_context_id: BrowsingContextId = incomplete.webview_id.into();
@@ -3740,7 +3798,7 @@ impl ScriptThread {
             window.set_throttled(true);
         }
 
-        document.get_current_parser().unwrap()
+        document.get_current_parser()
     }
 
     fn notify_devtools(
