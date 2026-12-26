@@ -26,13 +26,12 @@ use std::result::Result;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use background_hang_monitor_api::{
     BackgroundHangMonitor, BackgroundHangMonitorExitSignal, BackgroundHangMonitorRegister,
     HangAnnotation, MonitoredComponentId, MonitoredComponentType,
 };
-use chrono::{DateTime, Local};
 use crossbeam_channel::unbounded;
 use data_url::mime::Mime;
 use devtools_traits::{
@@ -47,7 +46,7 @@ use embedder_traits::{
 };
 use encoding_rs::Encoding;
 use fonts::{FontContext, SystemFontServiceProxy};
-use headers::{HeaderMapExt, LastModified, ReferrerPolicy as ReferrerPolicyHeader};
+use headers::{HeaderMapExt, ReferrerPolicy as ReferrerPolicyHeader};
 use http::header::REFRESH;
 use hyper_serde::Serde;
 use ipc_channel::router::ROUTER;
@@ -3607,13 +3606,10 @@ impl ScriptThread {
         // > or from metadata in the file system for local files.
         // > If the last modification date and time are not known,
         // > the attribute must return the current date and time in the above format.
-        let last_modified = metadata.headers.as_ref().and_then(|headers| {
-            headers.typed_get::<LastModified>().map(|tm| {
-                let tm: SystemTime = tm.into();
-                let local_time: DateTime<Local> = tm.into();
-                local_time.format("%m/%d/%Y %H:%M:%S").to_string()
-            })
-        });
+        let last_modified = metadata
+            .headers
+            .as_deref()
+            .and_then(Document::last_modified_from_headers);
 
         let loader = DocumentLoader::new_with_threads(
             self.resource_threads.clone(),

@@ -1453,6 +1453,7 @@ impl XMLHttpRequest {
             if has_no_child_nodes {
                 return None;
             }
+            temp_doc.complete_xhr_xml_document();
         }
 
         // Step 7: If charset is null, then set charset to UTF-8.
@@ -1552,6 +1553,7 @@ impl XMLHttpRequest {
         let base = wr.get_url();
         let parsed_url = base.join(&self.ResponseURL().0).ok();
         let content_type = Some(self.final_mime_type());
+        let last_modified = Document::last_modified_from_headers(&self.response_headers.borrow());
         Document::new(
             cx,
             win,
@@ -1561,7 +1563,7 @@ impl XMLHttpRequest {
             doc.origin().clone(),
             is_html_document,
             content_type,
-            None,
+            last_modified,
             DocumentActivity::Inactive,
             DocumentSource::FromParser,
             docloader,

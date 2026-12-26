@@ -11,11 +11,11 @@ use std::ops::Deref;
 use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::{Arc as StdArc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use app_units::Au;
 use bitflags::bitflags;
-use chrono::Local;
+use chrono::{DateTime, Local};
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use content_security_policy::{CspList, Policy as CspPolicy, PolicyDisposition};
 use cookie::Cookie;
@@ -27,7 +27,9 @@ use embedder_traits::{
 };
 use encoding_rs::{Encoding, UTF_8};
 use euclid::Point2D;
+use headers::{HeaderMapExt, LastModified};
 use html5ever::{LocalName, Namespace, QualName, local_name, ns};
+use http::HeaderMap;
 use hyper_serde::Serde;
 use indexmap::IndexSet;
 use js::context::{JSContext, NoGC};
@@ -1385,6 +1387,13 @@ impl Document {
             .iter()
             .find(|element| element.is::<HTMLAnchorElement>())
             .map(|element| DomRoot::from_ref(&**element))
+    }
+
+    /// XHR parses XML synchronously without a browsing context. Its document is
+    /// not yet exposed and must not report a load on the requesting window.
+    pub(crate) fn complete_xhr_xml_document(&self) {
+        debug_assert!(!self.has_browsing_context());
+        self.ready_state.set(DocumentReadyState::Complete);
     }
 
     // https://html.spec.whatwg.org/multipage/#current-document-readiness
@@ -4045,6 +4054,14 @@ pub(crate) enum HasBrowsingContext {
 }
 
 impl Document {
+    /// <https://html.spec.whatwg.org/multipage/#resource-metadata-management>
+    /// Leave unknown dates unset so the getter uses the current local time.
+    pub(crate) fn last_modified_from_headers(headers: &HeaderMap) -> Option<String> {
+        let time: SystemTime = headers.typed_get::<LastModified>()?.into();
+        let local_time: DateTime<Local> = time.into();
+        Some(local_time.format("%m/%d/%Y %H:%M:%S").to_string())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_inherited(
         window: &Window,
