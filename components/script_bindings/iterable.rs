@@ -115,9 +115,10 @@ impl<D: DomTypes, T: DomObjectIteratorWrap<D> + JSTraceable + Iterable + DomGlob
     pub fn Next(&self, cx: &mut JSContext, return_value: MutableHandleObject) -> Fallible<()> {
         let index = self.index.get();
         rooted!(&in(cx) let mut value = UndefinedValue());
-        let result = if index >= self.iterable.get_iterable_length() {
+        if index >= self.iterable.get_iterable_length() {
             dict_return(cx, return_value, true, value.handle())
         } else {
+            self.index.set(index + 1);
             match self.type_ {
                 IteratorType::Keys => {
                     self.iterable
@@ -142,9 +143,7 @@ impl<D: DomTypes, T: DomObjectIteratorWrap<D> + JSTraceable + Iterable + DomGlob
                     key_and_value_return(cx, return_value, key.handle(), value.handle())
                 },
             }
-        };
-        self.index.set(index + 1);
-        result
+        }
     }
 }
 

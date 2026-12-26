@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Default iterator index after reaching the end</title>
+<link rel="help" href="https://webidl.spec.whatwg.org/#es-iterator-prototype-object">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+for (const Interface of [URLSearchParams, FormData, Headers]) {
+  test(() => {
+    const pairs = new Interface();
+    pairs.append('a', 'first');
+    const iterator = pairs.entries();
+    assert_array_equals(iterator.next().value, ['a', 'first']);
+    assert_true(iterator.next().done);
+    assert_true(iterator.next().done);
+    pairs.append('b', 'second');
+    assert_array_equals(iterator.next().value, ['b', 'second']);
+    assert_true(iterator.next().done);
+  }, `${Interface.name}: polling at the end does not skip a later entry`);
+}
+</script>
