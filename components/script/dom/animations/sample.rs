@@ -28,7 +28,7 @@ use style::values::specified::length::NonNegativeLengthPercentageOrNormal;
 use style::values::specified::text::Spacing;
 use style::values::specified::{
     ClipRectOrAuto, Color, ColorPropertyValue, Filter, FlexBasis, Inset, Length, LengthOrAuto,
-    LengthPercentage, LetterSpacing, Margin, SimpleShadow, Size, WordSpacing,
+    LengthPercentage, LetterSpacing, Margin, MaxSize, SimpleShadow, Size, WordSpacing,
 };
 
 use crate::dom::animations::keyframeeffect::keyframe_input::{Composite, Keyframe, UnreachableKeyframe};
@@ -79,6 +79,10 @@ impl Keyframes {
                         FlexBasis::Size(Size::LengthPercentage(value)) if !independent(&value.0)),
                     PropertyDeclaration::ColumnGap(NonNegativeLengthPercentageOrNormal::LengthPercentage(value)) |
                     PropertyDeclaration::RowGap(NonNegativeLengthPercentageOrNormal::LengthPercentage(value)) |
+                    PropertyDeclaration::MinWidth(Size::LengthPercentage(value) | Size::FitContentFunction(value)) |
+                    PropertyDeclaration::MinHeight(Size::LengthPercentage(value) | Size::FitContentFunction(value)) |
+                    PropertyDeclaration::MaxWidth(MaxSize::LengthPercentage(value) | MaxSize::FitContentFunction(value)) |
+                    PropertyDeclaration::MaxHeight(MaxSize::LengthPercentage(value) | MaxSize::FitContentFunction(value)) |
                     PropertyDeclaration::Width(Size::LengthPercentage(value)) |
                     PropertyDeclaration::Height(Size::LengthPercentage(value)) => !independent(&value.0),
                     PropertyDeclaration::LetterSpacing(LetterSpacing(Spacing::Value(value))) |
@@ -223,8 +227,11 @@ impl SampledEffect {
         let margin = matches!(physical, PropertyDeclarationId::Longhand(
             LonghandId::MarginTop | LonghandId::MarginBottom | LonghandId::MarginLeft | LonghandId::MarginRight
         ));
+        let size_limit = matches!(physical, PropertyDeclarationId::Longhand(
+            LonghandId::MinWidth | LonghandId::MinHeight | LonghandId::MaxWidth | LonghandId::MaxHeight
+        ));
         let edge = matches!(physical, PropertyDeclarationId::Longhand(id) if border_or_outline_geometry(id));
-        let geometry = margin || edge || matches!(physical, PropertyDeclarationId::Longhand(
+        let geometry = margin || size_limit || edge || matches!(physical, PropertyDeclarationId::Longhand(
             LonghandId::Width | LonghandId::Height | LonghandId::Clip | LonghandId::Transform |
             LonghandId::Perspective | LonghandId::PerspectiveOrigin |
             LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
@@ -289,7 +296,7 @@ impl SampledEffect {
                     CSSWideKeyword::Initial | CSSWideKeyword::Inherit | CSSWideKeyword::Unset) => {},
                 PropertyDeclaration::WithVariables(_) if opacity || caret || margin || edge => {},
                 PropertyDeclaration::CSSWideKeyword(_) | PropertyDeclaration::WithVariables(_) => return None,
-                _ if edge => {},
+                _ if edge || size_limit => {},
                 PropertyDeclaration::CaretColor(_) => {},
                 PropertyDeclaration::FlexBasis(basis) if matches!(&**basis,
                     FlexBasis::Content | FlexBasis::Size(Size::Auto | Size::MinContent | Size::MaxContent |
@@ -494,7 +501,7 @@ impl SampledEffect {
                 }
                 renderable(value)
             },
-            Err(()) if list || margin || matches!(start,
+            Err(()) if list || margin || size_limit || matches!(start,
                 AnimationValue::Transform(_) | AnimationValue::Perspective(_) |
                 AnimationValue::Custom(_) | AnimationValue::Clip(_) | AnimationValue::LineHeight(_) |
                 AnimationValue::Width(_) | AnimationValue::Height(_) |
