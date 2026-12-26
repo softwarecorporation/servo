@@ -25,4 +25,19 @@ test(() => {
     assert_array_equals(offsets(), [0, 0.25, 1]);
   }
 }, 'An invalid update preserves the previous property-indexed offsets');
+
+test(() => {
+  const effect = new KeyframeEffect(null, [{offset: '0.1'}, {offset: 0.1}]);
+  assert_array_equals(effect.getKeyframes().map(f => f.offset), [0.1, 0.1]);
+  effect.setKeyframes({opacity: [0, 1], offset: [0.7, '70%']});
+  assert_array_equals(effect.getKeyframes().map(f => f.computedOffset), [0.7, 0.7]);
+}, 'Equal literal and numeric offsets stay equal in both input forms');
+
+test(() => {
+  const effect = new KeyframeEffect(null, [{offset: 1}]);
+  for (const offset of ['1.00000001', '100.000001%']) {
+    assert_throws_js(TypeError, () => effect.setKeyframes([{offset}]));
+    assert_equals(effect.getKeyframes()[0].offset, 1);
+  }
+}, 'Offsets just above one are rejected before rounding');
 </script>

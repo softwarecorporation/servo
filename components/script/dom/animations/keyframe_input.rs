@@ -428,12 +428,29 @@ pub(super) fn process(
                         range = Some((name, percent));
                         None
                     } else {
-                        let number = parser
-                            .parse_entirely(|p| NumberOrPercentage::parse(&context, p))
-                            .ok()
-                            .and_then(|value| value.to_computed_value_without_context().ok())
-                            .ok_or_else(invalid)?;
-                        Some(f64::from(number.value()))
+                        parser.skip_whitespace();
+                        let start = parser.position();
+                        let (value, token) = parser
+                            .parse_entirely(|p| {
+                                NumberOrPercentage::parse(&context, p)
+                                    .map(|value| (value, p.slice_from(start)))
+                            })
+                            .map_err(|_| invalid())?;
+                        // Stylo stores numbers as f32. Keep literals at WebIDL double
+                        // precision so equal string and numeric offsets stay equal.
+                        let literal = token.strip_suffix('%').map_or_else(
+                            || token.parse::<f64>().ok(),
+                            |n| n.parse::<f64>().ok().map(|v| v / 100.0),
+                        );
+                        Some(match literal {
+                            Some(number) => number,
+                            None => f64::from(
+                                value
+                                    .to_computed_value_without_context()
+                                    .map_err(|_| invalid())?
+                                    .value(),
+                            ),
+                        })
                     }
                 },
             };
