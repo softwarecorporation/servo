@@ -2006,19 +2006,15 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // Step 1.1: Let options be the argument.
         // Step 1.2: Let x be the value of the left dictionary member of options, if
         // present, or the viewport’s current scroll position on the x axis otherwise.
-        let x = options
-            .left
-            .map_or_else(|| self.scroll_offset().x, |x| x as f32);
+        let offset = self.scroll_offset();
+        let x = options.left.map_or(offset.x, |x| x as f32);
 
         // Step 1.3: Let y be the value of the top dictionary member of options, if
         // present, or the viewport’s current scroll position on the y axis otherwise.
-        let y = options
-            .top
-            .map_or_else(|| self.scroll_offset().y, |y| y as f32);
+        let y = options.top.map_or(offset.y, |y| y as f32);
 
-        // The rest of the specification continues from `Self::scroll`.
         self.scroll_request(cx, options.parent.behavior, |cx, batch| {
-            self.scroll(cx, x, y, batch)
+            self.scroll_from_offset(cx, offset, x, y, batch)
         })
     }
 
@@ -2058,7 +2054,9 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         let dy = options.top.filter(|y| y.is_finite()).unwrap_or_default();
         let offset = self.scroll_offset();
         self.scroll_request(cx, options.parent.behavior, |cx, batch| {
-            self.scroll(cx, offset.x + dx as f32, offset.y + dy as f32, batch);
+            let x = offset.x + dx as f32;
+            let y = offset.y + dy as f32;
+            self.scroll_from_offset(cx, offset, x, y, batch);
         })
     }
 
@@ -2430,6 +2428,17 @@ impl Window {
         y: f32,
         batch: Option<&Rc<ScrollBatch>>,
     ) {
+        self.scroll_from_offset(cx, self.scroll_offset(), x, y, batch);
+    }
+
+    fn scroll_from_offset(
+        &self,
+        cx: &mut JSContext,
+        scroll_offset: Vector2D<f32, LayoutPixel>,
+        x: f32,
+        y: f32,
+        batch: Option<&Rc<ScrollBatch>>,
+    ) {
         // Step 3: Normalize non-finite values for x and y.
         let xfinite = if x.is_finite() { x } else { 0.0 };
         let yfinite = if y.is_finite() { y } else { 0.0 };
@@ -2463,16 +2472,19 @@ impl Window {
         // the x-coordinate x of the viewport scrolling area with the left of the viewport
         // and aligning the y-coordinate y of the viewport scrolling area with the top of
         // the viewport.
-        let scrolling_area = self.scrolling_area_query(None).to_f32();
-        let x = xfinite.clamp(0.0, 0.0f32.max(scrolling_area.width() - viewport.width));
-        let y = yfinite.clamp(0.0, 0.0f32.max(scrolling_area.height() - viewport.height));
+        // The offset read flushed layout. The origin is in bounds for every viewport.
+        let (x, y) = if xfinite == 0.0 && yfinite == 0.0 {
+            (0.0, 0.0)
+        } else {
+            let area = self.layout.borrow().query_scrolling_area(None).to_f32();
+            (
+                xfinite.clamp(0.0, 0.0f32.max(area.width() - viewport.width)),
+                yfinite.clamp(0.0, 0.0f32.max(area.height() - viewport.height)),
+            )
+        };
 
         // Step 10: If position is the same as the viewport’s current scroll position, and
         // the viewport does not have an ongoing smooth scroll, abort these steps.
-        // The scrolling area query above already flushed layout.
-        let scroll_offset = self.scroll_offset_query_with_external_scroll_id_no_reflow(
-            self.pipeline_id().root_scroll_id(),
-        );
         if x == scroll_offset.x && y == scroll_offset.y {
             let document = self.Document();
             document.interrupt_scroll(document.upcast());
