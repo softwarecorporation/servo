@@ -63,4 +63,29 @@ test(t => {
   a.cancel();
   assert_equals(style.filter, 'blur(6px)');
 }, 'A neutral filter endpoint tracks inline changes while initial uses the identity');
+
+test(t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  target.style.cssText = 'font-size:20px; font-stretch:60%; pointer-events:none';
+  const a = target.animate([
+    {perspective: '1em', perspectiveOrigin: '1em 2em'},
+    {perspective: '60px', perspectiveOrigin: '50px 80px', fontStretch: '140%', pointerEvents: 'auto'}
+  ], 1000);
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  const style = getComputedStyle(target);
+  a.currentTime = 250;
+  assert_equals(style.perspective, '30px');
+  assert_equals(style.perspectiveOrigin, '27.5px 50px');
+  assert_equals(style.fontStretch, '80%');
+  assert_equals(style.pointerEvents, 'none');
+  target.style.fontSize = '32px';
+  a.currentTime = 500;
+  assert_equals(style.perspective, '46px');
+  assert_equals(style.perspectiveOrigin, '41px 72px');
+  assert_equals(style.pointerEvents, 'auto');
+  a.currentTime = 499;
+  assert_equals(style.pointerEvents, 'none');
+}, 'Perspective resolves against the target font and omitted endpoints use the underlying style');
 </script>

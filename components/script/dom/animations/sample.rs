@@ -22,6 +22,7 @@ use style::values::animated::{Animate, Procedure};
 use style::values::computed::Context;
 use style::values::computed::transform::{Matrix3D, TransformOperation};
 use style::values::generics::easing::BeforeFlag;
+use style::values::generics::image::Image;
 use style::values::specified::calc::{CalcNode, Leaf};
 use style::values::specified::length::NonNegativeLengthPercentageOrNormal;
 use style::values::specified::text::Spacing;
@@ -70,6 +71,7 @@ impl Keyframes {
                 needs_target_style |= match declaration {
                     PropertyDeclaration::LineHeight(_) | PropertyDeclaration::WithVariables(_) |
                     PropertyDeclaration::BackgroundPositionX(_) | PropertyDeclaration::BackgroundPositionY(_) |
+                    PropertyDeclaration::Perspective(_) | PropertyDeclaration::PerspectiveOrigin(_) |
                     PropertyDeclaration::Translate(_) => true,
                     PropertyDeclaration::Transform(list) => list.to_transform_3d_matrix(None).is_err(),
                     PropertyDeclaration::FlexBasis(basis) => matches!(&**basis,
@@ -223,12 +225,13 @@ impl SampledEffect {
         let edge = matches!(physical, PropertyDeclarationId::Longhand(id) if border_or_outline_length(id));
         let geometry = margin || edge || matches!(physical, PropertyDeclarationId::Longhand(
             LonghandId::Width | LonghandId::Height | LonghandId::Transform |
+            LonghandId::Perspective | LonghandId::PerspectiveOrigin |
             LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
         ));
-        let accepts_wide_keywords = opacity || caret || list || geometry;
-        let neutral = accepts_wide_keywords || matches!(id,
-            PropertyDeclarationId::Custom(_) |
-            PropertyDeclarationId::Longhand(LonghandId::Visibility | LonghandId::FontStyle | LonghandId::Cursor)
+        let accepts_wide_keywords = opacity || caret || list || geometry ||
+            id == PropertyDeclarationId::Longhand(LonghandId::FontStretch);
+        let neutral = accepts_wide_keywords || id.is_discrete_animatable() || matches!(id,
+            PropertyDeclarationId::Longhand(LonghandId::Visibility | LonghandId::FontStyle)
         );
         // Named offsets can extend beyond the attachment. Extrapolate only
         // after exhausting real neighbors on this property's track.
@@ -259,9 +262,12 @@ impl SampledEffect {
         }
         let mut endpoint = |frame: Option<&Keyframe>| {
             let Some(frame) = frame else {
-                return underlying().filter(|value| !matches!(value,
-                    AnimationValue::Cursor(cursor) if !cursor.images.is_empty()
-                ));
+                return underlying().filter(|value| match value {
+                    AnimationValue::Cursor(cursor) => cursor.images.is_empty(),
+                    AnimationValue::BackgroundImage(images) => images.0.iter().all(simple_image),
+                    AnimationValue::ListStyleImage(image) | AnimationValue::BorderImageSource(image) => simple_image(image),
+                    _ => true,
+                });
             };
             let (declaration, _) = frame.declarations.get(id)?;
             let composite = match frame.composite {
@@ -284,17 +290,20 @@ impl SampledEffect {
                 PropertyDeclaration::LetterSpacing(_) | PropertyDeclaration::WordSpacing(_) |
                 PropertyDeclaration::Custom(_) => {},
                 PropertyDeclaration::BackgroundPositionX(_) | PropertyDeclaration::BackgroundPositionY(_) |
+                PropertyDeclaration::Perspective(_) | PropertyDeclaration::PerspectiveOrigin(_) |
                 PropertyDeclaration::Translate(_) | PropertyDeclaration::Rotate(_) | PropertyDeclaration::Scale(_) |
                 PropertyDeclaration::Opacity(_) | PropertyDeclaration::FlexGrow(_) | PropertyDeclaration::FlexShrink(_) |
-                PropertyDeclaration::Visibility(_) | PropertyDeclaration::FontStyle(_) => {},
+                PropertyDeclaration::Visibility(_) | PropertyDeclaration::FontStyle(_) |
+                PropertyDeclaration::FontStretch(_) => {},
                 // Display has special endpoint rules. Leave resource, generated content
                 // and relative track resolution to the normal style cascade for now.
                 PropertyDeclaration::Cursor(cursor) if !cursor.images.is_empty() => return None,
+                PropertyDeclaration::BackgroundImage(images) if !images.0.iter().all(simple_image) => return None,
+                PropertyDeclaration::ListStyleImage(image) | PropertyDeclaration::BorderImageSource(image)
+                    if !simple_image(image) => return None,
                 PropertyDeclaration::Display(_) | PropertyDeclaration::Content(_) |
-                PropertyDeclaration::BackgroundImage(_) |
-                PropertyDeclaration::BorderImageSource(_) | PropertyDeclaration::MaskImage(_) |
-                PropertyDeclaration::ListStyleImage(_) | PropertyDeclaration::GridAutoColumns(_) |
-                PropertyDeclaration::GridAutoRows(_) => return None,
+                PropertyDeclaration::MaskImage(_) |
+                PropertyDeclaration::GridAutoColumns(_) | PropertyDeclaration::GridAutoRows(_) => return None,
                 _ if id.is_discrete_animatable() => {},
                 PropertyDeclaration::Clip(clip) => {
                     if let ClipRectOrAuto::Rect(rect) = &**clip {
@@ -462,7 +471,7 @@ impl SampledEffect {
                 renderable(value)
             },
             Err(()) if list || matches!(start,
-                AnimationValue::Transform(_) |
+                AnimationValue::Transform(_) | AnimationValue::Perspective(_) |
                 AnimationValue::Custom(_) | AnimationValue::Clip(_) | AnimationValue::LineHeight(_) |
                 AnimationValue::Width(_) | AnimationValue::Height(_) |
                 AnimationValue::FlexBasis(_) | AnimationValue::ColumnGap(_) | AnimationValue::RowGap(_) |
@@ -471,6 +480,12 @@ impl SampledEffect {
             Err(()) => None,
         }
     }
+}
+
+// Servo resolves URLs against the document base when parsing the keyframes.
+// Keep that URL through sampling, including when the lower layer supplies it.
+fn simple_image<G, U, C, P, R>(image: &Image<G, U, C, P, R>) -> bool {
+    matches!(image, Image::None | Image::Url(_))
 }
 
 fn animate(from: &AnimationValue, to: &AnimationValue, procedure: Procedure) -> Result<AnimationValue, ()> {
