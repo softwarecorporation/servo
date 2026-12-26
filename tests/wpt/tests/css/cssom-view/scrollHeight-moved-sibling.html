@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Changing text repositions a sibling and its scrollable overflow</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-element-scrollheight">
+<link rel="help" href="https://drafts.csswg.org/css-overflow-3/#scrollable">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const [name, before, after, start, end, overflow, child] of [
+  ['clear text', 'queued', '', 20, 0, 'visible', 0],
+  ['shrink', 'a\nb', 'a', 40, 20, 'visible', 0],
+  ['grow', 'a', 'a\nb', 20, 40, 'visible', 0],
+  ['unchanged height', 'a', 'b', 20, 20, 'visible', 0],
+  ['visible descendant shrinks', 'a\nb', 'a', 40, 20, 'visible', 13],
+  ['visible descendant grows', 'a', 'a\nb', 20, 40, 'visible', 13],
+  ['clipped descendant', 'a\nb', 'a', 40, 20, 'clip', 13],
+  ['hidden descendant', 'a\nb', 'a', 40, 20, 'hidden', 13],
+]) {
+  test(t => {
+    const root = document.createElement('main');
+    root.style.cssText = 'width: 200px; font: 16px/20px monospace; white-space: pre-wrap';
+    const article = root.appendChild(document.createElement('article'));
+    const text = article.appendChild(document.createTextNode(before));
+    const tail = root.appendChild(document.createElement('aside'));
+    tail.style.cssText = `height: 4px; overflow: ${overflow}`;
+    if (child) tail.appendChild(document.createElement('div')).style.height = child + 'px';
+    document.body.appendChild(root);
+    t.add_cleanup(() => root.remove());
+    function check(height, phase) {
+      const box = root.getBoundingClientRect();
+      assert_equals(box.height, height + 4, phase + ' block height');
+      assert_equals(tail.getBoundingClientRect().top - box.top, height, phase + ' sibling offset');
+      const extent = overflow === 'visible' ? Math.max(child, 4) : 4;
+      assert_equals(root.scrollHeight, height + extent, phase + ' scrollHeight');
+    }
+    check(start, 'before');
+    text.data = after;
+    check(end, 'after');
+  }, name);
+}
+</script>
