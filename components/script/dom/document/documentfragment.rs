@@ -18,7 +18,7 @@ use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::document::Document;
-use crate::dom::document::tree_ordered_index_map::TreeOrderedIndexMap;
+use crate::dom::document::tree_ordered_index_map::{IdLookup, TreeOrderedIndexMap};
 use crate::dom::element::Element;
 use crate::dom::html::htmlcollection::HTMLCollection;
 use crate::dom::iterators::ShadowIncluding;
@@ -143,10 +143,26 @@ impl DocumentFragmentMethods<crate::DomTypeHolder> for DocumentFragment {
         if id.is_empty() {
             return None;
         }
-        let id = Atom::from(id);
+        let lookup = IdLookup::new(id);
         match &self.ids {
-            FragmentIds::Shadow(map) => map.get(cx, self.upcast(), &id),
+            FragmentIds::Shadow(map) => map.get_by_id(cx, self.upcast(), &lookup),
+            FragmentIds::Detached(_) if lookup.key.contains('\u{fffd}') => {
+                // The detached cache retains only the first element per scalar key.
+                for node in self
+                    .node
+                    .following_nodes_unrooted(cx, &self.node, ShadowIncluding::No)
+                {
+                    if let Some(element) = node.downcast::<Element>() &&
+                        element.get_id().as_ref() == Some(&lookup.key) &&
+                        lookup.matches_units(element)
+                    {
+                        return Some(DomRoot::from_ref(element));
+                    }
+                }
+                None
+            },
             FragmentIds::Detached(cache) => {
+                let id = lookup.key;
                 // A one-off lookup near the start should not index the entire fragment.
                 let mut cache = cache.borrow_mut();
                 let index = cache.get_or_insert_with(|| FragmentIndex {

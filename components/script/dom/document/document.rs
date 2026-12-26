@@ -151,7 +151,7 @@ use crate::dom::devicemotionevent::DeviceMotionEvent;
 use crate::dom::deviceorientationevent::DeviceOrientationEvent;
 use crate::dom::document::accessibility_data::AccessibilityData;
 use crate::dom::document::focus::{DocumentFocusHandler, FocusableArea};
-use crate::dom::document::tree_ordered_index_map::TreeOrderedIndexMap;
+use crate::dom::document::tree_ordered_index_map::{IdLookup, TreeOrderedIndexMap};
 use crate::dom::document_embedder_controls::DocumentEmbedderControls;
 use crate::dom::document_event_handler::DocumentEventHandler;
 use crate::dom::documentfragment::DocumentFragment;
@@ -6138,7 +6138,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         cx: &js::context::JSContext,
         id: DOMString,
     ) -> Option<DomRoot<Element>> {
-        self.get_element_by_id(cx, &Atom::from(id))
+        self.id_map.get_by_id(cx, self.upcast(), &IdLookup::new(id))
     }
 
     /// <https://dom.spec.whatwg.org/#dom-document-createelement>

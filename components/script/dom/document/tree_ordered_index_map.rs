@@ -5,7 +5,7 @@
 use std::cell::{Cell, Ref};
 use std::collections::hash_map::Entry;
 
-use html5ever::ns;
+use html5ever::{local_name, ns};
 use js::context::NoGC;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use script_bindings::assert::assert_in_script;
@@ -15,7 +15,9 @@ use script_bindings::root::{Dom, DomRoot};
 use style::Atom;
 
 use crate::dom::Node;
+use crate::dom::attr::Attr;
 use crate::dom::bindings::root::{LayoutDom, MutNullableDom};
+use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::types::Element;
@@ -136,7 +138,52 @@ pub(crate) struct TreeOrderedIndexMap {
     index_type: IndexType,
 }
 
+/// A literal U+FFFD and lone surrogates share a scalar index key. Only those
+/// buckets need a second comparison against the original id attribute.
+pub(super) struct IdLookup {
+    pub(super) key: Atom,
+    original: Option<Box<DOMString>>,
+}
+
+impl IdLookup {
+    pub(super) fn new(id: DOMString) -> Self {
+        let original = Attr::unpaired_units(&id);
+        Self {
+            key: Atom::from(id),
+            original,
+        }
+    }
+
+    pub(super) fn matches_units(&self, element: &Element) -> bool {
+        element
+            .with_attribute(&ns!(), &local_name!("id"), |attr| {
+                let stored = attr.as_attr().and_then(Attr::original_units);
+                match (&self.original, stored) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.wide_units().as_deref() == b.wide_units().as_deref(),
+                    _ => false,
+                }
+            })
+            .unwrap_or(false)
+    }
+}
+
 impl TreeOrderedIndexMap {
+    pub(super) fn get_by_id(
+        &self,
+        no_gc: &NoGC,
+        scope: &Node,
+        id: &IdLookup,
+    ) -> Option<DomRoot<Element>> {
+        if !id.key.contains('\u{fffd}') {
+            return self.get(no_gc, scope, &id.key);
+        }
+        self.get_all(no_gc, scope, &id.key)
+            .iter()
+            .find(|element| id.matches_units(element))
+            .map(|element| DomRoot::from_ref(&**element))
+    }
+
     pub(crate) fn name() -> Self {
         Self {
             map: Default::default(),
