@@ -849,6 +849,14 @@ impl Node {
         collection
     }
 
+    pub(crate) fn is_children_collection(&self, collection: &HTMLCollection) -> bool {
+        self.rare_data.borrow().as_ref().is_some_and(|data| {
+            data.children_collection
+                .if_is_some(|list| list)
+                .is_some_and(|list| std::ptr::eq(list, collection))
+        })
+    }
+
     pub(crate) fn child_element_count(&self) -> u32 {
         if self.children_count() == 0 {
             return 0;
@@ -861,13 +869,15 @@ impl Node {
         count
     }
 
-    // Maintain a requested count at the link change, before callbacks can read it.
+    // Maintain both direct-child caches at the link change, before callbacks can read them.
     fn update_element_count(&self, child: &Node, delta: i32) {
-        if let Some(data) = self.rare_data.borrow().as_ref()
-            && let Some(count) = data.child_element_count.get()
-            && child.is::<Element>()
-        {
-            data.child_element_count.set(Some(count.strict_add_signed(delta)));
+        if let Some(data) = self.rare_data.borrow().as_ref() && child.is::<Element>() {
+            if let Some(count) = data.child_element_count.get() {
+                data.child_element_count.set(Some(count.strict_add_signed(delta)));
+            }
+            if let Some(list) = data.children_collection.if_is_some(|list| list) {
+                list.invalidate_membership();
+            }
         }
     }
 

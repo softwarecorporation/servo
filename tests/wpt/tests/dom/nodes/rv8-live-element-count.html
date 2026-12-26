@@ -12,8 +12,13 @@ test(t => {
   const left = root.firstChild;
   const right = root.lastChild;
   const counts = () => [left.childElementCount, right.childElementCount];
+  const children = left.children;
+  assert_equals(children.length, 1);
+  assert_equals(children[0], left.lastElementChild);
   assert_array_equals(counts(), [1, 0]);
-  right.moveBefore(left.children[0], null);
+  right.moveBefore(children[0], null);
+  assert_equals(children.length, 0);
+  assert_equals(children.item(0), null);
   assert_array_equals(counts(), [0, 1]);
   right.moveBefore(right.lastChild, right.firstChild);
   assert_array_equals(counts(), [0, 1]);

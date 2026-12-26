@@ -240,14 +240,28 @@ impl HTMLCollection {
             } else {
                 self.cached_version.set(curr_version);
             }
-            for (element, index) in self.cursor_elements.iter().zip(&self.cursor_indices) {
-                element.set(None);
-                index.set(OptionU32::none());
+            // ParentNode.children gets its membership invalidated at the link
+            // change. Descendant edits can still change named lookups.
+            if self.root.is_children_collection(self) {
+                self.invalidate_names();
+            } else {
+                self.invalidate_membership();
             }
-            self.cached_length.set(OptionU32::none());
-            self.searched_names.set(false);
-            self.names.borrow_mut().take();
         }
+    }
+
+    fn invalidate_names(&self) {
+        self.searched_names.set(false);
+        self.names.borrow_mut().take();
+    }
+
+    pub(crate) fn invalidate_membership(&self) {
+        for (element, index) in self.cursor_elements.iter().zip(&self.cursor_indices) {
+            element.set(None);
+            index.set(OptionU32::none());
+        }
+        self.cached_length.set(OptionU32::none());
+        self.invalidate_names();
     }
 
     fn set_cached_cursor(
@@ -472,8 +486,11 @@ impl HTMLCollectionMethods<crate::DomTypeHolder> for HTMLCollection {
             // Cache hit
             cached_length
         } else {
-            // Cache miss, calculate the length
-            let length = self.elements_iter(cx.no_gc()).count() as u32;
+            let length = if self.root.is_children_collection(self) {
+                self.root.child_element_count()
+            } else {
+                self.elements_iter(cx.no_gc()).count() as u32
+            };
             self.cached_length.set(OptionU32::some(length));
             length
         }
