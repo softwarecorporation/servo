@@ -1992,6 +1992,69 @@ fn collect_all_network_events(devtools_port: &Receiver<DevtoolsControlMsg>) -> V
 }
 
 #[test]
+fn test_devtools_upload_and_cached_response() {
+    let handler = |_: HyperRequest<Incoming>,
+                   response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("max-age=3600"),
+        );
+        response
+            .headers_mut()
+            .insert(header::ETAG, HeaderValue::from_static("\"v1\""));
+        *response.body_mut() = make_body(b"download".to_vec());
+    };
+    let (server, url) = make_server(handler);
+    let (sender, receiver) = unbounded();
+    let mut context = new_fetch_context(Some(sender), None);
+    for (method, cached) in [
+        (Method::POST, false),
+        (Method::GET, false),
+        (Method::GET, true),
+    ] {
+        let upload = method == Method::POST;
+        let request = RequestBuilder::new(Some(TEST_WEBVIEW_ID), url.clone(), Referrer::NoReferrer)
+            .origin(url.origin())
+            .pipeline_id(Some(TEST_PIPELINE_ID))
+            .method(method)
+            .body(upload.then(|| create_request_body_with_content("upload".to_owned())))
+            .policy_container(Default::default())
+            .build();
+        assert_eq!(
+            fetch_with_context(request, &mut context).status.code(),
+            StatusCode::OK
+        );
+        let events = collect_all_network_events(&receiver);
+        let mut updates = events.iter().filter_map(|event| match event {
+            NetworkEvent::HttpRequestUpdate(update) => Some(update),
+            _ => None,
+        });
+        if !cached {
+            let update = updates.next().unwrap();
+            let expected: &[u8] = if upload { b"upload" } else { b"" };
+            assert_eq!(update.body.as_ref().unwrap().0.as_slice(), expected);
+        }
+        assert!(updates.next().is_none());
+        let response = events
+            .iter()
+            .find_map(|event| match event {
+                NetworkEvent::HttpResponse(response) if response.body.is_some() => Some(response),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(response.from_cache, cached);
+        assert_eq!(response.headers.as_ref().unwrap()[header::ETAG], "\"v1\"");
+        assert_eq!(response.body.as_ref().unwrap().0.as_slice(), b"download");
+        assert_eq!(response.pipeline_id, TEST_PIPELINE_ID);
+        assert_eq!(
+            response.browsing_context_id,
+            servo_base::id::BrowsingContextId::from(TEST_WEBVIEW_ID)
+        );
+    }
+    server.close();
+}
+
+#[test]
 fn test_security_info_for_https_connection() {
     let handler =
         move |_: HyperRequest<Incoming>,
