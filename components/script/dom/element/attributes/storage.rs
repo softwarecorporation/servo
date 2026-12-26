@@ -18,7 +18,7 @@ use crate::dom::element::Element;
 use crate::dom::node::node::NodeTraits;
 
 /// Lightweight attribute storage that avoids allocating a full DOM `Attr` node.
-#[derive(MallocSizeOf)]
+#[derive(Clone, MallocSizeOf)]
 pub(crate) struct ContentAttributeData {
     pub identifier: AttrIdentifier,
     pub value: AttrValue,
@@ -304,10 +304,10 @@ impl AttributeStorage {
         self.0.borrow_mut().remove(index)
     }
 
-    /// Set an attribute entry by index.
+    /// Replace an attribute without changing its position in the list.
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-    pub(crate) fn set(&self, index: usize, entry: AttributeEntry) {
-        self.0.borrow_mut()[index] = entry;
+    pub(crate) fn replace(&self, index: usize, entry: AttributeEntry) -> AttributeEntry {
+        std::mem::replace(&mut self.0.borrow_mut()[index], entry)
     }
 
     /// Ensure entry at index is a Dom Attr node, materializing if needed.

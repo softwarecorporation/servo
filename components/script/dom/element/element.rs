@@ -2281,10 +2281,7 @@ impl Element {
         let attr_ref = AttrRef::Raw(&data);
         self.will_mutate_attr(attr_ref);
         // Step 1: Append to attribute list (push clone, keep original on stack).
-        self.attrs.push_raw(ContentAttributeData {
-            identifier: data.identifier.clone(),
-            value: data.value.clone(),
-        });
+        self.attrs.push_raw(data.clone());
         // Step 4: Handle attribute changes using stack-local AttrRef.
         self.handle_attribute_changes(cx, attr_ref, None, Some(&*attr_ref.value()), reason);
     }
@@ -2552,18 +2549,15 @@ impl Element {
         F: Fn(AttrRef<'_>) -> bool,
     {
         // Step 1. Let attribute be the result of getting an attribute given namespace, localName, and element.
-        // First check if a matching attribute exists (works for both Raw and Dom).
-        let found_idx = self.attrs.borrow().iter().position(find);
-        if let Some(idx) = found_idx {
-            let attr = self.attrs.ensure_dom(cx, idx, self);
-            // Step 3. Change attribute to value.
-            self.change_attribute(cx, &attr, value);
-        } else {
+        let attrs = self.attrs.borrow();
+        let found = attrs.iter().enumerate().find(|(_, attr)| find(*attr));
+        let Some((idx, attr)) = found else {
+            drop(attrs);
             // Step 2. If attribute is null, create an attribute whose namespace is namespace,
             // namespace prefix is prefix, local name is localName, value is value,
             // and node document is element’s node document,
             // then append this attribute to element, and then return.
-            self.push_new_attribute(
+            return self.push_new_attribute(
                 cx,
                 local_name,
                 value,
@@ -2573,6 +2567,34 @@ impl Element {
                 AttributeMutationReason::Directly,
             );
         };
+
+        // Step 3. Only an attribute already exposed to script needs a live node.
+        match attr {
+            AttrRef::Dom(attr) => {
+                let attr = DomRoot::from_ref(attr);
+                drop(attrs);
+                self.change_attribute(cx, &attr, value);
+            },
+            AttrRef::Raw(data) => {
+                self.will_mutate_attr(attr);
+                let updated = ContentAttributeData {
+                    identifier: data.identifier.clone(),
+                    value,
+                };
+                drop(attrs);
+                // Mutation hooks can read or replace the attribute again.
+                let AttributeEntry::Raw(old) = self.attrs.replace(idx, AttributeEntry::Raw(updated.clone())) else {
+                    unreachable!();
+                };
+                self.handle_attribute_changes(
+                    cx,
+                    AttrRef::Raw(&updated),
+                    Some(&old.value),
+                    Some(&updated.value),
+                    AttributeMutationReason::Directly,
+                );
+            },
+        }
     }
 
     pub(crate) fn parse_attribute(
@@ -2806,7 +2828,7 @@ impl Element {
             // Step 2. Replace oldAttribute by newAttribute in element’s attribute list.
             self.will_mutate_attr(AttrRef::Dom(attr));
             self.attrs
-                .set(position, AttributeEntry::Dom(Dom::from_ref(attr)));
+                .replace(position, AttributeEntry::Dom(Dom::from_ref(attr)));
             // Step 3. Set newAttribute’s element to element.
             attr.set_owner(cx, Some(self));
             // Step 4. Set newAttribute’s node document to element’s node document.
