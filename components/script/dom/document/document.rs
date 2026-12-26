@@ -240,7 +240,7 @@ use crate::script_runtime::CanGc;
 use crate::script_thread::{ScriptThread, SharedRwLocks};
 use crate::stylesheet_loader::StylesheetContextId;
 use crate::stylesheet_set::StylesheetSetRef;
-use crate::task::NonSendTaskBox;
+use crate::task::{NonSendTaskBox, NonSendTaskOnce};
 use crate::task_manager::TaskManager;
 use crate::task_source::TaskSourceName;
 use crate::timers::{OneshotTimerCallback, OneshotTimers};
@@ -4368,6 +4368,29 @@ impl Document {
     pub(crate) fn unblock_document_pair(&self, other: &Document, cx: &mut JSContext) {
         self.release_blocker();
         other.release_blocker();
+        self.run_delayed_tasks_for_pair(other, cx);
+    }
+
+    pub(crate) fn unblock_after_insert(
+        &self,
+        other: &Document,
+        cx: &mut JSContext,
+        task: impl NonSendTaskOnce + 'static,
+    ) {
+        self.release_blocker();
+        other.release_blocker();
+        // If the drain would pop this task first, run it without boxing it.
+        // An outer blocker or an older task still requires the traced FIFO.
+        if self.script_and_layout_blockers.get() == 0 && self.delayed_tasks.borrow().is_empty() {
+            task.run_once(cx);
+        } else {
+            self.add_delayed_task(task);
+        }
+        // The task can enqueue more work or re-enter either document.
+        self.run_delayed_tasks_for_pair(other, cx);
+    }
+
+    fn run_delayed_tasks_for_pair(&self, other: &Document, cx: &mut JSContext) {
         self.run_delayed_tasks(cx);
         if self != other {
             other.run_delayed_tasks(cx);

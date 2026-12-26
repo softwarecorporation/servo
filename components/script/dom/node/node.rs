@@ -2997,17 +2997,11 @@ impl Node {
             MutationObserver::queue_a_mutation_record(parent, MutationKind::ChildList, mutation);
         }
 
-        // We use a delayed task for this step to work around an awkward interaction between
-        // script/layout blockers, Node::replace_all, and the children_changed vtable method.
-        // Any node with a post connection step that triggers layout (such as iframes) needs
-        // to be marked as dirty before doing so. This is handled by Node's children_changed
-        // callback, but when Node::insert is called as part of Node::replace_all then the
-        // callback is suppressed until we return to Node::replace_all. To ensure the sequence:
-        // 1) children_changed in Node::replace_all,
-        // 2) post_connection_steps from Node::insert,
-        // we use a delayed task that will run as soon as Node::insert removes its
-        // script/layout blocker.
-        parent_document.add_delayed_task(
+        // replace_all holds an outer blocker until children_changed has marked the
+        // tree dirty. Post-connection steps such as iframe layout must wait for it.
+        parent_document.unblock_after_insert(
+            &from_document,
+            cx,
             task!(PostConnectionSteps: |cx, static_node_list: SmallVec<[DomRoot<Node>; 4]>| {
                 // Step 12. For each node of staticNodeList, if node is connected, then run the
                 //          post-connection steps with node.
@@ -3019,8 +3013,6 @@ impl Node {
                 static_node_list.into_iter().rev().for_each(drop);
             }),
         );
-
-        parent_document.unblock_document_pair(&from_document, cx);
         Some((parent_document, from_document))
     }
 
