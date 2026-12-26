@@ -1159,6 +1159,7 @@ unsafe extern "C" fn get_prototype_if_ordinary(
 static PROXY_TRAPS: ProxyTraps = ProxyTraps {
     indexed: None,
     named: None,
+    supports_name: None,
     named_deleter: false,
     override_builtins: false,
     // TODO: These traps should change their behavior depending on
@@ -1405,6 +1406,7 @@ unsafe extern "C" fn preventExtensions_xorigin(
 static XORIGIN_PROXY_TRAPS: ProxyTraps = ProxyTraps {
     indexed: None,
     named: None,
+    supports_name: None,
     named_deleter: false,
     override_builtins: false,
     enter: None,

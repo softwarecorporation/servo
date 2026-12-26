@@ -233,7 +233,11 @@ fn query(
     if !supported(scope, index, &args) {
         return v8::Intercepted::kNo;
     }
-    rv.set_int32(v8::PropertyAttribute::READ_ONLY.as_u32() as i32);
+    rv.set_int32(if binding(&args).1.indexed == Some(true) {
+        0
+    } else {
+        v8::PropertyAttribute::READ_ONLY.as_u32() as i32
+    });
     v8::Intercepted::kYes
 }
 
@@ -250,23 +254,37 @@ fn delete(
 // V8 otherwise creates an ordinary element for a missing index, shadowing
 // a future item if the collection grows.
 fn set(
-    _: &mut v8::PinScope,
-    _: u32,
-    _: v8::Local<v8::Value>,
-    _: v8::PropertyCallbackArguments,
+    scope: &mut v8::PinScope,
+    index: u32,
+    value: v8::Local<v8::Value>,
+    args: v8::PropertyCallbackArguments,
     mut rv: v8::ReturnValue<v8::Boolean>,
 ) -> v8::Intercepted {
-    rv.set_bool(false);
+    let (handle, traps) = binding(&args);
+    let id = jsapi::jsid::from_int(index as i32);
+    rv.set_bool(
+        traps.indexed == Some(true)
+            && in_caller_scope(scope, || {
+                super::binding_set(scope, traps, handle, id, value)
+            }) == Some(true),
+    );
     v8::Intercepted::kYes
 }
 
 fn define(
-    _: &mut v8::PinScope,
-    _: u32,
-    _: &v8::PropertyDescriptor,
-    _: v8::PropertyCallbackArguments,
+    scope: &mut v8::PinScope,
+    index: u32,
+    desc: &v8::PropertyDescriptor,
+    args: v8::PropertyCallbackArguments,
     mut rv: v8::ReturnValue<v8::Boolean>,
 ) -> v8::Intercepted {
+    // An indexed setter accepts only data descriptors and ignores their flags.
+    if desc.has_value() {
+        return set(scope, index, desc.value(), args, rv);
+    }
+    if desc.has_writable() {
+        return set(scope, index, v8::undefined(scope).into(), args, rv);
+    }
     rv.set_bool(false);
     v8::Intercepted::kYes
 }

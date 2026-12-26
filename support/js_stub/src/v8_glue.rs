@@ -1568,24 +1568,45 @@ pub fn new_proxy_object(
                     traps: RefCell::new(HashMap::new()),
                     indexed: Default::default(),
                     all: Default::default(),
+                    definer: Default::default(),
                 });
                 context.set_slot(proxies.clone());
                 proxies
             });
             // SAFETY: registered handlers are allocated by create_proxy_handler and never freed.
             let handler = unsafe { &*handler.cast::<DomProxyHandler>() };
-            if handler.traps.indexed == Some(false) && (handler.traps.named.is_none() || handler.traps.call.is_some()) {
+            if (handler.traps.indexed.is_some() && handler.traps.named.is_none())
+                || (handler.traps.indexed == Some(false) && handler.traps.call.is_some())
+            {
                 return indexed::create(scope, &proxies, handler);
             }
-            let template = v8::Local::new(scope, &proxies.template);
+            let native_definer = is_dataset(&handler.traps) || handler.traps.supports_name.is_some();
+            let template = if native_definer {
+                proxies.definer.get_or_init(|| {
+                    let t = v8::ObjectTemplate::new(scope);
+                    assert!(t.set_internal_field_count(2));
+                    t.set_named_property_handler(v8::NamedPropertyHandlerConfiguration::new()
+                        .flags(v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS)
+                        .definer(define_name));
+                    t.set_indexed_property_handler(v8::IndexedPropertyHandlerConfiguration::new()
+                        .definer(define_index));
+                    v8::Global::new(scope, t)
+                })
+            } else {
+                &proxies.template
+            };
+            let template = v8::Local::new(scope, template);
             let target = template.new_instance(scope).expect("create DOM proxy target");
             // Only the proxy escapes to JS. Its private target carries the same
             // handle for traps without a second entry in the V8 identity map.
-            let traps = dom_proxy_traps(scope, handler).expect("create DOM proxy traps");
+            let traps = dom_proxy_traps(scope, handler, native_definer).expect("create DOM proxy traps");
             let proxy = v8::Proxy::new(scope, target, traps).expect("create DOM proxy");
             let handle = store_object(scope, proxy.into());
             let data = v8::External::new(scope, handle.cast());
             assert!(target.set_internal_field(0, data.into()));
+            if native_definer {
+                target.set_aligned_pointer_in_internal_field(1, std::ptr::from_ref(handler).cast(), 0);
+            }
             handle
         })
     } else {
@@ -1613,11 +1634,13 @@ struct DomProxies {
     traps: RefCell<HashMap<usize, v8::Global<v8::Object>>>,
     indexed: std::cell::OnceCell<v8::Global<v8::ObjectTemplate>>,
     all: std::cell::OnceCell<v8::Global<v8::ObjectTemplate>>,
+    definer: std::cell::OnceCell<v8::Global<v8::ObjectTemplate>>,
 }
 
 fn dom_proxy_traps<'s>(
     hs: &v8::PinScope<'s, '_>,
     handler: *const DomProxyHandler,
+    native_definer: bool,
 ) -> Option<v8::Local<'s, v8::Object>> {
     let proxies = hs.get_current_context().get_slot::<DomProxies>()?;
     let key = handler as usize;
@@ -1632,10 +1655,6 @@ fn dom_proxy_traps<'s>(
         ("set", v8::Function::builder(proxy_set).data(data).build(hs)),
         ("has", v8::Function::builder(proxy_has).data(data).build(hs)),
         (
-            "defineProperty",
-            v8::Function::builder(proxy_define).data(data).build(hs),
-        ),
-        (
             "deleteProperty",
             v8::Function::builder(proxy_delete).data(data).build(hs),
         ),
@@ -1648,6 +1667,11 @@ fn dom_proxy_traps<'s>(
             v8::Function::builder(proxy_descriptor).data(data).build(hs),
         ),
     ];
+    // A JS trap cannot accept configurable:false for a configurable DOM property.
+    if !native_definer {
+        let name = v8::String::new(hs, "defineProperty")?;
+        traps.set(hs, name.into(), v8::Function::builder(proxy_define).data(data).build(hs)?.into())?;
+    }
     for (name, function) in functions {
         let name = v8::String::new(hs, name)?;
         traps.set(hs, name.into(), function?.into())?;
@@ -1791,6 +1815,25 @@ fn native_get(
     Some(value)
 }
 
+// A proxy in the prototype chain owns the lookup. Hand off to its get or
+// has trap without probing its descriptors or invoking any getters first.
+fn shadows_named_property<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    mut object: v8::Local<'s, v8::Object>,
+    key: v8::Local<v8::Name>,
+) -> Option<bool> {
+    loop {
+        if object.is_proxy() || object.has_own_property(scope, key)? {
+            return Some(true);
+        }
+        let proto = object.get_prototype(scope)?;
+        if proto.is_null() {
+            return Some(false);
+        }
+        object = proto.try_cast().ok()?;
+    }
+}
+
 fn proxy_get(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -1806,7 +1849,8 @@ fn proxy_get(
         let key = args.get(1);
         let receiver = args.get(2);
         // An item of a collection comes from the binding.
-        if let Some(index) = array_index(scope, key) {
+        let traps = unsafe { &(*handler).traps };
+        if traps.indexed.is_some() && let Some(index) = array_index(scope, key) {
             if let Some(value) = native_get(
                 scope,
                 handle,
@@ -1835,17 +1879,16 @@ fn proxy_get(
                 v8::Local::new(scope, object).has_own_property(scope, key) == Some(true)
             })
         };
-        // Indexed-only collections have no named getter. A preliminary `has`
-        // would invoke a user prototype's trap and intern every absent name.
-        let traps = unsafe { &(*handler).traps };
         let ordinary = if key.is_symbol() {
             true
-        } else if traps.indexed == Some(true) && traps.named.is_none() {
-            !shadows()
         } else if traps.override_builtins {
             v8::Local::<v8::Name>::try_from(key).is_ok_and(|name| {
                 target.has_own_property(scope, name) == Some(true)
             })
+        } else if traps.named.is_some() {
+            let Ok(name) = key.try_cast::<v8::Name>() else { return };
+            let Some(found) = shadows_named_property(scope, target, name) else { return };
+            found && !shadows()
         } else {
             let Some(found) = target.has(scope, key) else { return };
             found && !shadows()
@@ -1857,7 +1900,7 @@ fn proxy_get(
             return;
         }
         // Anything else, such as a style by its name, comes from the binding.
-        if let Some(id) = property_id(scope, key) {
+        if let Some(id) = binding_id(scope, key, traps) {
             if let Some(value) = native_get(scope, handle, handler, target, receiver, id) {
                 if let Some(value) = crate::bindings_bridge::jsval_to_v8(scope, value) {
                     rv.set(value);
@@ -1886,7 +1929,7 @@ fn proxy_set(
         if key.is_string() && (traps.named == Some(true) || traps.indexed == Some(true))
             && v8::Local::<v8::Proxy>::try_from(args.get(3))
                 .is_ok_and(|proxy| proxy.get_target(scope) == target)
-            && let Some(id) = property_id(scope, key)
+            && let Some(id) = binding_id(scope, key, traps)
         {
             let kind = if traps.indexed.is_some() && id.is_int() { traps.indexed } else { traps.named };
             if kind == Some(true) {
@@ -1943,17 +1986,21 @@ fn proxy_has(
         let Ok(target) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
             return;
         };
-        if target.has(scope, key) == Some(true) {
-            rv.set(v8::Boolean::new(scope, true).into());
-            return;
-        }
-        // The target check above already searched the prototype chain.
         let traps = unsafe { &(*handler).traps };
-        let Some(id) = property_id(scope, key) else {
-            rv.set_bool(false);
-            return;
-        };
-        if let Some(found) = binding_has(scope, traps, handle, id) {
+        if traps.named.is_some() && !key.is_symbol() {
+            let Some(id) = binding_id(scope, key, traps) else { return };
+            match binding_has(scope, traps, handle, id) {
+                Some(true) => return rv.set_bool(true),
+                Some(false) => {},
+                None => return,
+            }
+        }
+        let Some(found) = target.has(scope, key) else { return };
+        if found || traps.named.is_some() || key.is_symbol() {
+            rv.set_bool(found);
+        } else if let Some(id) = binding_id(scope, key, traps)
+            && let Some(found) = binding_has(scope, traps, handle, id)
+        {
             rv.set_bool(found);
         }
     });
@@ -1965,10 +2012,19 @@ fn binding_has(
     handle: *mut jsapi::JSObject,
     id: jsapi::jsid,
 ) -> Option<bool> {
+    check_presence(scope, traps.has.or(traps.hasOwn)?, handle, id)
+}
+
+fn check_presence(
+    scope: &mut v8::PinScope,
+    check: crate::glue::PropertyPresence,
+    handle: *mut jsapi::JSObject,
+    id: jsapi::jsid,
+) -> Option<bool> {
     let mut found = false;
     // SAFETY: the binding receives handles that live through this call.
     let ok = unsafe {
-        (traps.has.or(traps.hasOwn)?)(
+        check(
             crate::bindings_bridge::dummy_cx(),
             jsapi::Handle::from_raw(&raw const handle),
             jsapi::Handle::from_raw(&raw const id),
@@ -2007,6 +2063,89 @@ fn binding_set(
         return None;
     }
     Some(result.code_ == 0)
+}
+
+fn is_dataset(traps: &crate::glue::ProxyTraps) -> bool {
+    traps.indexed.is_none() && traps.named == Some(true) && traps.override_builtins && traps.named_deleter
+}
+
+fn binding_id(
+    scope: &v8::PinScope,
+    key: v8::Local<v8::Value>,
+    traps: &crate::glue::ProxyTraps,
+) -> Option<jsapi::jsid> {
+    // A named-only key is a string even when V8 treats it as an array index.
+    // Passing 4294967294 through jsid::from_int would turn it into "-2".
+    if traps.indexed.is_none() && traps.named.is_some() {
+        let name = key.try_cast::<v8::String>().ok()?;
+        return Some(jsapi::jsid::from_string(store_string(scope, name)));
+    }
+    property_id(scope, key)
+}
+
+fn define_index(
+    scope: &mut v8::PinScope,
+    index: u32,
+    desc: &v8::PropertyDescriptor,
+    args: v8::PropertyCallbackArguments,
+    rv: v8::ReturnValue<v8::Boolean>,
+) -> v8::Intercepted {
+    define_data(scope, jsapi::jsid::from_int(index as i32), desc, args, rv)
+}
+
+fn define_name(
+    scope: &mut v8::PinScope,
+    key: v8::Local<v8::Name>,
+    desc: &v8::PropertyDescriptor,
+    args: v8::PropertyCallbackArguments,
+    rv: v8::ReturnValue<v8::Boolean>,
+) -> v8::Intercepted {
+    let Ok(name) = key.try_cast::<v8::String>() else { return v8::Intercepted::kNo };
+    if args.holder().has_real_named_property(scope, key) == Some(true) {
+        return v8::Intercepted::kNo;
+    }
+    let id = jsapi::jsid::from_string(store_string(scope, name));
+    define_data(scope, id, desc, args, rv)
+}
+
+fn define_data(
+    scope: &mut v8::PinScope,
+    id: jsapi::jsid,
+    desc: &v8::PropertyDescriptor,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Boolean>,
+) -> v8::Intercepted {
+    let holder = args.holder();
+    // SAFETY: only the definer template installs these callbacks. Field 1 holds
+    // the registered, process-lifetime handler before the proxy escapes.
+    let traps = unsafe { &(*holder.get_aligned_pointer_from_internal_field(1, 0).cast::<DomProxyHandler>()).traps };
+    let Some(handle) = holder.get_internal_field(scope, 0).and_then(|v| v.try_cast::<v8::External>().ok()) else {
+        rv.set_bool(false);
+        return v8::Intercepted::kYes;
+    };
+    let handle = handle.value().cast();
+    if id.is_string() && let Some(check) = traps.supports_name {
+        if in_caller_scope(scope, || check_presence(scope, check, handle, id)) == Some(false) {
+            return v8::Intercepted::kNo;
+        }
+        rv.set_bool(false);
+        return v8::Intercepted::kYes;
+    }
+    let id = if id.is_int() && traps.indexed.is_none() {
+        jsapi::jsid::from_string(strings::from_str(&(id.to_int() as u32).to_string()))
+    } else { id };
+    let success = in_caller_scope(scope, || {
+        let value = if desc.has_value() {
+            desc.value()
+        } else if desc.has_writable() {
+            v8::undefined(scope).into()
+        } else {
+            return Some(false);
+        };
+        binding_set(scope, traps, handle, id, value)
+    });
+    rv.set_bool(success == Some(true));
+    v8::Intercepted::kYes
 }
 
 fn proxy_define(
@@ -2062,7 +2201,7 @@ fn proxy_delete(
             || (traps.indexed.is_none() && traps.named.is_none()) {
             target.delete(scope, key.into())?
         } else {
-            let id = property_id(scope, key.into())?;
+            let id = binding_id(scope, key.into(), traps)?;
             let indexed = traps.indexed.is_some() && id.is_int();
             if indexed || traps.named.is_some() {
                 if !binding_has(scope, traps, handle, id)? {
@@ -2190,8 +2329,9 @@ fn proxy_descriptor(
             return Some(());
         }
         let (handle, handler) = proxy_trap_data(scope, &args)?;
-        let id = property_id(scope, key.into())?;
-        let desc = binding_descriptor(scope, handle, unsafe { &(*handler).traps }, id)?;
+        let traps = unsafe { &(*handler).traps };
+        let id = binding_id(scope, key.into(), traps)?;
+        let desc = binding_descriptor(scope, handle, traps, id)?;
         let descriptor = v8::Object::with_prototype_and_properties(
             scope,
             v8::null(scope).into(),
@@ -2335,6 +2475,44 @@ pub fn get_prototype(obj: *mut jsapi::JSObject) -> *mut jsapi::JSObject {
     }
     OBJECT_MAP.with_borrow(|map| {
         map.get(&(obj as usize)).map_or(ptr::null_mut(), |record| record.prototype)
+    })
+}
+
+/// Script can change a collection's prototype after its wrapper is created.
+/// Only an actual read forwards to the live prototype with the original receiver.
+pub fn dom_prototype_property(
+    obj: *mut jsapi::JSObject,
+    id: jsapi::jsid,
+    receiver: Option<jsapi::JSVal>,
+) -> Result<Option<jsapi::JSVal>, ()> {
+    with_scope(|hs| {
+        let object = object_local(hs, obj).ok_or(())?;
+        let target = match object.try_cast::<v8::Proxy>() {
+            Ok(proxy) => proxy.get_target(hs).try_cast::<v8::Object>().map_err(|_| ())?,
+            Err(_) => object,
+        };
+        let proto = target.get_prototype(hs).ok_or(())?;
+        if proto.is_null() {
+            return Ok(None);
+        }
+        let proto = proto.try_cast::<v8::Object>().map_err(|_| ())?;
+        let key = property_key(hs, id).ok_or(())?;
+        v8::tc_scope!(scope, hs);
+        let value = if let Some(receiver) = receiver {
+            let receiver = crate::bindings_bridge::jsval_to_v8(scope, receiver).ok_or(())?;
+            reflect_get(scope, proto, key, receiver)
+        } else {
+            let name = key.to_string(scope).ok_or(())?;
+            if let Some(found) = shadows_named_property(scope, proto, name.into()) {
+                return Ok(found.then(jsapi::JSVal::undefined));
+            }
+            None
+        };
+        if let Some(error) = scope.exception() {
+            set_pending_exception(crate::bindings_bridge::v8_to_jsval(scope, error));
+            return Err(());
+        }
+        Ok(Some(crate::bindings_bridge::v8_to_jsval(scope, value.ok_or(())?)))
     })
 }
 

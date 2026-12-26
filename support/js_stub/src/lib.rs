@@ -58,11 +58,20 @@ pub mod glue {
 
     // ── type definitions ──
 
+    pub type PropertyPresence = unsafe extern "C" fn(
+        *mut jsapi::JSContext,
+        jsapi::HandleObject<'_>,
+        jsapi::HandleId<'_>,
+        *mut bool,
+    ) -> bool;
+
     #[repr(C)]
     pub struct ProxyTraps {
         // None for ordinary properties, Some(writable) for WebIDL getters.
         pub indexed: Option<bool>,
         pub named: Option<bool>,
+        // The native definer must also reject names hidden by the prototype.
+        pub supports_name: Option<PropertyPresence>,
         pub named_deleter: bool,
         pub override_builtins: bool,
         pub enter:
@@ -143,14 +152,7 @@ pub mod glue {
         pub isExtensible: Option<
             unsafe extern "C" fn(*mut jsapi::JSContext, jsapi::HandleObject<'_>, *mut bool) -> bool,
         >,
-        pub has: Option<
-            unsafe extern "C" fn(
-                *mut jsapi::JSContext,
-                jsapi::HandleObject<'_>,
-                jsapi::HandleId<'_>,
-                *mut bool,
-            ) -> bool,
-        >,
+        pub has: Option<PropertyPresence>,
         pub get: Option<
             unsafe extern "C" fn(
                 *mut jsapi::JSContext,
@@ -186,14 +188,7 @@ pub mod glue {
                 *mut jsapi::JSVal,
             ) -> bool,
         >,
-        pub hasOwn: Option<
-            unsafe extern "C" fn(
-                *mut jsapi::JSContext,
-                jsapi::HandleObject<'_>,
-                jsapi::HandleId<'_>,
-                *mut bool,
-            ) -> bool,
-        >,
+        pub hasOwn: Option<PropertyPresence>,
         pub getOwnEnumerablePropertyKeys: Option<
             unsafe extern "C" fn(
                 *mut jsapi::JSContext,

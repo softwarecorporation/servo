@@ -4026,6 +4026,9 @@ class CGDefineProxyHandler(CGAbstractMethod):
     """
     def __init__(self, descriptor: Descriptor) -> None:
         assert descriptor.proxy
+        self.check_supported_name = (bool(descriptor.operations['IndexedSetter']) and
+                                     descriptor.supportsNamedProperties() and
+                                     not descriptor.operations['NamedSetter'])
         CGAbstractMethod.__init__(self, descriptor, 'DefineProxyHandler',
                                   '*const libc::c_void', [],
                                   pub=True, unsafe=True, templateArgs=["D: DomTypes"])
@@ -4078,6 +4081,7 @@ init_proxy_handler_dom_class::<D>();
 let traps = ProxyTraps {{
     indexed: {property_kind('Indexed')},
     named: {property_kind('Named')},
+    supports_name: {'Some(supports_name::<D>)' if self.check_supported_name else 'None'},
     named_deleter: {str(bool(self.descriptor.operations['NamedDeleter'])).lower()},
     override_builtins: {str(bool(self.descriptor.interface.getExtendedAttribute('LegacyOverrideBuiltIns'))).lower()},
     enter: None,
@@ -6681,10 +6685,12 @@ class CGDOMJSProxyHandler_getOwnEnumerablePropertyKeys(CGAbstractExternMethod):
 
 
 class CGDOMJSProxyHandler_hasOwn(CGAbstractExternMethod):
-    def __init__(self, descriptor: Descriptor) -> None:
+    def __init__(self, descriptor: Descriptor, *, supported_name: bool = False) -> None:
         args = [Argument('*mut RawJSContext', 'cx'), Argument('RawHandleObject', 'proxy'),
                 Argument('RawHandleId', 'id'), Argument('*mut bool', 'bp')]
-        CGAbstractExternMethod.__init__(self, descriptor, "hasOwn", "bool", args, templateArgs=['D: DomTypes'])
+        self.supported_name = supported_name
+        name = "supports_name" if supported_name else "hasOwn"
+        CGAbstractExternMethod.__init__(self, descriptor, name, "bool", args, templateArgs=['D: DomTypes'])
         self.descriptor = descriptor
 
     def getBody(self) -> str:
@@ -6712,6 +6718,11 @@ class CGDOMJSProxyHandler_hasOwn(CGAbstractExternMethod):
                 let mut cx = AutoRealm::new_from_handle(cx, proxy);
                 let cx = &mut cx;
                 """)
+
+        if self.supported_name:
+            # WebIDL [[DefineOwnProperty]] checks support, not visibility.
+            # The native definer has already excluded indices and own expandos.
+            return indexed + CGProxyNamedPresenceChecker(self.descriptor).define() + "\n*bp = result.is_some();\ntrue"
 
         if indexedGetter:
             # Native read-only indexed collections expose 0..Length(), just as
@@ -6842,7 +6853,6 @@ if !expando.is_null() {
         else:
             getNamed = ""
 
-        override = self.descriptor.interface.getExtendedAttribute('LegacyOverrideBuiltIns')
         return f"""
 //MOZ_ASSERT(!xpc::WrapperFactory::IsXrayWrapper(proxy),
 //"Should not have a XrayWrapper here");
@@ -6858,18 +6868,9 @@ let mut vp = MutableHandle::from_raw(vp);
 {maybeCrossOriginGet}
 
 {getIndexedOrExpando}
-{getNamed if override else ''}
-let mut found = false;
-if !get_property_on_prototype(cx, proxy, receiver, id, &mut found, vp.reborrow()) {{
-    return false;
-}}
-
-if found {{
-    return true;
-}}
-{'' if override else getNamed}
-vp.set(UndefinedValue());
-true"""
+// The V8 get trap has already checked ordinary properties for non-override names.
+{getNamed}
+get_property_on_prototype(proxy, receiver, id, vp)"""
 
     def definition_body(self) -> CGThing:
         return CGGeneric(self.getBody())
@@ -7464,7 +7465,10 @@ class CGDescriptor(CGThing):
             reexports.append(f'{descriptor.name}Constants')
 
         if descriptor.proxy:
-            cgThings.append(CGDefineProxyHandler(descriptor))
+            handler = CGDefineProxyHandler(descriptor)
+            cgThings.append(handler)
+            if handler.check_supported_name:
+                cgThings.append(CGDOMJSProxyHandler_hasOwn(descriptor, supported_name=True))
 
         if descriptor.isMaybeCrossOriginObject():
             cgThings.append(CGCrossOriginProperties(descriptor))

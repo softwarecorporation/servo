@@ -24,8 +24,7 @@ use js::jsid::StringId;
 use js::jsval::{JSVal, UndefinedValue};
 use js::rust::wrappers2::{
     CallJitGetterOp, CallJitMethodOp, CallJitSetterOp,
-    JS_DefineProperty, JS_ForwardGetPropertyTo,
-    JS_GetPrototype, JS_HasOwnProperty, JS_HasPropertyById,
+    JS_DefineProperty, JS_HasOwnProperty,
     JS_IsExceptionPending, JS_SetProperty,
 };
 use js::rust::{
@@ -109,33 +108,18 @@ pub(crate) unsafe fn get_proto_or_iface_array(global: *mut JSObject) -> *mut Pro
 /// An array of *mut JSObject of size PROTO_OR_IFACE_LENGTH.
 pub type ProtoOrIfaceArray = [*mut JSObject; PROTO_OR_IFACE_LENGTH];
 
-/// Gets the property `id` on  `proxy`'s prototype. If it exists, `*found` is
-/// set to true and `*vp` to the value, otherwise `*found` is set to false.
-///
-/// Returns false on JSAPI failure.
+/// Fall through to the live prototype without first invoking a `has` trap.
 pub(crate) fn get_property_on_prototype(
-    cx: &mut JSContext,
     proxy: HandleObject,
     receiver: HandleValue,
     id: HandleId,
-    found: &mut bool,
-    vp: MutableHandleValue,
+    mut vp: MutableHandleValue,
 ) -> bool {
-    rooted!(&in(cx) let mut proto = ptr::null_mut::<JSObject>());
-    if unsafe { !JS_GetPrototype(cx, proxy, proto.handle_mut()) || proto.is_null() } {
-        *found = false;
-        return true;
-    }
-    let mut has_property = false;
-    if unsafe { !JS_HasPropertyById(cx, proto.handle(), id, &mut has_property) } {
+    let Ok(value) = js::v8_glue::dom_prototype_property(proxy.get(), *id, Some(receiver.get())) else {
         return false;
-    }
-    *found = has_property;
-    if !has_property {
-        return true;
-    }
-
-    unsafe { JS_ForwardGetPropertyTo(cx, proto.handle(), id, receiver, vp) }
+    };
+    vp.set(value.unwrap_or_else(UndefinedValue));
+    true
 }
 
 /// Get an array index from the given `jsid`. Returns `None` if the given
@@ -314,17 +298,16 @@ pub fn has_own_property(
 /// Returns a boolean indicating whether the check succeeded.
 /// If `false` is returned then the value of `found` is unspecified.
 pub fn has_property_on_prototype(
-    cx: &mut JSContext,
+    _cx: &mut JSContext,
     proxy: HandleObject,
     id: HandleId,
     found: &mut bool,
 ) -> bool {
-    rooted!(&in(cx) let mut proto = ptr::null_mut::<JSObject>());
-    if unsafe { !JS_GetPrototype(cx, proxy, proto.handle_mut()) } {
+    let Ok(value) = js::v8_glue::dom_prototype_property(proxy.get(), *id, None) else {
         return false;
-    }
-    assert!(!proto.is_null());
-    unsafe { JS_HasPropertyById(cx, proto.handle(), id, found) }
+    };
+    *found = value.is_some();
+    true
 }
 
 pub trait CallPolicy {
