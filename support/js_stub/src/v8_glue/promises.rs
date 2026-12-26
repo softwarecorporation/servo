@@ -35,6 +35,31 @@ pub(super) fn request_checkpoint() {
     NEEDS_CHECKPOINT.set(true);
 }
 
+/// Keep one Servo script entry intact across multiple top-level V8 calls.
+/// Drop inside run_a_script, before its empty-stack checkpoint.
+#[must_use]
+pub fn defer_until_script_cleanup() -> Option<impl Drop> {
+    // A nested script already runs under the outer V8 call's checkpoint policy.
+    if super::SCOPE_DEPTH.get() != 0 {
+        return None;
+    }
+
+    struct Restore(v8::MicrotasksPolicy, std::marker::PhantomData<*mut ()>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            with_scope(|scope| scope.set_microtasks_policy(self.0));
+            request_checkpoint();
+        }
+    }
+
+    // Release the isolate borrow between calls so Servo can re-enter V8.
+    with_scope(|scope| {
+        let policy = scope.get_microtasks_policy();
+        scope.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+        Some(Restore(policy, std::marker::PhantomData))
+    })
+}
+
 pub fn checkpoint() {
     if super::SCOPE_DEPTH.get() == 0 && NEEDS_CHECKPOINT.replace(false) {
         with_scope(|scope| scope.perform_microtask_checkpoint());

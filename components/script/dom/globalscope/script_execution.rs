@@ -141,6 +141,10 @@ impl GlobalScope {
         // Step 4. Prepare to run script given settings.
         // Once dropped this will run "Step 9. Clean up after running script" steps
         run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
+            // Script::Run returns before step 8 reports a throw. Neither that return
+            // nor the nested error listeners should drain jobs before step 9.
+            let _defer = js::v8_glue::promises::defer_until_script_cleanup();
+
             // Step 5. Let evaluationStatus be null.
             let mut result = false;
 

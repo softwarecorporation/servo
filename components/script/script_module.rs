@@ -361,6 +361,9 @@ impl ModuleTree {
             let mut realm = enter_auto_realm(cx, global);
             let cx = &mut realm.current_realm();
 
+            // Jobs queued during module evaluation precede rejection reporting.
+            // Only keep the error listeners together during the report itself.
+            let _defer = js::v8_glue::promises::defer_until_script_cleanup();
             unsafe {
                 JS_SetPendingException(cx, exception.handle(), ExceptionStackBehavior::Capture);
             }
