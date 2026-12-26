@@ -6342,10 +6342,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             return Err(Error::HierarchyRequest(None));
         }
 
-        // Template contents follow their host through its adopting steps only.
-        if !node.downcast::<DocumentFragment>().is_some_and(|fragment| fragment.host().is_some()) {
-            Node::adopt(cx, node, self);
-        }
+        // Step 3.
+        Node::adopt(cx, node, self);
 
         Ok(DomRoot::from_ref(node))
     }
