@@ -3955,7 +3955,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Steps 10-11. The scroll tree checks sensitivity and clamps to the
         // live overflow bounds. Its offset also gives us the unchanged axis.
-        let Some(offset) = win.scroll_offset_query(node) else {
+        let Some(offset) = win.scroll_offset_query(node).filter(|offset| offset.y != y) else {
             doc.interrupt_scroll(self.upcast());
             return;
         };
@@ -4050,7 +4050,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         }
 
         // Steps 10-11. As for scrollTop, use the current scroll node directly.
-        let Some(offset) = win.scroll_offset_query(node) else {
+        let Some(offset) = win.scroll_offset_query(node).filter(|offset| offset.x != x) else {
             doc.interrupt_scroll(self.upcast());
             return;
         };
