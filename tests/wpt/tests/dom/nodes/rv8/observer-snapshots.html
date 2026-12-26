@@ -35,4 +35,19 @@ for (const kind of ["attributes", "characterData"]) {
     }
   }, `${kind}: either registration may request the pre-edit value, once per observer`);
 }
+
+test(t => {
+  const root = document.createElement("div");
+  const branch = root.appendChild(document.createElement("div"));
+  const target = branch.appendChild(document.createElement("span"));
+  target.style.width = "13px";
+  const observer = new MutationObserver(t.unreached_func("records already taken"));
+  t.add_cleanup(() => observer.disconnect());
+  observer.observe(root, {subtree: true, attributeOldValue: true, attributeFilter: ["style"]});
+  branch.remove();
+  target.style.width = "14px";
+  target.style.width = "15px";
+  assert_array_equals(observer.takeRecords().map(record => record.oldValue),
+                      ["width: 13px;", "width: 14px;"]);
+}, "A detached subtree keeps independent old style values until delivery");
 </script>

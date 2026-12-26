@@ -3349,13 +3349,13 @@ impl Element {
     /// script callbacks. Normally that's not the case, so this method tries to detect
     /// when it's required so it can be avoided for performance reasons.
     pub(crate) fn needs_preserved_style_attribute_after_change(&self) -> bool {
-        // This checks whether any mutation observers are installed on this agent.
-        // If cloning of the property declaration block (look at the
-        // caller of this method), starts showing up in profiles, this check may need to
-        // be a bit smarter. For instance, maybe only returning true if any mutation
-        // observer is installed on an inclusive ancestor and only if it has an observer
-        // with the attribute filter set to include `style`.
-        ScriptThread::mutation_observers().registrations.get() != 0 ||
+        // Without subtree attribute registrations, only the target can receive
+        // the record. Otherwise preserve conservatively, including detached
+        // subtrees with transient registrations, without a second ancestor walk.
+        let observers = ScriptThread::mutation_observers();
+        (observers.registrations.get() != 0 &&
+            (observers.subtree_attributes.get() != 0 ||
+                self.node.registered_mutation_observers().is_some_and(|list| !list.is_empty()))) ||
             self.get_custom_element_definition()
                 .is_some_and(|custom_element_definition| {
                     custom_element_definition.has_attribute_changed_callback()
