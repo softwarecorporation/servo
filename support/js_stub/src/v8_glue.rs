@@ -2588,16 +2588,22 @@ pub fn set_pending_exception(val: jsapi::JSVal) {
 }
 
 pub fn get_object_class(obj: *mut jsapi::JSObject) -> *const jsapi::JSClass {
-    // Class registrations are immutable and handles are never recycled. Layout
-    // threads still share the registry, but repeated getters need no lock.
+    // Class registrations are immutable and registered handles never recycled.
+    // Keep alternating receivers hot without writing on hits or caching misses.
     thread_local! {
-        static LAST_CLASS: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+        static LAST_CLASS: std::cell::Cell<[(usize, usize); 2]> =
+            const { std::cell::Cell::new([(0, 0); 2]) };
+    }
+    if obj.is_null() {
+        return &jsapi::ProxyClass;
     }
     let key = obj as usize;
-    if let Some((handle, class)) = LAST_CLASS.get() {
-        if handle == key {
-            return class as *const jsapi::JSClass;
-        }
+    let [last, previous] = LAST_CLASS.get();
+    if last.0 == key {
+        return last.1 as *const jsapi::JSClass;
+    }
+    if previous.0 == key {
+        return previous.1 as *const jsapi::JSClass;
     }
     let class = object_classes()
         .lock()
@@ -2606,7 +2612,7 @@ pub fn get_object_class(obj: *mut jsapi::JSObject) -> *const jsapi::JSClass {
     let Some(class) = class else {
         return &jsapi::ProxyClass;
     };
-    LAST_CLASS.set(Some((key, class)));
+    LAST_CLASS.set([(key, class), last]);
     class as *const jsapi::JSClass
 }
 
