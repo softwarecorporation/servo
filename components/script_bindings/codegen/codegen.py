@@ -4929,7 +4929,6 @@ class CGMemberJITInfo(CGThing):
 
         def jitInfoInitializer(isTypedMethod: bool) -> str:
             stringSetter = (opType == "Setter" and self.member.type.isDOMString()
-                            and not self.member.type.nullable()
                             and not any(self.member.getExtendedAttribute(key) for key in
                                         ("PutForwards", "Replaceable", "LegacyLenientSetter")))
             stringArgument = "Some(0)" if stringSetter else "None"

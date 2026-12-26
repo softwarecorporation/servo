@@ -660,6 +660,9 @@ fn invoke_native(
                     s.write_v2(scope, 0, &mut units, v8::WriteFlags::empty());
                     v8_glue::CallbackString::Utf16(units)
                 };
+                // Option<DOMString> checks for null or undefined before taking
+                // the owned string from this exact slot. Only strings get here.
+                vp[2 + i] = jsapi::JSVal::from_string(ptr::null());
                 setter_value = Some((i as u8, owned));
                 continue;
             }
