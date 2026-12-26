@@ -2802,7 +2802,7 @@ impl Node {
         parent: &Node,
         child: Option<&Node>,
         suppress_observers: SuppressObserver,
-    ) {
+    ) -> Option<(DomRoot<Document>, DomRoot<Document>)> {
         debug_assert!(child.is_none_or(|child| Some(parent) == child.GetParentNode().as_deref()));
 
         // Step 1. Let nodes be node’s children, if node is a DocumentFragment node; otherwise « node ».
@@ -2822,7 +2822,7 @@ impl Node {
 
         // Step 3. If count is 0, then return.
         if count == 0 {
-            return;
+            return None;
         }
 
         // Script and layout blockers must be added after any early return.
@@ -2998,6 +2998,7 @@ impl Node {
         );
 
         parent_document.unblock_document_pair(&from_document, cx);
+        Some((parent_document, from_document))
     }
 
     /// <https://dom.spec.whatwg.org/#concept-node-replace-all>
@@ -3039,9 +3040,11 @@ impl Node {
         }
 
         // Step 6. If node is non-null, then insert node into parent before null with suppressObservers set to true.
-        if let Some(node) = node {
-            Node::insert(cx, node, parent, None, SuppressObserver::Suppressed);
-        }
+        // Keep the document roots below the delayed post-connection roots until
+        // the blocker is removed. Dropping them first displaces the newest roots.
+        let _documents = node.and_then(|node| {
+            Node::insert(cx, node, parent, None, SuppressObserver::Suppressed)
+        });
 
         vtable_for(parent).children_changed(
             cx,
