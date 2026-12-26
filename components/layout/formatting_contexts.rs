@@ -58,7 +58,8 @@ pub(crate) enum IndependentFormattingContextContents {
     Flow(BlockFormattingContext),
     Flex(FlexContainer),
     Grid(TaffyContainer),
-    Table(Table),
+    // Keep the table's track and slot vectors out of ordinary block allocations.
+    Table(Box<Table>),
     // Other layout modes go here
 }
 
@@ -256,13 +257,13 @@ impl IndependentFormattingContext {
                         &node_and_style_info.style,
                     );
                 base_fragment_info.flags.insert(FragmentFlags::DO_NOT_PAINT);
-                IndependentFormattingContextContents::Table(Table::construct(
+                IndependentFormattingContextContents::Table(Box::new(Table::construct(
                     context,
                     node_and_style_info,
                     table_grid_style,
                     non_replaced_contents,
                     propagated_data,
-                ))
+                )))
             },
         }
     }
