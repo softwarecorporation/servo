@@ -4457,7 +4457,14 @@ class CGGetterCall(CGPerSignatureCall):
                                     attr, getter=True)
 
     def wrap_return_value(self) -> str:
-        if self.returnType and self.returnType.isDOMString() and not self.returnType.nullable():
+        if self.returnType and self.returnType.isDOMString():
+            if self.returnType.nullable():
+                return ("let mut rval = MutableHandleValue::from_raw(args.rval());\n"
+                        "match result {\n"
+                        "    Some(value) => value.into_jsval(cx.raw_cx(), rval),\n"
+                        "    None => rval.set(NullValue()),\n"
+                        "}\n"
+                        "return true;")
             return ("result.into_jsval(cx.raw_cx(), MutableHandleValue::from_raw(args.rval()));\n"
                     "return true;")
         return super().wrap_return_value()
