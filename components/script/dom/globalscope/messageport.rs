@@ -349,21 +349,15 @@ impl MessagePortMethods<crate::DomTypeHolder> for MessagePort {
 
     /// <https://html.spec.whatwg.org/multipage/#handler-messageport-onmessage>
     fn GetOnmessage(&self, cx: &mut JSContext) -> Option<Rc<EventHandlerNonNull>> {
-        if self.detached.get() {
-            return None;
-        }
         let eventtarget = self.upcast::<EventTarget>();
         eventtarget.get_event_handler_common(cx, "message")
     }
 
     /// <https://html.spec.whatwg.org/multipage/#handler-messageport-onmessage>
     fn SetOnmessage(&self, cx: &mut JSContext, listener: Option<Rc<EventHandlerNonNull>>) {
-        if self.detached.get() {
-            return;
-        }
         self.set_onmessage(cx, listener);
         // Note: we cannot use the event_handler macro, due to the need to start the port.
-        self.global().start_message_port(cx, self.message_port_id());
+        self.Start(cx);
     }
 
     // <https://html.spec.whatwg.org/multipage/#handler-messageport-onmessageerror>
