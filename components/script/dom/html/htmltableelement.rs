@@ -11,6 +11,7 @@ use js::rust::HandleObject;
 use script_bindings::dom::UnrootedDom;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto, parse_unsigned_integer};
 use style::color::AbsoluteColor;
+use style::invalidation::element::restyle_hints::RestyleHint;
 use style::str::HTML_SPACE_CHARACTERS;
 
 use crate::dom::bindings::codegen::Bindings::HTMLCollectionBinding::HTMLCollectionMethods;
@@ -26,6 +27,7 @@ use crate::dom::element::{AttributeMutation, CustomElementCreationMode, Element,
 use crate::dom::html::htmlcollection::{CollectionSource, HTMLCollection};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmltablecaptionelement::HTMLTableCaptionElement;
+use crate::dom::html::htmltablecellelement::HTMLTableCellElement;
 use crate::dom::html::htmltablecolelement::HTMLTableColElement;
 use crate::dom::html::htmltablerowelement::HTMLTableRowElement;
 use crate::dom::html::htmltablesectionelement::HTMLTableSectionElement;
@@ -588,11 +590,27 @@ impl VirtualMethods for HTMLTableElement {
         match *attr.local_name() {
             local_name!("border") => {
                 // According to HTML5 § 14.3.9, invalid values map to 1px.
-                self.border.set(
-                    mutation
-                        .new_value(attr)
-                        .map(|value| parse_unsigned_integer(value.chars()).unwrap_or(1)),
-                );
+                let border = mutation
+                    .new_value(attr)
+                    .map(|value| parse_unsigned_integer(value.chars()).unwrap_or(1));
+                let was_nonzero = self.border.replace(border).unwrap_or(0) != 0;
+                let is_nonzero = border.unwrap_or(0) != 0;
+                // Stylo does not snapshot :-servo-nonzero-border. Rematch only the
+                // cells owned by this table when that pseudo-class changes.
+                if was_nonzero != is_nonzero && self.upcast::<Element>().is_styled() {
+                    let document = self.owner_document();
+                    let no_gc = cx.no_gc();
+                    for row in TableRows.iter(no_gc, self.upcast()) {
+                        for cell in row.upcast::<Node>().child_elements_unrooted(no_gc) {
+                            if cell.is::<HTMLTableCellElement>() && cell.is_styled() {
+                                document
+                                    .ensure_pending_restyle(&cell)
+                                    .hint
+                                    .insert(RestyleHint::RESTYLE_SELF);
+                            }
+                        }
+                    }
+                }
             },
             local_name!("cellpadding") => {
                 self.cellpadding.set(
@@ -614,7 +632,10 @@ impl VirtualMethods for HTMLTableElement {
 
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         match attr.local_name() {
-            &local_name!("width") | &local_name!("height") | &local_name!("cellspacing") => true,
+            &local_name!("border") |
+            &local_name!("cellspacing") |
+            &local_name!("height") |
+            &local_name!("width") => true,
             _ => self
                 .super_type()
                 .unwrap()
