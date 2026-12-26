@@ -1217,7 +1217,9 @@ impl XMLHttpRequest {
                 self.send_flag.set(false);
                 *self.status.borrow_mut() = HttpStatus::new_error();
                 self.response_headers.borrow_mut().clear();
-                // XXXManishearth set response to NetworkError
+                // DONE handlers can inspect the failed response and start another send.
+                self.response.borrow_mut().clear();
+                self.response_url.borrow_mut().clear();
                 self.change_ready_state(cx, XMLHttpRequestState::Done);
 
                 let errormsg = match e {
