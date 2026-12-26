@@ -3040,6 +3040,30 @@ impl Element {
                 Node::adopt_with_context(cx, &child, &context_document, Some(target));
             }
             fragment.upcast::<Node>().AppendChild(cx, &child)?;
+
+            // The inert HTML parser had no Window for forwarded body handlers.
+            // Activate them once in the fragment's document, even if detached.
+            // Later insertion or adoption must not overwrite an IDL assignment.
+            if let Some(body) = child.downcast::<HTMLBodyElement>() &&
+                context_document.is_html_document() && context_document.has_browsing_context()
+            {
+                let target = context_document.window().upcast::<EventTarget>();
+                for attr in body.upcast::<Element>().attrs().borrow().iter() {
+                    let name = attr.local_name();
+                    if attr.namespace() == &ns!() &&
+                        body.upcast::<HTMLElement>().forwards_handler_to_window(name) &&
+                        EventTarget::is_content_event_handler(name)
+                    {
+                        target.set_event_handler_uncompiled(
+                            cx,
+                            body.upcast(),
+                            1,
+                            &name[2..],
+                            &**attr.value(),
+                        );
+                    }
+                }
+            }
         }
         // Step 5.
         Ok(fragment)
@@ -5077,7 +5101,14 @@ impl VirtualMethods for Element {
                 } else {
                     self.upcast::<EventTarget>()
                 };
-                let event_name = &name[2..];
+                // These lowercase content attributes share the IDL handlers' case-sensitive types.
+                let event_name = match &name[2..] {
+                    "webkitanimationend" => "webkitAnimationEnd",
+                    "webkitanimationiteration" => "webkitAnimationIteration",
+                    "webkitanimationstart" => "webkitAnimationStart",
+                    "webkittransitionend" => "webkitTransitionEnd",
+                    other => other,
+                };
                 match mutation {
                     // https://html.spec.whatwg.org/multipage/#activate-an-event-handler
                     AttributeMutation::Set(..) => {

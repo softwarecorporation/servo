@@ -674,9 +674,9 @@ impl EventTarget {
             handler.url.as_str(),
             handler.line,
         ) else {
-            // Step 3.7
-            let mut realm = enter_auto_realm(cx, self);
-            report_pending_exception(&mut realm.current_realm());
+            // Step 3.7. Report in the node document's realm. Adoption can
+            // leave the element's reflector in a different realm.
+            report_pending_exception(cx);
             return None;
         };
 
