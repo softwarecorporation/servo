@@ -89,4 +89,18 @@ probe('scalar and paired control', ` ${pair}  a a`, (t, read, old) => {
   assert_equals(read(), `${pair} a`);
   assert_array_equals(old(), [` ${pair}  a a`, `${pair} a`, `${pair} a b`]);
 });
+test(() => {
+  const el = document.createElement('div');
+  el.setAttributeNS('urn:test', 'q:class', 'foreign');
+  el.setAttribute('class', 'local');
+  const observer = new MutationObserver(() => {});
+  observer.observe(el, {attributeOldValue: true});
+  el.className = 'first';
+  el.classList.add('second');
+  assert_equals(el.getAttributeNS('urn:test', 'class'), 'foreign');
+  assert_equals(el.className, 'first second');
+  const records = observer.takeRecords();
+  assert_array_equals(records.map(r => r.attributeNamespace), [null, null]);
+  assert_array_equals(records.map(r => r.oldValue), ['local', 'first']);
+}, 'className and classList never update a namespaced class attribute with the same local name');
 </script>

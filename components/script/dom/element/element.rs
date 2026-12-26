@@ -2567,7 +2567,7 @@ impl Element {
             name.clone(),
             ns!(),
             None,
-            |attr| attr.local_name() == name,
+            |attr| attr.local_name() == name && attr.namespace() == &ns!(),
         );
     }
 
