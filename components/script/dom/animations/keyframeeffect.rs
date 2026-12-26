@@ -136,7 +136,7 @@ impl KeyframeEffect {
                 IterationCompositeOperation::Replace => 0,
                 IterationCompositeOperation::Accumulate => iteration as u64,
             },
-            replace: self.composite.get() == CompositeOperation::Replace,
+            composite: self.composite.get(),
             frames,
         })
     }

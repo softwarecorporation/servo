@@ -520,7 +520,7 @@ impl Element {
                 // Stepped easing can advance the clock without changing the style.
                 let old = &data.samples[i];
                 if old.progress == sample.progress && old.accumulate == sample.accumulate &&
-                    old.replace == sample.replace && old.pseudo == sample.pseudo &&
+                    old.composite == sample.composite && old.pseudo == sample.pseudo &&
                     std::sync::Arc::ptr_eq(&old.frames, &sample.frames)
                 {
                     return;

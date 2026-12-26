@@ -29,6 +29,7 @@ use style::values::specified::{
 };
 
 use crate::dom::animations::keyframeeffect::keyframe_input::{Composite, Keyframe, UnreachableKeyframe};
+use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::CompositeOperation;
 
 #[derive(Default, MallocSizeOf)]
 pub(crate) struct Keyframes {
@@ -119,7 +120,7 @@ pub(crate) struct SampledEffect {
     pub(crate) frames: Arc<Keyframes>,
     pub(crate) progress: f64,
     pub(crate) accumulate: u64,
-    pub(crate) replace: bool,
+    pub(crate) composite: CompositeOperation,
 }
 
 const _: fn() = || {
@@ -249,12 +250,14 @@ impl SampledEffect {
                 return underlying();
             };
             let (declaration, _) = frame.declarations.get(id)?;
-            let replace = match frame.composite {
-                Composite::Auto => self.replace,
-                Composite::Replace => true,
-                Composite::Add | Composite::Accumulate => false,
+            let composite = match frame.composite {
+                Composite::Auto => self.composite,
+                Composite::Replace => CompositeOperation::Replace,
+                Composite::Add => CompositeOperation::Add,
+                Composite::Accumulate => CompositeOperation::Accumulate,
             };
-            if !replace && !opacity && !margin {
+            let replace = composite == CompositeOperation::Replace;
+            if !replace && !opacity && !margin && physical != PropertyDeclarationId::Longhand(LonghandId::Transform) {
                 return None;
             }
             match declaration {
@@ -327,11 +330,14 @@ impl SampledEffect {
             if value.id() != physical {
                 return None;
             }
-            if margin && !replace {
-                // Compose each endpoint with the lower stack before interpolation.
-                return Some(underlying()?.animate(&value, Procedure::Add).unwrap_or(value));
-            }
-            Some(value)
+            // Addition concatenates transforms. Accumulation combines matching
+            // functions with the lower stack before interpolating the endpoints.
+            let procedure = match composite {
+                CompositeOperation::Replace => return Some(value),
+                CompositeOperation::Add => Procedure::Add,
+                CompositeOperation::Accumulate => Procedure::Accumulate { count: 1 },
+            };
+            renderable(underlying()?.animate(&value, procedure).unwrap_or(value))
         };
         // Accumulate the track's final value onto each endpoint before easing.
         let accumulated = if self.accumulate > 0 {
