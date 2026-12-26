@@ -171,7 +171,18 @@ impl AbortSignal {
         }
 
         // Step 2. Append algorithm to signal’s abort algorithms.
-        self.abort_algorithms.borrow_mut().push(algorithm.clone());
+        let mut algorithms = self.abort_algorithms.borrow_mut();
+        let capacity = algorithms.capacity();
+        if capacity != 0 && algorithms.len() == capacity {
+            // Removed and once-only listeners leave weak registrations. Reclaim
+            // them before growing, without scanning on every add if few expired.
+            algorithms.retain(|entry| {
+                !matches!(entry, AbortAlgorithm::DomEventListener(listener) if listener.entry.strong_count() == 0)
+            });
+            algorithms.reserve(capacity.div_ceil(2));
+        }
+        algorithms.push(algorithm.clone());
+        drop(algorithms);
 
         // if this is a dependent signal, it may now need to be kept alive.
         if self.dependent.get() {
