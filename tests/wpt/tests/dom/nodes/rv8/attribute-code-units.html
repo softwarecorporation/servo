@@ -63,4 +63,40 @@ test(() => {
   el.removeAttribute('data-x');
   assert_array_equals(calls, [null, high, high, low, low, null]);
 }, 'Custom element reactions distinguish lone surrogates in old and new values');
+
+test(() => {
+  const el = document.createElement('div');
+  el.setAttribute('x', high);
+  const copy = el.cloneNode();
+  const attr = el.getAttributeNode('x');
+  const other = copy.getAttributeNode('x');
+  assert_true(el.isEqualNode(copy));
+  assert_true(attr.isEqualNode(other));
+  for (const value of [low, 'a\ufffdz']) {
+    other.value = value;
+    assert_false(el.isEqualNode(copy));
+    assert_false(attr.isEqualNode(other));
+  }
+}, 'Element and Attr equality compare original code units, including unpaired surrogates');
+
+test(() => {
+  const el = document.createElement('div');
+  const observer = new MutationObserver(() => {});
+  observer.observe(el, {attributeFilter: [high, 'normal']});
+  el.setAttribute('normal', '1');
+  el.setAttribute('a\ufffdz', '2');
+  assert_array_equals(observer.takeRecords().map(r => r.attributeName), ['normal']);
+}, 'Testing a filter against another name does not replace its unpaired surrogates');
+
+test(() => {
+  const calls = [];
+  customElements.define('attr-filter', class extends HTMLElement {
+    static get observedAttributes() { return [low, 'normal']; }
+    attributeChangedCallback(name) { calls.push(name); }
+  });
+  const el = document.createElement('attr-filter');
+  el.setAttribute('normal', '1');
+  el.setAttribute('a\ufffdz', '2');
+  assert_array_equals(calls, ['normal']);
+}, 'Observed attribute names distinguish unpaired surrogates from U+FFFD');
 </script>

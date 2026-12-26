@@ -256,7 +256,7 @@ impl MutationObserver {
                             if *namespace != ns!() {
                                 continue;
                             }
-                            if !filter.iter().any(|s| *s == **name) {
+                            if !filter.iter().any(|s| s.matches_attribute_name(name)) {
                                 continue;
                             }
                         }

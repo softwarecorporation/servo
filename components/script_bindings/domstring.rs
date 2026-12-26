@@ -344,6 +344,14 @@ impl DOMString {
         .ok()
     }
 
+    /// Comparing a filter must not replace unpaired surrogates with U+FFFD.
+    pub fn matches_attribute_name(&self, name: &str) -> bool {
+        if let Some(units) = self.wide_units() {
+            return units.iter().copied().eq(name.encode_utf16());
+        }
+        self == name
+    }
+
     /// Transforms the internal storage of this [`DOMString`] into a Rust string if it is not
     /// yet one. This will make a copy of the underlying string data.
     fn ensure_rust_string(&self) -> RefMut<'_, String> {

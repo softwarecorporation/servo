@@ -90,6 +90,7 @@ use crate::dom::customelementregistry::{
 use crate::dom::document::Document;
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::documenttype::DocumentType;
+use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
 use crate::dom::event::{Event, EventBubbles, EventCancelable, EventFlags};
 use crate::dom::eventtarget::EventTarget;
@@ -4364,12 +4365,26 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
             let other_characterdata = other.downcast::<CharacterData>().unwrap();
             characterdata.same_data(other_characterdata)
         }
+        fn same_attr_value(a: AttrRef<'_>, b: AttrRef<'_>) -> bool {
+            if **a.value() != **b.value() {
+                return false;
+            }
+            // Only values containing unpaired surrogates have saved code units.
+            match (
+                a.as_attr().and_then(Attr::original_units),
+                b.as_attr().and_then(Attr::original_units),
+            ) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.wide_units().as_deref() == b.wide_units().as_deref(),
+                _ => false,
+            }
+        }
         fn is_equal_attr(node: &Node, other: &Node) -> bool {
             let attr = node.downcast::<Attr>().unwrap();
             let other_attr = other.downcast::<Attr>().unwrap();
             (*attr.namespace() == *other_attr.namespace()) &&
                 (attr.local_name() == other_attr.local_name()) &&
-                (**attr.value() == **other_attr.value())
+                same_attr_value(AttrRef::Dom(attr), AttrRef::Dom(other_attr))
         }
         fn is_equal_element_attrs(node: &Node, other: &Node) -> bool {
             let element = node.downcast::<Element>().unwrap();
@@ -4379,7 +4394,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                 other_element.attrs().borrow().iter().any(|other_attr| {
                     (*attr.namespace() == *other_attr.namespace()) &&
                         (attr.local_name() == other_attr.local_name()) &&
-                        (**attr.value() == **other_attr.value())
+                        same_attr_value(attr, other_attr)
                 })
             })
         }

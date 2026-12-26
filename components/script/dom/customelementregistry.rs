@@ -1301,7 +1301,7 @@ impl CustomElementReactionStack {
                 if !definition
                     .observed_attributes
                     .iter()
-                    .any(|attr| *attr == *local_name)
+                    .any(|attr| attr.matches_attribute_name(&local_name))
                 {
                     return;
                 }
