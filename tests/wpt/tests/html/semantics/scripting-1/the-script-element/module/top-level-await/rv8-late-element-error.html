@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Each module script reports a shared late evaluation error</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+setup({allow_uncaught_exception: true});
+window.runs = 0;
+window.loads = 0;
+let reject;
+window.gate = new Promise((_, r) => { reject = r; });
+promise_test(async t => {
+  const errors = [];
+  const reason = new Error('late rejection');
+  window.addEventListener('error', event => {
+    event.preventDefault();
+    errors.push(event.error);
+  });
+  await new Promise(resolve => window.addEventListener('load', resolve));
+  assert_equals(window.loads, 2);
+  assert_equals(window.runs, 1);
+  assert_array_equals(errors, []);
+  reject(reason);
+  await new Promise(resolve => t.step_timeout(resolve, 0));
+  assert_array_equals(errors, [reason, reason]);
+}, 'Two loaded script elements report the same top-level await rejection once each');
+</script>
+<script type="module" src="data:text/javascript,window.runs++;await window.gate" onload="window.loads++"></script>
+<script type="module" src="data:text/javascript,window.runs++;await window.gate" onload="window.loads++"></script>

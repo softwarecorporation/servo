@@ -20,6 +20,26 @@ pub fn set_dynamic_import_handler(handler: DynamicImport) {
     let _ = DYNAMIC_IMPORT.set(handler);
 }
 
+static MODULE_ERROR_REPORTER: OnceLock<fn(&mut crate::context::JSContext)> = OnceLock::new();
+
+pub fn set_module_error_reporter(handler: fn(&mut crate::context::JSContext)) {
+    let _ = MODULE_ERROR_REPORTER.set(handler);
+}
+
+fn report_module_rejection(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _: v8::ReturnValue,
+) {
+    let _realm = super::enter_binding_realm(scope);
+    if let Some(report) = MODULE_ERROR_REPORTER.get()
+        && let Some(mut cx) = super::thread_js_context()
+    {
+        set_pending_exception(v8_to_jsval(scope, args.get(0)));
+        super::in_caller_scope(scope, || report(&mut cx));
+    }
+}
+
 // V8 retains these primitives with the script, even when only a function survives.
 // Keep the original base independent of sourceURL comments and display names.
 pub(super) fn import_options<'s>(
@@ -473,10 +493,17 @@ impl BoundModule {
     }
 
     pub fn evaluate(&self) -> bool {
-        self.with_evaluation(|scope, module, _| {
+        self.with_evaluation(|scope, module, result| {
             if module.get_status() == v8::ModuleStatus::Errored {
                 set_pending_exception(v8_to_jsval(scope, module.get_exception()));
                 return None;
+            }
+            // Each script element must report a later rejection, even when
+            // several elements share the same pending top-level evaluation.
+            let promise = v8::Local::<v8::Promise>::try_from(result).ok()?;
+            if promise.state() == v8::PromiseState::Pending {
+                let report = v8::Function::new(scope, report_module_rejection)?;
+                promise.catch(scope, report)?;
             }
             Some(())
         })

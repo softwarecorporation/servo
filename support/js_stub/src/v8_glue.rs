@@ -3440,7 +3440,7 @@ pub fn dispatchable_run(_cx: *mut jsapi::JSContext) {
 mod modules;
 pub use modules::{
     BoundModule, ImportResolver, SyntheticModule, current_script_origin, set_dynamic_import_handler,
-    set_import_meta_resolver,
+    set_import_meta_resolver, set_module_error_reporter,
 };
 
 mod pattern;

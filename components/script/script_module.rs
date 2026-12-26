@@ -743,6 +743,10 @@ impl ResourceTimingListener for ModuleContext {
 pub(crate) fn initialize_module_hooks() {
     js::v8_glue::set_import_meta_resolver(import_meta_resolve);
     js::v8_glue::set_dynamic_import_handler(host_import_module_dynamically);
+    js::v8_glue::set_module_error_reporter(|cx| {
+        let mut realm = CurrentRealm::assert(cx);
+        report_pending_exception(&mut realm);
+    });
 }
 
 /// <https://html.spec.whatwg.org/multipage/#hostgetimportmetaproperties>
