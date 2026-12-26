@@ -3964,12 +3964,12 @@ impl ScriptThread {
     /// argument until a notification is received that the fetch is complete.
     #[servo_tracing::instrument(skip_all)]
     fn pre_page_load(&self, cx: &mut js::context::JSContext, mut incomplete: InProgressLoad) {
-        let url_str = incomplete.load_data.url.as_str();
-        if url_str == "about:blank" || incomplete.load_data.js_eval_result.is_some() {
+        let url = &incomplete.load_data.url;
+        if url.matches_about_blank() || incomplete.load_data.js_eval_result.is_some() {
             self.start_synchronous_page_load(cx, incomplete);
             return;
         }
-        if url_str == "about:srcdoc" {
+        if url.as_str() == "about:srcdoc" {
             self.page_load_about_srcdoc(cx, incomplete);
             return;
         }
