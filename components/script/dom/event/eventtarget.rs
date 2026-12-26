@@ -507,10 +507,17 @@ impl EventTarget {
 
     /// <https://html.spec.whatwg.org/multipage/#event-handler-attributes:event-handlers-11>
     fn set_inline_event_listener(&self, ty: Atom, listener: Option<InlineEventListener>) {
-        let mut handlers = self.ensure_handlers();
-        let entries = match handlers.entry(ty.clone()) {
-            Occupied(entry) => entry.into_mut(),
-            Vacant(entry) => entry.insert(EventListeners(vec![])),
+        let mut handlers = self.handlers.borrow_mut();
+        let entries = if listener.is_some() {
+            handlers
+                .get_or_insert_with(Box::default)
+                .entry(ty.clone())
+                .or_insert_with(|| EventListeners(vec![]))
+        } else {
+            let Some(entries) = handlers.as_mut().and_then(|map| map.get_mut(&ty)) else {
+                return;
+            };
+            entries
         };
 
         let idx = entries
@@ -764,7 +771,7 @@ impl EventTarget {
         self.handlers
             .borrow()
             .as_ref()
-            .is_some_and(|handlers| !handlers.is_empty())
+            .is_some_and(|handlers| handlers.iter().any(|(_, entries)| entries.has_listeners()))
     }
 
     // https://dom.spec.whatwg.org/#concept-event-fire
