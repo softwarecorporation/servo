@@ -12,6 +12,21 @@ const xmlDocument = () => document.implementation.createDocument(null, 'root');
 const parse = source => new DOMParser().parseFromString(source, 'application/xml');
 
 test(() => {
+  const svg = 'http://www.w3.org/2000/svg';
+  const host = document.createElement('div');
+  host.innerHTML = `<svg xmlns="${svg}"><g xmlns="${svg}"><rect/></g></svg>`;
+  const root = host.firstElementChild;
+  for (const node of [root, root.firstElementChild]) {
+    const attr = node.getAttributeNodeNS(XMLNS, 'xmlns');
+    assert_equals(attr.prefix, null);
+    assert_equals(attr.name, 'xmlns');
+    assert_equals(node.getAttribute('xmlns'), svg);
+  }
+  const reparsed = parse(serialize(root));
+  assert_equals(reparsed.getElementsByTagNameNS(svg, 'rect').length, 1);
+}, 'HTML parsing preserves unprefixed SVG namespace declarations');
+
+test(() => {
   const doc = xmlDocument();
   doc.documentElement.appendChild(doc.createCDATASection('<tag>&\n'));
   doc.documentElement.appendChild(doc.createTextNode('<&>'));

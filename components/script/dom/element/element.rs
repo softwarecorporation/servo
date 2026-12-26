@@ -2467,7 +2467,9 @@ impl Element {
             return;
         }
 
-        let name = match qname.prefix {
+        // html5ever supplies an empty prefix for the default xmlns declaration.
+        let prefix = qname.prefix.filter(|prefix| !prefix.is_empty());
+        let name = match prefix {
             None => qname.local.clone(),
             Some(ref prefix) => {
                 let name = format!("{}:{}", &**prefix, &*qname.local);
@@ -2482,7 +2484,7 @@ impl Element {
             value,
             name,
             qname.ns,
-            qname.prefix,
+            prefix,
             AttributeMutationReason::ByParser,
         );
         // A repeated html or body tag can supply a new attribute to an already
