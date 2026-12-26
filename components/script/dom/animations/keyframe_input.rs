@@ -387,7 +387,9 @@ pub(super) fn process(
                     None,
                     ParsingMode::DEFAULT,
                     document.quirks_mode(),
-                    CssRuleType::Keyframe,
+                    // Script keyframes accept animatable style properties, including
+                    // shorthands like place-self that Stylo excludes from @keyframes.
+                    CssRuleType::Style,
                 )
                 .is_ok()
                 {

@@ -264,17 +264,26 @@ impl SampledEffect {
                 PropertyDeclaration::CSSWideKeyword(keyword) if (opacity || list || geometry) && matches!(keyword.keyword,
                     CSSWideKeyword::Initial | CSSWideKeyword::Inherit | CSSWideKeyword::Unset) => {},
                 PropertyDeclaration::WithVariables(_) if opacity || margin => {},
+                PropertyDeclaration::CSSWideKeyword(_) | PropertyDeclaration::WithVariables(_) => return None,
                 PropertyDeclaration::Custom(_) => {},
                 PropertyDeclaration::BackgroundPositionX(_) | PropertyDeclaration::BackgroundPositionY(_) |
                 PropertyDeclaration::Translate(_) | PropertyDeclaration::Rotate(_) | PropertyDeclaration::Scale(_) |
-                PropertyDeclaration::Opacity(_) | PropertyDeclaration::FlexGrow(_) |
-                PropertyDeclaration::Visibility(_) | PropertyDeclaration::FontStyle(_) |
-                PropertyDeclaration::AlignContent(_) => {},
+                PropertyDeclaration::Opacity(_) | PropertyDeclaration::FlexGrow(_) | PropertyDeclaration::FlexShrink(_) |
+                PropertyDeclaration::Visibility(_) | PropertyDeclaration::FontStyle(_) => {},
+                // Display has special endpoint rules. Leave resource, generated content
+                // and relative track resolution to the normal style cascade for now.
+                PropertyDeclaration::Display(_) | PropertyDeclaration::Content(_) |
+                PropertyDeclaration::Cursor(_) | PropertyDeclaration::BackgroundImage(_) |
+                PropertyDeclaration::BorderImageSource(_) | PropertyDeclaration::MaskImage(_) |
+                PropertyDeclaration::ListStyleImage(_) | PropertyDeclaration::GridAutoColumns(_) |
+                PropertyDeclaration::GridAutoRows(_) => return None,
+                _ if id.is_discrete_animatable() => {},
                 PropertyDeclaration::Clip(clip) => {
-                    let ClipRectOrAuto::Rect(rect) = &**clip else { return None };
-                    for edge in [&rect.top, &rect.right, &rect.bottom, &rect.left] {
-                        if let LengthOrAuto::LengthPercentage(length) = edge && !absolute(length) {
-                            return None;
+                    if let ClipRectOrAuto::Rect(rect) = &**clip {
+                        for edge in [&rect.top, &rect.right, &rect.bottom, &rect.left] {
+                            if let LengthOrAuto::LengthPercentage(length) = edge && !absolute(length) {
+                                return None;
+                            }
                         }
                     }
                 },
@@ -284,6 +293,16 @@ impl SampledEffect {
                 }) => {},
                 PropertyDeclaration::BoxShadow(_) => {},
                 PropertyDeclaration::Color(ColorPropertyValue(Color::Absolute(_))) |
+                PropertyDeclaration::OutlineColor(Color::Absolute(_)) |
+                PropertyDeclaration::TextDecorationColor(Color::Absolute(_)) |
+                PropertyDeclaration::BorderBottomColor(Color::Absolute(_)) |
+                PropertyDeclaration::BorderLeftColor(Color::Absolute(_)) |
+                PropertyDeclaration::BorderRightColor(Color::Absolute(_)) |
+                PropertyDeclaration::BorderTopColor(Color::Absolute(_)) |
+                PropertyDeclaration::BorderBlockEndColor(Color::Absolute(_)) |
+                PropertyDeclaration::BorderBlockStartColor(Color::Absolute(_)) |
+                PropertyDeclaration::BorderInlineEndColor(Color::Absolute(_)) |
+                PropertyDeclaration::BorderInlineStartColor(Color::Absolute(_)) |
                 PropertyDeclaration::BackgroundColor(Color::Absolute(_)) => {},
                 PropertyDeclaration::LineHeight(_) |
                 PropertyDeclaration::Width(Size::MinContent | Size::MaxContent | Size::FitContent | Size::Auto | Size::Stretch | Size::LengthPercentage(_)) |
@@ -423,7 +442,7 @@ impl SampledEffect {
                 renderable(value)
             },
             Err(()) if list || matches!(start,
-                AnimationValue::Custom(_) | AnimationValue::LineHeight(_) |
+                AnimationValue::Custom(_) | AnimationValue::Clip(_) | AnimationValue::LineHeight(_) |
                 AnimationValue::Width(_) | AnimationValue::Height(_) |
                 AnimationValue::Visibility(_) | AnimationValue::FontStyle(_)
             ) => Some(if progress < 0.5 { start } else { end }),
