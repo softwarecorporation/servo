@@ -7,9 +7,11 @@ use std::ops::Range;
 use icu_segmenter::{
     GraphemeClusterSegmenter, LineBreakOptions, LineBreakStrictness, LineSegmenter,
 };
+use smallvec::SmallVec;
 
 pub(crate) struct LineBreaker {
-    linebreaks: Vec<usize>,
+    // Keep short rows, including their end-of-text boundary, on the stack.
+    linebreaks: SmallVec<[usize; 4]>,
     current_offset: usize,
 }
 
@@ -69,7 +71,7 @@ mod test {
     #[test]
     fn test_linebreaker_ranges() {
         let linebreaker = LineBreaker::new("abc def", LineBreakOptions::default());
-        assert_eq!(linebreaker.linebreaks, [4, 7]);
+        assert_eq!(linebreaker.linebreaks.as_slice(), [4, 7]);
         assert_eq!(
             linebreaker.linebreaks_in_range_after_current_offset(0..5),
             0..1
@@ -81,7 +83,7 @@ mod test {
         );
 
         let linebreaker = LineBreaker::new("abc d def", LineBreakOptions::default());
-        assert_eq!(linebreaker.linebreaks, [4, 6, 9]);
+        assert_eq!(linebreaker.linebreaks.as_slice(), [4, 6, 9]);
         assert_eq!(
             linebreaker.linebreaks_in_range_after_current_offset(0..5),
             0..1
@@ -110,7 +112,7 @@ mod test {
     #[test]
     fn test_linebreaker_stateful_advance() {
         let mut linebreaker = LineBreaker::new("abc d def", LineBreakOptions::default());
-        assert_eq!(linebreaker.linebreaks, [4, 6, 9]);
+        assert_eq!(linebreaker.linebreaks.as_slice(), [4, 6, 9]);
         assert!(linebreaker.advance_to_linebreaks_in_range(0..7) == &[4, 6]);
         assert!(linebreaker.advance_to_linebreaks_in_range(8..9).is_empty());
 
