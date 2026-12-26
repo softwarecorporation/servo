@@ -1567,7 +1567,6 @@ impl InitialFlexLineLayout<'_> {
         let item_count = self.items.len();
         let mut shared_alignment_baseline = None;
         let mut item_used_cross_sizes = Vec::with_capacity(item_count);
-        let mut item_margins = Vec::with_capacity(item_count);
         for item in self.items.iter_mut() {
             let cross_axis = match flex_context.config.flex_axis {
                 FlexAxis::Row => Direction::Block,
@@ -1638,13 +1637,6 @@ impl InitialFlexLineLayout<'_> {
             }
             item.layout_result
                 .flex_alignment_baseline_relative_to_margin_box = Some(baseline);
-
-            item_margins.push(item.item.resolve_auto_margins(
-                flex_context,
-                final_line_cross_size,
-                used_cross_size,
-                space_distributed_to_auto_main_margins,
-            ));
         }
 
         // Align the items along the main-axis per justify-content.
@@ -1729,11 +1721,19 @@ impl InitialFlexLineLayout<'_> {
         let mut main_position_cursor = main_start_position;
 
         let items = std::mem::take(&mut self.items);
-        let item_fragments = izip!(items, item_margins, item_used_cross_sizes.iter())
-            .map(|(item, item_margin, item_used_cross_size)| {
+        let item_fragments = items
+            .into_iter()
+            .zip(item_used_cross_sizes)
+            .map(|(item, used_cross_size)| {
+                let item_margin = item.item.resolve_auto_margins(
+                    flex_context,
+                    final_line_cross_size,
+                    used_cross_size,
+                    space_distributed_to_auto_main_margins,
+                );
                 let item_used_size = FlexRelativeVec2 {
                     main: item.used_main_size,
-                    cross: *item_used_cross_size,
+                    cross: used_cross_size,
                 };
                 item.collect_fragment(
                     &self,
