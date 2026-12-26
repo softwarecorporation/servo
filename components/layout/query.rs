@@ -1468,10 +1468,7 @@ pub fn get_the_text_steps(node: ServoLayoutNode<'_>) -> String {
     // Step 3: For each child node node of element:
     let mut state = Default::default();
     for child in node.dom_children() {
-        // Step 1: Let current be the list resulting in running the rendered text collection steps with node.
-        let mut current = rendered_text_collection_steps(child, &mut state);
-        // Step 2: For each item item in current, append item to results.
-        results.append(&mut current);
+        rendered_text_collection_steps(child, &mut state, &mut results);
     }
 
     let mut output = String::new();
@@ -1548,13 +1545,11 @@ impl Default for RenderedTextCollectionState {
 fn rendered_text_collection_steps(
     node: ServoLayoutNode<'_>,
     state: &mut RenderedTextCollectionState,
-) -> Vec<InnerOrOuterTextItem> {
-    // Step 1. Let items be the result of running the rendered text collection
-    // steps with each child node of node in tree order,
-    // and then concatenating the results to a single list.
-    let mut items = vec![];
+    items: &mut Vec<InnerOrOuterTextItem>,
+) {
+    // Step 1: Append directly in tree order instead of concatenating subtree lists.
     if !node.is_connected() || !(node.is_element() || node.is_text_node()) {
-        return items;
+        return;
     }
 
     match node.type_id() {
@@ -1571,7 +1566,7 @@ fn rendered_text_collection_steps(
                         LayoutNodeType::Element(LayoutElementType::HTMLTextAreaElement) |
                         LayoutNodeType::Element(LayoutElementType::HTMLMediaElement),
                     ) => {
-                        return items;
+                        return;
                     },
                     // Select/Option/OptGroup elements are handled a bit differently.
                     // Basically: a Select can only contain Options or OptGroups, while
@@ -1586,14 +1581,14 @@ fn rendered_text_collection_steps(
                                     LayoutElementType::HTMLSelectElement
                                 ))
                             ) {
-                                return items;
+                                return;
                             }
                         } else {
-                            return items;
+                            return;
                         }
                     },
                     Some(LayoutNodeType::Element(LayoutElementType::HTMLSelectElement)) => {
-                        return items;
+                        return;
                     },
                     _ => {},
                 }
@@ -1602,19 +1597,19 @@ fn rendered_text_collection_steps(
                 // content within TableCell or TableCaption elements once
                 // we're inside a Table.
                 if state.within_table && !state.within_table_content {
-                    return items;
+                    return;
                 }
 
                 let Some(parent_element) = parent_node.as_element() else {
-                    return items;
+                    return;
                 };
                 let Some(style_data) = parent_element.style_data() else {
-                    return items;
+                    return;
                 };
 
                 let element_data = style_data.element_data.borrow();
                 let Some(style) = element_data.styles.get_primary() else {
-                    return items;
+                    return;
                 };
 
                 // Step 2: If node's computed value of 'visibility' is not 'visible', then return items.
@@ -1623,7 +1618,7 @@ fn rendered_text_collection_steps(
                 // just skipped rendering all child nodes then there'd be no way to override the
                 // visibility in a child node.
                 if style.get_inherited_box().visibility != Visibility::Visible {
-                    return items;
+                    return;
                 }
 
                 // Step 3: If node is not being rendered, then return items. For the purpose of this step,
@@ -1639,7 +1634,7 @@ fn rendered_text_collection_steps(
                             LayoutNodeType::Element(LayoutElementType::HTMLOptionElement),
                         ) => {},
                         _ => {
-                            return items;
+                            return;
                         },
                     }
                 }
@@ -1647,7 +1642,7 @@ fn rendered_text_collection_steps(
                 let text_content = node.text_content();
                 // An empty Text node cannot consume a pending collapsed separator.
                 if text_content.is_empty() {
-                    return items;
+                    return;
                 }
 
                 let white_space_collapse = style.clone_white_space_collapse();
@@ -1742,15 +1737,15 @@ fn rendered_text_collection_steps(
             // First we need to gather some infos to setup the various flags
             // before rendering the child nodes
             let Some(element) = node.as_element() else {
-                return items;
+                return;
             };
             let Some(style_data) = element.style_data() else {
-                return items;
+                return;
             };
 
             let element_data = style_data.element_data.borrow();
             let Some(style) = element_data.styles.get_primary() else {
-                return items;
+                return;
             };
             let inherited_box = style.get_inherited_box();
 
@@ -1759,9 +1754,9 @@ fn rendered_text_collection_steps(
                 // skipping all other processing.
                 // We can't just stop here since a child can override a parents visibility.
                 for child in node.dom_children() {
-                    items.append(&mut rendered_text_collection_steps(child, state));
+                    rendered_text_collection_steps(child, state, items);
                 }
-                return items;
+                return;
             }
 
             let style_box = style.get_box();
@@ -1881,7 +1876,7 @@ fn rendered_text_collection_steps(
                     // Now we can finally iterate over all children, appending whatever
                     // they produce to items.
                     for child in node.dom_children() {
-                        items.append(&mut rendered_text_collection_steps(child, state));
+                        rendered_text_collection_steps(child, state, items);
                     }
                 },
             }
@@ -1911,7 +1906,6 @@ fn rendered_text_collection_steps(
             }
         },
     };
-    items
 }
 
 struct ClosestFragment {
