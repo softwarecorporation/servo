@@ -63,7 +63,9 @@ use crate::render_notifier::RenderNotifier;
 use crate::screenshot::ScreenshotTaker;
 use crate::web_content_animation::WebContentAnimator;
 use crate::webrender_external_images::WebGLExternalImages;
-use crate::webview_renderer::{PinchZoomResult, ScrollResult, UnknownWebView, WebViewRenderer};
+use crate::webview_renderer::{
+    PinchZoomResult, ResizeFrame, ScrollResult, UnknownWebView, WebViewRenderer,
+};
 
 enum CachedAnimation {
     Raw(Arc<Vec<u8>>),
@@ -352,16 +354,25 @@ impl Painter {
     }
 
     pub(crate) fn has_document_frame(&self, id: WebViewId) -> bool {
-        let Some(root) = self.webview_renderer(id).and_then(|view| view.root_pipeline_id) else {
+        let Some(view) = self.webview_renderer(id) else {
+            return false;
+        };
+        let Some(root) = view.root_pipeline_id else {
             return false;
         };
         let Some(wr) = self.webrender_renderer.as_ref() else {
             return false;
         };
-        // Epoch zero is the empty transaction installed before the first layout.
+        // A surface resize can repaint the old layout at the new dimensions.
+        // Epoch zero is the empty transaction before the first layout.
+        let minimum = match view.resize_frame {
+            Some(ResizeFrame::AwaitingLayout(_)) => return false,
+            Some(ResizeFrame::AwaitingPaint(epoch)) => epoch.0,
+            None => 1,
+        };
         wr.current_epoch(self.webrender_document, ROOT_PIPELINE) == Some(self.visibility_epoch) &&
             wr.current_epoch(self.webrender_document, root.into())
-                .is_some_and(|epoch| epoch.0 != 0)
+                .is_some_and(|epoch| epoch.0 >= minimum)
     }
 
     pub(crate) fn webview_renderer_mut(
@@ -1015,6 +1026,15 @@ impl Painter {
 
         let mut transaction = Transaction::new();
         let is_root_pipeline = Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
+        // Keep the first matching epoch. An animation may submit another list
+        // before WebRender finishes painting this one.
+        if is_root_pipeline &&
+            let Some(ResizeFrame::AwaitingLayout(target)) = webview_renderer.resize_frame &&
+            display_list_info.viewport_details == target &&
+            epoch.0 != 0
+        {
+            webview_renderer.resize_frame = Some(ResizeFrame::AwaitingPaint(epoch));
+        }
         if is_root_pipeline && old_scale != webview_renderer.device_pixels_per_page_pixel() {
             self.send_root_pipeline_display_list_in_transaction(&mut transaction);
         }

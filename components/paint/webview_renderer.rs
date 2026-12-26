@@ -75,6 +75,12 @@ pub(crate) enum PinchZoomResult {
     DidNotPinchZoom,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ResizeFrame {
+    AwaitingLayout(ViewportDetails),
+    AwaitingPaint(webrender_api::Epoch),
+}
+
 /// A renderer for a libservo `WebView`. This is essentially the [`ServoRenderer`]'s interface to a
 /// libservo `WebView`, but the code here cannot depend on libservo in order to prevent circular
 /// dependencies, which is why we store a `dyn WebViewTrait` here instead of the `WebView` itself.
@@ -87,6 +93,8 @@ pub(crate) struct WebViewRenderer {
     pub webview: Box<dyn WebViewTrait>,
     /// The root [`PipelineId`] of the currently displayed page in this WebView.
     pub root_pipeline_id: Option<PipelineId>,
+    /// Minimum root display list required after changing the viewport.
+    pub resize_frame: Option<ResizeFrame>,
     /// The rectangle of the [`WebView`] in device pixels, which is the viewport.
     pub rect: DeviceRect,
     /// Tracks details about each active pipeline that `Paint` knows about.
@@ -146,6 +154,7 @@ impl WebViewRenderer {
             id: webview_id,
             webview: renderer_webview,
             root_pipeline_id: None,
+            resize_frame: None,
             rect,
             pipelines: Default::default(),
             touch_handler: TouchHandler::new(webview_id),
@@ -231,6 +240,7 @@ impl WebViewRenderer {
         let old_pipeline_id = self.root_pipeline_id.replace(pipeline_id);
 
         if old_pipeline_id != self.root_pipeline_id {
+            self.resize_frame = None;
             debug!(
                 "Updating webview ({:?}) from pipeline {:?} to {:?}",
                 3, old_pipeline_id, self.root_pipeline_id
@@ -1050,7 +1060,7 @@ impl WebViewRenderer {
             .push(ScrollZoomEvent::PinchZoom(magnification, center));
     }
 
-    fn send_window_size_message(&self) {
+    fn send_window_size_message(&mut self) -> ViewportDetails {
         // The device pixel ratio used by the style system should include the scale from page pixels
         // to device pixels, but not including any pinch zoom.
         let device_pixel_ratio = self.device_pixels_per_page_pixel_not_including_pinch_zoom();
@@ -1058,17 +1068,22 @@ impl WebViewRenderer {
         // This is the viewport you get after processing the viewport <meta> tag.
         let layout_viewport = self.rect.size().to_f32() /
             (device_pixel_ratio * Scale::new(self.viewport_description.initial_scale.get()));
+        let details = ViewportDetails {
+            hidpi_scale_factor: device_pixel_ratio,
+            size: layout_viewport,
+            device_size: self.screen_size,
+        };
+        if let Some(ResizeFrame::AwaitingLayout(target)) = &mut self.resize_frame {
+            *target = details;
+        }
         let _ = self.embedder_to_constellation_sender.send(
             EmbedderToConstellationMessage::ChangeViewportDetails(
                 self.id,
-                ViewportDetails {
-                    hidpi_scale_factor: device_pixel_ratio,
-                    size: layout_viewport,
-                    device_size: self.screen_size,
-                },
+                details,
                 WindowSizeType::Resize,
             ),
         );
+        details
     }
 
     /// Set the `hidpi_scale_factor` for this renderer, returning `true` if the value actually changed.
@@ -1100,7 +1115,8 @@ impl WebViewRenderer {
     pub(crate) fn set_rect(&mut self, new_rect: DeviceRect) -> bool {
         let old_rect = std::mem::replace(&mut self.rect, new_rect);
         if old_rect.size() != self.rect.size() {
-            self.send_window_size_message();
+            let target = self.send_window_size_message();
+            self.resize_frame = Some(ResizeFrame::AwaitingLayout(target));
             self.pinch_zoom.resize_unscaled_viewport(new_rect);
             self.send_pinch_zoom_infos_to_script();
         }
