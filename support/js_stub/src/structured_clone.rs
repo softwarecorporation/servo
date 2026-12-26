@@ -51,11 +51,11 @@ impl v8::ValueSerializerImpl for Writer<'_> {
 
     fn is_host_object<'s>(
         &self,
-        scope: &mut v8::PinScope<'s, '_>,
+        _: &mut v8::PinScope<'s, '_>,
         object: v8::Local<'s, v8::Object>,
     ) -> Option<bool> {
         // Indexed V8 objects still use Servo's proxy class for native unwrapping.
-        Some(object_handle(scope, object).is_some_and(|handle| {
+        Some(object_handle(object).is_some_and(|handle| {
             crate::rust::is_dom_object(handle)
                 || !crate::v8_glue::get_proxy_handler_extra(handle).is_null()
         }))
@@ -67,7 +67,7 @@ impl v8::ValueSerializerImpl for Writer<'_> {
         object: v8::Local<'s, v8::Object>,
         out: &dyn ValueSerializerHelper,
     ) -> Option<bool> {
-        let handle = object_handle(scope, object)?;
+        let handle = object_handle(object)?;
         if let Some(&id) = self.transferred.get(&handle) {
             out.write_uint32(id);
         } else if let Some((tag, namespace, index)) = self.host.borrow_mut().serialize(handle) {
@@ -266,7 +266,7 @@ pub struct StoredSnapshot(Option<v8::Global<v8::Value>>);
 
 fn scoped_value(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> JSVal {
     if let Ok(object) = v8::Local::<v8::Object>::try_from(value)
-        && object_handle(scope, object).is_none()
+        && object_handle(object).is_none()
     {
         return JSVal::from_object(crate::v8_glue::store_return_object(scope, object));
     }

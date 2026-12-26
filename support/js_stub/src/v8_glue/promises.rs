@@ -269,7 +269,7 @@ fn react<H: Reaction, const REJECT: bool>(
     _: v8::ReturnValue,
 ) {
     let data = v8::Local::<v8::Object>::try_from(args.data()).expect("reaction data");
-    let holder = super::object_handle(scope, data).expect("reaction holder");
+    let holder = super::object_handle(data).expect("reaction holder");
     let previous = enter_realm(holder);
     let value = v8_to_jsval(scope, args.get(0));
     in_caller_scope(scope, || {

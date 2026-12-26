@@ -42,7 +42,7 @@ fn last_proxy_handler_extra() -> &'static Mutex<Option<usize>> {
     EXTRA.get_or_init(|| Mutex::new(None))
 }
 
-// Only engine-allocated handle addresses use Fx hashing. Page strings still
+// Only engine-allocated handles and V8 identity hashes use Fx hashing. Page strings still
 // use randomized hashing.
 fn object_classes() -> &'static Mutex<FxHashMap<usize, usize>> {
     static CLASSES: OnceLock<Mutex<FxHashMap<usize, usize>>> = OnceLock::new();
@@ -81,9 +81,9 @@ thread_local! {
     /// Keep realm and prototype metadata alive exactly as long as the V8 root.
     static OBJECT_MAP: RefCell<FxHashMap<usize, ObjectRecord>> = RefCell::default();
 
-    /// Keys are rooted by OBJECT_MAP, either directly or as a DOM proxy's target.
-    /// Keep the same lifetime as the forward table, including at isolate teardown.
-    static HANDLE_BY_V8_OBJECT: RefCell<Option<v8::Global<v8::Map>>> = const { RefCell::new(None) };
+    /// (V8 identity hash, collision index) → canonical handle. Only permanent
+    /// OBJECT_MAP entries are registered, so a missing index ends the probe.
+    static HANDLE_BY_V8_OBJECT: RefCell<FxHashMap<(i32, u32), *mut jsapi::JSObject>> = RefCell::default();
 
     /// Each realm, by the handle of its global.
     pub(crate) static REALMS: RefCell<HashMap<usize, Realm>> = RefCell::new(HashMap::new());
@@ -182,27 +182,47 @@ fn allocate_function_handle() -> *mut jsapi::JSFunction {
     raw
 }
 
-/// Native Map operations compare object identity without calling into page JS.
-pub(crate) fn object_handle(
-    scope: &v8::PinScope,
-    obj: v8::Local<v8::Object>,
-) -> Option<*mut jsapi::JSObject> {
-    let map = HANDLE_BY_V8_OBJECT.with_borrow(|handles| {
-        Some(v8::Local::new(scope, handles.as_ref()?))
-    })?;
-    let handle = v8::Local::<v8::External>::try_from(map.get(scope, obj.into())?).ok()?;
-    Some(handle.value().cast())
+/// V8 hashes survive GC but aren't unique. Compare the actual rooted object.
+pub(crate) fn object_handle(obj: v8::Local<v8::Object>) -> Option<*mut jsapi::JSObject> {
+    let hash = obj.get_identity_hash().get();
+    HANDLE_BY_V8_OBJECT.with_borrow(|handles| {
+        let mut index = 0;
+        loop {
+            let handle = *handles.get(&(hash, index))?;
+            if OBJECT_MAP.with_borrow(|map| map[&(handle as usize)].object == obj) {
+                return Some(handle);
+            }
+            index += 1;
+        }
+    })
 }
 
 /// Property tables use the lowest registered address for duplicate handles.
-fn remember_object(scope: &v8::PinScope, obj: v8::Local<v8::Object>, handle: *mut jsapi::JSObject) {
-    if let Some(known) = object_handle(scope, obj) {
-        if known <= handle {
-            return;
+fn remember_object(obj: v8::Local<v8::Object>, handle: *mut jsapi::JSObject) {
+    use std::collections::hash_map::Entry;
+    let hash = obj.get_identity_hash().get();
+    HANDLE_BY_V8_OBJECT.with_borrow_mut(|handles| {
+        let mut index = 0;
+        loop {
+            match handles.entry((hash, index)) {
+                Entry::Vacant(entry) => {
+                    entry.insert(handle);
+                    return;
+                }
+                Entry::Occupied(mut entry) => {
+                    let known = *entry.get();
+                    if OBJECT_MAP.with_borrow(|map| map[&(known as usize)].object == obj) {
+                        if handle < known {
+                            entry.insert(handle);
+                            HOT_RECEIVERS.set([None, None]);
+                        }
+                        return;
+                    }
+                    index += 1;
+                }
+            }
         }
-        HOT_RECEIVERS.set([None, None]);
-    }
-    register_identity(scope, obj, handle);
+    });
 }
 
 type HotReceiver = (v8::Global<v8::Object>, *mut jsapi::JSObject);
@@ -241,15 +261,6 @@ pub(crate) fn native_receiver(
         });
     }
     Some(receiver)
-}
-
-fn register_identity(scope: &v8::PinScope, obj: v8::Local<v8::Object>, handle: *mut jsapi::JSObject) {
-    let map = HANDLE_BY_V8_OBJECT.with_borrow_mut(|handles| {
-        let map = handles.get_or_insert_with(|| v8::Global::new(scope, v8::Map::new(scope)));
-        v8::Local::new(scope, &*map)
-    });
-    let address = v8::External::new(scope, handle.cast());
-    map.set(scope, obj.into(), address.into()).expect("register object handle");
 }
 
 pub enum CallbackString {
@@ -395,7 +406,7 @@ pub(crate) fn store_object(
     obj: v8::Local<v8::Object>,
 ) -> *mut jsapi::JSObject {
     let handle = root_object(scope, obj, ptr::null_mut());
-    remember_object(scope, obj, handle);
+    remember_object(obj, handle);
     handle
 }
 
@@ -483,7 +494,7 @@ pub fn caller_global(has_settings: bool) -> Option<*mut jsapi::JSObject> {
     if has_settings && !context.get_microtask_queue()?.is_running_microtasks() {
         return None;
     }
-    object_handle(scope, context.global(scope))
+    object_handle(context.global(scope))
 }
 
 /// Releases one `with_scope` level, also when the closure panics.
@@ -558,7 +569,7 @@ pub(crate) fn store_object_in_context(
     let handle = store_object(scope, obj);
     if let Some(context) = obj.get_creation_context(scope) {
         if context != scope.get_current_context() {
-            if let Some(global) = object_handle(scope, context.global(scope)) {
+            if let Some(global) = object_handle(context.global(scope)) {
                 OBJECT_MAP.with_borrow_mut(|map| {
                     map.get_mut(&(handle as usize)).unwrap().realm = global;
                 });
@@ -915,9 +926,8 @@ fn new_wrapper(
         if let Some(parent) = object_local(scope, proto) {
             let _ = object.set_prototype(scope, parent.into());
         }
-        // A fresh wrapper cannot already have a canonical handle.
         let handle = root_object(scope, object, proto);
-        register_identity(scope, object, handle);
+        remember_object(object, handle);
         handle
     });
     if !class.is_null() {
@@ -1394,7 +1404,7 @@ pub fn function_global(function: *mut jsapi::JSObject) -> *mut jsapi::JSObject {
             target = proxy.get_target(scope).try_cast::<v8::Object>().ok()?;
         }
         let context = target.get_creation_context(scope)?;
-        object_handle(scope, context.global(scope))
+        object_handle(context.global(scope))
     }).unwrap_or(ptr::null_mut())
 }
 
@@ -4160,7 +4170,7 @@ mod tests {
             collect_garbage();
             with_scope(|scope| {
                 let row = object_local(scope, outer.get().to_object()).unwrap();
-                assert!(object_handle(scope, row).is_none());
+                assert!(object_handle(row).is_none());
                 v8::Weak::new(scope, row)
             })
         });

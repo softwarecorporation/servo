@@ -200,7 +200,7 @@ pub fn array_view_buffer(obj: *mut JSObject) -> *mut JSObject {
             return None;
         }
         Some(
-            object_handle(scope, buffer.into())
+            object_handle(buffer.into())
                 .unwrap_or_else(|| store_object(scope, buffer.into())),
         )
     })

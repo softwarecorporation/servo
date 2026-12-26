@@ -175,7 +175,7 @@ fn write(
         }
         let Some(item) = v8::Local::<v8::Object>::try_from(value)
             .ok()
-            .and_then(|v| object_handle(scope, v))
+            .and_then(object_handle)
         else {
             let message = v8::String::new(scope, "Expected a CSSStyleSheet").unwrap();
             let error = v8::Exception::type_error(scope, message);
@@ -219,7 +219,7 @@ fn apply(scope: &mut v8::PinScope, array: v8::Local<v8::Array>, edit: Edit) -> b
         .unwrap()
         .to_object(scope)
         .unwrap();
-    let owner = object_handle(scope, owner).unwrap();
+    let owner = object_handle(owner).unwrap();
     let mut cx = thread_js_context().unwrap();
     let ok = in_caller_scope(scope, || (hook.apply)(&mut cx, owner, edit));
     if !ok {
