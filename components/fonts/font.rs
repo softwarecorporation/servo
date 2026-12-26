@@ -221,8 +221,8 @@ impl FontMetrics {
 
 #[derive(Debug, Default)]
 struct CachedShapeData {
-    glyph_advances: HashMap<GlyphId, FractionalPixel>,
-    glyph_indices: HashMap<char, Option<GlyphId>>,
+    glyph_advances: FxHashMap<GlyphId, FractionalPixel>,
+    glyph_indices: FxHashMap<char, Option<GlyphId>>,
     shaped_text: HashMap<ShapeCacheEntry, Arc<ShapedText>>,
 }
 
@@ -553,16 +553,16 @@ impl Font {
 
     #[inline]
     pub fn glyph_index(&self, codepoint: char) -> Option<GlyphId> {
+        let codepoint = match self.descriptor.variant {
+            font_variant_caps::T::SmallCaps => codepoint.to_ascii_uppercase(),
+            font_variant_caps::T::Normal => codepoint,
+        };
         {
             let cache = self.cached_shape_data.read();
             if let Some(glyph) = cache.glyph_indices.get(&codepoint) {
                 return *glyph;
             }
         }
-        let codepoint = match self.descriptor.variant {
-            font_variant_caps::T::SmallCaps => codepoint.to_ascii_uppercase(),
-            font_variant_caps::T::Normal => codepoint,
-        };
         let glyph_index = self.handle.glyph_index(codepoint);
 
         let mut cache = self.cached_shape_data.write();
@@ -729,7 +729,7 @@ impl FontGroup {
         };
 
         let char_in_template =
-            |template: FontTemplateRef| template.char_in_unicode_range(options.character);
+            |template: &FontTemplateRef| template.char_in_unicode_range(options.character);
 
         if let Some(font) = self.find(
             font_context,
@@ -742,7 +742,7 @@ impl FontGroup {
 
         let fallback_key = FallbackKey::new(&options);
         if let Some(fallback) = self.fallbacks.read().get(&fallback_key) &&
-            char_in_template(fallback.template.clone()) &&
+            char_in_template(&fallback.template) &&
             font_has_glyph_and_presentation(fallback)
         {
             return font_or_synthesized_small_caps(fallback.clone());
@@ -782,7 +782,7 @@ impl FontGroup {
         // > font families in the font-family list (or a user agent’s default font if none are
         // > available).
         // > Note: it does not matter whether that font actually has a glyph for the space character.
-        let space_in_template = |template: FontTemplateRef| template.char_in_unicode_range(' ');
+        let space_in_template = |template: &FontTemplateRef| template.char_in_unicode_range(' ');
         let font_predicate = |_: &FontRef| true;
         self.find(font_context, None, &space_in_template, &font_predicate)
             .or_else(|| {
@@ -802,7 +802,7 @@ impl FontGroup {
         &self,
         font_context: &FontContext,
         codepoint: Option<char>,
-        template_predicate: &impl Fn(FontTemplateRef) -> bool,
+        template_predicate: &impl Fn(&FontTemplateRef) -> bool,
         font_predicate: &impl Fn(&FontRef) -> bool,
     ) -> Option<FontRef> {
         let mut demanded = false;
@@ -837,7 +837,7 @@ impl FontGroup {
         &self,
         font_context: &FontContext,
         options: FallbackFontSelectionOptions,
-        template_predicate: &impl Fn(FontTemplateRef) -> bool,
+        template_predicate: &impl Fn(&FontTemplateRef) -> bool,
         font_predicate: &impl Fn(&FontRef) -> bool,
     ) -> Option<FontRef> {
         iter::once(FontFamilyDescriptor::default())
@@ -891,28 +891,20 @@ impl From<FontTemplateRef> for FontGroupFamilyTemplate {
 }
 
 impl FontGroupFamilyTemplate {
-    fn font(
-        &self,
-        font_context: &FontContext,
-        font_descriptor: &FontDescriptor,
-    ) -> Option<FontRef> {
-        self.font
-            .get_or_init(|| font_context.font(self.template.clone(), font_descriptor))
-            .clone()
-    }
-
     fn font_if_matches(
         &self,
         font_context: &FontContext,
         font_descriptor: &FontDescriptor,
-        template_predicate: &impl Fn(FontTemplateRef) -> bool,
+        template_predicate: &impl Fn(&FontTemplateRef) -> bool,
         font_predicate: &impl Fn(&FontRef) -> bool,
     ) -> Option<FontRef> {
-        if !template_predicate(self.template.clone()) {
+        if !template_predicate(&self.template) {
             return None;
         }
-        self.font(font_context, font_descriptor)
-            .filter(font_predicate)
+        let font = self.font
+            .get_or_init(|| font_context.font(self.template.clone(), font_descriptor))
+            .as_ref()?;
+        font_predicate(font).then(|| font.clone())
     }
 }
 
