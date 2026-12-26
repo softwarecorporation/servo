@@ -112,7 +112,8 @@ enum FlexContent {
 
 /// Return type of `FlexItem::layout`
 struct FlexItemLayoutResult {
-    hypothetical_cross_size: Au,
+    /// Hypothetical during line sizing, then the used size after stretch layout.
+    cross_size: Au,
     fragments: Vec<Fragment>,
     positioning_context: PositioningContext,
 
@@ -1507,17 +1508,15 @@ impl InitialFlexLineLayout<'_> {
                 item.item.align_self.0.value(),
                 AlignFlags::BASELINE | AlignFlags::LAST_BASELINE
             ) {
-                let baseline = item.get_or_synthesize_baseline_with_cross_size(
-                    item.layout_result.hypothetical_cross_size,
-                );
+                let baseline =
+                    item.get_or_synthesize_baseline_with_cross_size(item.layout_result.cross_size);
                 let hypothetical_margin_box_cross_size =
-                    item.layout_result.hypothetical_cross_size + item.item.pbm_auto_is_zero.cross;
+                    item.layout_result.cross_size + item.item.pbm_auto_is_zero.cross;
                 max_ascent = max_ascent.max(baseline);
                 max_descent = max_descent.max(hypothetical_margin_box_cross_size - baseline);
             } else {
-                max_outer_hypothetical_cross_size = max_outer_hypothetical_cross_size.max(
-                    item.layout_result.hypothetical_cross_size + item.item.pbm_auto_is_zero.cross,
-                );
+                max_outer_hypothetical_cross_size = max_outer_hypothetical_cross_size
+                    .max(item.layout_result.cross_size + item.item.pbm_auto_is_zero.cross);
             }
         }
 
@@ -1566,7 +1565,6 @@ impl InitialFlexLineLayout<'_> {
         // https://drafts.csswg.org/css-flexbox/#algo-stretch
         let item_count = self.items.len();
         let mut shared_alignment_baseline = None;
-        let mut item_used_cross_sizes = Vec::with_capacity(item_count);
         for item in self.items.iter_mut() {
             let cross_axis = match flex_context.config.flex_axis {
                 FlexAxis::Row => Direction::Block,
@@ -1592,7 +1590,6 @@ impl InitialFlexLineLayout<'_> {
                 item.item.box_.independent_formatting_context.is_table() &&
                     cross_axis == Direction::Inline,
             );
-            item_used_cross_sizes.push(used_cross_size);
 
             // “If the flex item has `align-self: stretch`, redo layout for its contents,
             // treating this used size as its definite cross size so that percentage-sized
@@ -1626,6 +1623,7 @@ impl InitialFlexLineLayout<'_> {
                     item.item
                         .layout(item.used_main_size, flex_context, Some(used_cross_size));
             }
+            layout.cross_size = used_cross_size;
 
             let baseline = item.get_or_synthesize_baseline_with_cross_size(used_cross_size);
             if matches!(
@@ -1724,8 +1722,8 @@ impl InitialFlexLineLayout<'_> {
         let items = std::mem::take(&mut self.items);
         let item_fragments = items
             .into_iter()
-            .zip(item_used_cross_sizes)
-            .map(|(item, used_cross_size)| {
+            .map(|item| {
+                let used_cross_size = item.layout_result.cross_size;
                 let item_margin = item.item.resolve_auto_margins(
                     flex_context,
                     final_line_cross_size,
@@ -1952,7 +1950,7 @@ impl FlexItem<'_> {
             };
 
         FlexItemLayoutResult {
-            hypothetical_cross_size,
+            cross_size: hypothetical_cross_size,
             fragments,
             positioning_context,
             content_baselines_for_parent_relative_to_margin_box,
