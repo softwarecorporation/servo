@@ -820,7 +820,13 @@ impl BoxFragmentWithStyle<'_> {
             new_clip_id,
             containing_block.accumulated_reference_frame_offset,
         );
-        if matches!(style.pseudo(), Some(PseudoElement::ServoAnonymousBox)) {
+        if new_scroll_node_id != containing_block.scroll_node_id {
+            // Sticky children can travel through the entire scrollable content box.
+            for_non_absolute_descendants.sticky_constraint_rect = self
+                .scrollable_overflow()
+                .inner_rect(self.padding)
+                .translate(containing_block.rect.origin.to_vector());
+        } else if matches!(style.pseudo(), Some(PseudoElement::ServoAnonymousBox)) {
             for_non_absolute_descendants.sticky_constraint_rect =
                 containing_block.sticky_constraint_rect;
         }
