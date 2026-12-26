@@ -607,6 +607,20 @@ pub struct ImageMetadata {
 // reference count them.
 
 pub fn load_from_memory(buffer: &[u8], cors_status: CorsStatus) -> Option<RasterImage> {
+    load_from_bytes(Cow::Borrowed(buffer), cors_status)
+}
+
+/// Reuse owned input for animation playback without retaining spare network capacity.
+pub fn load_from_bytes(buffer: Cow<'_, [u8]>, cors_status: CorsStatus) -> Option<RasterImage> {
+    let mut image = decode_poster(&buffer, cors_status)?;
+    if image.should_animate() {
+        let bytes = buffer.into_owned().into_boxed_slice().into_vec();
+        image.animation = Some(EncodedAnimation(Arc::new(bytes)));
+    }
+    Some(image)
+}
+
+fn decode_poster(buffer: &[u8], cors_status: CorsStatus) -> Option<RasterImage> {
     if buffer.is_empty() {
         return None;
     }
@@ -912,12 +926,11 @@ where
     }
     let mut bytes = first.into_buffer().into_raw();
     let is_opaque = rgba8_premultiply_inplace(&mut bytes) && frames.len() == 1;
-    let animation = (frames.len() > 1).then(|| EncodedAnimation(Arc::new(buffer.to_vec())));
 
     Some(RasterImage {
         metadata: ImageMetadata { width, height },
         cors_status,
-        animation,
+        animation: None,
         frames,
         id: None,
         format: PixelFormat::RGBA8,

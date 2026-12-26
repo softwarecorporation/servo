@@ -151,7 +151,7 @@ fn parse_svg_document_in_memory(
 
 fn decode_bytes_sync(
     key: LoadKey,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     cors: CorsStatus,
     content_type: Option<Mime>,
     fontdb: Arc<fontdb::Database>,
@@ -165,7 +165,7 @@ fn decode_bytes_sync(
     });
 
     let image = if is_svg_document {
-        parse_svg_document_in_memory(bytes, fontdb)
+        parse_svg_document_in_memory(&bytes, fontdb)
             .ok()
             .map(|svg_tree| {
                 DecodedImage::Vector(VectorImageData {
@@ -174,7 +174,7 @@ fn decode_bytes_sync(
                 })
             })
     } else {
-        load_from_memory(bytes, cors).map(DecodedImage::Raster)
+        pixels::load_from_bytes(bytes.into(), cors).map(DecodedImage::Raster)
     };
 
     DecoderMsg { key, image }
@@ -335,11 +335,11 @@ struct DecoderMsg {
 #[derive(MallocSizeOf)]
 enum ImageBytes {
     InProgress(Vec<u8>),
-    Complete(#[conditional_malloc_size_of] Arc<Vec<u8>>),
+    Complete,
 }
 
 impl ImageBytes {
-    fn push_chunk(&mut self, data: Vec<u8>) {
+    fn push_chunk(&mut self, data: Vec<u8>) -> &[u8] {
         match *self {
             ImageBytes::InProgress(ref mut bytes) => {
                 // Reuse the first chunk without retaining spare network buffer capacity.
@@ -348,28 +348,16 @@ impl ImageBytes {
                 } else {
                     bytes.extend_from_slice(&data);
                 }
+                bytes
             },
-            ImageBytes::Complete(_) => panic!("attempted modification of complete image bytes"),
+            ImageBytes::Complete => panic!("attempted modification of complete image bytes"),
         }
     }
 
-    fn mark_complete(&mut self) -> Arc<Vec<u8>> {
-        let bytes = {
-            let own_bytes = match *self {
-                ImageBytes::InProgress(ref mut bytes) => bytes,
-                ImageBytes::Complete(_) => panic!("attempted modification of complete image bytes"),
-            };
-            mem::take(own_bytes)
-        };
-        let bytes = Arc::new(bytes);
-        *self = ImageBytes::Complete(bytes.clone());
-        bytes
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        match *self {
-            ImageBytes::InProgress(ref bytes) => bytes,
-            ImageBytes::Complete(ref bytes) => bytes,
+    fn mark_complete(&mut self) -> Vec<u8> {
+        match mem::replace(self, ImageBytes::Complete) {
+            ImageBytes::InProgress(bytes) => bytes,
+            ImageBytes::Complete => panic!("attempted modification of complete image bytes"),
         }
     }
 }
@@ -403,8 +391,7 @@ enum LoadResult {
 /// by the resource thread, or decoded by a worker thread.
 #[derive(MallocSizeOf)]
 struct PendingLoad {
-    /// The bytes loaded so far. Reset to an empty vector once loading
-    /// is complete and the buffer has been transmitted to the decoder.
+    /// The decoder takes ownership of the buffer at EOF.
     bytes: ImageBytes,
 
     /// Image metadata, if available.
@@ -1237,11 +1224,11 @@ impl ImageCache for ImageCacheImpl {
                 debug!("Got some data for {:?}", id);
                 let mut store = self.store.lock();
                 if let Some(pending_load) = store.pending_loads.get_by_key_mut(&id) {
-                    pending_load.bytes.push_chunk(data.0);
+                    let bytes = pending_load.bytes.push_chunk(data.0);
 
                     // jmr0 TODO: possibly move to another task?
                     if pending_load.metadata.is_none() {
-                        let mut reader = std::io::Cursor::new(pending_load.bytes.as_slice());
+                        let mut reader = std::io::Cursor::new(bytes);
                         if let Ok(info) = imsz_from_reader(&mut reader) {
                             let img_metadata = ImageMetadata {
                                 width: info.width as u32,
@@ -1281,7 +1268,7 @@ impl ImageCache for ImageCacheImpl {
                         let fontdb = self.fontdb.clone();
                         self.thread_pool.spawn(move || {
                             let msg =
-                                decode_bytes_sync(key, &bytes, cors_status, content_type, fontdb);
+                                decode_bytes_sync(key, bytes, cors_status, content_type, fontdb);
                             local_store.lock().handle_decoder(msg);
                         });
                     },
