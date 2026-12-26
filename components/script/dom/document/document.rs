@@ -3529,50 +3529,28 @@ impl Document {
     }
 
     /// <https://drafts.csswg.org/resize-observer/#gather-active-observations-h>
-    /// <https://drafts.csswg.org/resize-observer/#has-active-resize-observations>
-    pub(crate) fn gather_active_resize_observations_at_depth(
-        &self,
-        depth: &ResizeObservationDepth,
-    ) -> bool {
-        let mut has_active_resize_observations = false;
-        for observer in self.resize_observers.borrow_mut().iter_mut() {
-            observer.gather_active_resize_observations_at_depth(
-                depth,
-                &mut has_active_resize_observations,
-            );
-        }
-        has_active_resize_observations
-    }
-
     /// <https://drafts.csswg.org/resize-observer/#broadcast-active-resize-observations>
-    #[expect(clippy::redundant_iter_cloned)]
-    pub(crate) fn broadcast_active_resize_observations(
-        &self,
-        cx: &mut JSContext,
-    ) -> ResizeObservationDepth {
-        let mut shallowest = ResizeObservationDepth::max();
-        // Breaking potential re-borrow cycle on `resize_observers`:
-        // broadcasting resize observations calls into a JS callback,
-        // which can add new observers.
-        let iterator: Vec<DomRoot<ResizeObserver>> = self
-            .resize_observers
-            .borrow()
-            .iter()
-            .cloned()
-            .map(|obs| DomRoot::from_ref(&*obs))
-            .collect();
-        for observer in iterator {
-            observer.broadcast_active_resize_observations(cx, &mut shallowest);
+    /// Returns whether the final gather skipped any observations.
+    pub(crate) fn deliver_resize_observations(&self, cx: &mut JSContext) -> bool {
+        let mut depth = ResizeObservationDepth::default();
+        let mut active = Vec::new();
+        loop {
+            // Callbacks can add observers or change sizes. Gather afresh at each
+            // depth and release the registry borrow before calling into JS.
+            let mut has_skipped = false;
+            for observer in self.resize_observers.borrow().iter() {
+                if observer.gather_active_resize_observations_at_depth(&depth, &mut has_skipped) {
+                    active.push(DomRoot::from_ref(&**observer));
+                }
+            }
+            if active.is_empty() {
+                return has_skipped;
+            }
+            depth = ResizeObservationDepth::max();
+            for observer in active.drain(..) {
+                observer.broadcast_active_resize_observations(cx, &mut depth);
+            }
         }
-        shallowest
-    }
-
-    /// <https://drafts.csswg.org/resize-observer/#has-skipped-observations-h>
-    pub(crate) fn has_skipped_resize_observations(&self) -> bool {
-        self.resize_observers
-            .borrow()
-            .iter()
-            .any(|observer| observer.has_skipped_resize_observations())
     }
 
     /// <https://drafts.csswg.org/resize-observer/#deliver-resize-loop-error-notification>

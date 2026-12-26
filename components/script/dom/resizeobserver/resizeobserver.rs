@@ -42,7 +42,6 @@ impl ResizeObservationDepth {
 }
 
 /// <https://drafts.csswg.org/resize-observer/#resize-observer-slots>
-/// See `ObservationState` for active and skipped observation targets.
 #[dom_struct]
 pub(crate) struct ResizeObserver {
     reflector_: Reflector,
@@ -52,11 +51,6 @@ pub(crate) struct ResizeObserver {
     callback: Rc<ResizeObserverCallback>,
 
     /// <https://drafts.csswg.org/resize-observer/#dom-resizeobserver-observationtargets-slot>
-    ///
-    /// This list simultaneously also represents the
-    /// [`[[activeTargets]]`](https://drafts.csswg.org/resize-observer/#dom-resizeobserver-activetargets-slot)
-    /// and [`[[skippedTargets]]`](https://drafts.csswg.org/resize-observer/#dom-resizeobserver-skippedtargets-slot)
-    /// internal slots.
     observation_targets: DomRefCell<Vec<(ResizeObservation, Dom<Element>)>>,
 }
 
@@ -85,14 +79,15 @@ impl ResizeObserver {
     pub(crate) fn gather_active_resize_observations_at_depth(
         &self,
         depth: &ResizeObservationDepth,
-        has_active: &mut bool,
-    ) {
+        has_skipped: &mut bool,
+    ) -> bool {
+        let mut has_active = false;
         // Step 2.1 Clear observer’s [[activeTargets]], and [[skippedTargets]].
         // NOTE: This happens as part of Step 2.2
 
         // Step 2.2 For each observation in observer.[[observationTargets]] run this step:
         for (observation, target) in self.observation_targets.borrow_mut().iter_mut() {
-            observation.state = Default::default();
+            observation.active = false;
 
             // Step 2.2.1 If observation.isActive() is true
             if observation.is_active(target) {
@@ -101,15 +96,16 @@ impl ResizeObserver {
 
                 // Step 2.2.1.2 If targetDepth is greater than depth then add observation to [[activeTargets]].
                 if target_depth > *depth {
-                    observation.state = ObservationState::Active;
-                    *has_active = true;
+                    observation.active = true;
+                    has_active = true;
                 }
                 // Step 2.2.1.3 Else add observation to [[skippedTargets]].
                 else {
-                    observation.state = ObservationState::Skipped;
+                    *has_skipped = true;
                 }
             }
         }
+        has_active
     }
 
     /// Step 2 of <https://drafts.csswg.org/resize-observer/#broadcast-active-resize-observations>
@@ -118,26 +114,19 @@ impl ResizeObserver {
         cx: &mut JSContext,
         shallowest_target_depth: &mut ResizeObservationDepth,
     ) {
-        // Step 2.1 If observer.[[activeTargets]] slot is empty, continue.
-        // NOTE: Due to the way we implement the activeTarges internal slot we can't easily
-        // know if it's empty. Instead we remember whether there were any active observation
-        // targets during the following traversal and return if there were none.
-        let mut has_active_observation_targets = false;
-
         // Step 2.2 Let entries be an empty list of ResizeObserverEntryies.
         let mut entries: Vec<DomRoot<ResizeObserverEntry>> = Default::default();
 
         // Step 2.3 For each observation in [[activeTargets]] perform these steps:
         for (observation, target) in self.observation_targets.borrow_mut().iter_mut() {
-            let ObservationState::Active = observation.state else {
+            if !observation.active {
                 continue;
-            };
-            has_active_observation_targets = true;
+            }
 
             let window = target.owner_window();
             let entry = create_and_populate_a_resizeobserverentry(cx, &window, target, observation);
             entries.push(entry);
-            observation.state = ObservationState::Done;
+            observation.active = false;
 
             let target_depth = calculate_depth_for_node(target);
             if target_depth < *shallowest_target_depth {
@@ -145,7 +134,8 @@ impl ResizeObserver {
             }
         }
 
-        if !has_active_observation_targets {
+        // An earlier callback can disconnect this observer after gathering.
+        if entries.is_empty() {
             return;
         }
 
@@ -155,15 +145,7 @@ impl ResizeObserver {
             .Call_(cx, self, entries, self, ExceptionHandling::Report);
 
         // Step 2.5 Clear observer.[[activeTargets]].
-        // NOTE: The observation state was modified in Step 2.2
-    }
-
-    /// <https://drafts.csswg.org/resize-observer/#has-skipped-observations-h>
-    pub(crate) fn has_skipped_resize_observations(&self) -> bool {
-        self.observation_targets
-            .borrow()
-            .iter()
-            .any(|(observation, _)| observation.state == ObservationState::Skipped)
+        // NOTE: The observation state was modified in Step 2.3.
     }
 }
 
@@ -310,17 +292,6 @@ impl ResizeObserverMethods<crate::DomTypeHolder> for ResizeObserver {
     }
 }
 
-/// State machine equivalent of active and skipped observations.
-#[derive(Default, MallocSizeOf, PartialEq)]
-enum ObservationState {
-    #[default]
-    Done,
-    /// <https://drafts.csswg.org/resize-observer/#dom-resizeobserver-activetargets-slot>
-    Active,
-    /// <https://drafts.csswg.org/resize-observer/#dom-resizeobserver-skippedtargets-slot>
-    Skipped,
-}
-
 /// <https://drafts.csswg.org/resize-observer/#resizeobservation>
 ///
 /// Note: `target` is kept out of here, to avoid having to root the `ResizeObservation`.
@@ -331,9 +302,8 @@ struct ResizeObservation {
     observed_box: ResizeObserverBoxOptions,
     /// <https://drafts.csswg.org/resize-observer/#dom-resizeobservation-lastreportedsizes>
     last_reported_sizes: Vec<ResizeObserverSizeImpl>,
-    /// State machine mimicking the "active" and "skipped" targets slots of the observer.
-    #[no_trace]
-    state: ObservationState,
+    /// <https://drafts.csswg.org/resize-observer/#dom-resizeobserver-activetargets-slot>
+    active: bool,
 }
 
 impl ResizeObservation {
@@ -342,7 +312,7 @@ impl ResizeObservation {
         ResizeObservation {
             observed_box,
             last_reported_sizes: vec![],
-            state: Default::default(),
+            active: false,
         }
     }
 

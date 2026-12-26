@@ -1256,13 +1256,7 @@ impl ScriptThread {
             }
 
             // Run the resize observer steps.
-            let mut depth = Default::default();
-            while document.gather_active_resize_observations_at_depth(&depth) {
-                // Note: this will reflow the doc.
-                depth = document.broadcast_active_resize_observations(cx);
-            }
-
-            if document.has_skipped_resize_observations() {
+            if document.deliver_resize_observations(cx) {
                 document.deliver_resize_loop_error_notification(cx);
                 // Ensure that another turn of the event loop occurs to process
                 // the skipped observations.
