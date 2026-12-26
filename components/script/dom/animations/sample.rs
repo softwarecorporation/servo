@@ -224,7 +224,7 @@ impl SampledEffect {
         ));
         let edge = matches!(physical, PropertyDeclarationId::Longhand(id) if border_or_outline_length(id));
         let geometry = margin || edge || matches!(physical, PropertyDeclarationId::Longhand(
-            LonghandId::Width | LonghandId::Height | LonghandId::Transform |
+            LonghandId::Width | LonghandId::Height | LonghandId::Clip | LonghandId::Transform |
             LonghandId::Perspective | LonghandId::PerspectiveOrigin |
             LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
         ));
@@ -498,6 +498,20 @@ fn simple_image<G, U, C, P, R>(image: &Image<G, U, C, P, R>) -> bool {
 }
 
 fn animate(from: &AnimationValue, to: &AnimationValue, procedure: Procedure) -> Result<AnimationValue, ()> {
+    use style::values::generics::{ClipRect, ClipRectOrAuto::Rect};
+
+    // Stylo rejects even matching auto edges during composition for SMIL.
+    // Web Animations keeps those edges; a mismatch still fails the whole rect.
+    if matches!(procedure, Procedure::Add | Procedure::Accumulate { .. }) &&
+        let (AnimationValue::Clip(Rect(a)), AnimationValue::Clip(Rect(b))) = (from, to)
+    {
+        return Ok(AnimationValue::Clip(Rect(ClipRect {
+            top: a.top.animate(&b.top, procedure)?,
+            right: a.right.animate(&b.right, procedure)?,
+            bottom: a.bottom.animate(&b.bottom, procedure)?,
+            left: a.left.animate(&b.left, procedure)?,
+        })));
+    }
     // Stylo's 2D decomposition accepts singular matrices. Failure applies to
     // the whole transform list, except for addition which only concatenates.
     if procedure != Procedure::Add &&
