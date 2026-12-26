@@ -1052,6 +1052,16 @@ impl Painter {
             return;
         }
 
+        // Display lists are already submitted. Showing a view rebuilds the root
+        // and requests a frame, so don't queue an empty scene in the meantime.
+        if self.webview_renderers.values().all(WebViewRenderer::hidden) &&
+            self.frame_delayer.waiting_pipelines.is_empty() &&
+            !self.screenshot_taker.has_requests()
+        {
+            self.frame_delayer.set_pending_frame(false);
+            return;
+        }
+
         let mut transaction = Transaction::new();
         self.generate_frame(&mut transaction, RenderReasons::SCENE);
         self.send_transaction(transaction);

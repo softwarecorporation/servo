@@ -64,6 +64,10 @@ pub(crate) struct ScreenshotTaker {
 }
 
 impl ScreenshotTaker {
+    pub(crate) fn has_requests(&self) -> bool {
+        !self.requests.borrow().is_empty()
+    }
+
     pub(crate) fn request_screenshot(
         &self,
         webview_id: WebViewId,
