@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::Cell;
+use std::cell::{Cell, LazyCell};
 use std::default::Default;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
@@ -642,34 +642,6 @@ impl HTMLImageElement {
         }
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#create-a-source-set>
-    fn create_source_set(&self) -> Vec<ImageSource> {
-        let element = self.upcast::<Element>();
-        let mut sources = element
-            .get_attribute_string_value(&local_name!("srcset"))
-            .map(|srcset| parse_a_srcset_attribute(&srcset))
-            .unwrap_or_default();
-
-        // Step 4. If default source is not the empty string and source set does not contain an
-        // image source with a pixel density descriptor value of 1, and no image source with a width
-        // descriptor, append default source to source set.
-        if sources.iter().all(|source| {
-            source.descriptor.density != Some(1.) && source.descriptor.width.is_none()
-        }) && let Some(src) = element.get_attribute_string_value(&local_name!("src"))
-            && !src.is_empty()
-        {
-            sources.push(ImageSource {
-                url: src,
-                descriptor: Descriptor {
-                    width: None,
-                    density: None,
-                },
-            })
-        }
-
-        sources
-    }
-
     /// <https://html.spec.whatwg.org/multipage/#update-the-source-set>
     fn picture_source(&self) -> Option<(DomRoot<Element>, Vec<ImageSource>)> {
         let elem = self.upcast::<Element>();
@@ -756,39 +728,22 @@ impl HTMLImageElement {
         let (element, sources) = self.picture_source().unwrap_or_else(|| {
             let elem = self.upcast::<Element>();
             self.dimension_attribute_source.set(Some(elem));
-            (DomRoot::from_ref(elem), self.create_source_set())
+            let srcset = elem.get_attribute_string_value(&local_name!("srcset"));
+            let sources = create_source_set(srcset.as_deref().unwrap_or_default(), || {
+                elem.get_attribute_string_value(&local_name!("src"))
+            });
+            (DomRoot::from_ref(elem), sources)
         });
-        let mut size = None;
-        let mut best: Option<(USVString, f64)> = None;
         let device_pixel_ratio = self
             .owner_document()
             .window()
             .viewport_details()
             .hidpi_scale_factor
             .get() as f64;
-        for source in sources {
-            let density = match source.descriptor.width {
-                Some(width) => {
-                    width as f64 / *size.get_or_insert_with(|| self.source_size(&element))
-                },
-                None => source.descriptor.density.unwrap_or(1.),
-            };
-            // Prefer the smallest adequate density, otherwise the largest available.
-            // Strict comparisons keep the first URL at each density.
-            if best.as_ref().is_none_or(|&(_, previous)| {
-                if previous < device_pixel_ratio {
-                    density > previous
-                } else {
-                    density >= device_pixel_ratio && density < previous
-                }
-            }) {
-                best = Some((USVString(source.url), density));
-                if density == device_pixel_ratio {
-                    break;
-                }
-            }
-        }
-        best
+        select_best_source(sources, device_pixel_ratio, || {
+            Some(self.source_size(&element))
+        })
+        .map(|(url, density)| (USVString(url), density))
     }
 
     fn init_image_request(
@@ -2305,6 +2260,60 @@ fn is_valid_floating_point_number_string(s: &str) -> bool {
         LazyLock::new(|| Regex::new(r"^-?(?:\d+\.\d+|\d+|\.\d+)(?:(e|E)(\+|\-)?\d+)?$").unwrap());
 
     RE.is_match(s)
+}
+
+/// <https://html.spec.whatwg.org/multipage/#create-a-source-set>
+pub(crate) fn create_source_set(
+    srcset: &str,
+    src: impl FnOnce() -> Option<String>,
+) -> Vec<ImageSource> {
+    let mut sources = parse_a_srcset_attribute(srcset);
+    // Step 4. Append the default last, so an implicit 1x candidate wins ties.
+    if sources.iter().all(|source| {
+        source.descriptor.density != Some(1.) && source.descriptor.width.is_none()
+    }) && let Some(src) = src()
+        && !src.is_empty()
+    {
+        sources.push(ImageSource {
+            url: src,
+            descriptor: Descriptor {
+                width: None,
+                density: None,
+            },
+        });
+    }
+    sources
+}
+
+/// The scanner lacks layout information. Defer if selection needs a source size.
+pub(crate) fn select_best_source(
+    sources: Vec<ImageSource>,
+    device_pixel_ratio: f64,
+    source_size: impl FnOnce() -> Option<f64>,
+) -> Option<(String, f64)> {
+    let size = LazyCell::new(source_size);
+    let mut best: Option<(String, f64)> = None;
+    for source in sources {
+        let density = match source.descriptor.width {
+            Some(width) => width as f64 / (*size)?,
+            None => source.descriptor.density.unwrap_or(1.),
+        };
+        // Prefer the smallest adequate density, otherwise the largest available.
+        // Strict comparisons keep the first URL at each density.
+        if best.as_ref().is_none_or(|&(_, previous)| {
+            if previous < device_pixel_ratio {
+                density > previous
+            } else {
+                density >= device_pixel_ratio && density < previous
+            }
+        }) {
+            best = Some((source.url, density));
+            if density == device_pixel_ratio {
+                break;
+            }
+        }
+    }
+    best
 }
 
 /// Parse an `srcset` attribute:

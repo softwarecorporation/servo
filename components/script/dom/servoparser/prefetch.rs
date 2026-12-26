@@ -26,6 +26,7 @@ use servo_url::{ImmutableOrigin, ServoUrl};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::trace::{CustomTraceable, JSTraceable};
 use crate::dom::document::Document;
+use crate::dom::html::htmlimageelement::{create_source_set, select_best_source};
 use crate::dom::html::htmlscriptelement::script_fetch_request;
 use crate::dom::processingoptions::determine_cors_settings_for_token;
 use crate::fetch::create_a_potential_cors_request;
@@ -77,6 +78,8 @@ impl Tokenizer {
             // true after the first script tag, since that is what will
             // block the main parser.
             prefetching: Cell::new(false),
+            picture_depth: Cell::new(0),
+            device_pixel_ratio: Cell::new(0.),
             insecure_requests_policy: document.insecure_requests_policy(),
             has_trustworthy_ancestor_origin: document.has_trustworthy_ancestor_or_current_origin(),
             policy_container: global.policy_container(),
@@ -87,7 +90,9 @@ impl Tokenizer {
         Tokenizer { inner }
     }
 
-    pub(crate) fn feed(&self, input: &BufferQueue) {
+    pub(crate) fn feed(&self, input: &BufferQueue, document: &Document) {
+        let scale = document.window().viewport_details().hidpi_scale_factor;
+        self.inner.sink.device_pixel_ratio.set(scale.get() as f64);
         while let TokenizerResult::Script(PrefetchHandle) = self.inner.feed(input) {}
     }
 }
@@ -111,6 +116,8 @@ struct PrefetchSink {
     #[no_trace]
     resource_threads: ResourceThreads,
     prefetching: Cell<bool>,
+    picture_depth: Cell<usize>,
+    device_pixel_ratio: Cell<f64>,
     #[no_trace]
     insecure_requests_policy: InsecureRequestsPolicy,
     has_trustworthy_ancestor_origin: bool,
@@ -132,6 +139,15 @@ impl TokenSink for PrefetchSink {
             _ => return TokenSinkResult::Continue,
         };
         match (tag.kind, &tag.name) {
+            // The first blocking script may itself be inside a picture.
+            (TagKind::StartTag, &local_name!("picture")) => {
+                self.picture_depth.set(self.picture_depth.get() + 1);
+                TokenSinkResult::Continue
+            },
+            (TagKind::EndTag, &local_name!("picture")) => {
+                self.picture_depth.set(self.picture_depth.get().saturating_sub(1));
+                TokenSinkResult::Continue
+            },
             (TagKind::StartTag, &local_name!("script")) if self.prefetching.get() => {
                 if let Some(url) = self.get_url(tag, local_name!("src")) {
                     debug!("Prefetch script {}", url);
@@ -176,7 +192,7 @@ impl TokenSink for PrefetchSink {
                 {
                     return TokenSinkResult::Continue;
                 }
-                if let Some(url) = self.get_url(tag, local_name!("src")) {
+                if let Some(url) = self.image_url(tag) {
                     debug!("Prefetch {} {}", tag.name, url);
                     let request = create_a_potential_cors_request(
                         Some(self.webview_id),
@@ -265,11 +281,33 @@ impl PrefetchSink {
         tag.attrs.iter().find(|attr| attr.name.local == name)
     }
 
+    fn image_url(&self, tag: &Tag) -> Option<ServoUrl> {
+        // Preserve existing fallback readiness inside picture. Only the element
+        // can tell which preceding source matches its media and type.
+        if self.picture_depth.get() == 0 &&
+            let Some(srcset) = self.get_attr(tag, local_name!("srcset"))
+        {
+            let dpr = self.device_pixel_ratio.get();
+            if !dpr.is_finite() || dpr <= 0. {
+                return None;
+            }
+            let sources = create_source_set(&srcset.value, || {
+                self.get_attr(tag, local_name!("src")).map(|attr| attr.value.to_string())
+            });
+            let (winner, _) = select_best_source(sources, dpr, || None)?;
+            return self.resolve_url(&winner).filter(|url| matches!(url.scheme(), "http" | "https"));
+        }
+        self.get_url(tag, local_name!("src"))
+    }
+
     fn get_url(&self, tag: &Tag, name: LocalName) -> Option<ServoUrl> {
-        let attr = self.get_attr(tag, name)?;
+        self.resolve_url(&self.get_attr(tag, name)?.value)
+    }
+
+    fn resolve_url(&self, value: &str) -> Option<ServoUrl> {
         let base_url = self.base_url.borrow();
         let base = base_url.as_ref().unwrap_or(&self.document_url);
-        ServoUrl::parse_with_base(Some(base), &attr.value).ok()
+        ServoUrl::parse_with_base(Some(base), value).ok()
     }
 
     fn get_referrer_policy(&self, tag: &Tag, name: LocalName) -> ReferrerPolicy {

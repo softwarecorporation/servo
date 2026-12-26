@@ -630,7 +630,7 @@ impl ServoParser {
 
             self.prefetch_input
                 .push_back(mem::take(&mut prefetch_decoder.inner_sink_mut().output));
-            self.prefetch_tokenizer.feed(&self.prefetch_input);
+            self.prefetch_tokenizer.feed(&self.prefetch_input, &self.document);
         }
     }
 
