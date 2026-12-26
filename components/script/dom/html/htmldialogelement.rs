@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 use std::borrow::Borrow;
+use std::cell::Cell;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
@@ -32,6 +33,11 @@ use crate::dom::toggleevent::ToggleEvent;
 pub(crate) struct HTMLDialogElement {
     htmlelement: HTMLElement,
     return_value: DomRefCell<DOMString>,
+    /// <https://html.spec.whatwg.org/multipage/#dialog-toggle-task-tracker>
+    toggle_counter: Cell<u64>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "Static str"]
+    pending_toggle_old_state: Cell<Option<&'static str>>,
 }
 
 impl HTMLDialogElement {
@@ -43,6 +49,8 @@ impl HTMLDialogElement {
         HTMLDialogElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
             return_value: DomRefCell::new(DOMString::new()),
+            toggle_counter: Cell::new(0),
+            pending_toggle_old_state: Cell::new(None),
         }
     }
 
@@ -258,18 +266,19 @@ impl HTMLDialogElement {
     /// <https://html.spec.whatwg.org/multipage/#queue-a-dialog-toggle-event-task>
     pub fn queue_dialog_toggle_event_task(
         &self,
-        old_state: &str,
-        new_state: &str,
+        old_state: &'static str,
+        new_state: &'static str,
         source: Option<DomRoot<Element>>,
     ) {
-        // TODO: Step 1. If element's dialog toggle task tracker is not null, then:
-        // TODO: Step 1.1. Set oldState to element's dialog toggle task tracker's old state.
-        // TODO: Step 1.2. Remove element's dialog toggle task tracker's task from its task queue.
-        // TODO: Step 1.3. Set element's dialog toggle task tracker to null.
+        // Steps 1 and 3. Invalidate the previous task but keep its original state.
+        let counter = self.toggle_counter.get().wrapping_add(1);
+        self.toggle_counter.set(counter);
+        if self.pending_toggle_old_state.get().is_none() {
+            self.pending_toggle_old_state.set(Some(old_state));
+        }
+
         // Step 2. Queue an element task given the DOM manipulation task source and element to run the following steps:
         let this = Trusted::new(self);
-        let old_state = old_state.to_string();
-        let new_state = new_state.to_string();
 
         let trusted_source = source
             .as_ref()
@@ -280,6 +289,11 @@ impl HTMLDialogElement {
             .dom_manipulation_task_source()
             .queue(task!(fire_toggle_event: move |cx| {
                 let this = this.root();
+                if counter != this.toggle_counter.get() {
+                    return;
+                }
+                // Clear before dispatch so a listener can start a new transition.
+                let old_state = this.pending_toggle_old_state.take().unwrap();
 
                 let source = trusted_source.as_ref().map(|s| {
                     DomRoot::from_ref(s.root().downcast::<Element>().unwrap())
@@ -298,10 +312,7 @@ impl HTMLDialogElement {
                 );
                 let event = event.upcast::<Event>();
                 event.fire(cx, this.upcast::<EventTarget>());
-
-                // TODO: Step 2.2. Set element's dialog toggle task tracker to null.
             }));
-        // TODO: Step 3. Set element's dialog toggle task tracker to a struct with task set to the just-queued task and old state set to oldState.
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dialog-focusing-steps>
