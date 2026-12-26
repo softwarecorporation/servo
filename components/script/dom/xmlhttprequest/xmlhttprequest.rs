@@ -425,6 +425,13 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
                 self.send_flag.set(false);
                 self.upload_listener.set(false);
                 *self.status.borrow_mut() = HttpStatus::new_error();
+                self.response_url.borrow_mut().clear();
+                self.response_headers.borrow_mut().clear();
+                self.response.borrow_mut().clear();
+                self.response_xml.set(None);
+                self.response_blob.set(None);
+                self.response_json.set(NullValue());
+                self.response_arraybuffer.clear();
 
                 // Step 13
                 if self.ready_state.get() != XMLHttpRequestState::Opened {
@@ -960,7 +967,9 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
                 }
             },
             // Step 1
-            _ if self.ready_state.get() != XMLHttpRequestState::Done => {
+            _ if self.ready_state.get() != XMLHttpRequestState::Done ||
+                self.response_status.get().is_err() =>
+            {
                 rval.set(NullValue());
             },
             // Step 2

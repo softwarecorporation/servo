@@ -169,6 +169,15 @@ where
         }
     }
 
+    /// Drop this reference without detaching buffers still held by script.
+    pub(crate) fn clear(&self) {
+        match &self.buffer_source {
+            BufferSource::ArrayBufferView(buffer) | BufferSource::ArrayBuffer(buffer) => {
+                buffer.set(ptr::null_mut());
+            },
+        }
+    }
+
     pub(crate) fn get_typed_array(&self) -> Result<RootedTypedArray<T>, ()> {
         TypedArray::from(match &self.buffer_source {
             BufferSource::ArrayBufferView(buffer) | BufferSource::ArrayBuffer(buffer) => {
@@ -449,14 +458,8 @@ where
         let array = rooter.root(&mut *cx);
         let data = array.to_vec();
         let _ = self.detach_buffer(cx);
-        let data = Ok(data);
-
-        match &self.buffer_source {
-            BufferSource::ArrayBufferView(buffer) | BufferSource::ArrayBuffer(buffer) => {
-                buffer.set(ptr::null_mut());
-            },
-        }
-        data
+        self.clear();
+        Ok(data)
     }
 
     pub(crate) fn copy_data_to(
