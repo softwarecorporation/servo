@@ -348,10 +348,15 @@ impl FlexContainerConfig {
     }
 
     fn resolve_justify_content_for_child(&self) -> AlignFlags {
-        self.resolve_reversable_flex_alignment(
-            self.justify_content.primary(),
-            self.flex_direction_is_reversed,
-        )
+        let alignment = self.justify_content.primary();
+        // Physical left and right behave as start on a vertical main axis.
+        if self.flex_axis == FlexAxis::Column &&
+            self.writing_mode.is_horizontal() &&
+            matches!(alignment.value(), AlignFlags::LEFT | AlignFlags::RIGHT)
+        {
+            return AlignFlags::START | alignment.flags();
+        }
+        self.resolve_reversable_flex_alignment(alignment, self.flex_direction_is_reversed)
     }
 
     fn sides_to_flex_relative<T>(&self, sides: LogicalSides<T>) -> FlexRelativeSides<T> {
