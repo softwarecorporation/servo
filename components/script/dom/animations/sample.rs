@@ -71,6 +71,7 @@ impl Keyframes {
                 needs_target_style |= match declaration {
                     PropertyDeclaration::LineHeight(_) | PropertyDeclaration::WithVariables(_) |
                     PropertyDeclaration::BackgroundPositionX(_) | PropertyDeclaration::BackgroundPositionY(_) |
+                    PropertyDeclaration::BackgroundSize(_) |
                     PropertyDeclaration::Perspective(_) | PropertyDeclaration::PerspectiveOrigin(_) |
                     PropertyDeclaration::Translate(_) => true,
                     PropertyDeclaration::Transform(list) => list.to_transform_3d_matrix(None).is_err(),
@@ -210,10 +211,10 @@ impl SampledEffect {
         // A missing boundary is a neutral additive keyframe with linear easing.
         let opacity = id == PropertyDeclarationId::Longhand(LonghandId::Opacity);
         let caret = id == PropertyDeclarationId::Longhand(LonghandId::CaretColor);
-        // Stylo repeats position layers and pads shadow lists even at exact endpoints.
+        // Stylo repeats background layers and pads shadow lists even at exact endpoints.
         let list = matches!(id, PropertyDeclarationId::Longhand(
             LonghandId::Filter | LonghandId::BoxShadow | LonghandId::TextShadow |
-            LonghandId::BackgroundPositionX | LonghandId::BackgroundPositionY
+            LonghandId::BackgroundPositionX | LonghandId::BackgroundPositionY | LonghandId::BackgroundSize
         ));
         let physical = match id {
             PropertyDeclarationId::Longhand(property) => PropertyDeclarationId::Longhand(property.to_physical(context.builder.writing_mode)),
@@ -296,6 +297,7 @@ impl SampledEffect {
                 PropertyDeclaration::LetterSpacing(_) | PropertyDeclaration::WordSpacing(_) |
                 PropertyDeclaration::Custom(_) => {},
                 PropertyDeclaration::BackgroundPositionX(_) | PropertyDeclaration::BackgroundPositionY(_) |
+                PropertyDeclaration::BackgroundSize(_) |
                 PropertyDeclaration::Perspective(_) | PropertyDeclaration::PerspectiveOrigin(_) |
                 PropertyDeclaration::Translate(_) | PropertyDeclaration::Rotate(_) | PropertyDeclaration::Scale(_) |
                 PropertyDeclaration::Opacity(_) | PropertyDeclaration::FlexGrow(_) | PropertyDeclaration::FlexShrink(_) |
