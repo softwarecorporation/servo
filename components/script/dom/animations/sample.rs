@@ -77,6 +77,8 @@ impl Keyframes {
                     PropertyDeclaration::Transform(list) => list.to_transform_3d_matrix(None).is_err(),
                     PropertyDeclaration::FlexBasis(basis) => matches!(&**basis,
                         FlexBasis::Size(Size::LengthPercentage(value)) if !independent(&value.0)),
+                    PropertyDeclaration::PaddingTop(value) | PropertyDeclaration::PaddingRight(value) |
+                    PropertyDeclaration::PaddingBottom(value) | PropertyDeclaration::PaddingLeft(value) |
                     PropertyDeclaration::ColumnGap(NonNegativeLengthPercentageOrNormal::LengthPercentage(value)) |
                     PropertyDeclaration::RowGap(NonNegativeLengthPercentageOrNormal::LengthPercentage(value)) |
                     PropertyDeclaration::MinWidth(Size::LengthPercentage(value) | Size::FitContentFunction(value)) |
@@ -230,7 +232,9 @@ impl SampledEffect {
         let size_limit = matches!(physical, PropertyDeclarationId::Longhand(
             LonghandId::MinWidth | LonghandId::MinHeight | LonghandId::MaxWidth | LonghandId::MaxHeight
         ));
-        let edge = matches!(physical, PropertyDeclarationId::Longhand(id) if border_or_outline_geometry(id));
+        let edge = physical.as_longhand().is_some_and(|id| border_or_outline_geometry(id) || matches!(id,
+            LonghandId::PaddingTop | LonghandId::PaddingRight | LonghandId::PaddingBottom | LonghandId::PaddingLeft
+        ));
         let geometry = margin || size_limit || edge || matches!(physical, PropertyDeclarationId::Longhand(
             LonghandId::Width | LonghandId::Height | LonghandId::Clip | LonghandId::Transform |
             LonghandId::Perspective | LonghandId::PerspectiveOrigin |
