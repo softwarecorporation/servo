@@ -430,11 +430,11 @@ impl SampledEffect {
         // The next effect can interpolate against this result. Even at an exact
         // endpoint it must see a mismatched transform suffix as a matrix, not
         // the original operations (e.g. a full turn that would rotate again).
-        // A mixed border-image width also retains its zero percentage term.
-        let interpolate_endpoints = list || matches!(id, PropertyDeclarationId::Longhand(
-            LonghandId::BorderImageWidth |
-            LonghandId::Transform | LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
-        ));
+        // Mixed corner radii and border-image widths retain zero percentage terms.
+        let interpolate_endpoints = list || physical.as_longhand().is_some_and(border_length_percentage) ||
+            matches!(id, PropertyDeclarationId::Longhand(
+                LonghandId::Transform | LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
+            ));
         if !interpolate_endpoints && progress == 0.0 {
             return Some(start);
         }
@@ -531,11 +531,19 @@ fn animate(from: &AnimationValue, to: &AnimationValue, procedure: Procedure) -> 
     from.animate(to, procedure)
 }
 
-fn border_or_outline_geometry(id: LonghandId) -> bool {
+fn border_length_percentage(id: LonghandId) -> bool {
     matches!(id,
+        LonghandId::BorderImageWidth |
+        LonghandId::BorderTopLeftRadius | LonghandId::BorderTopRightRadius |
+        LonghandId::BorderBottomLeftRadius | LonghandId::BorderBottomRightRadius
+    )
+}
+
+fn border_or_outline_geometry(id: LonghandId) -> bool {
+    border_length_percentage(id) || matches!(id,
         LonghandId::BorderTopWidth | LonghandId::BorderRightWidth |
         LonghandId::BorderBottomWidth | LonghandId::BorderLeftWidth |
-        LonghandId::BorderImageWidth | LonghandId::BorderImageSlice | LonghandId::BorderImageOutset |
+        LonghandId::BorderImageSlice | LonghandId::BorderImageOutset |
         LonghandId::BorderSpacing | LonghandId::OutlineWidth | LonghandId::OutlineOffset
     )
 }
