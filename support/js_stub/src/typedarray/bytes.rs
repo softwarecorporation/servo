@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use super::{ArrayBufferU8, ArrayBufferViewU8, HeapUint8Array, TypedArray};
+use super::{ArrayBufferU8, ArrayBufferViewU8, HeapArrayBufferView, HeapUint8Array, TypedArray};
 use crate::jsapi::JSObject;
 use crate::v8_glue::{object_value, store_return_object, with_scope};
 use rusty_v8 as v8;
@@ -132,6 +132,37 @@ macro_rules! buffer_source {
 
 buffer_source!(ArrayBufferViewU8, true);
 buffer_source!(ArrayBufferU8, false);
+
+impl TypedArray<ArrayBufferViewU8> {
+    /// Write the modified snapshot to the original view and return that same
+    /// object without taking a second copy of its bytes.
+    pub fn commit_view_bytes(&mut self) -> Result<HeapArrayBufferView, ()> {
+        with_scope(|scope| {
+            let view =
+                v8::Local::<v8::ArrayBufferView>::try_from(object_value(scope, self.object)?).ok()?;
+            let store = view.get_backing_store()?;
+            if store.is_shared() || store.is_resizable_by_user_javascript() {
+                return None;
+            }
+            let buffer = view.buffer(scope)?;
+            if buffer.was_detached() || buffer.is_immutable() || view.byte_length() != self.data.len()
+            {
+                return None;
+            }
+            let start = view.byte_offset();
+            let end = start.checked_add(self.data.len())?;
+            for (cell, &byte) in store.get(start..end)?.iter().zip(&self.data) {
+                cell.set(byte);
+            }
+            Some(HeapArrayBufferView {
+                object: self.object,
+                data: std::mem::take(&mut self.data),
+                _phantom: PhantomData,
+            })
+        })
+        .ok_or(())
+    }
+}
 
 /// A fixed-size WebIDL [AllowShared] Uint8Array. Retain the store, not a
 /// mutable slice: a second view or another agent can alias these bytes.
