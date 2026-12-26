@@ -120,6 +120,73 @@ async fn test_skip_incomplete_cache_for_range_request_with_no_end_bound() {
 }
 
 #[tokio::test]
+async fn test_range_from_partial_body_requires_every_requested_byte() {
+    let url = ServoUrl::parse("https://servo.org/video").unwrap();
+    let mut request = RequestBuilder::new(
+        None,
+        UrlWithBlobClaim::new(url.clone(), None),
+        Referrer::NoReferrer,
+    )
+    .pipeline_id(Some(TEST_PIPELINE_ID))
+    .origin(url.origin())
+    .build();
+    let timing = ResourceFetchTiming::new(ResourceTimingType::Navigation);
+    let mut response = Response::new(url, timing);
+    response.status = StatusCode::PARTIAL_CONTENT.into();
+    response
+        .headers
+        .insert(EXPIRES, HeaderValue::from_static("0"));
+    response
+        .headers
+        .insert(CONTENT_RANGE, HeaderValue::from_static("bytes 4-9/10"));
+    *response.body.lock() = ResponseBody::Done(b"efghi".to_vec());
+    let cache = HttpCache::default();
+    request
+        .headers
+        .insert(RANGE, HeaderValue::from_static("bytes=4-"));
+    cache.store(&request, &response).await;
+    assert!(
+        cache
+            .construct_response(&request, &mut None)
+            .await
+            .is_none()
+    );
+
+    *response.body.lock() = ResponseBody::Done(b"efghij".to_vec());
+    for range in ["bytes=3-7", "bytes=10-", "bytes=7-8,9-9", "bytes=8-7"] {
+        request
+            .headers
+            .insert(RANGE, HeaderValue::from_static(range));
+        assert!(
+            cache
+                .construct_response(&request, &mut None)
+                .await
+                .is_none(),
+            "{range}"
+        );
+    }
+    for range in ["bytes=7-", "bytes=7-9", "bytes=7-99", "bytes=-3"] {
+        request
+            .headers
+            .insert(RANGE, HeaderValue::from_static(range));
+        let cached = cache.construct_response(&request, &mut None).await.unwrap();
+        assert_eq!(cached.status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(cached.headers[CONTENT_RANGE], "bytes 7-9/10");
+        assert_eq!(cached.headers[CONTENT_LENGTH], "3");
+        assert_eq!(*cached.body.lock(), ResponseBody::Done(b"hij".to_vec()));
+    }
+    request
+        .headers
+        .insert(RANGE, HeaderValue::from_static("bytes=4-"));
+    let original = cache.construct_response(&request, &mut None).await.unwrap();
+    assert_eq!(original.headers[CONTENT_RANGE], "bytes 4-9/10");
+    assert_eq!(
+        *original.body.lock(),
+        ResponseBody::Done(b"efghij".to_vec())
+    );
+}
+
+#[tokio::test]
 async fn test_wildcard_vary_does_not_retain_response_body() {
     let url = ServoUrl::parse("https://servo.org").unwrap();
     let request = RequestBuilder::new(

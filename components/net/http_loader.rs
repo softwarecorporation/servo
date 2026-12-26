@@ -1735,7 +1735,6 @@ async fn block_for_cache_ready<'a>(
             let stored_response = construct_response(http_request, done_chan, cached_resources);
             // Step 8.25.2 If storedResponse is non-null, then:
             if let Some(response_from_cache) = stored_response {
-                let response_headers = response_from_cache.response.headers.clone();
                 // Substep 1, 2, 3, 4
                 let (cached_response, selected) =
                     match (http_request.cache_mode, &http_request.mode) {
@@ -1752,16 +1751,16 @@ async fn block_for_cache_ready<'a>(
                         ),
                     };
 
-                if let Some(selected) = selected {
+                if let (Some(cached), Some(selected)) = (&cached_response, selected) {
                     *revalidation = Some(selected);
                     // Substep 5
-                    if let Some(http_date) = response_headers.typed_get::<LastModified>() {
+                    if let Some(http_date) = cached.headers.typed_get::<LastModified>() {
                         let http_date: SystemTime = http_date.into();
                         http_request
                             .headers
                             .typed_insert(IfModifiedSince::from(http_date));
                     }
-                    if let Some(entity_tag) = response_headers.get(header::ETAG) {
+                    if let Some(entity_tag) = cached.headers.get(header::ETAG) {
                         http_request
                             .headers
                             .insert(header::IF_NONE_MATCH, entity_tag.clone());

@@ -304,424 +304,159 @@ fn get_expiry_adjustment_from_request_headers(request: &Request, expires: Durati
     expires
 }
 
-/// Create a CachedResponse from a request and a CachedResource.
+/// Make a response from one representation. A range owns only the requested
+/// bytes; the stored headers and body still describe the original response.
 fn create_cached_response(
     request: &Request,
-    cached_resource: &CachedResource,
-    cached_headers: &HeaderMap,
-    done_chan: &mut DoneChannel,
-) -> Option<CachedResponse> {
-    debug!("creating a cached response for {:?}", request.url());
-    if cached_resource.aborted.load(Ordering::Acquire) {
-        return None;
-    }
-    let resource_timing = ResourceFetchTiming::new(request.timing_type());
-    let mut response = Response::new(cached_resource.metadata.final_url.clone(), resource_timing);
-    response.headers = cached_headers.clone();
-    response.body = cached_resource.body.clone();
-    if let ResponseBody::Receiving(_) = *cached_resource.body.lock() {
-        debug!("existing body is in progress");
-        let (done_sender, done_receiver) = unbounded();
-        *done_chan = Some((done_sender.clone(), done_receiver));
-        cached_resource.awaiting_body.lock().push(done_sender);
-    }
-    response
-        .location_url
-        .clone_from(&cached_resource.location_url);
-    response.status.clone_from(&cached_resource.status);
-    response.url_list.clone_from(&cached_resource.url_list);
-    response.referrer = request.referrer.to_url().cloned();
-    response.referrer_policy = request.referrer_policy;
-    response.aborted = cached_resource.aborted.clone();
-
-    let expires = cached_resource.expires;
-    let adjusted_expires = get_expiry_adjustment_from_request_headers(request, expires);
-    let time_since_validated = Instant::now() - cached_resource.last_validated;
-
-    // TODO: take must-revalidate into account <https://tools.ietf.org/html/rfc7234#section-5.2.2.1>
-    // TODO: if this cache is to be considered shared, take proxy-revalidate into account
-    // <https://tools.ietf.org/html/rfc7234#section-5.2.2.7>
-    let has_expired = adjusted_expires <= time_since_validated;
-    let cached_response = CachedResponse {
-        response,
-        revalidation: has_expired.then(|| Revalidation(cached_resource.request_headers.clone())),
-    };
-    Some(cached_response)
-}
-
-/// Create a new resource, based on the bytes requested, and an existing resource,
-/// with a status-code of 206.
-fn create_resource_with_bytes_from_resource(
-    bytes: &[u8],
     resource: &CachedResource,
-) -> CachedResource {
-    CachedResource {
-        request_headers: resource.request_headers.clone(),
-        body: Arc::new(ParkingLotMutex::new(ResponseBody::Done(bytes.to_owned()))),
-        aborted: Arc::new(AtomicBool::new(false)),
-        awaiting_body: Arc::new(ParkingLotMutex::new(vec![])),
-        metadata: resource.metadata.clone(),
-        location_url: resource.location_url.clone(),
-        status: StatusCode::PARTIAL_CONTENT.into(),
-        url_list: resource.url_list.clone(),
-        expires: resource.expires,
-        last_validated: resource.last_validated,
-    }
-}
-
-// Describe the returned slice without changing the stored representation.
-fn with_range_headers(
-    mut cached: CachedResponse,
-    start: u64,
-    length: usize,
-    total: u64,
-) -> Option<CachedResponse> {
-    let end = start.checked_add(length as u64)?;
-    if length == 0 || end > total {
+    headers: &HeaderMap,
+    done_chan: &mut DoneChannel,
+) -> Option<Response> {
+    if resource.aborted.load(Ordering::Acquire) {
         return None;
     }
-    let headers = &mut cached.response.headers;
-    headers.typed_insert(ContentRange::bytes(start..end, total).ok()?);
-    headers.typed_insert(headers::ContentLength(length as u64));
-    Some(cached)
-}
-
-/// Support for range requests <https://tools.ietf.org/html/rfc7233>.
-fn handle_range_request(
-    request: &Request,
-    candidates: &[&CachedResource],
-    range_spec: &Range,
-    done_chan: &mut DoneChannel,
-) -> Option<CachedResponse> {
-    let mut complete_cached_resources = candidates
-        .iter()
-        .filter(|resource| resource.status == StatusCode::OK);
-    let partial_cached_resources = candidates
-        .iter()
-        .filter(|resource| resource.status == StatusCode::PARTIAL_CONTENT);
-    if let Some(complete_resource) = complete_cached_resources.next() {
-        // TODO: take the full range spec into account.
-        // If we have a complete resource, take the request range from the body.
-        // When there isn't a complete resource available, we loop over cached partials,
-        // and see if any individual partial response can fulfill the current request for a bytes range.
-        // TODO: combine partials that in combination could satisfy the requested range?
-        // see <https://tools.ietf.org/html/rfc7233#section-4.3>.
-        // TODO: add support for complete and partial resources,
-        // whose body is in the ResponseBody::Receiving state.
-        let body_len = match *complete_resource.body.lock() {
-            ResponseBody::Done(ref body) => body.len(),
-            _ => 0,
+    debug!("creating a cached response for {:?}", request.url());
+    let timing = ResourceFetchTiming::new(request.timing_type());
+    let mut response = Response::new(resource.metadata.final_url.clone(), timing);
+    *done_chan = None;
+    if let Some(value) = request.headers.get(header::RANGE) {
+        // Multipart responses require a boundary and headers for every part.
+        if value.as_bytes().contains(&b',')
+            || request
+                .headers
+                .get_all(header::RANGE)
+                .iter()
+                .nth(1)
+                .is_some()
+        {
+            return None;
+        }
+        let range = request.headers.typed_get::<Range>()?;
+        let body = resource.body.lock();
+        let ResponseBody::Done(bytes) = &*body else {
+            return None;
         };
-        let bound = range_spec.satisfiable_ranges(body_len as u64).next()?;
-        match bound {
-            (Bound::Included(beginning), Bound::Included(end)) => {
-                if let ResponseBody::Done(ref body) = *complete_resource.body.lock() {
-                    if end == u64::MAX {
-                        // Prevent overflow on the addition below.
-                        return None;
-                    }
-                    let b = beginning as usize;
-                    let e = end as usize + 1;
-                    let requested = body.get(b..e);
-                    if let Some(bytes) = requested {
-                        let new_resource =
-                            create_resource_with_bytes_from_resource(bytes, complete_resource);
-                        let cached_headers = new_resource.metadata.headers.lock();
-                        let cached_response = create_cached_response(
-                            request,
-                            &new_resource,
-                            &cached_headers,
-                            done_chan,
-                        );
-                        if let Some(cached_response) = cached_response {
-                            return with_range_headers(
-                                cached_response,
-                                beginning,
-                                bytes.len(),
-                                body_len as u64,
-                            );
-                        }
-                    }
+        let (origin, total) = match resource.status.try_code()? {
+            StatusCode::OK => (0, bytes.len() as u64),
+            StatusCode::PARTIAL_CONTENT => {
+                let stored = headers.typed_get::<ContentRange>()?;
+                let (first, last) = stored.bytes_range()?;
+                let total = stored.bytes_len()?;
+                if last >= total || last - first + 1 != bytes.len() as u64 {
+                    return None;
                 }
-            },
-            (Bound::Included(beginning), Bound::Unbounded) => {
-                if let ResponseBody::Done(ref body) = *complete_resource.body.lock() {
-                    let b = beginning as usize;
-                    let requested = body.get(b..);
-                    if let Some(bytes) = requested {
-                        let new_resource =
-                            create_resource_with_bytes_from_resource(bytes, complete_resource);
-                        let cached_headers = new_resource.metadata.headers.lock();
-                        let cached_response = create_cached_response(
-                            request,
-                            &new_resource,
-                            &cached_headers,
-                            done_chan,
-                        );
-                        if let Some(cached_response) = cached_response {
-                            return with_range_headers(
-                                cached_response,
-                                beginning,
-                                bytes.len(),
-                                body_len as u64,
-                            );
-                        }
-                    }
-                }
+                (first, total)
             },
             _ => return None,
+        };
+        let (Bound::Included(start), end) = range.satisfiable_ranges(total).next()? else {
+            return None;
+        };
+        // Content-Range uses inclusive positions in the full representation.
+        let last = total.checked_sub(1)?;
+        let end = match end {
+            Bound::Included(end) => end.min(last),
+            Bound::Unbounded => last,
+            Bound::Excluded(_) => return None,
+        };
+        if start > end {
+            return None;
         }
+        let first_index = usize::try_from(start.checked_sub(origin)?).ok()?;
+        let last_index = usize::try_from(end.checked_sub(origin)?).ok()?;
+        let slice = bytes.get(first_index..=last_index)?;
+        *response.body.lock() = ResponseBody::Done(slice.to_vec());
+        response.status = StatusCode::PARTIAL_CONTENT.into();
+        response.headers = headers.clone();
+        response
+            .headers
+            .typed_insert(ContentRange::bytes(start..=end, total).ok()?);
+        response
+            .headers
+            .typed_insert(headers::ContentLength(slice.len() as u64));
     } else {
-        for partial_resource in partial_cached_resources {
-            let headers = partial_resource.metadata.headers.lock();
-            let content_range = headers.typed_get::<ContentRange>();
-
-            let Some(body_len) = content_range.as_ref().and_then(|range| range.bytes_len()) else {
-                continue;
-            };
-            match range_spec.satisfiable_ranges(body_len).next()? {
-                (Bound::Included(beginning), Bound::Included(end)) => {
-                    let (res_beginning, res_end) = match content_range {
-                        Some(range) => {
-                            if let Some(bytes_range) = range.bytes_range() {
-                                bytes_range
-                            } else {
-                                continue;
-                            }
-                        },
-                        _ => continue,
-                    };
-                    if res_beginning <= beginning && res_end >= end {
-                        let resource_body = &*partial_resource.body.lock();
-                        let requested = match resource_body {
-                            ResponseBody::Done(body) => {
-                                let b = beginning as usize - res_beginning as usize;
-                                let e = end as usize - res_beginning as usize + 1;
-                                body.get(b..e)
-                            },
-                            _ => continue,
-                        };
-                        if let Some(bytes) = requested {
-                            let new_resource =
-                                create_resource_with_bytes_from_resource(bytes, partial_resource);
-                            let cached_response =
-                                create_cached_response(request, &new_resource, &headers, done_chan);
-                            if let Some(cached_response) = cached_response {
-                                return with_range_headers(
-                                    cached_response,
-                                    beginning,
-                                    bytes.len(),
-                                    body_len,
-                                );
-                            }
-                        }
-                    }
-                },
-
-                (Bound::Included(beginning), Bound::Unbounded) => {
-                    let (res_beginning, res_end, total) = if let Some(range) = content_range {
-                        match (range.bytes_range(), range.bytes_len()) {
-                            (Some(bytes_range), Some(total)) => {
-                                (bytes_range.0, bytes_range.1, total)
-                            },
-                            _ => continue,
-                        }
-                    } else {
-                        continue;
-                    };
-                    if total == 0 {
-                        // Prevent overflow in the below operations from occuring.
-                        continue;
-                    };
-                    if res_beginning <= beginning && res_end == total - 1 {
-                        let resource_body = &*partial_resource.body.lock();
-                        let requested = match resource_body {
-                            ResponseBody::Done(body) => {
-                                let from_byte = beginning as usize - res_beginning as usize;
-                                body.get(from_byte..)
-                            },
-                            _ => continue,
-                        };
-                        if let Some(bytes) = requested {
-                            if bytes.len() as u64 + beginning < total - 1 {
-                                // Requested range goes beyond the available range.
-                                continue;
-                            }
-                            let new_resource =
-                                create_resource_with_bytes_from_resource(bytes, partial_resource);
-                            let cached_response =
-                                create_cached_response(request, &new_resource, &headers, done_chan);
-                            if let Some(cached_response) = cached_response {
-                                return with_range_headers(
-                                    cached_response,
-                                    beginning,
-                                    bytes.len(),
-                                    body_len,
-                                );
-                            }
-                        }
-                    }
-                },
-
-                _ => continue,
-            }
+        if resource.status.try_code()? == StatusCode::PARTIAL_CONTENT {
+            return None;
+        }
+        response.status.clone_from(&resource.status);
+        response.headers = headers.clone();
+        response.body = resource.body.clone();
+        response.aborted = resource.aborted.clone();
+        // Register under the same lock order as update_awaiting_consumers.
+        let mut awaiting = resource.awaiting_body.lock();
+        if let ResponseBody::Receiving(_) = *resource.body.lock() {
+            debug!("existing body is in progress");
+            let (sender, receiver) = unbounded();
+            *done_chan = Some((sender.clone(), receiver));
+            awaiting.push(sender);
         }
     }
-
-    None
+    response.location_url.clone_from(&resource.location_url);
+    response.url_list.clone_from(&resource.url_list);
+    response.referrer = request.referrer.to_url().cloned();
+    response.referrer_policy = request.referrer_policy;
+    Some(response)
 }
 
 /// Constructing Responses from Caches.
-/// <https://tools.ietf.org/html/rfc7234#section-4>
+/// <https://www.rfc-editor.org/rfc/rfc9111#section-4>
 pub(crate) fn construct_response(
     request: &Request,
     done_chan: &mut DoneChannel,
     cache_result: &[CachedResource],
 ) -> Option<CachedResponse> {
-    if pref!(network_http_cache_disabled) {
+    if pref!(network_http_cache_disabled) || request.method != Method::GET {
         return None;
     }
 
-    // TODO: generate warning headers as appropriate <https://tools.ietf.org/html/rfc7234#section-5.5>
-    debug!("trying to construct cache response for {:?}", request.url());
-    if request.method != Method::GET {
-        // Only Get requests are cached, avoid a url based match for others.
-        debug!("non-GET method, not caching");
-        return None;
-    }
-
-    let resources = cache_result
-        .iter()
-        .filter(|r| !r.aborted.load(Ordering::Relaxed));
-    let mut candidates = vec![];
-    for cached_resource in resources {
-        let cached_headers = cached_resource.metadata.headers.lock();
-        if let Some(vary) = cached_headers.typed_get::<Vary>() {
+    for resource in cache_result.iter().rev() {
+        if resource.aborted.load(Ordering::Acquire) {
+            continue;
+        }
+        let headers = resource.metadata.headers.lock();
+        if let Some(vary) = headers.typed_get::<Vary>() {
             // RFC 9111 §4.1: absence only matches absence. Compare all field lines.
-            let original = cached_resource.request_headers.lock();
-            if vary.is_any() ||
-                vary.iter_strs()
+            let original = resource.request_headers.lock();
+            if vary.is_any()
+                || vary
+                    .iter_strs()
                     .any(|name| original.get_all(name) != request.headers.get_all(name))
             {
                 continue;
             }
         }
-        candidates.push(cached_resource);
+
+        // A newer partial may supersede an older full response. If the newest
+        // match cannot cover the request, fetch it instead of mixing versions.
+        let response = create_cached_response(request, resource, &headers, done_chan)?;
+        let expires = get_expiry_adjustment_from_request_headers(request, resource.expires);
+        let stale = resource.last_validated.elapsed() >= expires;
+        return Some(CachedResponse {
+            response,
+            revalidation: stale.then(|| Revalidation(resource.request_headers.clone())),
+        });
     }
-    // Support for range requests
-    if let Some(range_spec) = request.headers.typed_get::<Range>() {
-        // Do not fall back to an older representation when the newest match
-        // cannot cover the requested bytes. Fetch the range instead.
-        return handle_range_request(request, &[candidates.pop()?], &range_spec, done_chan);
-    }
-    while let Some(cached_resource) = candidates.pop() {
-        // Not a Range request.
-        // Do not allow 206 responses to be constructed.
-        //
-        // See https://tools.ietf.org/html/rfc7234#section-3.1
-        //
-        // A cache MUST NOT use an incomplete response to answer requests unless the
-        // response has been made complete or the request is partial and
-        // specifies a range that is wholly within the incomplete response.
-        //
-        // TODO: Combining partial content to fulfill a non-Range request
-        // see https://tools.ietf.org/html/rfc7234#section-3.3
-        match cached_resource.status.try_code() {
-            Some(ref code) => {
-                if *code == StatusCode::PARTIAL_CONTENT {
-                    // A newer matching 206 may supersede an older full body.
-                    // Fetch the whole representation instead of mixing versions.
-                    return None;
-                }
-            },
-            None => continue,
-        }
-        // Returning a response that can be constructed
-        // TODO: select the most appropriate one, using a known mechanism from a selecting header field,
-        // or using the Date header to return the most recent one.
-        let cached_headers = cached_resource.metadata.headers.lock();
-        let cached_response =
-            create_cached_response(request, cached_resource, &cached_headers, done_chan);
-        if let Some(cached_response) = cached_response {
-            return Some(cached_response);
-        }
-    }
-    debug!("couldn't find an appropriate response, not caching");
-    // The cache wasn't able to construct anything.
     None
 }
 
 /// Freshening Stored Responses upon Validation.
-/// <https://tools.ietf.org/html/rfc7234#section-4.3.4>
+/// <https://www.rfc-editor.org/rfc/rfc9111#section-4.3.4>
 pub fn refresh(
     request: &Request,
-    response: Response,
+    mut response: Response,
     done_chan: &mut DoneChannel,
     cached_resource: &mut CachedResource,
 ) -> Option<Response> {
     assert_eq!(response.status, StatusCode::NOT_MODIFIED);
-
-    let mut constructed_response = if let Some(range_spec) = request.headers.typed_get::<Range>() {
-        handle_range_request(request, &[cached_resource], &range_spec, done_chan)
-            .map(|cached_response| cached_response.response)
-    } else {
-        // done_chan will have been set to Some(..) by http_network_fetch.
-        // If the body is not receiving data, set the done_chan back to None.
-        // Otherwise, create a new dedicated channel to update the consumer.
-        // The response constructed here will replace the 304 one from the network.
-        let in_progress_channel = match &*cached_resource.body.lock() {
-            ResponseBody::Receiving(..) => Some(unbounded()),
-            ResponseBody::Empty | ResponseBody::Done(..) => None,
-        };
-        match in_progress_channel {
-            Some((done_sender, done_receiver)) => {
-                *done_chan = Some((done_sender.clone(), done_receiver));
-                cached_resource.awaiting_body.lock().push(done_sender);
-            },
-            None => *done_chan = None,
-        }
-        // Received a response with 304 status code, in response to a request that matches a cached resource.
-        // 1. update the headers of the cached resource.
-        // 2. return a response, constructed from the cached resource.
-        let resource_timing = ResourceFetchTiming::new(request.timing_type());
-        let mut constructed_response =
-            Response::new(cached_resource.metadata.final_url.clone(), resource_timing);
-
-        constructed_response.body = cached_resource.body.clone();
-
-        constructed_response
-            .status
-            .clone_from(&cached_resource.status);
-        constructed_response.referrer = request.referrer.to_url().cloned();
-        constructed_response.referrer_policy = request.referrer_policy;
-        constructed_response
-            .status
-            .clone_from(&cached_resource.status);
-        constructed_response
-            .url_list
-            .clone_from(&cached_resource.url_list);
-        Some(constructed_response)
-    };
-
-    // Update cached Resource with response and constructed response.
-    if let Some(constructed_response) = constructed_response.as_mut() {
-        let mut stored_headers = cached_resource.metadata.headers.lock();
-        stored_headers.extend(response.headers);
-        let mut merged = stored_headers.clone();
-        if constructed_response.status == StatusCode::PARTIAL_CONTENT {
-            // The 304 updates the source, not the dimensions of this slice.
-            for name in [header::CONTENT_RANGE, header::CONTENT_LENGTH] {
-                if let Some(value) = constructed_response.headers.get(&name) {
-                    merged.insert(name, value.clone());
-                }
-            }
-        }
-        constructed_response.headers = merged;
-        cached_resource.expires = get_response_expiry(constructed_response);
-        cached_resource.last_validated = Instant::now();
-    }
-
-    constructed_response
+    let mut headers = cached_resource.metadata.headers.lock();
+    // A 304 validates the representation, not the dimensions of stored bytes.
+    response.headers.remove(header::CONTENT_LENGTH);
+    response.headers.remove(header::CONTENT_RANGE);
+    headers.extend(response.headers);
+    let refreshed = create_cached_response(request, cached_resource, &headers, done_chan)?;
+    cached_resource.expires = get_response_expiry(&refreshed);
+    cached_resource.last_validated = Instant::now();
+    Some(refreshed)
 }
 
 pub(crate) fn invalidate_cached_resources(cached_resources: &mut [CachedResource]) {
