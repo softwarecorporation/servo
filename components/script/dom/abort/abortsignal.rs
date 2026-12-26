@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::Weak;
 use std::sync::{Arc, Mutex};
 
 use dom_struct::dom_struct;
@@ -18,16 +18,15 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::inheritance::Castable;
 use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
 use script_bindings::weakref::WeakRef;
+use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::AbortSignalBinding::AbortSignalMethods;
-use crate::dom::bindings::codegen::Bindings::EventListenerBinding::EventListener;
-use crate::dom::bindings::codegen::Bindings::EventTargetBinding::EventListenerOptions;
 use crate::dom::bindings::error::{Error, ErrorToJsval, Fallible};
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
-use crate::dom::eventtarget::EventTarget;
+use crate::dom::eventtarget::{EventListenerEntry, EventTarget};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::readablestream::PipeTo;
 use crate::fetch::{DeferredFetchRecordId, FetchContext};
@@ -60,10 +59,12 @@ pub(crate) enum AbortAlgorithm {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct RemovableDomEventListener {
     pub(crate) event_target: Dom<EventTarget>,
-    pub(crate) ty: DOMString,
-    #[conditional_malloc_size_of]
-    pub(crate) listener: Option<Rc<EventListener>>,
-    pub(crate) options: EventListenerOptions,
+    #[no_trace]
+    pub(crate) ty: Atom,
+    // The target owns and traces the registration while it is installed.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Weak reference to the target's listener"]
+    pub(crate) entry: Weak<RefCell<EventListenerEntry>>,
 }
 
 /// <https://dom.spec.whatwg.org/#abortsignal>
@@ -203,12 +204,10 @@ impl AbortSignal {
                     .deferred_fetch_record_for_id(deferred_fetch_record_id)
                     .abort();
             },
-            AbortAlgorithm::DomEventListener(removable_listener) => {
-                removable_listener.event_target.remove_event_listener(
-                    removable_listener.ty.clone(),
-                    &removable_listener.listener,
-                    &removable_listener.options,
-                );
+            AbortAlgorithm::DomEventListener(listener) => {
+                if let Some(entry) = listener.entry.upgrade() {
+                    listener.event_target.remove_listener(&listener.ty, &entry);
+                }
             },
         }
     }

@@ -549,7 +549,7 @@ impl EventTarget {
 
         if let Some(handlers) = handlers.as_mut() &&
             let Some(entries) = handlers.get_mut(ty) &&
-            let Some(position) = entries.iter().position(|e| *e == *entry)
+            let Some(position) = entries.iter().position(|e| Rc::ptr_eq(e, entry))
         {
             entries.remove(position).borrow_mut().removed = true;
             self.notify_listener_removed(ty);
@@ -841,20 +841,9 @@ impl EventTarget {
         listener: Option<Rc<EventListener>>,
         options: AddEventListenerOptions,
     ) {
-        if let Some(signal) = options.signal.as_ref() {
-            // Step 2. If listener’s signal is not null and is aborted, then return.
-            if signal.aborted() {
-                return;
-            }
-            // Step 6. If listener’s signal is not null, then add the following abort steps to it:
-            signal.add(&AbortAlgorithm::DomEventListener(
-                RemovableDomEventListener {
-                    event_target: Dom::from_ref(self),
-                    ty: ty.clone(),
-                    listener: listener.clone(),
-                    options: options.parent.clone(),
-                },
-            ));
+        // Step 2. If listener’s signal is not null and is aborted, then return.
+        if options.signal.as_ref().is_some_and(|signal| signal.aborted()) {
+            return;
         }
         // Step 3. If listener’s callback is null, then return.
         let listener = match listener {
@@ -885,9 +874,23 @@ impl EventTarget {
         // Step 5. If eventTarget’s event listener list does not contain
         // an event listener whose type is listener’s type, callback is listener’s callback,
         // and capture is listener’s capture, then append listener to eventTarget’s event listener list.
-        if !entries.contains(&new_entry) {
-            entries.push(new_entry);
-            self.notify_listener_added(&ty);
+        if entries.contains(&new_entry) {
+            return;
+        }
+        let abort = options.signal.as_ref().map(|signal| (signal, Rc::downgrade(&new_entry)));
+        entries.push(new_entry);
+        drop(handlers);
+        self.notify_listener_added(&ty);
+
+        // Step 6. A later registration of the same callback is a different listener.
+        if let Some((signal, entry)) = abort {
+            signal.add(&AbortAlgorithm::DomEventListener(
+                RemovableDomEventListener {
+                    event_target: Dom::from_ref(self),
+                    ty,
+                    entry,
+                },
+            ));
         }
     }
 
