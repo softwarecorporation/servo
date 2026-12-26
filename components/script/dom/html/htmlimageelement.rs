@@ -2185,14 +2185,31 @@ impl VirtualMethods for HTMLImageElement {
         // Step 1. If insertedNode's parent is a picture element, then, count this as a relevant
         // mutation for insertedNode.
         if parent.is::<HTMLPictureElement>() && std::ptr::eq(&*parent, context.parent) {
-            // A completed plain src stays current when the picture has no alternative.
-            // Resetting it to unavailable would reject an already queued decode().
-            if matches!(self.current_request.borrow().state, State::CompletelyAvailable) &&
-                matches!(self.image_request.get(), ImageRequestPhase::Current) &&
+            let plain_src = matches!(self.image_request.get(), ImageRequestPhase::Current) &&
                 !self.upcast::<Element>().has_attribute(&local_name!("srcset")) &&
                 !self.upcast::<Node>()
                     .preceding_siblings()
-                    .any(|n| n.is::<HTMLSourceElement>()) &&
+                    .any(|n| n.is::<HTMLSourceElement>());
+
+            // Keep the original selection ahead of decode() when a fresh src can join
+            // an existing load. A new generation would move selection behind decode().
+            if plain_src &&
+                matches!(self.current_request.borrow().state, State::Unavailable) &&
+                self.current_request.borrow().source_url.is_none() &&
+                !self.upcast::<Element>().will_lazy_load_element_steps() &&
+                let Some(source) = self.last_selected_source.borrow().as_ref() &&
+                let Ok(url) = document.base_url().join(source) &&
+                self.owner_window().image_cache().has_image_request(
+                    url,
+                    self.owner_window().origin().immutable().clone(),
+                    cors_setting_for_element(self.upcast()),
+                )
+            {
+                return;
+            }
+
+            if plain_src &&
+                matches!(self.current_request.borrow().state, State::CompletelyAvailable) &&
                 self.current_request.borrow().final_url.as_ref()
                     .is_some_and(|url| url.as_str() == self.Src().0)
             {

@@ -957,6 +957,20 @@ impl ImageCache for ImageCacheImpl {
         }
     }
 
+    fn has_image_request(
+        &self,
+        url: ServoUrl,
+        origin: ImmutableOrigin,
+        cors_setting: Option<CorsSettings>,
+    ) -> bool {
+        let store = self.store.lock();
+        let key = (url, origin, cors_setting);
+        store.pending_loads.url_to_load_key.contains_key(&key) ||
+            store.completed_loads.get(&key).is_some_and(|load| {
+                matches!(load.image_response, ImageResponse::Loaded(..))
+            })
+    }
+
     fn get_cached_image_status(
         &self,
         url: ServoUrl,
