@@ -1590,6 +1590,7 @@ impl CanvasState {
         let font = font_group.first(font_context).expect("couldn't find font");
         let ascent = font.metrics.ascent.to_f64_px();
         let descent = font.metrics.descent.to_f64_px();
+        let (em_ascent, em_descent) = em_heights(&font.metrics);
         let runs = self.build_unshaped_text_runs(font_context, &text, &font_group);
 
         let mut total_advance = 0.0;
@@ -1615,12 +1616,12 @@ impl CanvasState {
         let state = self.state.borrow();
         let anchor_x = state.text_anchor_x(total_advance as f64);
         let anchor_y = match state.text_baseline {
-            CanvasTextBaseline::Top => ascent,
+            CanvasTextBaseline::Top => em_ascent,
             CanvasTextBaseline::Hanging => hanging_baseline,
             CanvasTextBaseline::Ideographic => ideographic_baseline,
-            CanvasTextBaseline::Middle => (ascent - descent) / 2.,
+            CanvasTextBaseline::Middle => (em_ascent - em_descent) / 2.,
             CanvasTextBaseline::Alphabetic => alphabetic_baseline,
-            CanvasTextBaseline::Bottom => -descent,
+            CanvasTextBaseline::Bottom => -em_descent,
         };
 
         TextMetrics::new(
@@ -1633,8 +1634,8 @@ impl CanvasState {
             descent + anchor_y,
             bounding_box.max_y() - anchor_y,
             anchor_y - bounding_box.min_y(),
-            ascent - anchor_y,
-            descent + anchor_y,
+            em_ascent - anchor_y,
+            em_descent + anchor_y,
             hanging_baseline - anchor_y,
             alphabetic_baseline - anchor_y,
             ideographic_baseline - anchor_y,
@@ -2498,17 +2499,31 @@ impl CanvasState {
 
         let ascent = metrics.ascent.to_f64_px();
         let descent = metrics.descent.to_f64_px();
+        let (em_ascent, em_descent) = em_heights(metrics);
         let anchor_y = match self.text_baseline() {
-            CanvasTextBaseline::Top => ascent,
+            CanvasTextBaseline::Top => em_ascent,
             CanvasTextBaseline::Hanging => ascent * HANGING_BASELINE_DEFAULT,
             CanvasTextBaseline::Ideographic => -descent * IDEOGRAPHIC_BASELINE_DEFAULT,
-            CanvasTextBaseline::Middle => (ascent - descent) / 2.,
+            CanvasTextBaseline::Middle => (em_ascent - em_descent) / 2.,
             CanvasTextBaseline::Alphabetic => 0.,
-            CanvasTextBaseline::Bottom => -descent,
+            CanvasTextBaseline::Bottom => -em_descent,
         };
 
         origin + Vector2D::new(anchor_x, anchor_y)
     }
+}
+
+// Font bounds need not span one em. Preserve their ratio when locating the em square.
+fn em_heights(metrics: &FontMetrics) -> (f64, f64) {
+    let em = metrics.em_size.to_f64_px();
+    let ascent = metrics.ascent.to_f64_px();
+    let height = ascent + metrics.descent.to_f64_px();
+    let em_ascent = if height > 0. {
+        em * (ascent / height)
+    } else {
+        em / 2.
+    };
+    (em_ascent, em - em_ascent)
 }
 
 impl Drop for CanvasState {
