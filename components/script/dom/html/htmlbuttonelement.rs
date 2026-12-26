@@ -116,6 +116,9 @@ impl HTMLButtonElementMethods<crate::DomTypeHolder> for HTMLButtonElement {
             CommandState::Close => DOMString::from("close"),
             CommandState::RequestClose => DOMString::from("request-close"),
             CommandState::ShowModal => DOMString::from("show-modal"),
+            CommandState::TogglePopover => DOMString::from("toggle-popover"),
+            CommandState::ShowPopover => DOMString::from("show-popover"),
+            CommandState::HidePopover => DOMString::from("hide-popover"),
         }
     }
 
@@ -318,6 +321,15 @@ impl HTMLButtonElement {
         }
         if value == "show-modal" {
             return CommandState::ShowModal;
+        }
+        if value == "toggle-popover" {
+            return CommandState::TogglePopover;
+        }
+        if value == "show-popover" {
+            return CommandState::ShowPopover;
+        }
+        if value == "hide-popover" {
+            return CommandState::HidePopover;
         }
 
         CommandState::Unknown
@@ -597,4 +609,7 @@ pub(crate) enum CommandState {
     ShowModal,
     Close,
     RequestClose,
+    TogglePopover,
+    ShowPopover,
+    HidePopover,
 }
