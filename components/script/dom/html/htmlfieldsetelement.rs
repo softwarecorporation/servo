@@ -34,6 +34,7 @@ pub(crate) struct HTMLFieldSetElement {
     htmlelement: HTMLElement,
     form_owner: MutNullableDom<HTMLFormElement>,
     validity_state: MutNullableDom<ValidityState>,
+    elements: MutNullableDom<HTMLCollection>,
 }
 
 impl HTMLFieldSetElement {
@@ -51,6 +52,7 @@ impl HTMLFieldSetElement {
             ),
             form_owner: Default::default(),
             validity_state: Default::default(),
+            elements: Default::default(),
         }
     }
 
@@ -141,10 +143,17 @@ impl HTMLFieldSetElement {
 impl HTMLFieldSetElementMethods<crate::DomTypeHolder> for HTMLFieldSetElement {
     /// <https://html.spec.whatwg.org/multipage/#dom-fieldset-elements>
     fn Elements(&self, cx: &mut js::context::JSContext) -> DomRoot<HTMLCollection> {
-        HTMLCollection::new_with_filter_fn(cx, &self.owner_window(), self.upcast(), |element, _| {
-            element
-                .downcast::<HTMLElement>()
-                .is_some_and(HTMLElement::is_listed_element)
+        self.elements.or_init(|| {
+            HTMLCollection::new_with_filter_fn(
+                cx,
+                &self.owner_window(),
+                self.upcast(),
+                |element, _| {
+                    element
+                        .downcast::<HTMLElement>()
+                        .is_some_and(HTMLElement::is_listed_element)
+                },
+            )
         })
     }
 

@@ -981,6 +981,8 @@ pub(crate) fn upgrade_element(
         // A connected element bound before upgrade was not yet a form control.
         html_element.register_if_necessary();
         html_element.reset_form_owner(cx);
+        // Upgrade changes ancestor fieldset membership without a tree mutation.
+        element.upcast::<Node>().rev_version();
         if let Some(form) = html_element.form_owner() {
             // Even though the tree hasn't structurally mutated,
             // HTMLCollections need to be invalidated.
