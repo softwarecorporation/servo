@@ -1673,18 +1673,19 @@ impl InitialFlexLineLayout<'_> {
             resolved_justify_content
         };
 
-        // Implement "unsafe" alignment. "safe" alignment is handled by the fallback process above.
+        // The cursor is flex-relative. Only flow-relative start/end need reversing;
+        // rect_to_flow_relative maps the resulting item positions back to logical coordinates.
         let main_start_position = match resolved_justify_content {
-            AlignFlags::START => Au::zero(),
-            AlignFlags::FLEX_START => {
+            AlignFlags::FLEX_START => Au::zero(),
+            AlignFlags::START => {
                 if flex_context.config.flex_direction_is_reversed {
                     free_space_in_main_axis
                 } else {
                     Au::zero()
                 }
             },
-            AlignFlags::END => free_space_in_main_axis,
-            AlignFlags::FLEX_END => {
+            AlignFlags::FLEX_END => free_space_in_main_axis,
+            AlignFlags::END => {
                 if flex_context.config.flex_direction_is_reversed {
                     Au::zero()
                 } else {
