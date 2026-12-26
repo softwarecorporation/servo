@@ -12,6 +12,7 @@ use dom_struct::dom_struct;
 use euclid::{Rect, SideOffsets2D, Size2D, Vector2D};
 use js::context::JSContext;
 use js::rust::{HandleObject, MutableHandleValue};
+use layout_api::AxesOverflow;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx};
 use servo_base::cross_process_instant::CrossProcessInstant;
@@ -452,11 +453,11 @@ impl IntersectionObserver {
     /// An Element is defined as having a content clip if its computed style has overflow properties
     /// that cause its content to be clipped to the element’s padding edge.
     // TODO: this is not clear for `overflow: clip` since it is clipped based on overflow clip rect.
-    fn has_content_clip(element: &Element) -> bool {
+    fn clipping_overflow(element: &Element) -> Option<AxesOverflow> {
         element
             .upcast::<Node>()
             .effective_overflow_without_reflow()
-            .is_some_and(|overflow_axes| {
+            .filter(|overflow_axes| {
                 overflow_axes.x != Overflow::Visible || overflow_axes.y != Overflow::Visible
             })
     }
@@ -470,7 +471,7 @@ impl IntersectionObserver {
             // Handle if root is an element.
             Some(ElementOrDocument::Element(element)) => {
                 // TODO: recheck scrollbar approach and clip-path clipping from Chromium implementation.
-                if IntersectionObserver::has_content_clip(&element) {
+                if Self::clipping_overflow(&element).is_some() {
                     // > Otherwise, if the intersection root has a content clip, it’s the element’s padding area.
                     element.upcast::<Node>().padding_box_without_reflow()
                 } else {
@@ -1009,13 +1010,13 @@ fn compute_the_intersection(
         // >      by applying container’s clip.
         // TODO(#35767): handle `overflow: clip` and resolve clipping for x-axis and y-axis independently.
         // Additionally, handle css `clip-path` as well.
-        if IntersectionObserver::has_content_clip(&containing_element) &&
+        if let Some(overflow) = IntersectionObserver::clipping_overflow(&containing_element) &&
             let Some(container_padding_box) = containing_element
                 .upcast::<Node>()
                 .padding_box_without_reflow()
         {
             let container_padding_box =
-                if containing_element.establishes_scroll_container_without_reflow() {
+                if overflow.establishes_scroll_container() {
                     let margin = IntersectionObserver::resolve_percentages_with_basis(
                         scroll_margin,
                         container_padding_box,
