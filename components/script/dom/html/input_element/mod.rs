@@ -1871,7 +1871,10 @@ impl HTMLInputElement {
         if checked {
             self.uncheck_radio_peers();
         }
-        self.upcast::<Node>().dirty(NodeDamage::Other);
+        // Checkedness affects style, but changing it doesn't mutate the DOM tree.
+        if self.upcast::<Node>().is_connected() {
+            self.upcast::<Element>().restyle(NodeDamage::Other);
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/#concept-fe-mutable
