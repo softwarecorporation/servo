@@ -23,7 +23,9 @@ pub(crate) struct ScriptMutationObservers {
     // Registrations follow nodes across same-agent documents.
     pub(crate) registrations: Cell<usize>,
     // Transients are covered by their source until replacement or disconnect.
-    pub(crate) subtree_registrations: Cell<usize>,
+    pub(crate) subtree_attributes: Cell<usize>,
+    pub(crate) subtree_character_data: Cell<usize>,
+    pub(crate) subtree_child_list: Cell<usize>,
     /// Microtask Queue for adding support for mutation observer microtasks
     mutation_observer_microtask_queued: Cell<bool>,
 

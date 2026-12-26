@@ -25,6 +25,7 @@ use crate::dom::iterators::ShadowIncluding;
 use crate::dom::mutationrecord::MutationRecord;
 use crate::dom::node::Node;
 use crate::dom::window::Window;
+use crate::script_mutation_observers::ScriptMutationObservers;
 use crate::script_runtime::CanGc;
 use crate::script_thread::ScriptThread;
 
@@ -38,6 +39,13 @@ pub(crate) struct MutationObserver {
     creation_index: u64,
     node_list: DomRefCell<Vec<Dom<Node>>>,
     transient_nodes: DomRefCell<Vec<Dom<Node>>>,
+}
+
+// Checking the kind must not force a lazy old value.
+pub(crate) enum MutationKind {
+    Attribute,
+    CharacterData,
+    ChildList,
 }
 
 pub(crate) enum Mutation<'a> {
@@ -79,6 +87,23 @@ pub(crate) struct ObserverOptions {
     attribute_filter: Option<Rc<Vec<DOMString>>>,
 }
 
+impl ObserverOptions {
+    fn update_subtree_counts(&self, observers: &ScriptMutationObservers, add: bool) {
+        if !self.subtree {
+            return;
+        }
+        for (enabled, count) in [
+            (self.attributes, &observers.subtree_attributes),
+            (self.character_data, &observers.subtree_character_data),
+            (self.child_list, &observers.subtree_child_list),
+        ] {
+            if enabled {
+                count.set(if add { count.get() + 1 } else { count.get() - 1 });
+            }
+        }
+    }
+}
+
 impl MutationObserver {
     fn new_with_proto(
         cx: &mut JSContext,
@@ -105,7 +130,11 @@ impl MutationObserver {
     // https://dom.spec.whatwg.org/#concept-node-remove step 15
     pub(crate) fn register_transients(parent: &Node, removed: &Node) {
         let observers = ScriptThread::mutation_observers();
-        if observers.subtree_registrations.get() == 0 {
+        // Removal can expose later edits of any kind in the detached subtree.
+        if observers.subtree_attributes.get() == 0 &&
+            observers.subtree_character_data.get() == 0 &&
+            observers.subtree_child_list.get() == 0
+        {
             return;
         }
         let mut added = false;
@@ -171,6 +200,7 @@ impl MutationObserver {
     /// <https://dom.spec.whatwg.org/#queueing-a-mutation-record>
     pub(crate) fn queue_a_mutation_record<'a, F>(
         target: &Node,
+        kind: MutationKind,
         attr_type: LazyCell<Mutation<'a>, F>,
     ) where
         F: FnOnce() -> Mutation<'a>,
@@ -186,11 +216,12 @@ impl MutationObserver {
         // Step 2 Let nodes be the inclusive ancestors of target.
         // Step 3 For each node in nodes ...
         let cx = GlobalScope::get_cx();
-        let limit = if mutation_observers.subtree_registrations.get() == 0 {
-            1
-        } else {
-            usize::MAX
+        let subtree_count = match kind {
+            MutationKind::Attribute => mutation_observers.subtree_attributes.get(),
+            MutationKind::CharacterData => mutation_observers.subtree_character_data.get(),
+            MutationKind::ChildList => mutation_observers.subtree_child_list.get(),
         };
+        let limit = if subtree_count == 0 { 1 } else { usize::MAX };
         for node in target
             .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No)
             .take(limit)
@@ -388,54 +419,40 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
         }
 
         // Step 7
-        let attribute_filter = options.attributeFilter.clone().map(Rc::new);
-        let previous_subtree = {
-            let mut previous = None;
-            for registered in &mut *target.registered_mutation_observers_mut() {
-                if registered.transient_source.is_some() || registered.observer != self {
-                    continue;
-                }
-                previous = Some(registered.options.subtree);
-                registered.options.attribute_old_value = attribute_old_value;
-                registered.options.attributes = attributes;
-                registered.options.character_data = character_data;
-                registered.options.character_data_old_value = character_data_old_value;
-                registered.options.child_list = child_list;
-                registered.options.subtree = subtree;
-                registered
-                    .options
-                    .attribute_filter
-                    .clone_from(&attribute_filter);
-            }
-            previous
+        let options = ObserverOptions {
+            attributes,
+            attribute_old_value,
+            character_data,
+            character_data_old_value,
+            subtree,
+            attribute_filter: options.attributeFilter.clone().map(Rc::new),
+            child_list,
         };
-
-        // Step 8
         let observers = ScriptThread::mutation_observers();
-        if previous_subtree.is_none() {
+        let mut registrations = target.registered_mutation_observers_mut();
+        if let Some(entry) = registrations
+            .iter_mut()
+            .find(|entry| entry.transient_source.is_none() && entry.observer == self)
+        {
+            entry.options.update_subtree_counts(&observers, false);
+            options.update_subtree_counts(&observers, true);
+            entry.options = options;
+            // The target may itself carry another source's transient.
+            drop(registrations);
+            self.clear_transients(Some(target));
+        } else {
+            // Step 8
+            drop(registrations);
+            options.update_subtree_counts(&observers, true);
             target.add_mutation_observer(RegisteredObserver {
                 observer: Dom::from_ref(self),
                 transient_source: None,
-                options: ObserverOptions {
-                    attributes,
-                    attribute_old_value,
-                    character_data,
-                    character_data_old_value,
-                    subtree,
-                    attribute_filter,
-                    child_list,
-                },
+                options,
             });
 
             self.node_list.borrow_mut().push(Dom::from_ref(target));
             observers.registrations.set(observers.registrations.get() + 1);
-        } else {
-            // Only a replaced registration can have transients. Release the target's
-            // registration borrow first: it may itself carry another source's transient.
-            self.clear_transients(Some(target));
         }
-        let count = &observers.subtree_registrations;
-        count.set(count.get() - usize::from(previous_subtree == Some(true)) + usize::from(subtree));
 
         Ok(())
     }
@@ -459,15 +476,12 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
         let mut nodes = self.node_list.borrow_mut();
         let observers = ScriptThread::mutation_observers();
         observers.registrations.set(observers.registrations.get() - nodes.len());
-        let count = &observers.subtree_registrations;
         for node in nodes.iter() {
             node.registered_mutation_observers_mut().retain(|entry| {
                 if entry.observer != self {
                     return true;
                 }
-                if entry.options.subtree {
-                    count.set(count.get() - 1);
-                }
+                entry.options.update_subtree_counts(&observers, false);
                 false
             });
         }

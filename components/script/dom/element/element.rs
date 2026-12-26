@@ -161,7 +161,7 @@ use crate::dom::input_element::HTMLInputElement;
 use crate::dom::intersectionobserver::{IntersectionObserver, IntersectionObserverRegistration};
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::medialist::MediaList;
-use crate::dom::mutationobserver::{Mutation, MutationObserver};
+use crate::dom::mutationobserver::{Mutation, MutationKind, MutationObserver};
 use crate::dom::namednodemap::NamedNodeMap;
 use crate::dom::node::virtualmethods::{VirtualMethods, vtable_for};
 use crate::dom::node::{
@@ -2311,7 +2311,7 @@ impl Element {
             namespace: namespace.clone(),
             old_value: old_value.map(|old_value| DOMString::from(&**old_value)),
         });
-        MutationObserver::queue_a_mutation_record(&self.node, mutation);
+        MutationObserver::queue_a_mutation_record(&self.node, MutationKind::Attribute, mutation);
 
         // Avoid double borrow
         let has_new_value = new_value.is_some();

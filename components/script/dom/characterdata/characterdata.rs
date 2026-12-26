@@ -23,7 +23,7 @@ use crate::dom::cdatasection::CDATASection;
 use crate::dom::comment::Comment;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
-use crate::dom::mutationobserver::{Mutation, MutationObserver};
+use crate::dom::mutationobserver::{Mutation, MutationKind, MutationObserver};
 use crate::dom::node::virtualmethods::vtable_for;
 use crate::dom::node::{ChildrenMutation, Node, NodeDamage};
 use crate::dom::processinginstruction::ProcessingInstruction;
@@ -322,7 +322,11 @@ impl CharacterData {
         let mutation = LazyCell::new(|| Mutation::CharacterData {
             old_value: self.Data(),
         });
-        MutationObserver::queue_a_mutation_record(self.upcast::<Node>(), mutation);
+        MutationObserver::queue_a_mutation_record(
+            self.upcast::<Node>(),
+            MutationKind::CharacterData,
+            mutation,
+        );
     }
 }
 

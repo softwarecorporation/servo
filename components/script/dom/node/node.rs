@@ -101,7 +101,7 @@ use crate::dom::html::htmlslotelement::{HTMLSlotElement, Slottable};
 use crate::dom::iterators::{
     ShadowIncluding, UnrootedFollowingNodeIterator, UnrootedPrecedingNodeIterator,
 };
-use crate::dom::mutationobserver::{Mutation, MutationObserver, RegisteredObserver};
+use crate::dom::mutationobserver::{Mutation, MutationKind, MutationObserver, RegisteredObserver};
 use crate::dom::node::iterators::{
     FollowingNodeIterator, PrecedingNodeIterator, SimpleNodeIterator, TreeIterator,
     UnrootedSimpleNodeIterator, UnrootedTreeIterator,
@@ -1742,7 +1742,7 @@ impl Node {
             prev: old_previous_sibling.as_deref(),
             next: old_next_sibling.as_deref(),
         });
-        MutationObserver::queue_a_mutation_record(&old_parent, mutation);
+        MutationObserver::queue_a_mutation_record(&old_parent, MutationKind::ChildList, mutation);
 
         // Step 26. Queue a tree mutation record for newParent with « node », « »,
         // newPreviousSibling, and child.
@@ -1752,7 +1752,7 @@ impl Node {
             prev: new_previous_sibling.as_deref(),
             next: child,
         });
-        MutationObserver::queue_a_mutation_record(new_parent, mutation);
+        MutationObserver::queue_a_mutation_record(new_parent, MutationKind::ChildList, mutation);
 
         Ok(())
     }
@@ -2866,7 +2866,7 @@ impl Node {
                 prev: None,
                 next: None,
             });
-            MutationObserver::queue_a_mutation_record(node, mutation);
+            MutationObserver::queue_a_mutation_record(node, MutationKind::ChildList, mutation);
         }
 
         // Step 5. If child is non-null:
@@ -2990,7 +2990,7 @@ impl Node {
                 prev: previous_sibling.as_deref(),
                 next: child,
             });
-            MutationObserver::queue_a_mutation_record(parent, mutation);
+            MutationObserver::queue_a_mutation_record(parent, MutationKind::ChildList, mutation);
         }
 
         // We use a delayed task for this step to work around an awkward interaction between
@@ -3079,7 +3079,7 @@ impl Node {
                 prev: None,
                 next: None,
             });
-            MutationObserver::queue_a_mutation_record(parent, mutation);
+            MutationObserver::queue_a_mutation_record(parent, MutationKind::ChildList, mutation);
         }
         parent.owner_doc().remove_script_and_layout_blocker(cx);
     }
@@ -3210,7 +3210,7 @@ impl Node {
                 prev: old_previous_sibling.as_deref(),
                 next: old_next_sibling.as_deref(),
             });
-            MutationObserver::queue_a_mutation_record(parent, mutation);
+            MutationObserver::queue_a_mutation_record(parent, MutationKind::ChildList, mutation);
         }
         parent.owner_doc().remove_script_and_layout_blocker(cx);
     }
@@ -4236,7 +4236,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
             next: reference_child,
         });
 
-        MutationObserver::queue_a_mutation_record(self, mutation);
+        MutationObserver::queue_a_mutation_record(self, MutationKind::ChildList, mutation);
 
         // Step 15. Return child.
         Ok(DomRoot::from_ref(child))
