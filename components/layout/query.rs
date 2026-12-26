@@ -1643,9 +1643,16 @@ fn rendered_text_collection_steps(
                 }
 
                 let text_content = node.text_content();
+                // An empty Text node cannot consume a pending collapsed separator.
+                if text_content.is_empty() {
+                    return items;
+                }
 
                 let white_space_collapse = style.clone_white_space_collapse();
-                let preserve_whitespace = white_space_collapse == WhiteSpaceCollapseValue::Preserve;
+                let preserve_whitespace = matches!(
+                    white_space_collapse,
+                    WhiteSpaceCollapseValue::Preserve | WhiteSpaceCollapseValue::BreakSpaces
+                );
                 let is_inline = matches!(
                     display,
                     Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
@@ -1680,9 +1687,6 @@ fn rendered_text_collection_steps(
                     transformed_text = capitalize_string(&transformed_text, true);
                 }
 
-                let is_preformatted_element =
-                    white_space_collapse == WhiteSpaceCollapseValue::Preserve;
-
                 let is_final_character_whitespace = transformed_text
                     .chars()
                     .next_back()
@@ -1705,7 +1709,7 @@ fn rendered_text_collection_steps(
                 if !transformed_text.is_empty() {
                     // Here we decide whether to keep or truncate the final white
                     // space character, if there is one.
-                    if is_final_character_whitespace && !is_preformatted_element {
+                    if is_final_character_whitespace && !preserve_whitespace {
                         state.may_start_with_whitespace = false;
                         state.did_truncate_trailing_white_space = true;
                         transformed_text.pop();
