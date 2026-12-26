@@ -225,12 +225,10 @@ impl SampledEffect {
             LonghandId::Width | LonghandId::Height | LonghandId::Transform |
             LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
         ));
-        let additive = opacity || caret || margin || edge ||
-            physical == PropertyDeclarationId::Longhand(LonghandId::Transform);
         let accepts_wide_keywords = opacity || caret || list || geometry;
         let neutral = accepts_wide_keywords || matches!(id,
             PropertyDeclarationId::Custom(_) |
-            PropertyDeclarationId::Longhand(LonghandId::Visibility | LonghandId::FontStyle)
+            PropertyDeclarationId::Longhand(LonghandId::Visibility | LonghandId::FontStyle | LonghandId::Cursor)
         );
         // Named offsets can extend beyond the attachment. Extrapolate only
         // after exhausting real neighbors on this property's track.
@@ -261,7 +259,9 @@ impl SampledEffect {
         }
         let mut endpoint = |frame: Option<&Keyframe>| {
             let Some(frame) = frame else {
-                return underlying();
+                return underlying().filter(|value| !matches!(value,
+                    AnimationValue::Cursor(cursor) if !cursor.images.is_empty()
+                ));
             };
             let (declaration, _) = frame.declarations.get(id)?;
             let composite = match frame.composite {
@@ -270,10 +270,6 @@ impl SampledEffect {
                 Composite::Add => CompositeOperation::Add,
                 Composite::Accumulate => CompositeOperation::Accumulate,
             };
-            let replace = composite == CompositeOperation::Replace;
-            if !replace && !additive {
-                return None;
-            }
             match declaration {
                 PropertyDeclaration::CSSWideKeyword(keyword) if accepts_wide_keywords && matches!(keyword.keyword,
                     CSSWideKeyword::Initial | CSSWideKeyword::Inherit | CSSWideKeyword::Unset) => {},
@@ -293,8 +289,9 @@ impl SampledEffect {
                 PropertyDeclaration::Visibility(_) | PropertyDeclaration::FontStyle(_) => {},
                 // Display has special endpoint rules. Leave resource, generated content
                 // and relative track resolution to the normal style cascade for now.
+                PropertyDeclaration::Cursor(cursor) if !cursor.images.is_empty() => return None,
                 PropertyDeclaration::Display(_) | PropertyDeclaration::Content(_) |
-                PropertyDeclaration::Cursor(_) | PropertyDeclaration::BackgroundImage(_) |
+                PropertyDeclaration::BackgroundImage(_) |
                 PropertyDeclaration::BorderImageSource(_) | PropertyDeclaration::MaskImage(_) |
                 PropertyDeclaration::ListStyleImage(_) | PropertyDeclaration::GridAutoColumns(_) |
                 PropertyDeclaration::GridAutoRows(_) => return None,
@@ -360,7 +357,7 @@ impl SampledEffect {
                 &mut AttributeTracker::new_dummy(),
             )?;
             if let AnimationValue::Opacity(number) = value {
-                let number = if replace { number } else {
+                let number = if composite == CompositeOperation::Replace { number } else {
                     let AnimationValue::Opacity(base) = underlying()? else { return None };
                     base + number
                 };
@@ -370,14 +367,16 @@ impl SampledEffect {
             if value.id() != physical {
                 return None;
             }
-            // Addition concatenates transforms. Accumulation combines matching
-            // functions with the lower stack before interpolating the endpoints.
+            // Discrete values replace the underlying value for all operations.
+            // For other types let Stylo combine the computed values, falling
+            // back to replacement when this particular pair cannot compose.
             let procedure = match composite {
                 CompositeOperation::Replace => return Some(value),
+                _ if id.is_discrete_animatable() => return Some(value),
                 CompositeOperation::Add => Procedure::Add,
                 CompositeOperation::Accumulate => Procedure::Accumulate { count: 1 },
             };
-            renderable(underlying()?.animate(&value, procedure).unwrap_or(value))
+            renderable(animate(&underlying()?, &value, procedure).unwrap_or(value))
         };
         // Accumulate the track's final value onto each endpoint before easing.
         let accumulated = if self.accumulate > 0 {
@@ -395,7 +394,7 @@ impl SampledEffect {
             let value = endpoint(frame)?;
             match &accumulated {
                 // Incompatible lists skip accumulation only at this endpoint.
-                Some(last) => renderable(last.animate(&value, Procedure::Accumulate {
+                Some(last) => renderable(animate(last, &value, Procedure::Accumulate {
                     count: self.accumulate,
                 }).unwrap_or(value)),
                 None => Some(value),
@@ -435,7 +434,7 @@ impl SampledEffect {
         if !interpolate_endpoints && progress == 1.0 {
             return Some(end);
         }
-        match start.animate(&end, Procedure::Interpolate { progress }) {
+        match animate(&start, &end, Procedure::Interpolate { progress }) {
             Ok(mut value) => {
                 // Only the mismatched suffix needs matrix interpolation. Preserve
                 // matching functions and their relative units in the inline list.
@@ -463,6 +462,7 @@ impl SampledEffect {
                 renderable(value)
             },
             Err(()) if list || matches!(start,
+                AnimationValue::Transform(_) |
                 AnimationValue::Custom(_) | AnimationValue::Clip(_) | AnimationValue::LineHeight(_) |
                 AnimationValue::Width(_) | AnimationValue::Height(_) |
                 AnimationValue::FlexBasis(_) | AnimationValue::ColumnGap(_) | AnimationValue::RowGap(_) |
@@ -471,6 +471,22 @@ impl SampledEffect {
             Err(()) => None,
         }
     }
+}
+
+fn animate(from: &AnimationValue, to: &AnimationValue, procedure: Procedure) -> Result<AnimationValue, ()> {
+    // Stylo's 2D decomposition accepts singular matrices. Failure applies to
+    // the whole transform list, except for addition which only concatenates.
+    if procedure != Procedure::Add &&
+        let (AnimationValue::Transform(a), AnimationValue::Transform(b)) = (from, to) &&
+        a.0.iter().chain(&*b.0).any(|op| match op {
+            TransformOperation::Matrix(m) => m.a * m.d == m.b * m.c,
+            TransformOperation::Matrix3D(m) => m.determinant() == 0.0,
+            _ => false,
+        })
+    {
+        return Err(());
+    }
+    from.animate(to, procedure)
 }
 
 fn border_or_outline_length(id: LonghandId) -> bool {
