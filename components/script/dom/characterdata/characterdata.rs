@@ -409,11 +409,30 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
             let tail = data.units.get(offset..).ok_or(Error::IndexSize(None))?;
             return Ok(DOMString::from_code_units(&tail[..count.min(tail.len())]));
         }
-        if data.text().is_ascii() {
-            let tail = data.text().get(offset..).ok_or(Error::IndexSize(None))?;
+        let text = data.text();
+        let length = self.utf16_length.get().map(|n| n as usize);
+        if length.map_or_else(|| text.is_ascii(), |n| n == text.len()) {
+            let tail = text.get(offset..).ok_or(Error::IndexSize(None))?;
             return Ok(DOMString::from(&tail[..count.min(tail.len())]));
         }
-        let mut units = data.text().encode_utf16();
+        if let Some(mut end) = length {
+            let suffix = end.checked_sub(offset).ok_or(Error::IndexSize(None))?;
+            if count == 0 || suffix == 0 {
+                return Ok(DOMString::from_owned_units(Vec::new()));
+            }
+            if suffix < offset {
+                // Find the scalar containing the first requested unit. If it starts
+                // one unit earlier, skip only its high surrogate, not the whole pair.
+                for (byte, c) in text.char_indices().rev() {
+                    end -= c.len_utf16();
+                    if end <= offset {
+                        let units = text[byte..].encode_utf16().skip(offset - end);
+                        return Ok(DOMString::from_owned_units(units.take(count).collect()));
+                    }
+                }
+            }
+        }
+        let mut units = text.encode_utf16();
         if offset != 0 && units.nth(offset - 1).is_none() {
             return Err(Error::IndexSize(None));
         }
