@@ -229,6 +229,9 @@ impl ChildrenList {
             ChildrenMutation::Append { .. } |
             ChildrenMutation::ChangeText |
             ChildrenMutation::UnchangedText => {},
+            // Removing the last child preserves a prefix that did not include it.
+            ChildrenMutation::Replace { next: None, added, .. }
+                if added.is_empty() && self.cached_prefix.borrow().len() <= self.len() as usize => {},
             ChildrenMutation::Insert { .. } |
             ChildrenMutation::Prepend { .. } |
             ChildrenMutation::Replace { .. } |
