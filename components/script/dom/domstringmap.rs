@@ -160,7 +160,6 @@ impl DOMStringMapMethods<crate::DomTypeHolder> for DOMStringMap {
         // Step 5. Set an attribute value for the DOMStringMap's associated element using name and value.
         let name = LocalName::from(name);
         let element = &self.element;
-        let value = element.parse_attribute(&ns!(), &name, value);
         element.set_attribute_with_namespace(cx, name.clone(), value, name, ns!(), None);
         Ok(())
     }
@@ -175,7 +174,7 @@ impl DOMStringMapMethods<crate::DomTypeHolder> for DOMStringMap {
             .borrow()
             .iter()
             .find(|attr| to_camel_case(attr.local_name()).as_ref() == Some(&name))
-            .map(|attr| DOMString::from(&**attr.value()))
+            .map(|attr| attr.to_dom_string())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-domstringmap-interface:supported-property-names>

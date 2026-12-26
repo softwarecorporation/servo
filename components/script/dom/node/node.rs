@@ -288,7 +288,7 @@ impl Node {
         &self.owner_doc
     }
 
-    pub(super) fn get_rare_data(&self) -> &DomRefCell<Option<Box<NodeRareData>>> {
+    pub(in crate::dom) fn get_rare_data(&self) -> &DomRefCell<Option<Box<NodeRareData>>> {
         &self.rare_data
     }
 
@@ -697,7 +697,7 @@ impl Node {
         )
     }
 
-    pub(super) fn ensure_rare_data(&self) -> RefMut<'_, Box<NodeRareData>> {
+    pub(in crate::dom) fn ensure_rare_data(&self) -> RefMut<'_, Box<NodeRareData>> {
         let mut rare_data = self.rare_data.borrow_mut();
         if rare_data.is_none() {
             *rare_data = Some(Default::default());
@@ -3316,7 +3316,7 @@ impl Node {
             },
             NodeTypeId::Attr => {
                 let attr = node.downcast::<Attr>().unwrap();
-                let attr = Attr::new(
+                let copy = Attr::new(
                     cx,
                     &document,
                     attr.local_name().clone(),
@@ -3326,7 +3326,8 @@ impl Node {
                     attr.prefix().cloned(),
                     None,
                 );
-                DomRoot::upcast::<Node>(attr)
+                copy.replace_units(attr.original_units());
+                DomRoot::upcast::<Node>(copy)
             },
             NodeTypeId::DocumentFragment(_) => {
                 let doc_fragment = DocumentFragment::new(cx, &document);

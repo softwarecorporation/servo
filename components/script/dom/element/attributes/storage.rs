@@ -13,6 +13,7 @@ use script_bindings::str::DOMString;
 use style::attr::{AttrIdentifier, AttrValue};
 
 use crate::dom::attr::Attr;
+use crate::dom::bindings::codegen::Bindings::AttrBinding::AttrMethods;
 use crate::dom::bindings::root::{LayoutDom, ToLayout};
 use crate::dom::element::Element;
 use crate::dom::node::node::NodeTraits;
@@ -134,7 +135,10 @@ impl<'a> AttrRef<'a> {
 
     /// Returns the attribute value as a `DOMString`, equivalent to `Attr::Value()`.
     pub(crate) fn to_dom_string(self) -> DOMString {
-        DOMString::from(&**self.value())
+        match self {
+            AttrRef::Dom(attr) => attr.Value(),
+            AttrRef::Raw(data) => DOMString::from(&**data.value()),
+        }
     }
 
     /// Returns a summary for devtools.

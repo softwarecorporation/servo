@@ -8,6 +8,7 @@ use servo_arc::Arc as ServoArc;
 use style::attr::AttrValue;
 use stylo_atoms::Atom;
 
+use crate::dom::attr::Attr;
 use crate::dom::bindings::codegen::UnionTypes::{TrustedHTMLOrString, TrustedScriptURLOrUSVString};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::element::attributes::storage::AttrRef;
@@ -63,7 +64,8 @@ impl Element {
         local_name: &LocalName,
         value: DOMString,
     ) {
-        self.set_attribute(cx, local_name, AttrValue::from_atomic(value.into()));
+        let units = Attr::unpaired_units(&value);
+        self.set_attribute_with_units(cx, local_name, AttrValue::from_atomic(value.into()), units);
     }
 
     pub(crate) fn set_bool_attribute(
@@ -116,8 +118,7 @@ impl Element {
     }
 
     pub(crate) fn get_string_attribute(&self, local_name: &LocalName) -> DOMString {
-        self.get_attribute_string_value(local_name)
-            .map(|value| value.into())
+        self.with_attribute(&ns!(), local_name, |attr| attr.to_dom_string())
             .unwrap_or_default()
     }
 
@@ -127,7 +128,8 @@ impl Element {
         local_name: &LocalName,
         value: DOMString,
     ) {
-        self.set_attribute(cx, local_name, value.str().to_string().into());
+        let units = Attr::unpaired_units(&value);
+        self.set_attribute_with_units(cx, local_name, value.str().to_string().into(), units);
     }
 
     /// Used for string attribute reflections where absence of the attribute returns `null`,
@@ -182,10 +184,12 @@ impl Element {
         local_name: &LocalName,
         value: DOMString,
     ) {
-        self.set_attribute(
+        let units = Attr::unpaired_units(&value);
+        self.set_attribute_with_units(
             cx,
             local_name,
             AttrValue::from_serialized_tokenlist(value.into()),
+            units,
         );
     }
 
@@ -258,6 +262,7 @@ impl Element {
                 cx,
                 attr.local_name().clone(),
                 new_value,
+                attr.as_attr().and_then(|attr| attr.original_units()),
                 attr.name().clone(),
                 attr.namespace().clone(),
                 attr.prefix().cloned(),

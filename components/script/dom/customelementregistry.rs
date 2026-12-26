@@ -926,10 +926,13 @@ pub(crate) fn upgrade_element(
     for attr in element.attrs().borrow().iter() {
         let local_name = attr.local_name().clone();
         let namespace = attr.namespace().clone();
+        let units = attr.as_attr().and_then(|attr| attr.original_units());
         custom_element_reaction_stack.enqueue_callback_reaction(
             cx,
             element,
-            CallbackReaction::AttributeChanged(local_name, None, Some(&*attr.value()), namespace),
+            CallbackReaction::AttributeChanged(
+                local_name, None, Some((&*attr.value(), units.as_deref())), namespace,
+            ),
             Some(definition.clone()),
         );
     }
@@ -1148,8 +1151,8 @@ pub(crate) enum CallbackReaction<'a> {
     Adopted(DomRoot<Document>, DomRoot<Document>),
     AttributeChanged(
         LocalName,
-        Option<&'a AttrValue>,
-        Option<&'a AttrValue>,
+        Option<(&'a AttrValue, Option<&'a DOMString>)>,
+        Option<(&'a AttrValue, Option<&'a DOMString>)>,
         Namespace,
     ),
     FormAssociated(Option<DomRoot<HTMLFormElement>>),
@@ -1314,13 +1317,21 @@ impl CustomElementReactionStack {
                 local_name.safe_to_jsval(cx, name_value.handle_mut());
 
                 rooted!(&in(cx) let mut old_value = NullValue());
-                if let Some(old_val) = old_val {
-                    DOMString::from(&**old_val).safe_to_jsval(cx, old_value.handle_mut());
+                if let Some((old_val, units)) = old_val {
+                    if let Some(units) = units {
+                        units.safe_to_jsval(cx, old_value.handle_mut());
+                    } else {
+                        DOMString::from(&**old_val).safe_to_jsval(cx, old_value.handle_mut());
+                    }
                 }
 
                 rooted!(&in(cx) let mut value = NullValue());
-                if let Some(val) = val {
-                    DOMString::from(&**val).safe_to_jsval(cx, value.handle_mut());
+                if let Some((val, units)) = val {
+                    if let Some(units) = units {
+                        units.safe_to_jsval(cx, value.handle_mut());
+                    } else {
+                        DOMString::from(&**val).safe_to_jsval(cx, value.handle_mut());
+                    }
                 }
 
                 rooted!(&in(cx) let mut namespace_value = NullValue());

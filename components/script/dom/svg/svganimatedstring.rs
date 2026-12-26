@@ -102,7 +102,6 @@ impl SVGAnimatedStringMethods<crate::DomTypeHolder> for SVGAnimatedString {
         } else {
             ns!()
         };
-        let value = self.element.parse_attribute(&namespace, &name, value);
         // The namespace-aware path also preserves an existing attribute's prefix.
         self.element
             .set_attribute_with_namespace(cx, name.clone(), value, name, namespace, None);

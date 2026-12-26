@@ -2264,11 +2264,20 @@ impl Element {
         cx: &mut JSContext,
         local_name: LocalName,
         value: AttrValue,
+        units: Option<Box<DOMString>>,
         name: LocalName,
         namespace: Namespace,
         prefix: Option<Prefix>,
         reason: AttributeMutationReason,
     ) {
+        // Promote only exceptional strings. Raw entries remain layout-compatible.
+        if let Some(units) = units {
+            let attr = Attr::new(
+                cx, &self.node.owner_doc(), local_name, value, name, namespace, prefix, Some(self),
+            );
+            attr.replace_units(Some(units));
+            return self.push_attribute(cx, &attr, reason);
+        }
         // Build ContentAttributeData on the stack. We keep the original on the
         // stack for the AttrRef (used by handle_attribute_changes / attribute_mutated),
         // and push a clone into the RefCell. This avoids holding a RefCell borrow
@@ -2287,7 +2296,7 @@ impl Element {
         // Step 1: Append to attribute list (push clone, keep original on stack).
         self.attrs.push_raw(data.clone());
         // Step 4: Handle attribute changes using stack-local AttrRef.
-        self.handle_attribute_changes(cx, attr_ref, None, Some(&*attr_ref.value()), reason);
+        self.handle_attribute_changes(cx, attr_ref, None, None, Some(&*attr_ref.value()), reason);
     }
 
     /// <https://dom.spec.whatwg.org/#handle-attribute-changes>
@@ -2296,6 +2305,7 @@ impl Element {
         cx: &mut JSContext,
         attr: AttrRef<'_>,
         old_value: Option<&AttrValue>,
+        old_units: Option<Box<DOMString>>,
         new_value: Option<&AttrValue>,
         reason: AttributeMutationReason,
     ) {
@@ -2306,7 +2316,8 @@ impl Element {
         let mutation = LazyCell::new(|| Mutation::Attribute {
             name: name.clone(),
             namespace: namespace.clone(),
-            old_value: old_value.map(|old_value| DOMString::from(&**old_value)),
+            old_value: old_units.as_deref().cloned()
+                .or_else(|| old_value.map(|value| DOMString::from(&**value))),
         });
         MutationObserver::queue_a_mutation_record(&self.node, MutationKind::Attribute, mutation);
 
@@ -2316,10 +2327,11 @@ impl Element {
         // Step 2. If element is custom, then enqueue a custom element callback reaction with element,
         // callback name "attributeChangedCallback", and « attribute’s local name, oldValue, newValue, attribute’s namespace ».
         if self.is_custom() {
+            let new_units = new_value.and_then(|_| attr.as_attr()?.original_units());
             let reaction = CallbackReaction::AttributeChanged(
                 attr.local_name().clone(),
-                old_value,
-                new_value,
+                old_value.map(|value| (value, old_units.as_deref())),
+                new_value.map(|value| (value, new_units.as_deref())),
                 attr.namespace().clone(),
             );
             ScriptThread::enqueue_callback_reaction(cx, self, reaction, None);
@@ -2344,16 +2356,24 @@ impl Element {
     }
 
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-change>
-    pub(crate) fn change_attribute(&self, cx: &mut JSContext, attr: &Attr, mut value: AttrValue) {
+    pub(crate) fn change_attribute(
+        &self,
+        cx: &mut JSContext,
+        attr: &Attr,
+        mut value: AttrValue,
+        units: Option<Box<DOMString>>,
+    ) {
         // Steps 1–2. The swap leaves the old value in `value`.
         self.will_mutate_attr(AttrRef::Dom(attr));
         attr.swap_value(&mut value);
+        let old_units = attr.replace_units(units);
         let old_value = value;
         // Step 3. Handle attribute changes for attribute with attribute’s element, oldValue, and value.
         self.handle_attribute_changes(
             cx,
             AttrRef::Dom(attr),
             Some(&old_value),
+            old_units,
             Some(&*attr.value()),
             AttributeMutationReason::Directly,
         );
@@ -2380,7 +2400,7 @@ impl Element {
         // Step 4. Handle attribute changes for attribute with element, null, and attribute’s value.
         //
         // Put on a separate line to avoid double borrow
-        self.handle_attribute_changes(cx, AttrRef::Dom(attr), None, Some(&*attr.value()), reason);
+        self.handle_attribute_changes(cx, AttrRef::Dom(attr), None, None, Some(&*attr.value()), reason);
     }
 
     pub(crate) fn with_attribute<R, F>(
@@ -2508,6 +2528,7 @@ impl Element {
             cx,
             qname.local,
             value,
+            None,
             name,
             qname.ns,
             prefix,
@@ -2521,6 +2542,16 @@ impl Element {
     }
 
     pub(crate) fn set_attribute(&self, cx: &mut JSContext, name: &LocalName, value: AttrValue) {
+        self.set_attribute_with_units(cx, name, value, None);
+    }
+
+    pub(super) fn set_attribute_with_units(
+        &self,
+        cx: &mut JSContext,
+        name: &LocalName,
+        value: AttrValue,
+        units: Option<Box<DOMString>>,
+    ) {
         debug_assert_eq!(
             *name,
             name.to_ascii_lowercase(),
@@ -2532,6 +2563,7 @@ impl Element {
             cx,
             name.clone(),
             value,
+            units,
             name.clone(),
             ns!(),
             None,
@@ -2543,15 +2575,18 @@ impl Element {
         &self,
         cx: &mut JSContext,
         local_name: LocalName,
-        value: AttrValue,
+        value: DOMString,
         name: LocalName,
         namespace: Namespace,
         prefix: Option<Prefix>,
     ) {
+        let units = Attr::unpaired_units(&value);
+        let value = self.parse_attribute(&namespace, &local_name, value);
         self.set_first_matching_attribute(
             cx,
             local_name.clone(),
             value,
+            units,
             name,
             namespace.clone(),
             prefix,
@@ -2566,6 +2601,7 @@ impl Element {
         cx: &mut JSContext,
         local_name: LocalName,
         value: AttrValue,
+        units: Option<Box<DOMString>>,
         name: LocalName,
         namespace: Namespace,
         prefix: Option<Prefix>,
@@ -2586,6 +2622,7 @@ impl Element {
                 cx,
                 local_name,
                 value,
+                units,
                 name,
                 namespace,
                 prefix,
@@ -2593,12 +2630,17 @@ impl Element {
             );
         };
 
-        // Step 3. Only an attribute already exposed to script needs a live node.
+        // Step 3. An exact non-scalar value also requires a live node.
+        if units.is_some() {
+            drop(attrs);
+            let attr = self.attrs.ensure_dom(cx, idx, self);
+            return self.change_attribute(cx, &attr, value, units);
+        }
         match attr {
             AttrRef::Dom(attr) => {
                 let attr = DomRoot::from_ref(attr);
                 drop(attrs);
-                self.change_attribute(cx, &attr, value);
+                self.change_attribute(cx, &attr, value, None);
             },
             AttrRef::Raw(data) => {
                 self.will_mutate_attr(attr);
@@ -2615,6 +2657,7 @@ impl Element {
                     cx,
                     AttrRef::Raw(&updated),
                     Some(&old.value),
+                    None,
                     Some(&updated.value),
                     AttributeMutationReason::Directly,
                 );
@@ -2676,6 +2719,7 @@ impl Element {
             cx,
             AttrRef::Dom(&attr),
             Some(&attr.value()),
+            attr.original_units(),
             None,
             AttributeMutationReason::Directly,
         );
@@ -2701,6 +2745,7 @@ impl Element {
             cx,
             AttrRef::Raw(&data),
             Some(&data.value),
+            None,
             None,
             AttributeMutationReason::Directly,
         );
@@ -2829,6 +2874,7 @@ impl Element {
         });
 
         let vtable = vtable_for(self.upcast());
+        let units = Attr::unpaired_units(&verified_value);
         let old_attr = if let Some(position) = position {
             let old_attr = self.attrs.ensure_dom(cx, position, self);
 
@@ -2841,6 +2887,7 @@ impl Element {
             attr.swap_value(
                 &mut vtable.parse_plain_attribute(attr.local_name(), verified_value.clone()),
             );
+            attr.replace_units(units);
 
             // Step 6. If oldAttr is non-null, then replace oldAttr with attr.
             //
@@ -2865,6 +2912,7 @@ impl Element {
                 cx,
                 AttrRef::Dom(attr),
                 Some(&old_attr.value()),
+                old_attr.original_units(),
                 Some(&AttrValue::String(verified_value.into())),
                 AttributeMutationReason::Directly,
             );
@@ -2873,6 +2921,7 @@ impl Element {
         } else {
             // Step 5. Append reads the new value from the Attr itself.
             attr.swap_value(&mut vtable.parse_plain_attribute(attr.local_name(), verified_value));
+            attr.replace_units(units);
 
             // Step 7. Otherwise, append attr to element.
             attr.set_owner(cx, Some(self));
@@ -3469,6 +3518,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
                         cx,
                         name.clone(),
                         AttrValue::String(String::new()),
+                        None,
                         name.clone(),
                         ns!(),
                         None,
@@ -3525,11 +3575,13 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 5. If attribute is null, create an attribute whose local name is qualifiedName, value is verifiedValue, and node document
         // is this’s node document, then append this attribute to this, and then return.
         // Step 6. Change attribute to verifiedValue.
+        let units = Attr::unpaired_units(&value);
         let value = self.parse_attribute(&ns!(), &name, value);
         self.set_first_matching_attribute(
             cx,
             name.clone(),
             value,
+            units,
             name.clone(),
             ns!(),
             None,
@@ -3561,7 +3613,6 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             &self.owner_global(),
         )?;
         // Step 3. Set an attribute value for this using localName, verifiedValue, and also prefix and namespace.
-        let value = self.parse_attribute(&namespace, &local_name, value);
         self.set_attribute_with_namespace(
             cx,
             local_name,
