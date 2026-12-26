@@ -59,8 +59,6 @@ bitflags! {
         /// Whether or not the ending inline border, padding, or margin of the inline box
         /// was encountered.
         const HAD_INLINE_END_PBM = 1 << 3;
-        /// Whether or not any floats were encountered while laying out this inline box.
-        const HAD_ANY_FLOATS = 1 << 4;
     }
 }
 
@@ -72,27 +70,19 @@ struct FragmentAndData {
     /// `content_rect` will be updated once the inline box's final size is known in
     /// [`LineItemLayout::end_inline_box`].
     logical_rect: LogicalRect<Au>,
+}
 
-    /// If the fragment is for an inline box, this is the list of floats which are either
-    /// direct children or descendants within other inline boxes. Once the final physical
-    /// rect of the fragment is known, the position of these floats needs to be adjusted.
-    propagated_floats: Vec<Arc<BoxFragment>>,
+struct PropagatedFloat {
+    fragment: Arc<BoxFragment>,
+    /// The float itself or the child inline containing it, in the current container.
+    child: usize,
 }
 
 impl FragmentAndData {
     fn new(fragment: Fragment, logical_rect: LogicalRect<Au>) -> Self {
-        Self::new_with_propagated_floats(fragment, logical_rect, Vec::new())
-    }
-
-    fn new_with_propagated_floats(
-        fragment: Fragment,
-        logical_rect: LogicalRect<Au>,
-        propagated_floats: Vec<Arc<BoxFragment>>,
-    ) -> Self {
         Self {
             fragment,
             logical_rect,
-            propagated_floats,
         }
     }
 
@@ -102,7 +92,7 @@ impl FragmentAndData {
     /// of an inline box.
     /// This shouldn't be used for floats, since they are anchored to a side of the inline
     /// formatting context, not to their container.
-    fn resolve_physical_rect_and_adjust_floats(&self, container: &ContainingBlock) {
+    fn resolve_physical_rect(&self, container: &ContainingBlock) {
         debug_assert!(!matches!(self.fragment, Fragment::Float(_)));
 
         let Some(base) = self.fragment.base() else {
@@ -114,15 +104,6 @@ impl FragmentAndData {
         // into a physical one based on the inline formatting context width.
         let rect = self.logical_rect.as_physical(Some(container));
         base.set_rect(rect);
-
-        // Floats are anchored to a side of the inline formatting context, but in the box tree
-        // they can still be children of an inline box. Since the coordinates will be relative
-        // to their parent, when setting the final position of that parent, we need to adjust
-        // the float in order to keep it at the desired position.
-        let float_offset = -rect.origin.to_vector().to_size();
-        for float_fragment in &self.propagated_floats {
-            float_fragment.base.translate_rect(float_offset);
-        }
     }
 
     /// Given a vector of [`FragmentAndData`], this resolves the final physical rect for each
@@ -131,44 +112,31 @@ impl FragmentAndData {
     fn resolve_physical_rects_and_adjust_floats(
         fragments_and_data: Vec<Self>,
         container: &ContainingBlock,
+        floats: &mut [PropagatedFloat],
+        relative_offset: PhysicalSize<Au>,
+        parent_index: usize,
     ) -> Vec<Fragment> {
         let mut fragments = Vec::with_capacity(fragments_and_data.len());
         for fragment_and_data in fragments_and_data {
             if !matches!(fragment_and_data.fragment, Fragment::Float(_)) {
-                fragment_and_data.resolve_physical_rect_and_adjust_floats(container)
+                fragment_and_data.resolve_physical_rect(container)
             }
             fragments.push(fragment_and_data.fragment);
+        }
+        for float in floats {
+            // A direct float is already anchored to the IFC. For a nested float,
+            // undo the child inline's resolved physical origin, including in RTL.
+            if let Fragment::Box(child) = &fragments[float.child] {
+                let offset = -child.base.rect().origin.to_vector().to_size();
+                float.fragment.base.translate_rect(offset);
+            }
+            // Preserve this inline's relative offset once per descendant.
+            if relative_offset != PhysicalSize::zero() {
+                float.fragment.base.translate_rect(relative_offset);
+            }
+            float.child = parent_index;
         }
         fragments
-    }
-
-    /// Same as [`resolve_physical_rects_and_adjust_floats()`], but additionally it takes
-    /// a relative adjustment that will be applied to floats. And the return value is a
-    /// pair of the [`Fragment`]s and the propagated floats.
-    fn resolve_physical_rects_and_adjust_and_collect_floats(
-        fragments_and_data: Vec<Self>,
-        container: &ContainingBlock,
-        relative_adjustement: PhysicalSize<Au>,
-    ) -> (Vec<Fragment>, Vec<Arc<BoxFragment>>) {
-        let mut fragments = Vec::with_capacity(fragments_and_data.len());
-        let mut propagated_floats = Vec::new();
-        for mut fragment_and_data in fragments_and_data {
-            if let Fragment::Float(ref float) = fragment_and_data.fragment {
-                propagated_floats.push(float.clone());
-            } else {
-                fragment_and_data.resolve_physical_rect_and_adjust_floats(container)
-            }
-            fragments.push(fragment_and_data.fragment);
-            propagated_floats.append(&mut fragment_and_data.propagated_floats);
-        }
-        // Resolving this inline's origin will subtract its relative offset from
-        // every propagated float. Preserve that offset once per descendant.
-        if relative_adjustement != PhysicalSize::zero() {
-            for float in &propagated_floats {
-                float.base.translate_rect(relative_adjustement);
-            }
-        }
-        (fragments, propagated_floats)
     }
 }
 
@@ -182,6 +150,9 @@ pub(super) struct LineItemLayoutInlineContainerState {
 
     /// The fragments and their associated data.
     fragments_and_data: Vec<FragmentAndData>,
+
+    /// Opening an inline starts a new suffix in the line's float list.
+    float_start: usize,
 
     /// The current inline advance of the layout in the coordinates of this inline box.
     pub inline_advance: Au,
@@ -210,6 +181,7 @@ pub(super) struct LineItemLayoutInlineContainerState {
 impl LineItemLayoutInlineContainerState {
     fn new(
         identifier: Option<InlineBoxIdentifier>,
+        float_start: usize,
         parent_offset: LogicalVec2<Au>,
         baseline_offset: Au,
         positioning_context_or_start_offset_in_parent: Either<
@@ -219,6 +191,7 @@ impl LineItemLayoutInlineContainerState {
     ) -> Self {
         Self {
             identifier,
+            float_start,
             fragments_and_data: Vec::new(),
             inline_advance: Au::zero(),
             flags: LineLayoutInlineContainerFlags::empty(),
@@ -231,6 +204,7 @@ impl LineItemLayoutInlineContainerState {
     fn root(starting_inline_advance: Au, baseline_offset: Au) -> Self {
         let mut state = Self::new(
             None,
+            0,
             LogicalVec2::zero(),
             baseline_offset,
             Either::Right(PositioningContextLength::zero()),
@@ -253,6 +227,9 @@ pub(super) struct LineItemLayout<'layout_data, 'layout> {
 
     /// The current [`LineItemLayoutInlineContainerState`].
     pub current_state: LineItemLayoutInlineContainerState,
+
+    /// In visual traversal order. Root-level floats never need propagation.
+    floats: Vec<PropagatedFloat>,
 
     /// The metrics of this line, which should remain constant throughout the
     /// layout process.
@@ -283,6 +260,7 @@ impl LineItemLayout<'_, '_> {
         LineItemLayout {
             layout,
             state_stack: Vec::new(),
+            floats: Vec::new(),
             current_state: LineItemLayoutInlineContainerState::root(
                 start_position.inline,
                 baseline_offset,
@@ -440,6 +418,9 @@ impl LineItemLayout<'_, '_> {
         FragmentAndData::resolve_physical_rects_and_adjust_floats(
             std::mem::take(&mut self.current_state.fragments_and_data),
             self.layout.containing_block(),
+            &mut self.floats,
+            PhysicalSize::zero(),
+            0,
         )
     }
 
@@ -487,6 +468,7 @@ impl LineItemLayout<'_, '_> {
             &mut self.current_state,
             LineItemLayoutInlineContainerState::new(
                 Some(*identifier),
+                self.floats.len(),
                 parent_offset,
                 block_start_offset + space_above_baseline,
                 positioning_context_or_start_offset_in_parent,
@@ -578,18 +560,19 @@ impl LineItemLayout<'_, '_> {
             PhysicalSize::zero()
         };
 
-        let (fragments, propagated_floats) =
-            FragmentAndData::resolve_physical_rects_and_adjust_and_collect_floats(
-                inner_state.fragments_and_data,
-                &ContainingBlock {
-                    size: ContainingBlockSize {
-                        inline: content_rect.size.inline,
-                        block: Default::default(),
-                    },
-                    style: containing_block.style,
+        let fragments = FragmentAndData::resolve_physical_rects_and_adjust_floats(
+            inner_state.fragments_and_data,
+            &ContainingBlock {
+                size: ContainingBlockSize {
+                    inline: content_rect.size.inline,
+                    block: Default::default(),
                 },
-                relative_adjustement,
-            );
+                style: containing_block.style,
+            },
+            &mut self.floats[inner_state.float_start..],
+            relative_adjustement,
+            self.current_state.fragments_and_data.len(),
+        );
 
         // Previously all the fragment's children were positioned relative to the linebox,
         // but they need to be made relative to this fragment.
@@ -644,11 +627,7 @@ impl LineItemLayout<'_, '_> {
         inline_box.base.add_fragment(fragment.clone());
         self.current_state
             .fragments_and_data
-            .push(FragmentAndData::new_with_propagated_floats(
-                fragment,
-                content_rect,
-                propagated_floats,
-            ));
+            .push(FragmentAndData::new(fragment, content_rect));
     }
 
     fn calculate_inline_box_block_start(
@@ -880,9 +859,12 @@ impl LineItemLayout<'_, '_> {
     }
 
     fn layout_float(&mut self, float: FloatLineItem) {
-        self.current_state
-            .flags
-            .insert(LineLayoutInlineContainerFlags::HAD_ANY_FLOATS);
+        if self.current_state.identifier.is_some() {
+            self.floats.push(PropagatedFloat {
+                fragment: float.fragment.clone(),
+                child: self.current_state.fragments_and_data.len(),
+            });
+        }
         // The `BoxFragment` for this float is positioned relative to the IFC, so we need
         // to move it to be positioned relative to our parent InlineBox line item. Float
         // fragments are children of these InlineBoxes and not children of the inline
