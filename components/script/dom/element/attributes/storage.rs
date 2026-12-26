@@ -271,6 +271,17 @@ impl AttributeStorage {
         unsafe { self.0.borrow_for_layout() }
     }
 
+    /// The parser already knows the batch size. A custom constructor may have
+    /// installed attributes before the parser gets here, including duplicates.
+    pub(crate) fn reserve_for_parser(&self, count: usize) {
+        if count > 1 {
+            let mut entries = self.0.borrow_mut();
+            if entries.is_empty() {
+                entries.reserve_exact(count);
+            }
+        }
+    }
+
     /// Push raw attribute data.
     pub(crate) fn push_raw(&self, data: ContentAttributeData) {
         let mut entries = self.0.borrow_mut();

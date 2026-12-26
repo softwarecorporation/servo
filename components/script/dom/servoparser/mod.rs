@@ -1689,6 +1689,7 @@ fn insert(
                             upgrade_element(cx, definition, element);
                         }
                     }
+                    target.attrs().reserve_for_parser(attrs.len());
                     for attr in attrs {
                         target.set_attribute_from_parser(cx, attr.name, attr.value);
                     }
@@ -2240,6 +2241,7 @@ fn create_element_for_token(
         registry_state.pending_duplicates.set(had_duplicate_attributes);
         *registry_state.pending_attributes.borrow_mut() = attrs;
     } else {
+        element.attrs().reserve_for_parser(attrs.len());
         for attr in attrs {
             element.set_attribute_from_parser(cx, attr.name, attr.value);
         }
