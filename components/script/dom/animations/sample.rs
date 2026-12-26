@@ -60,7 +60,7 @@ impl Keyframes {
             for declaration in frame.declarations.declarations() {
                 if let PropertyDeclarationId::Longhand(id) = declaration.id() {
                     properties.insert(id);
-                    needs_target_style |= id.is_logical() || border_or_outline_length(id);
+                    needs_target_style |= id.is_logical() || border_or_outline_geometry(id);
                     if entries.len() >= 32 {
                         *counts.entry(id).or_insert(0usize) += 1;
                     }
@@ -222,7 +222,7 @@ impl SampledEffect {
         let margin = matches!(physical, PropertyDeclarationId::Longhand(
             LonghandId::MarginTop | LonghandId::MarginBottom | LonghandId::MarginLeft | LonghandId::MarginRight
         ));
-        let edge = matches!(physical, PropertyDeclarationId::Longhand(id) if border_or_outline_length(id));
+        let edge = matches!(physical, PropertyDeclarationId::Longhand(id) if border_or_outline_geometry(id));
         let geometry = margin || edge || matches!(physical, PropertyDeclarationId::Longhand(
             LonghandId::Width | LonghandId::Height | LonghandId::Clip | LonghandId::Transform |
             LonghandId::Perspective | LonghandId::PerspectiveOrigin |
@@ -430,7 +430,9 @@ impl SampledEffect {
         // The next effect can interpolate against this result. Even at an exact
         // endpoint it must see a mismatched transform suffix as a matrix, not
         // the original operations (e.g. a full turn that would rotate again).
+        // A mixed border-image width also retains its zero percentage term.
         let interpolate_endpoints = list || matches!(id, PropertyDeclarationId::Longhand(
+            LonghandId::BorderImageWidth |
             LonghandId::Transform | LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
         ));
         if !interpolate_endpoints && progress == 0.0 {
@@ -483,6 +485,8 @@ impl SampledEffect {
                 AnimationValue::Transform(_) | AnimationValue::Perspective(_) |
                 AnimationValue::Custom(_) | AnimationValue::Clip(_) | AnimationValue::LineHeight(_) |
                 AnimationValue::Width(_) | AnimationValue::Height(_) |
+                AnimationValue::BorderImageWidth(_) | AnimationValue::BorderImageSlice(_) |
+                AnimationValue::BorderImageOutset(_) |
                 AnimationValue::FlexBasis(_) | AnimationValue::ColumnGap(_) | AnimationValue::RowGap(_) |
                 AnimationValue::Visibility(_) | AnimationValue::FontStyle(_) | AnimationValue::CaretColor(_)
             ) => Some(if progress < 0.5 { start } else { end }),
@@ -527,10 +531,11 @@ fn animate(from: &AnimationValue, to: &AnimationValue, procedure: Procedure) -> 
     from.animate(to, procedure)
 }
 
-fn border_or_outline_length(id: LonghandId) -> bool {
+fn border_or_outline_geometry(id: LonghandId) -> bool {
     matches!(id,
         LonghandId::BorderTopWidth | LonghandId::BorderRightWidth |
         LonghandId::BorderBottomWidth | LonghandId::BorderLeftWidth |
+        LonghandId::BorderImageWidth | LonghandId::BorderImageSlice | LonghandId::BorderImageOutset |
         LonghandId::BorderSpacing | LonghandId::OutlineWidth | LonghandId::OutlineOffset
     )
 }
