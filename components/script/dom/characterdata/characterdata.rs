@@ -480,6 +480,18 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
                 } else {
                     text.replace_range(byte_start..byte_end, &arg.str());
                 }
+            } else if let TextData::Unpaired(raw) = &mut *data
+                && wide.is_none()
+                && inserted != 0
+                && !raw.units[start..end].iter().any(|unit| matches!(unit, 0xd800..=0xdfff))
+                && let Some(byte_start) = byte_offset(&raw.text, start)
+                && let Some(byte_end) = byte_offset(&raw.text, end)
+            {
+                // Replacing scalar text with nonempty UTF-8 cannot join two lone
+                // surrogates or change their count. Update both views in place.
+                let replacement = arg.str();
+                raw.text.replace_range(byte_start..byte_end, &replacement);
+                raw.units.splice(start..end, replacement.encode_utf16());
             } else {
                 let mut units = data.units();
                 if let Some(replacement) = wide {
