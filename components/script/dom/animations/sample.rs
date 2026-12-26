@@ -181,12 +181,20 @@ impl SampledEffect {
             &mut conditions,
             ContainerSizeQuery::none(),
         );
+        // A logical property and its current physical counterpart form one
+        // track. Sample it from the logical slot, never twice against the stack.
+        let mut logical_targets = LonghandIdSet::new();
+        if self.frames.needs_target_style {
+            for id in self.frames.properties.iter().filter(|id| id.is_logical()) {
+                logical_targets.insert(id.to_physical(base.writing_mode));
+            }
+        }
         let split = self.frames.entries.partition_point(|frame| frame.computed_offset <= self.progress);
         for (slot, id) in self.frames.ids().enumerate() {
-            let physical = match id {
-                PropertyDeclarationId::Longhand(property) => PropertyDeclarationId::Longhand(property.to_physical(base.writing_mode)),
-                _ => id,
-            };
+            if id.as_longhand().is_some_and(|p| logical_targets.contains(p)) {
+                continue;
+            }
+            let physical = id.to_physical(base.writing_mode);
             // Both endpoints see the same lower stack, never the previous tick.
             let underlying = || values.get(&physical.to_owned()).cloned()
                 .or_else(|| AnimationValue::from_computed_values(physical, base_style()));
@@ -208,6 +216,12 @@ impl SampledEffect {
         underlying: impl Fn() -> Option<AnimationValue>,
         reference: Option<&euclid::default::Rect<style::values::computed::Length>>,
     ) -> Option<AnimationValue> {
+        let physical = id.to_physical(context.builder.writing_mode);
+        let mixed = id != physical && physical.as_longhand().is_some_and(|p| self.frames.properties.contains(p));
+        let contains = |frame: &&Keyframe| frame.declarations.contains(id) ||
+            (mixed && frame.declarations.contains(physical));
+        // An index for one spelling can miss the other spelling's neighbors.
+        let track = if mixed { &[] } else { track };
         // Find neighbors in this property's track, not the union of offsets.
         // At a repeated offset the last declaration starts the outgoing interval.
         let frames = &self.frames.entries;
@@ -215,9 +229,9 @@ impl SampledEffect {
         let scan = if track.is_empty() { frames.as_slice() } else { &[] };
         let (start, end) = scan.split_at(split.min(scan.len()));
         let mut left = before.iter().rev().map(|&i| &frames[i])
-            .chain(start.iter().rev().filter(|f| f.declarations.contains(id))).peekable();
+            .chain(start.iter().rev().filter(contains)).peekable();
         let mut right = after.iter().map(|&i| &frames[i])
-            .chain(end.iter().filter(|f| f.declarations.contains(id))).peekable();
+            .chain(end.iter().filter(contains)).peekable();
         // A missing boundary is a neutral additive keyframe with linear easing.
         let opacity = id == PropertyDeclarationId::Longhand(LonghandId::Opacity);
         let caret = id == PropertyDeclarationId::Longhand(LonghandId::CaretColor);
@@ -226,22 +240,19 @@ impl SampledEffect {
             LonghandId::Filter | LonghandId::BoxShadow | LonghandId::TextShadow |
             LonghandId::BackgroundPositionX | LonghandId::BackgroundPositionY | LonghandId::BackgroundSize
         ));
-        let physical = match id {
-            PropertyDeclarationId::Longhand(property) => PropertyDeclarationId::Longhand(property.to_physical(context.builder.writing_mode)),
-            _ => id,
-        };
         let margin_or_inset = matches!(physical, PropertyDeclarationId::Longhand(
             LonghandId::Top | LonghandId::Right | LonghandId::Bottom | LonghandId::Left |
             LonghandId::MarginTop | LonghandId::MarginBottom | LonghandId::MarginLeft | LonghandId::MarginRight
         ));
+        let size = matches!(physical, PropertyDeclarationId::Longhand(LonghandId::Width | LonghandId::Height));
         let size_limit = matches!(physical, PropertyDeclarationId::Longhand(
             LonghandId::MinWidth | LonghandId::MinHeight | LonghandId::MaxWidth | LonghandId::MaxHeight
         ));
         let edge = physical.as_longhand().is_some_and(|id| border_or_outline_geometry(id) || matches!(id,
             LonghandId::PaddingTop | LonghandId::PaddingRight | LonghandId::PaddingBottom | LonghandId::PaddingLeft
         ));
-        let geometry = margin_or_inset || size_limit || edge || matches!(physical, PropertyDeclarationId::Longhand(
-            LonghandId::Width | LonghandId::Height | LonghandId::Clip | LonghandId::Transform |
+        let geometry = margin_or_inset || size || size_limit || edge || matches!(physical, PropertyDeclarationId::Longhand(
+            LonghandId::Clip | LonghandId::Transform |
             LonghandId::Perspective | LonghandId::PerspectiveOrigin |
             LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
         ));
@@ -293,7 +304,13 @@ impl SampledEffect {
             let Some(frame) = frame else {
                 return underlying().filter(supported_resource);
             };
-            let (declaration, _) = frame.declarations.get(id)?;
+            let declaration = if mixed {
+                // Input expansion puts the highest priority declaration last.
+                // Keep its original id for var() substitution in shorthands.
+                frame.declarations.declarations().iter().rfind(|d| d.id() == id || d.id() == physical)?
+            } else {
+                frame.declarations.get(id)?.0
+            };
             let composite = match frame.composite {
                 Composite::Auto => self.composite,
                 Composite::Replace => CompositeOperation::Replace,
@@ -303,7 +320,7 @@ impl SampledEffect {
             match declaration {
                 PropertyDeclaration::CSSWideKeyword(keyword) if accepts_wide_keywords && matches!(keyword.keyword,
                     CSSWideKeyword::Initial | CSSWideKeyword::Inherit | CSSWideKeyword::Unset) => {},
-                PropertyDeclaration::WithVariables(_) if opacity || caret || margin_or_inset || edge => {},
+                PropertyDeclaration::WithVariables(_) if opacity || caret || margin_or_inset || size || edge => {},
                 PropertyDeclaration::CSSWideKeyword(_) | PropertyDeclaration::WithVariables(_) => return None,
                 _ if edge || size_limit => {},
                 PropertyDeclaration::CaretColor(_) => {},
@@ -356,9 +373,11 @@ impl SampledEffect {
                 PropertyDeclaration::BorderInlineEndColor(Color::Absolute(_)) |
                 PropertyDeclaration::BorderInlineStartColor(Color::Absolute(_)) |
                 PropertyDeclaration::BackgroundColor(Color::Absolute(_)) => {},
-                PropertyDeclaration::LineHeight(_) |
-                PropertyDeclaration::Width(Size::MinContent | Size::MaxContent | Size::FitContent | Size::Auto | Size::Stretch | Size::LengthPercentage(_)) |
-                PropertyDeclaration::Height(Size::MinContent | Size::MaxContent | Size::FitContent | Size::Auto | Size::Stretch | Size::LengthPercentage(_)) => {},
+                PropertyDeclaration::LineHeight(_) => {},
+                PropertyDeclaration::Width(value) | PropertyDeclaration::Height(value) |
+                PropertyDeclaration::InlineSize(value) | PropertyDeclaration::BlockSize(value)
+                    if matches!(value, Size::MinContent | Size::MaxContent | Size::FitContent |
+                        Size::Auto | Size::Stretch | Size::LengthPercentage(_)) => {},
                 PropertyDeclaration::Top(inset)
                 | PropertyDeclaration::Right(inset)
                 | PropertyDeclaration::Bottom(inset)
@@ -416,7 +435,7 @@ impl SampledEffect {
         let accumulated = if self.accumulate > 0 {
             let last = if neutral {
                 frames.iter().rev().take_while(|f| f.computed_offset == 1.0)
-                    .find(|f| f.declarations.contains(id))
+                    .find(contains)
             } else {
                 frames.last()
             };

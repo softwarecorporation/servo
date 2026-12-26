@@ -317,7 +317,20 @@ pub(super) fn process(
         // Merge indexed lists at equal provisional positions, not at equal
         // explicit offsets. Sequence entries (including empty ones) stay distinct.
         let mut entries = Vec::new();
+        let mut has_logical = false;
         for (name, id, list) in input.properties {
+            // Expansion runs after the getters. Longhands beat shorthands,
+            // then physical beats logical, then narrower wins. Only sampling
+            // knows which sides overlap in the target's writing mode.
+            let (logical, breadth) = match id.as_shorthand() {
+                Ok(shorthand) => (
+                    shorthand.longhands().any(|id| id.is_logical()),
+                    shorthand.longhands().count(),
+                ),
+                Err(property) => (property.is_logical(), 0),
+            };
+            has_logical |= logical;
+            let priority = (breadth == 0, !logical, std::cmp::Reverse(breadth));
             let len = list.len();
             for (index, value) in list.into_iter().enumerate() {
                 let position = if len == 1 {
@@ -325,15 +338,10 @@ pub(super) fn process(
                 } else {
                     index as f64 / (len - 1) as f64
                 };
-                entries.push((position, id.clone(), name.clone(), value));
+                entries.push((position, priority, id.clone(), name.clone(), value));
             }
         }
-        // Broader shorthands expand first so a more specific declaration wins
-        // independently of the order in which its getter was read.
-        entries.sort_by_cached_key(|(position, id, ..)| {
-            let breadth = id.as_shorthand().map_or(0, |id| id.longhands().count());
-            (position.to_bits(), std::cmp::Reverse(breadth))
-        });
+        entries.sort_by_key(|(position, priority, ..)| (position.to_bits(), *priority));
         // Validate even surplus easings and easings on an empty input.
         let mut easings = Vec::new();
         for easing in input.easings {
@@ -357,7 +365,7 @@ pub(super) fn process(
             let position = entries.peek().map(|entry| entry.0);
             let mut declarations = PropertyDeclarationBlock::new();
             let mut properties = Vec::new();
-            while let Some((_, id, name, value)) =
+            while let Some((_, (_, _, breadth), id, name, value)) =
                 entries.next_if(|entry| Some(entry.0) == position)
             {
                 let mut parsed = SourcePropertyDeclaration::default();
@@ -380,9 +388,15 @@ pub(super) fn process(
                     // Serialize before later longhands overwrite parts of this shorthand.
                     let mut css = String::new();
                     declarations.property_value_to_css(&id, &mut css).unwrap();
-                    properties.push((name, css));
+                    properties.push((breadth, name, css));
                 }
             }
+            // getKeyframes() exposes the original breadth / IDL name order,
+            // not the order in which conflicting declarations were expanded.
+            if has_logical {
+                properties.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            }
+            let properties = properties.into_iter().map(|(_, name, css)| (name, css)).collect();
             let mut range = None;
             let offset = match input.offsets.get(index).and_then(Option::as_ref) {
                 None => None,
