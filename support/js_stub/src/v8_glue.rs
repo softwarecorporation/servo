@@ -282,10 +282,9 @@ impl ReturnSlot {
 }
 
 thread_local! {
-    // The same collection can serve many consecutive indexed reads. Slot zero
-    // holds its native receiver. Writes and temporary handle removal invalidate it.
-    static LAST_RECEIVER: std::cell::Cell<Option<(usize, jsapi::JSVal)>> =
-        const { std::cell::Cell::new(None) };
+    // Alternating getters reuse slot zero. Clear both on a write or temporary handle removal.
+    static RECEIVER_SLOTS: std::cell::Cell<[Option<(ptr::NonNull<jsapi::JSObject>, jsapi::JSVal)>; 2]> =
+        const { std::cell::Cell::new([None; 2]) };
 
     // The native's return slot is unique and live through finish_native, even
     // when an argument getter re-enters a different native on this thread.
@@ -298,7 +297,7 @@ pub(crate) fn with_return_slot<R>(slot: *mut jsapi::JSVal, f: impl FnOnce() -> R
         fn drop(&mut self) {
             std::mem::swap(&mut *self.0.borrow_mut(), &mut self.1);
             if self.1.rooted_object {
-                LAST_RECEIVER.set(None);
+                RECEIVER_SLOTS.set([None; 2]);
                 OBJECT_MAP.with_borrow_mut(|map| map.remove(&(self.1.ptr as usize)));
             }
         }
@@ -3357,20 +3356,20 @@ pub fn get_proxy_handler_extra(proxy: *mut jsapi::JSObject) -> *mut std::ffi::c_
 }
 
 pub fn get_reserved_slot(obj: *mut jsapi::JSObject, slot: u32) -> jsapi::JSVal {
-    if obj.is_null() {
+    let Some(receiver) = ptr::NonNull::new(obj) else {
         return jsapi::JSVal::default();
-    }
+    };
     let key = obj as usize;
     if slot == 0 {
-        if let Some((handle, value)) = LAST_RECEIVER.get() {
-            if handle == key {
-                return value;
-            }
+        match RECEIVER_SLOTS.get() {
+            [Some((handle, value)), _] if handle == receiver => return value,
+            [_, Some((handle, value))] if handle == receiver => return value,
+            _ => {},
         }
     }
     if let Some(value) = OBJECT_MAP.with_borrow(|map| map.get(&key)?.slots.get(slot as usize).copied()) {
         if slot == 0 {
-            LAST_RECEIVER.set(Some((key, value)));
+            RECEIVER_SLOTS.set([Some((receiver, value)), RECEIVER_SLOTS.get()[0]]);
         }
         return value;
     }
@@ -3382,7 +3381,7 @@ pub fn set_reserved_slot(obj: *mut jsapi::JSObject, slot: u32, val: jsapi::JSVal
         return;
     }
     if slot == 0 {
-        LAST_RECEIVER.set(None);
+        RECEIVER_SLOTS.set([None; 2]);
     }
     OBJECT_MAP.with_borrow_mut(|map| {
         if let Some(value) = map.get_mut(&(obj as usize)).and_then(|r| r.slots.get_mut(slot as usize)) {
