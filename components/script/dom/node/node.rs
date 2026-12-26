@@ -1655,6 +1655,9 @@ impl Node {
             node.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
         }
 
+        // Keep the old parent's subtree observers until the next notification.
+        MutationObserver::register_transients(&old_parent, node);
+
         // Step 17. If child is non-null:
         if let Some(child) = child &&
             !new_parent.ranges_is_empty()
