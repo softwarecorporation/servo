@@ -74,6 +74,14 @@ impl StyleBlock {
         self.clean_stylesheet_ownership();
         self.unregister_stylesheet(element);
 
+        // During removal the style element is already disconnected, but its
+        // former shadow root still needs to flush the changed sheet list.
+        if let Some(root) = element.containing_shadow_root()
+            && root.upcast::<Node>().is_connected()
+        {
+            root.invalidate_stylesheets();
+        }
+
         // Step 3. If element is not connected, then return.
         let node = element.upcast::<Node>();
         if !node.is_connected() {
@@ -322,7 +330,7 @@ impl StyleBlock {
                 },
                 AttributeMutation::Removed => *media = StyleMediaList::empty(),
             };
-            element.owner_document().invalidate_stylesheets();
+            element.stylesheet_list_owner().invalidate_stylesheets();
         }
     }
 

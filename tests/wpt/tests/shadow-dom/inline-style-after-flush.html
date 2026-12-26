@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Shadow tree style changes after layout</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/semantics.html#update-a-style-block">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function fixture(t) {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  const root = host.attachShadow({mode: 'open'});
+  const box = root.appendChild(document.createElement('div'));
+  box.style.width = '16px';
+  const style = document.createElement('style');
+  return {root, box, style};
+}
+
+const css = 'div { padding-left: 18px; }';
+
+test(t => {
+  const {root, box, style} = fixture(t);
+  root.append(style);
+  assert_equals(box.offsetWidth, 16);
+  style.textContent = css;
+  assert_equals(style.sheet.cssRules[0].style.paddingLeft, '18px');
+  assert_equals(box.offsetWidth, 34);
+  assert_equals(getComputedStyle(box).paddingLeft, '18px');
+}, 'Filling an empty shadow style element updates layout');
+
+test(t => {
+  const {root, box, style} = fixture(t);
+  style.textContent = css;
+  assert_equals(box.offsetWidth, 16);
+  root.append(style);
+  assert_equals(box.offsetWidth, 34);
+}, 'Adding a populated shadow style element updates layout');
+
+test(t => {
+  const {root, box, style} = fixture(t);
+  style.textContent = css;
+  root.append(style);
+  assert_equals(box.offsetWidth, 34);
+  style.remove();
+  assert_equals(box.offsetWidth, 16);
+}, 'Removing a shadow style element updates layout');
+
+test(t => {
+  const {root, box, style} = fixture(t);
+  style.media = 'not all';
+  style.textContent = css;
+  root.append(style);
+  assert_equals(box.offsetWidth, 16);
+  style.media = 'all';
+  assert_equals(box.offsetWidth, 34);
+}, 'Changing media on a shadow style element updates layout');
+</script>
