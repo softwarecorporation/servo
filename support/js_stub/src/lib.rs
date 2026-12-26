@@ -922,6 +922,9 @@ pub mod jsapi {
         pub fn is_null_or_undefined(&self) -> bool {
             self.is_null() || self.is_undefined()
         }
+        pub(crate) fn is_int32(&self) -> bool {
+            (self.asBits_ & Self::TAG_MASK) == Self::INT32
+        }
         pub fn is_number(&self) -> bool {
             let tag = self.asBits_ & Self::TAG_MASK;
             matches!(tag, Self::INT32 | Self::UINT32) || tag >= Self::BOXED_DOUBLE

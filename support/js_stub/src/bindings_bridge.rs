@@ -724,6 +724,8 @@ pub(crate) fn finish_native(
 ) {
     if !ok {
         throw_pending(scope);
+    } else if vp[0].is_int32() {
+        rv.set_int32(vp[0].to_int32());
     } else if vp[0].is_number() {
         rv.set_double(vp[0].to_number());
     } else if vp[0].is_undefined() {
