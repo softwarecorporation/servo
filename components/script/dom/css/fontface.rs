@@ -543,7 +543,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
         let descriptors = self.descriptors.borrow();
         let global = self.global();
         let rule = parse_font_face_descriptors(&global, &family_name, None, &descriptors)?;
-        self.update_registration((&rule).into());
+        let parsed = CSSFontFaceDescriptors::from(&rule);
+        if self.family_key().as_ref() != Some(&parsed.family_name) {
+            self.update_registration(parsed);
+        }
         *self.family_name.borrow_mut() = rule.font_family.to_css_string().into();
         Ok(())
     }
