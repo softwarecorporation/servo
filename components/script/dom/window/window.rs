@@ -8,7 +8,6 @@ use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::default::Default;
 use std::ffi::c_void;
-use std::io::{Write, stderr, stdout};
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -1173,19 +1172,6 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // Step 6: If userPromptHandler is "none", then:
         //  1. Show message to the user, treating U+000A LF as a line break.
         //  2. Optionally, pause while waiting for the user to acknowledge the message.
-        {
-            // Print to the console.
-            // Ensure that stderr doesn't trample through the alert() we use to
-            // communicate test results (see executorservo.py in wptrunner).
-            let stderr = stderr();
-            let mut stderr = stderr.lock();
-            let stdout = stdout();
-            let mut stdout = stdout.lock();
-            writeln!(&mut stdout, "\nALERT: {message}").unwrap();
-            stdout.flush().unwrap();
-            stderr.flush().unwrap();
-        }
-
         let (sender, receiver) =
             ProfiledGenericChannel::channel(self.global().time_profiler_chan().clone()).unwrap();
         let dialog = SimpleDialogRequest::Alert {
