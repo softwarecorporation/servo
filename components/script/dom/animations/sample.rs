@@ -231,6 +231,7 @@ impl SampledEffect {
         ));
         let accepts_wide_keywords = opacity || caret || list || geometry || matches!(id, PropertyDeclarationId::Longhand(
             LonghandId::FontStretch | LonghandId::Order | LonghandId::Display |
+            LonghandId::FontOpticalSizing | LonghandId::FontVariationSettings |
             LonghandId::ListStyleImage | LonghandId::ListStylePosition | LonghandId::ListStyleType |
             LonghandId::BackgroundImage | LonghandId::BorderImageSource | LonghandId::Cursor |
             LonghandId::BackgroundAttachment | LonghandId::FontVariantCaps | LonghandId::PointerEvents
@@ -302,6 +303,7 @@ impl SampledEffect {
                 PropertyDeclaration::Translate(_) | PropertyDeclaration::Rotate(_) | PropertyDeclaration::Scale(_) |
                 PropertyDeclaration::Opacity(_) | PropertyDeclaration::FlexGrow(_) | PropertyDeclaration::FlexShrink(_) |
                 PropertyDeclaration::Visibility(_) | PropertyDeclaration::FontStyle(_) |
+                PropertyDeclaration::FontVariationSettings(_) |
                 PropertyDeclaration::FontStretch(_) | PropertyDeclaration::Order(_) => {},
                 // Leave resource, generated content and relative track resolution
                 // to the normal style cascade for now.
@@ -498,6 +500,7 @@ impl SampledEffect {
                 AnimationValue::Width(_) | AnimationValue::Height(_) |
                 AnimationValue::BorderImageWidth(_) | AnimationValue::BorderImageSlice(_) |
                 AnimationValue::BorderImageOutset(_) |
+                AnimationValue::FontVariationSettings(_) |
                 AnimationValue::FlexBasis(_) | AnimationValue::ColumnGap(_) | AnimationValue::RowGap(_) |
                 AnimationValue::Visibility(_) | AnimationValue::FontStyle(_) | AnimationValue::CaretColor(_)
             ) => Some(if progress < 0.5 { start } else { end }),
