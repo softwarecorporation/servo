@@ -57,6 +57,8 @@ pub(crate) struct NodeRareData {
 
     /// The live list of children return by .childNodes.
     pub(crate) child_list: MutNullableDom<NodeList>,
+    /// The live element collection returned by ParentNode.children.
+    pub(crate) children_collection: MutNullableDom<HTMLCollection>,
 
     /// Whether this node represents a certain implemented pseudo-element.
     /// An implemented pseudo-element is a real element within a UA shadow tree

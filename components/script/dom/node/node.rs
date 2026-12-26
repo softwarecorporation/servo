@@ -843,6 +843,19 @@ impl Node {
         self.children_count.get()
     }
 
+    pub(crate) fn children_collection(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
+        if let Some(collection) = self.ensure_rare_data().children_collection.get() {
+            return collection;
+        }
+
+        let window = self.owner_window();
+        let collection = HTMLCollection::children(cx, &window, self);
+        self.ensure_rare_data()
+            .children_collection
+            .set(Some(&collection));
+        collection
+    }
+
     pub(crate) fn child_element_count(&self) -> u32 {
         if self.children_count() == 0 {
             return 0;

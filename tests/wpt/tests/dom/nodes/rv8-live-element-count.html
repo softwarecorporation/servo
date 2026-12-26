@@ -31,4 +31,32 @@ test(t => {
   assert_equals(fragment.childElementCount, 1);
   assert_array_equals(counts(), [1, 0]);
 }, 'Moving elements updates both parents and draining a fragment clears its count');
+
+for (const [kind, make] of [
+  ['Element', () => document.createElement('div')],
+  ['Document', () => document.implementation.createDocument(null, '')],
+  ['DocumentFragment', () => document.createDocumentFragment()],
+  ['ShadowRoot', () => document.createElement('div').attachShadow({mode: 'open'})],
+]) {
+  test(() => {
+    const parent = make();
+    const children = parent.children;
+    assert_not_equals(make().children, children);
+    const child = parent.appendChild(document.createElement('i'));
+    child.id = 'first';
+    assert_equals(parent.children, children);
+    assert_equals(children.namedItem('first'), child);
+    if (kind !== 'Document') {
+      const other = document.implementation.createHTMLDocument();
+      other.adoptNode(kind === 'ShadowRoot' ? parent.host : parent);
+      assert_equals(parent.ownerDocument, other);
+    }
+    child.id = 'second';
+    assert_equals(parent.children, children);
+    assert_equals(children.namedItem('first'), null);
+    assert_equals(children.namedItem('second'), child);
+    child.remove();
+    assert_equals(children.length, 0);
+  }, `${kind}.children preserves identity and live named access across mutations`);
+}
 </script>
