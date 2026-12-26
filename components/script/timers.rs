@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use servo_base::id::PipelineId;
 use servo_config::pref;
 use servo_url::ServoUrl;
-use timers::{BoxedTimerCallback, TimerEventRequest};
+use timers::{BoxedTimerCallback, TimerEventRequest, TimerId};
 
 use crate::dom::bindings::callback::ExceptionHandling::Report;
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
@@ -93,6 +93,8 @@ pub(crate) struct OneshotTimers {
     ///    original timer is rescheduled when it is the next one to get called.
     #[no_trace]
     expected_event_id: Cell<TimerEventId>,
+    #[no_trace]
+    scheduled_timer: Cell<Option<TimerId>>,
     /// <https://html.spec.whatwg.org/multipage/#map-of-active-timers>
     /// TODO this should also be used for the other timers
     /// as per <html.spec.whatwg.org/multipage/#map-of-settimeout-and-setinterval-ids>Z.
@@ -196,6 +198,7 @@ impl OneshotTimers {
             suspended_since: Cell::new(None),
             suspension_offset: Cell::new(Duration::ZERO),
             expected_event_id: Cell::new(TimerEventId(0)),
+            scheduled_timer: Cell::new(None),
             map_of_active_timers: Default::default(),
             runsteps_queues: Default::default(),
             next_runsteps_key: Cell::new(1),
@@ -333,6 +336,7 @@ impl OneshotTimers {
             return;
         }
 
+        self.scheduled_timer.set(None);
         assert!(self.suspended_since.get().is_none());
 
         let base_time = self.base_time();
@@ -521,10 +525,15 @@ impl OneshotTimers {
             duration: timer.scheduled_for - self.base_time(),
         };
 
-        self.global_scope.schedule_timer(event_request);
+        self.scheduled_timer
+            .set(self.global_scope.schedule_timer(event_request));
     }
 
     fn invalidate_expected_event_id(&self) -> TimerEventId {
+        // Already dispatched tasks still need the event id check in fire_timer.
+        if let Some(id) = self.scheduled_timer.take() {
+            self.global_scope.cancel_timer(id);
+        }
         let TimerEventId(currently_expected) = self.expected_event_id.get();
         let next_id = TimerEventId(currently_expected + 1);
         debug!(
