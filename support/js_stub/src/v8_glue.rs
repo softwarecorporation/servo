@@ -268,18 +268,16 @@ pub enum CallbackString {
     Utf16(Vec<u16>),
 }
 
-#[derive(Clone, Copy)]
 struct ReturnSlot {
     ptr: *mut jsapi::JSVal,
     rooted_object: bool,
-    string_argument: u8,
-    // Sticky through callback exit, even if a conversion consumes the string.
-    touched_strings: bool,
+    argument: Option<(u8, CallbackString)>,
+    result: Option<CallbackString>,
 }
 
 impl ReturnSlot {
     const fn new(ptr: *mut jsapi::JSVal) -> Self {
-        Self { ptr, rooted_object: false, string_argument: 0, touched_strings: false }
+        Self { ptr, rooted_object: false, argument: None, result: None }
     }
 }
 
@@ -291,52 +289,38 @@ thread_local! {
 
     // The native's return slot is unique and live through finish_native, even
     // when an argument getter re-enters a different native on this thread.
-    static RETURN_SLOT: std::cell::Cell<ReturnSlot> =
-        const { std::cell::Cell::new(ReturnSlot::new(ptr::null_mut())) };
-    static RETURN_STRING: std::cell::Cell<Option<CallbackString>> = const { std::cell::Cell::new(None) };
-    static SETTER_STRING: std::cell::Cell<Option<CallbackString>> = const { std::cell::Cell::new(None) };
+    static RETURN_SLOT: RefCell<ReturnSlot> = const { RefCell::new(ReturnSlot::new(ptr::null_mut())) };
 }
 
 pub(crate) fn with_return_slot<R>(slot: *mut jsapi::JSVal, f: impl FnOnce() -> R) -> R {
-    struct Restore(
-        ReturnSlot,
-        Option<CallbackString>,
-        Option<CallbackString>,
-    );
-    impl Drop for Restore {
+    struct Restore<'a>(&'a RefCell<ReturnSlot>, ReturnSlot);
+    impl Drop for Restore<'_> {
         fn drop(&mut self) {
-            let slot = RETURN_SLOT.replace(self.0);
-            if slot.touched_strings || self.0.touched_strings {
-                SETTER_STRING.set(self.2.take());
-                RETURN_STRING.set(self.1.take());
-            }
-            if slot.rooted_object {
+            std::mem::swap(&mut *self.0.borrow_mut(), &mut self.1);
+            if self.1.rooted_object {
                 LAST_RECEIVER.set(None);
-                OBJECT_MAP.with_borrow_mut(|map| map.remove(&(slot.ptr as usize)));
+                OBJECT_MAP.with_borrow_mut(|map| map.remove(&(self.1.ptr as usize)));
             }
         }
     }
-    let parent = RETURN_SLOT.replace(ReturnSlot::new(slot));
-    let _restore = if parent.touched_strings {
-        Restore(parent, RETURN_STRING.take(), SETTER_STRING.take())
-    } else {
-        Restore(parent, None, None)
-    };
-    f()
+    RETURN_SLOT.with(|current| {
+        let _restore = Restore(current, current.replace(ReturnSlot::new(slot)));
+        f()
+    })
 }
 
 pub(crate) fn set_setter_string(index: u8, value: CallbackString) {
-    RETURN_SLOT.set(ReturnSlot { string_argument: index, touched_strings: true, ..RETURN_SLOT.get() });
-    SETTER_STRING.set(Some(value));
+    RETURN_SLOT.with_borrow_mut(|slot| slot.argument = Some((index, value)));
 }
 
 pub fn take_setter_string(value: jsapi::HandleValue) -> Option<CallbackString> {
-    let slot = RETURN_SLOT.get();
-    let offset = 2 + usize::from(slot.string_argument);
-    if !slot.ptr.is_null() && slot.ptr.wrapping_add(offset).cast_const() == value.ptr {
-        return SETTER_STRING.take();
-    }
-    None
+    RETURN_SLOT.with_borrow_mut(|slot| {
+        let offset = 2 + usize::from(slot.argument.as_ref()?.0);
+        if slot.ptr.is_null() || slot.ptr.wrapping_add(offset).cast_const() != value.ptr {
+            return None;
+        }
+        slot.argument.take().map(|(_, value)| value)
+    })
 }
 
 /// Generated bindings write their final result directly to the callback's slot.
@@ -346,10 +330,8 @@ pub fn set_string<'a>(
     text: impl Into<std::borrow::Cow<'a, str>>,
 ) {
     let text = text.into();
-    let slot = RETURN_SLOT.get();
-    if !rval.ptr.is_null() && rval.ptr == slot.ptr {
-        RETURN_SLOT.set(ReturnSlot { touched_strings: true, ..slot });
-        RETURN_STRING.set(Some(CallbackString::Utf8(text.into_owned())));
+    if !rval.ptr.is_null() && RETURN_SLOT.with_borrow(|slot| slot.ptr == rval.ptr) {
+        RETURN_SLOT.with_borrow_mut(|slot| slot.result = Some(CallbackString::Utf8(text.into_owned())));
         rval.set(jsapi::JSVal::from_string(ptr::null()));
     } else {
         rval.set(string_to_jsval(&text));
@@ -361,10 +343,8 @@ pub fn set_utf16_string<'a>(
     units: impl Into<std::borrow::Cow<'a, [u16]>>,
 ) {
     let units = units.into();
-    let slot = RETURN_SLOT.get();
-    if !rval.ptr.is_null() && rval.ptr == slot.ptr {
-        RETURN_SLOT.set(ReturnSlot { touched_strings: true, ..slot });
-        RETURN_STRING.set(Some(CallbackString::Utf16(units.into_owned())));
+    if !rval.ptr.is_null() && RETURN_SLOT.with_borrow(|slot| slot.ptr == rval.ptr) {
+        RETURN_SLOT.with_borrow_mut(|slot| slot.result = Some(CallbackString::Utf16(units.into_owned())));
         rval.set(jsapi::JSVal::from_string(ptr::null()));
     } else {
         rval.set(jsapi::JSVal::from_string(intern_utf16(&units).as_ptr()));
@@ -372,7 +352,7 @@ pub fn set_utf16_string<'a>(
 }
 
 pub(crate) fn take_return_string() -> Option<CallbackString> {
-    RETURN_STRING.take()
+    RETURN_SLOT.with_borrow_mut(|slot| slot.result.take())
 }
 
 /// An output-only object needs a root until V8 takes the return value, not a
@@ -381,12 +361,15 @@ pub(crate) fn store_return_object(
     scope: &v8::PinScope,
     obj: v8::Local<v8::Object>,
 ) -> *mut jsapi::JSObject {
-    let current = RETURN_SLOT.get();
-    let slot = current.ptr;
-    if slot.is_null() || current.rooted_object {
+    let Some(slot) = RETURN_SLOT.with_borrow_mut(|current| {
+        if current.ptr.is_null() || current.rooted_object {
+            return None;
+        }
+        current.rooted_object = true;
+        Some(current.ptr)
+    }) else {
         return store_object(scope, obj);
-    }
-    RETURN_SLOT.set(ReturnSlot { rooted_object: true, ..current });
+    };
     OBJECT_MAP.with_borrow_mut(|map| {
         map.insert(slot as usize, ObjectRecord {
             object: v8::Global::new(scope, obj),
@@ -399,7 +382,7 @@ pub(crate) fn store_return_object(
 }
 
 pub fn new_dictionary(rval: jsapi::MutableHandleValue) -> *mut jsapi::JSObject {
-    if rval.ptr != RETURN_SLOT.get().ptr {
+    if RETURN_SLOT.with_borrow(|slot| rval.ptr != slot.ptr) {
         return js_new_object();
     }
     with_scope(|scope| store_return_object(scope, v8::Object::new(scope)))
@@ -1464,7 +1447,7 @@ pub fn sequence_to_jsval(values: Vec<jsapi::JSVal>) -> jsapi::JSVal {
 }
 
 pub(crate) fn set_sequence(mut rval: jsapi::MutableHandleValue, values: Vec<jsapi::JSVal>) {
-    let returning = !rval.ptr.is_null() && rval.ptr == RETURN_SLOT.get().ptr;
+    let returning = !rval.ptr.is_null() && RETURN_SLOT.with_borrow(|slot| rval.ptr == slot.ptr);
     rval.set(sequence_value(values, returning));
 }
 
@@ -2886,7 +2869,7 @@ fn write_property_by_name(
         throw_error(false, &format!("Cannot redefine property: {name}"));
     }
     written == Some(true) &&
-        (obj == RETURN_SLOT.get().ptr.cast() || set_property_side_table(obj, name, val))
+        (RETURN_SLOT.with_borrow(|slot| obj == slot.ptr.cast()) || set_property_side_table(obj, name, val))
 }
 
 /// Defines `name` on `obj` as a data property.
