@@ -8886,7 +8886,7 @@ class CallbackMethod(CallbackMember):
                                 needThisHandling)
 
     def getRvalDecl(self) -> str:
-        if self.usingOutparam:
+        if self.usingOutparam or self.retvalType.isUndefined():
             return ""
         else:
             return "rooted!(&in(cx) let mut rval = UndefinedValue());\n"
@@ -8910,7 +8910,10 @@ class CallbackMethod(CallbackMember):
         else:
             argv = "ptr::null_mut()"
             argc = "0"
-        suffix = "" if self.usingOutparam else ".handle_mut()"
+        result = "rval" if self.usingOutparam else "rval.handle_mut()"
+        if self.retvalType.isUndefined():
+            # Avoid rooting discarded JS objects in the V8 bridge.
+            result = "ptr::null_mut::<JSVal>()"
         return (f"{self.getCallableDecl()}"
                 f"rooted!(&in(cx) let rootedThis = {self.getThisObj()});\n"
                 f"let ok = {self.getCallGuard()}Call(\n"
@@ -8918,7 +8921,7 @@ class CallbackMethod(CallbackMember):
                 "    &HandleValueArray {\n"
                 f"        length_: {argc} as ::libc::size_t,\n"
                 f"        elements_: {argv}\n"
-                f"    }}, rval{suffix});\n"
+                f"    }}, {result});\n"
                 "maybe_resume_unwind();\n"
                 "if !ok {\n"
                 "    return Err(JSFailed);\n"
