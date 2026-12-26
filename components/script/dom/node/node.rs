@@ -485,13 +485,13 @@ impl Node {
             .union(NodeFlags::HAS_SNAPSHOT)
             .union(NodeFlags::HANDLED_SNAPSHOT);
 
+        // Detached light trees have no index, but disconnected shadow roots still do.
+        let was_indexed = root.is_in_a_document_tree() || root.is_in_a_shadow_tree();
         for node in root.traverse_preorder(ShadowIncluding::No) {
             node.set_flag(RESET_FLAGS | NodeFlags::IS_IN_SHADOW_TREE, false);
             node.clean_up_style_and_layout_data();
 
-            // Unregister the `id` and `name` attributes for this node. Note that they
-            // will be re-registered when added to the tree again.
-            if let Some(element) = node.downcast::<Element>() {
+            if was_indexed && let Some(element) = node.downcast::<Element>() {
                 element.unregister_current_id_and_name_attribute(cx);
             }
 

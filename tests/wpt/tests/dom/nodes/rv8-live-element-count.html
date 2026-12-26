@@ -59,6 +59,29 @@ test(t => {
   assert_array_equals(lengths(), [0, 0, 1, 1]);
 }, 'Both ancestor collections are live during connectedMoveCallback');
 
+test(t => {
+  const connected = document.body.appendChild(document.createElement('span'));
+  t.add_cleanup(() => connected.remove());
+  connected.id = 'move-duplicate';
+  connected.setAttribute('name', 'move-duplicate');
+  const matches = document.getElementsByName(connected.id);
+  const root = document.createElement('div');
+  const parent = root.appendChild(document.createElement('div'));
+  const duplicate = parent.appendChild(connected.cloneNode());
+  assert_equals(document.getElementById(connected.id), connected);
+  assert_array_equals([...matches], [connected]);
+  root.moveBefore(duplicate, null);
+  assert_equals(document.getElementById(connected.id), connected);
+  assert_array_equals([...matches], [connected]);
+
+  const shadow = root.attachShadow({mode: 'open'});
+  shadow.moveBefore(duplicate, null);
+  assert_equals(shadow.getElementById(connected.id), duplicate);
+  root.moveBefore(duplicate, null);
+  assert_equals(shadow.getElementById(connected.id), null);
+  assert_equals(document.getElementById(connected.id), connected);
+}, 'Detached moves preserve document lookups and clear the old shadow index');
+
 for (const [kind, make] of [
   ['Element', () => document.createElement('div')],
   ['Document', () => document.implementation.createDocument(null, '')],
