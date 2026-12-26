@@ -81,6 +81,9 @@ pub enum StringificationBehavior {
 // https://heycam.github.io/webidl/#es-DOMString
 impl FromJSValConvertible for DOMString {
     type Config = StringificationBehavior;
+    const FROM_SEQUENCE_STRING: Option<fn(js::v8_glue::CallbackString) -> Self> =
+        Some(Self::from_callback_string);
+
     unsafe fn from_jsval(
         _cx: *mut JSContext,
         value: HandleValue,

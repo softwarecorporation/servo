@@ -4942,6 +4942,10 @@ pub mod rust {
         }
         pub trait FromJSValConvertible: Sized {
             type Config;
+            /// Opt in only when a primitive string needs no coercion or configuration.
+            #[cfg(feature = "v8")]
+            const FROM_SEQUENCE_STRING: Option<fn(crate::v8_glue::CallbackString) -> Self> = None;
+
             unsafe fn from_jsval(
                 _cx: *mut jsapi::JSContext,
                 _val: super::HandleValue,

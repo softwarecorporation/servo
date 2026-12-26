@@ -1,8 +1,14 @@
 //! WebIDL sequence conversion: https://webidl.spec.whatwg.org/#es-sequence
 
-use crate::bindings_bridge::{jsval_to_v8, v8_to_jsval};
+use crate::bindings_bridge::{jsval_to_v8, owned_string, v8_to_jsval};
 use crate::conversions::{ConversionResult, FromJSValConvertible};
+use crate::v8_glue::CallbackString;
 use crate::{jsapi, v8, v8_glue};
+
+enum Item<T> {
+    Value(jsapi::JSVal),
+    String(CallbackString, fn(CallbackString) -> T),
+}
 
 // Keep only the iterator record alive between steps. Element conversion can
 // itself enter V8 (including for nested sequences), so release the scope first.
@@ -48,7 +54,7 @@ impl IteratorRecord {
         }))
     }
 
-    fn step(&self, scope: &v8::PinScope) -> Option<Option<jsapi::JSVal>> {
+    fn step<T: FromJSValConvertible>(&self, scope: &v8::PinScope) -> Option<Option<Item<T>>> {
         let iterator = v8::Local::new(scope, &self.iterator);
         let next = v8::Local::new(scope, &self.next);
         let result = next.call_as_function(scope, iterator.into(), &[])?;
@@ -60,7 +66,15 @@ impl IteratorRecord {
         if get(b"done")?.boolean_value(scope) {
             return Some(None);
         }
-        Some(Some(v8_to_jsval(scope, get(b"value")?)))
+        let value = get(b"value")?;
+        // Copy primitive strings before v8_to_jsval interns them for the thread.
+        // Run the target conversion outside the V8 scope, just like other items.
+        if let Some(convert) = T::FROM_SEQUENCE_STRING
+            && let Ok(s) = v8::Local::<v8::String>::try_from(value)
+        {
+            return Some(Some(Item::String(owned_string(scope, s), convert)));
+        }
+        Some(Some(Item::Value(v8_to_jsval(scope, value))))
     }
 }
 
@@ -89,12 +103,17 @@ where
         };
         let mut values = Vec::new();
         loop {
-            let Some(item) = checked(|scope| record.step(scope))? else {
+            let Some(item) = checked(|scope| record.step::<T>(scope))? else {
                 crate::error::throw_type_error(cx, c"Expected an iterator result object");
                 return Err(());
             };
-            let Some(item) = item else {
-                return Ok(ConversionResult::Success(values));
+            let item = match item {
+                None => return Ok(ConversionResult::Success(values)),
+                Some(Item::String(string, convert)) => {
+                    values.push(convert(string));
+                    continue;
+                },
+                Some(Item::Value(value)) => value,
             };
             let handle = unsafe { jsapi::HandleValue::from_marked_location(&item) };
             match unsafe { T::from_jsval(cx, handle, option.clone()) }? {

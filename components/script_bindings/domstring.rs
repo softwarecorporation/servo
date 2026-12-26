@@ -296,16 +296,20 @@ impl DOMString {
         }
     }
 
+    pub(crate) fn from_callback_string(string: v8_glue::CallbackString) -> Self {
+        match string {
+            v8_glue::CallbackString::Utf8(text) => text.into(),
+            v8_glue::CallbackString::Utf16(units) => Self::from_owned_units(units),
+        }
+    }
+
     /// Keep V8 strings in the bridge's interner until a caller needs UTF-8.
     pub fn from_js_string(
         cx: &mut JSContext,
         value: HandleValue,
     ) -> Result<DOMString, DOMStringErrorType> {
         if let Some(string) = v8_glue::take_setter_string(value) {
-            return Ok(match string {
-                v8_glue::CallbackString::Utf8(text) => text.into(),
-                v8_glue::CallbackString::Utf16(units) => Self::from_owned_units(units),
-            });
+            return Ok(Self::from_callback_string(string));
         }
         let handle = NonNull::new(unsafe { js::rust::ToString(cx, value) })
             .ok_or(DOMStringErrorType::JSConversionError)?;
@@ -1044,6 +1048,40 @@ mod tests {
 
     fn from_latin1(l1vec: Vec<u8>) -> DOMString {
         DOMString(RefCell::new(DOMStringType::Latin1Vec(l1vec)))
+    }
+
+    #[test]
+    fn sequence_owns_primitive_strings_without_replacing_surrogates() {
+        use std::ptr::null_mut;
+
+        use js::conversions::FromJSValConvertible;
+
+        use crate::conversions::StringificationBehavior;
+
+        v8_glue::create_dom_global(null_mut(), null_mut(), null_mut());
+        let input = v8_glue::evaluate_script_value(
+            r#"['é\0ÿ', '\ud800\0\udfff\ud83d\ude00', '界'.repeat(16384)]"#,
+        )
+        .unwrap();
+        // SAFETY: input outlives conversion; the V8 shim uses its thread-local context.
+        let values = unsafe {
+            Vec::<DOMString>::from_jsval(
+                null_mut(),
+                HandleValue::from_marked_location(&input),
+                StringificationBehavior::Default,
+            )
+        }
+        .unwrap()
+        .get_success_value()
+        .unwrap();
+        assert_eq!(values.len(), 3);
+        assert!(values.iter().all(|v| !matches!(*v.0.borrow(), DOMStringType::Interned(_))));
+        assert_eq!(values[0], "é\0ÿ");
+        assert_eq!(
+            &*values[1].wide_units().unwrap(),
+            &[0xd800, 0, 0xdfff, 0xd83d, 0xde00]
+        );
+        assert_eq!(&*values[2].wide_units().unwrap(), &[0x754c; 16384]);
     }
 
     #[test]

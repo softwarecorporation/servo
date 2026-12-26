@@ -116,6 +116,19 @@ pub(crate) fn jsval_to_v8<'s>(
     }
 }
 
+pub(crate) fn owned_string(
+    scope: &v8::PinScope,
+    s: v8::Local<v8::String>,
+) -> v8_glue::CallbackString {
+    if s.contains_only_onebyte() {
+        v8_glue::CallbackString::Utf8(s.to_rust_string_lossy(scope))
+    } else {
+        let mut units = vec![0; s.length()];
+        s.write_v2(scope, 0, &mut units, v8::WriteFlags::empty());
+        v8_glue::CallbackString::Utf16(units)
+    }
+}
+
 pub(crate) fn v8_to_jsval<'a, 'b>(
     scope: &v8::PinScope<'a, '_>,
     value: v8::Local<'b, v8::Value>,
@@ -656,17 +669,10 @@ fn invoke_native(
         let value = args.get(i as i32);
         if string_argument.map(usize::from) == Some(i) {
             if let Ok(s) = v8::Local::<v8::String>::try_from(value) {
-                let owned = if s.contains_only_onebyte() {
-                    v8_glue::CallbackString::Utf8(s.to_rust_string_lossy(scope))
-                } else {
-                    let mut units = vec![0; s.length()];
-                    s.write_v2(scope, 0, &mut units, v8::WriteFlags::empty());
-                    v8_glue::CallbackString::Utf16(units)
-                };
                 // Option<DOMString> checks for null or undefined before taking
                 // the owned string from this exact slot. Only strings get here.
                 vp[2 + i] = jsapi::JSVal::from_string(ptr::null());
-                setter_value = Some((i as u8, owned));
+                setter_value = Some((i as u8, owned_string(scope, s)));
                 continue;
             }
         }
