@@ -89,6 +89,10 @@ impl Keyframes {
                     PropertyDeclaration::Height(Size::LengthPercentage(value)) => !independent(&value.0),
                     PropertyDeclaration::LetterSpacing(LetterSpacing(Spacing::Value(value))) |
                     PropertyDeclaration::WordSpacing(WordSpacing(Spacing::Value(value))) |
+                    PropertyDeclaration::Top(Inset::LengthPercentage(value)) |
+                    PropertyDeclaration::Right(Inset::LengthPercentage(value)) |
+                    PropertyDeclaration::Bottom(Inset::LengthPercentage(value)) |
+                    PropertyDeclaration::Left(Inset::LengthPercentage(value)) |
                     PropertyDeclaration::MarginTop(Margin::LengthPercentage(value)) |
                     PropertyDeclaration::MarginRight(Margin::LengthPercentage(value)) |
                     PropertyDeclaration::MarginBottom(Margin::LengthPercentage(value)) |
@@ -226,7 +230,8 @@ impl SampledEffect {
             PropertyDeclarationId::Longhand(property) => PropertyDeclarationId::Longhand(property.to_physical(context.builder.writing_mode)),
             _ => id,
         };
-        let margin = matches!(physical, PropertyDeclarationId::Longhand(
+        let margin_or_inset = matches!(physical, PropertyDeclarationId::Longhand(
+            LonghandId::Top | LonghandId::Right | LonghandId::Bottom | LonghandId::Left |
             LonghandId::MarginTop | LonghandId::MarginBottom | LonghandId::MarginLeft | LonghandId::MarginRight
         ));
         let size_limit = matches!(physical, PropertyDeclarationId::Longhand(
@@ -235,7 +240,7 @@ impl SampledEffect {
         let edge = physical.as_longhand().is_some_and(|id| border_or_outline_geometry(id) || matches!(id,
             LonghandId::PaddingTop | LonghandId::PaddingRight | LonghandId::PaddingBottom | LonghandId::PaddingLeft
         ));
-        let geometry = margin || size_limit || edge || matches!(physical, PropertyDeclarationId::Longhand(
+        let geometry = margin_or_inset || size_limit || edge || matches!(physical, PropertyDeclarationId::Longhand(
             LonghandId::Width | LonghandId::Height | LonghandId::Clip | LonghandId::Transform |
             LonghandId::Perspective | LonghandId::PerspectiveOrigin |
             LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale
@@ -298,7 +303,7 @@ impl SampledEffect {
             match declaration {
                 PropertyDeclaration::CSSWideKeyword(keyword) if accepts_wide_keywords && matches!(keyword.keyword,
                     CSSWideKeyword::Initial | CSSWideKeyword::Inherit | CSSWideKeyword::Unset) => {},
-                PropertyDeclaration::WithVariables(_) if opacity || caret || margin || edge => {},
+                PropertyDeclaration::WithVariables(_) if opacity || caret || margin_or_inset || edge => {},
                 PropertyDeclaration::CSSWideKeyword(_) | PropertyDeclaration::WithVariables(_) => return None,
                 _ if edge || size_limit => {},
                 PropertyDeclaration::CaretColor(_) => {},
@@ -357,14 +362,11 @@ impl SampledEffect {
                 PropertyDeclaration::Top(inset)
                 | PropertyDeclaration::Right(inset)
                 | PropertyDeclaration::Bottom(inset)
-                | PropertyDeclaration::Left(inset) => {
-                    let Inset::LengthPercentage(value) = inset else {
-                        return None;
-                    };
-                    if !independent(value) {
-                        return None;
-                    }
-                },
+                | PropertyDeclaration::Left(inset)
+                | PropertyDeclaration::InsetInlineStart(inset)
+                | PropertyDeclaration::InsetInlineEnd(inset)
+                | PropertyDeclaration::InsetBlockStart(inset)
+                | PropertyDeclaration::InsetBlockEnd(inset) if matches!(inset, Inset::Auto | Inset::LengthPercentage(_)) => {},
                 PropertyDeclaration::MarginTop(margin)
                 | PropertyDeclaration::MarginInlineStart(margin)
                 | PropertyDeclaration::MarginInlineEnd(margin)
@@ -505,7 +507,7 @@ impl SampledEffect {
                 }
                 renderable(value)
             },
-            Err(()) if list || margin || size_limit || matches!(start,
+            Err(()) if list || margin_or_inset || size_limit || matches!(start,
                 AnimationValue::Transform(_) | AnimationValue::Perspective(_) |
                 AnimationValue::Custom(_) | AnimationValue::Clip(_) | AnimationValue::LineHeight(_) |
                 AnimationValue::Width(_) | AnimationValue::Height(_) |
