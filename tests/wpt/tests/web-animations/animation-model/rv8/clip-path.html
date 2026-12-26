@@ -1,0 +1,28 @@
+<!doctype html>
+<title>Seeking a clip-path animation updates the hit region</title>
+<link rel="help" href="https://drafts.csswg.org/web-animations-1/#setting-the-current-time-of-an-animation">
+<link rel="help" href="https://drafts.fxtf.org/css-masking-1/#the-clip-path">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/web-animations/testcommon.js"></script>
+<body>
+<script>
+test(t => {
+  const target = createDiv(t);
+  target.style.cssText = 'position:absolute; left:0; top:0; width:100px; height:100px; clip-path:inset(3px)';
+  const animation = target.animate({clipPath: ['inset(0px)', 'inset(40px)']}, 1000);
+  t.add_cleanup(() => animation.cancel());
+  animation.pause();
+  const style = getComputedStyle(target);
+  animation.currentTime = 250;
+  assert_equals(style.clipPath, 'inset(10px)', 'quarter');
+  assert_equals(document.elementFromPoint(15, 50), target, 'inside the first clip');
+  animation.currentTime = 750;
+  assert_equals(style.clipPath, 'inset(30px)', 'three quarters');
+  assert_not_equals(document.elementFromPoint(15, 50), target, 'outside the smaller clip');
+  assert_equals(document.elementFromPoint(50, 50), target, 'center stays inside');
+  animation.cancel();
+  assert_equals(style.clipPath, 'inset(3px)', 'underlying clip');
+  assert_equals(document.elementFromPoint(15, 50), target, 'inside after cancellation');
+}, 'Seeking a paused clip-path effect changes both computed style and hit testing');
+</script>
