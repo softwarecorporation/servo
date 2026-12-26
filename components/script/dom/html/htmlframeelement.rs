@@ -8,7 +8,7 @@ use js::rust::HandleObject;
 use script_bindings::codegen::GenericBindings::HTMLFrameElementBinding::HTMLFrameElement_Binding::HTMLFrameElementMethods;
 
 use crate::dom::bindings::root::DomRoot;
-use crate::dom::bindings::str::USVString;
+use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::document::Document;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::Node;
@@ -48,6 +48,22 @@ impl HTMLFrameElement {
 }
 
 impl HTMLFrameElementMethods<crate::DomTypeHolder> for HTMLFrameElement {
+    // https://html.spec.whatwg.org/multipage/obsolete.html#htmlframeelement
+    make_getter!(Name, "name");
+    make_atomic_setter!(cx, SetName, "name");
+    make_getter!(Scrolling, "scrolling");
+    make_setter!(SetScrolling, "scrolling");
+    make_url_getter!(Src, "src");
+    make_url_setter!(SetSrc, "src");
+    make_getter!(FrameBorder, "frameborder");
+    make_setter!(SetFrameBorder, "frameborder");
+    make_bool_getter!(NoResize, "noresize");
+    make_bool_setter!(SetNoResize, "noresize");
+    make_getter!(MarginHeight, "marginheight");
+    make_setter!(SetMarginHeight, "marginheight");
+    make_getter!(MarginWidth, "marginwidth");
+    make_setter!(SetMarginWidth, "marginwidth");
+
     // https://html.spec.whatwg.org/multipage/#dom-frame-longdesc
     make_url_getter!(LongDesc, "longdesc");
 

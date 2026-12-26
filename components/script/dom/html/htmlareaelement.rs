@@ -375,6 +375,10 @@ impl HTMLAreaElementMethods<crate::DomTypeHolder> for HTMLAreaElement {
     make_setter!(SetShape, "shape");
     make_getter!(Download, "download");
     make_setter!(SetDownload, "download");
+    make_getter!(Hreflang, "hreflang");
+    make_setter!(SetHreflang, "hreflang");
+    make_getter!(Type, "type");
+    make_setter!(SetType, "type");
 
     make_getter!(Ping, "ping", USVString);
     make_url_setter!(SetPing, "ping");

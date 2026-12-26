@@ -18,7 +18,8 @@ interface HTMLAreaElement : HTMLElement {
              attribute DOMString rel;
   [SameObject, PutForwards=value] readonly attribute DOMTokenList relList;
   [CEReactions] attribute DOMString referrerPolicy;
-  // hreflang and type are not reflected
+  [CEReactions] attribute DOMString hreflang;
+  [CEReactions] attribute DOMString type;
 };
 HTMLAreaElement includes HTMLHyperlinkElementUtils;
 
