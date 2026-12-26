@@ -6142,12 +6142,14 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     ) -> Fallible<DomRoot<Element>> {
         // Step 1. If localName is not a valid element local name,
         //      then throw an "InvalidCharacterError" DOMException.
-        if !is_valid_element_local_name(&local_name.str()) {
+        if !local_name.with_str_reference(is_valid_element_local_name) {
             debug!("Not a valid element name");
             return Err(Error::InvalidCharacter(None));
         }
 
-        if self.is_html_document {
+        if self.is_html_document &&
+            local_name.encoded_bytes().bytes().iter().any(u8::is_ascii_uppercase)
+        {
             local_name.make_ascii_lowercase();
         }
 
