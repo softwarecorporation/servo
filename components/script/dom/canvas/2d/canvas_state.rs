@@ -1581,18 +1581,13 @@ impl CanvasState {
         let runs = self.build_unshaped_text_runs(font_context, &text, &font_group);
 
         let mut total_advance = 0.0;
-        let shaped_runs: Vec<_> = runs
+        let bounding_box = runs
             .into_iter()
             .filter_map(|unshaped_text_run| {
                 let text_run = unshaped_text_run.into_shaped_text_run(total_advance)?;
                 total_advance += text_run.advance;
-                Some(text_run)
+                Some(text_run.bounds)
             })
-            .collect();
-
-        let bounding_box = shaped_runs
-            .iter()
-            .map(|text_run| text_run.bounds)
             .reduce(|a, b| a.union(&b))
             .unwrap_or_default();
 
