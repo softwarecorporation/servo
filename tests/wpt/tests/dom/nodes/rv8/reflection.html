@@ -1,0 +1,86 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>DOMString reflection and parsed attribute updates</title>
+<link rel=help href="https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflect">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+const high = 'a\ud800', low = 'a\udc00', ns = 'urn:test';
+for (const [name, prop] of [['title', 'title'], ['id', 'id'], ['class', 'className'], ['name', 'name']]) {
+  test(() => {
+    const el = document.createElement('form');
+    el.setAttributeNS(null, name, high);
+    const attr = el.attributes.getNamedItemNS(null, name);
+    const observer = new MutationObserver(() => {});
+    observer.observe(el, {attributeOldValue: true});
+    const first = el[prop];
+    el[prop] = low;
+    const second = [el[prop], attr.value, el.getAttributeNS(null, name)];
+    el[prop] = 'ok';
+    assert_equals(el.attributes.getNamedItem(name), attr);
+    assert_equals(attr.value, 'ok');
+    assert_equals(first, high);
+    assert_array_equals(second, [low, low, low]);
+    assert_array_equals(observer.takeRecords().map(r => r.oldValue), [high, low]);
+  }, `${prop} reflects the same Attr and preserves mutation snapshots`);
+
+  test(() => {
+    const el = document.createElement('form');
+    el.setAttributeNS(ns, 'p:' + name, 'foreign');
+    el.setAttributeNS('', name, 'initial');
+    const attr = el.getAttributeNodeNS(null, name);
+    el[prop] = 'current';
+    assert_equals(el.getAttributeNS(ns, name), 'foreign');
+    assert_equals(el.getAttributeNodeNS(null, name), attr);
+    assert_equals(attr.value, 'current');
+    assert_equals(el.attributes.length, 2);
+  }, `${prop} updates only the null-namespace attribute`);
+}
+
+test(() => {
+  const el = document.createElement('div');
+  const list = el.classList;
+  el.className = 'one  two one';
+  const attr = el.getAttributeNode('class');
+  assert_equals(list.length, 2);
+  assert_true(list.contains('two'));
+  list.remove('one');
+  list.add('three');
+  assert_equals(attr.value, 'two three');
+  list.value = 'four';
+  assert_equals(el.className, 'four');
+  assert_false(list.contains('two'));
+}, 'Token mutations update the exposed class attribute');
+
+test(() => {
+  const el = document.createElement('div');
+  el.classList.value = 'one ' + high;
+  assert_true(el.classList.contains('one'));
+  assert_equals(el.className, 'one ' + high);
+  el.className = low;
+  assert_equals(el.classList.value, low);
+  el.classList.value = 'plain';
+  assert_equals(el.getAttribute('class'), 'plain');
+}, 'classList.value and className share exact serialized values');
+
+test(t => {
+  const el = document.body.appendChild(document.createElement('form'));
+  t.add_cleanup(() => el.remove());
+  const named = document.getElementsByName('old-name');
+  el.name = 'old-name';
+  el.id = 'old-id';
+  assert_equals(named[0], el);
+  assert_equals(document.getElementById('old-id'), el);
+  el.name = high;
+  el.id = low;
+  assert_equals(named.length, 0);
+  assert_equals(document.getElementById('old-id'), null);
+  el.name = 'new-name';
+  el.id = 'new-id';
+  assert_equals(document.getElementsByName('new-name')[0], el);
+  assert_equals(document.getElementById('new-id'), el);
+  el.removeAttribute('id');
+  assert_equals(document.getElementById('new-id'), null);
+}, 'Name and ID lookups update across reflected writes and removal');
+</script>

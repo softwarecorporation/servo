@@ -1,0 +1,62 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Attribute attachment preserves DOMString code units</title>
+<link rel=help href="https://dom.spec.whatwg.org/#concept-element-attributes-set">
+<link rel=help href="https://dom.spec.whatwg.org/#concept-node-clone">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+const high = '\ud800', low = '\udc00';
+
+test(() => {
+  const el = document.createElement('div');
+  const attr = document.createAttribute('title');
+  attr.value = high;
+  const before = attr.value;
+  el.setAttributeNode(attr);
+  assert_equals(el.removeAttributeNode(attr), attr);
+  assert_equals(attr.value, before);
+}, 'Attaching and removing an Attr without writing does not change its value');
+
+test(() => {
+  const el = document.createElement('div');
+  const attr = document.createAttribute('x');
+  attr.value = low;
+  const copy = attr.cloneNode();
+  el.setAttributeNode(attr);
+  assert_equals(el.cloneNode().getAttribute('x'), copy.value);
+}, 'Element cloning agrees with cloning the Attr before attachment');
+
+test(() => {
+  const el = document.createElement('div');
+  const observer = new MutationObserver(() => {});
+  observer.observe(el, {attributeOldValue: true});
+  el.setAttribute('id', high);
+  const attr = el.getAttributeNode('id');
+  el.setAttribute('id', high);
+  attr.value = low;
+  assert_equals(el.getAttributeNS(null, 'id'), low);
+  el.setAttributeNS(null, 'id', '\ufffd');
+  assert_equals(attr.value, '\ufffd');
+  assert_array_equals(observer.takeRecords().map(r => r.oldValue), [null, high, high, low]);
+}, 'Repeated and live writes preserve exact old values until a scalar overwrite');
+
+test(() => {
+  const el = document.createElement('div');
+  const ns = 'http://www.w3.org/1999/xlink';
+  el.setAttributeNS(ns, 'xlink:href', high);
+  const attr = el.getAttributeNodeNS(ns, 'href');
+  assert_equals(el.getAttribute('xlink:href'), high);
+  el.setAttribute('xlink:href', low);
+  assert_equals(el.getAttributeNode('xlink:href'), attr);
+  assert_equals(el.getAttributeNS(ns, 'href'), low);
+}, 'Qualified writes preserve code units on an existing XLink attribute');
+
+test(() => {
+  const el = document.createElement('div');
+  el.setAttribute('tabindex', '7' + high);
+  assert_equals(el.tabIndex, 7);
+  el.tabIndex = 4;
+  assert_equals(el.getAttribute('tabindex'), '4');
+}, 'Parsing a numeric attribute and replacing it via IDL still work');
+</script>
