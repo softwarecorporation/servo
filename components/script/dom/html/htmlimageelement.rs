@@ -1267,11 +1267,13 @@ impl HTMLImageElement {
         };
 
         match cache_result {
-            ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable { .. }) => {
-                self.finish_reacting_to_environment_change(
+            ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable { image, url }) => {
+                self.process_image_response_for_environment_change(
+                    ImageResponse::Loaded(image, url),
                     selected_source,
                     generation,
                     selected_pixel_density,
+                    cx,
                 );
             },
             ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(m, id)) => {
