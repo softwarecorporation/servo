@@ -2242,8 +2242,15 @@ fn create_element_for_token(
         *registry_state.pending_attributes.borrow_mut() = attrs;
     } else {
         element.attrs().reserve_for_parser(attrs.len());
-        for attr in attrs {
-            element.set_attribute_from_parser(cx, attr.name, attr.value);
+        // html5ever already dropped duplicate HTML attributes. Keep checking
+        // foreign names, XML and elements that could run a constructor.
+        let unique = attrs.len() > 1 && !has_definition && element.html_element_in_html_document();
+        for (index, attr) in attrs.into_iter().enumerate() {
+            if unique && element.attrs().borrow().len() == index {
+                element.append_attribute_from_parser(cx, attr.name, attr.value);
+            } else {
+                element.set_attribute_from_parser(cx, attr.name, attr.value);
+            }
         }
     }
 

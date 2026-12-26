@@ -2462,7 +2462,15 @@ impl Element {
         {
             return;
         }
+        self.append_attribute_from_parser(cx, qname, value);
+    }
 
+    pub(crate) fn append_attribute_from_parser(
+        &self,
+        cx: &mut JSContext,
+        qname: QualName,
+        value: DOMString,
+    ) {
         // html5ever supplies an empty prefix for the default xmlns declaration.
         let prefix = qname.prefix.filter(|prefix| !prefix.is_empty());
         let name = match prefix {
