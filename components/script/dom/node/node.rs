@@ -741,13 +741,6 @@ impl Node {
         self.ensure_rare_data().mutation_observers.push(observer);
     }
 
-    /// Removes the mutation observer for a given node.
-    pub(crate) fn remove_mutation_observer(&self, observer: &MutationObserver) {
-        self.ensure_rare_data()
-            .mutation_observers
-            .retain(|reg_obs| &*reg_obs.observer != observer)
-    }
-
     /// Dumps the subtree rooted at this node, for debugging.
     pub(crate) fn dump(&self) {
         self.dump_indent(0);

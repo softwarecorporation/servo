@@ -105,7 +105,7 @@ impl MutationObserver {
     // https://dom.spec.whatwg.org/#concept-node-remove step 15
     pub(crate) fn register_transients(parent: &Node, removed: &Node) {
         let observers = ScriptThread::mutation_observers();
-        if observers.registrations.get() == 0 {
+        if observers.subtree_registrations.get() == 0 {
             return;
         }
         let mut added = false;
@@ -186,7 +186,15 @@ impl MutationObserver {
         // Step 2 Let nodes be the inclusive ancestors of target.
         // Step 3 For each node in nodes ...
         let cx = GlobalScope::get_cx();
-        for node in target.inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No) {
+        let limit = if mutation_observers.subtree_registrations.get() == 0 {
+            1
+        } else {
+            usize::MAX
+        };
+        for node in target
+            .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No)
+            .take(limit)
+        {
             let Some(registered) = node.registered_mutation_observers() else {
                 continue;
             };
@@ -381,12 +389,13 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
 
         // Step 7
         let attribute_filter = options.attributeFilter.clone().map(Rc::new);
-        let add_new_observer = {
-            let mut replaced = false;
+        let previous_subtree = {
+            let mut previous = None;
             for registered in &mut *target.registered_mutation_observers_mut() {
                 if registered.transient_source.is_some() || registered.observer != self {
                     continue;
                 }
+                previous = Some(registered.options.subtree);
                 registered.options.attribute_old_value = attribute_old_value;
                 registered.options.attributes = attributes;
                 registered.options.character_data = character_data;
@@ -397,13 +406,13 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
                     .options
                     .attribute_filter
                     .clone_from(&attribute_filter);
-                replaced = true;
             }
-            !replaced
+            previous
         };
 
         // Step 8
-        if add_new_observer {
+        let observers = ScriptThread::mutation_observers();
+        if previous_subtree.is_none() {
             target.add_mutation_observer(RegisteredObserver {
                 observer: Dom::from_ref(self),
                 transient_source: None,
@@ -419,13 +428,14 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
             });
 
             self.node_list.borrow_mut().push(Dom::from_ref(target));
-            let observers = ScriptThread::mutation_observers();
             observers.registrations.set(observers.registrations.get() + 1);
         } else {
             // Only a replaced registration can have transients. Release the target's
             // registration borrow first: it may itself carry another source's transient.
             self.clear_transients(Some(target));
         }
+        let count = &observers.subtree_registrations;
+        count.set(count.get() - usize::from(previous_subtree == Some(true)) + usize::from(subtree));
 
         Ok(())
     }
@@ -449,8 +459,17 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
         let mut nodes = self.node_list.borrow_mut();
         let observers = ScriptThread::mutation_observers();
         observers.registrations.set(observers.registrations.get() - nodes.len());
+        let count = &observers.subtree_registrations;
         for node in nodes.iter() {
-            node.remove_mutation_observer(self);
+            node.registered_mutation_observers_mut().retain(|entry| {
+                if entry.observer != self {
+                    return true;
+                }
+                if entry.options.subtree {
+                    count.set(count.get() - 1);
+                }
+                false
+            });
         }
         nodes.clear();
 
