@@ -619,9 +619,7 @@ impl FetchResponseListener for FetchContext {
         let response_object = self.response_object.root();
         let mut realm = enter_auto_realm(cx, &*response_object);
         let cx = &mut realm.current_realm();
-        if let Err(ref error) = response &&
-            *error == NetworkError::DecompressionError
-        {
+        if response.is_err() {
             response_object.error_stream(cx, Error::Type(c"Network error occurred".to_owned()));
         }
         response_object.finish(cx);

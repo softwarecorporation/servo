@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::iter::FromIterator;
 use std::sync::Arc as StdArc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 use async_recursion::async_recursion;
@@ -1797,7 +1798,10 @@ async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut 
             }
         }
     }
-    // Set done_chan back to None, it's cache-related usefulness ends here.
+    // Failure can also race the cache lookup before it registers a waiter.
+    if let Some(cached) = response && cached.aborted.load(Ordering::Acquire) {
+        *cached = Response::network_error(NetworkError::LoadCancelled);
+    }
     *done_chan = None;
 }
 
@@ -2189,7 +2193,7 @@ async fn http_network_fetch(
     let timing_ptr3 = context.timing.clone();
     let devtools_request = request.clone();
     let url1 = devtools_request.url();
-    let url2 = url1.clone();
+    let aborted = response.aborted.clone();
 
     let status = response.status.clone();
     let headers = response.headers.clone();
@@ -2197,14 +2201,15 @@ async fn http_network_fetch(
 
     spawn_task(
         res.into_body()
+            .map_err(|error| {
+                Data::Error(match error.kind() {
+                    std::io::ErrorKind::InvalidData => NetworkError::DecompressionError,
+                    _ => NetworkError::HttpError(error.to_string()),
+                })
+            })
             .try_fold(res_body, move |res_body, chunk| {
                 if cancellation_listener.cancelled() {
-                    *res_body.lock() = ResponseBody::Done(vec![]);
-                    let _ = done_sender.send(Data::Cancelled);
-                    return future::ready(Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "Fetch aborted",
-                    )));
+                    return future::ready(Err(Data::Cancelled));
                 }
                 if let ResponseBody::Receiving(ref mut body) = *res_body.lock() {
                     let bytes = chunk;
@@ -2234,23 +2239,12 @@ async fn http_network_fetch(
                 let _ = done_sender2.send(Data::Done);
                 future::ready(Ok(()))
             })
-            .map_err(move |error| {
-                if let std::io::ErrorKind::InvalidData = error.kind() {
-                    debug!("Content decompression error for {:?}", url2);
-                    let _ = done_sender3.send(Data::Error(NetworkError::DecompressionError));
-                    let mut body = res_body2.lock();
-
-                    *body = ResponseBody::Done(vec![]);
-                }
-                debug!("finished response for {:?}", url2);
-                let mut body = res_body2.lock();
-                let completed_body = match *body {
-                    ResponseBody::Receiving(ref mut body) => std::mem::take(body),
-                    _ => vec![],
-                };
-                *body = ResponseBody::Done(completed_body);
+            .map_err(move |terminal| {
+                // The cache shares both fields. Invalidate before exposing an empty body.
+                aborted.store(true, Ordering::Release);
+                *res_body2.lock() = ResponseBody::Empty;
                 timing_ptr3.set_attribute(ResourceAttribute::ResponseEnd);
-                let _ = done_sender3.send(Data::Done);
+                let _ = done_sender3.send(terminal);
             }),
     );
 
