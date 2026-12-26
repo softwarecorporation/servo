@@ -58,14 +58,13 @@ impl DOMTokenList {
     }
 
     fn check_token_exceptions(&self, token: &DOMString) -> Fallible<Atom> {
-        let token = token.str();
-        match &*token {
+        token.with_str_reference(|slice| match slice {
             "" => Err(Error::Syntax(None)),
             slice if slice.find(HTML_SPACE_CHARACTERS).is_some() => {
                 Err(Error::InvalidCharacter(None))
             },
             slice => Ok(Atom::from(slice)),
-        }
+        })
     }
 
     /// <https://dom.spec.whatwg.org/#concept-dtl-update>

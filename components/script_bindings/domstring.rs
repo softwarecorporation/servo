@@ -682,7 +682,7 @@ impl DOMString {
 
     /// Call the callback with a `&str` reference of the string stored in this [`DOMString`]. Note
     /// that if the [`DOMString`] cannot be interpreted as a Rust string a conversion will be done.
-    fn with_str_reference<Result>(&self, callback: fn(&str) -> Result) -> Result {
+    pub fn with_str_reference<Result>(&self, callback: fn(&str) -> Result) -> Result {
         match self.encoded_bytes() {
             // If the Latin1 string is all ASCII bytes, then it is safe to interpret it as UTF-8.
             EncodedBytes::Latin1(latin1_bytes) => {
