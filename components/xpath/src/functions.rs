@@ -217,7 +217,7 @@ impl CoreFunction {
                     extend_result_with_matching_nodes(cx, &argument.convert_to_string())
                 }
 
-                result.sort();
+                result.sort_and_deduplicate();
                 Ok(Value::NodeSet(result))
             },
             CoreFunction::LocalName(expr_opt) => {

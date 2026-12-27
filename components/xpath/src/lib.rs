@@ -124,12 +124,7 @@ pub fn evaluate_parsed_xpath<D: Dom>(
 ) -> Result<Value<D::Node>, Error> {
     let context = EvaluationCtx::<D>::new(context_node);
     match expr.evaluate(cx, &context) {
-        Ok(mut value) => {
-            if let Value::NodeSet(node_set) = &mut value {
-                node_set.deduplicate();
-                node_set.sort();
-            }
-
+        Ok(value) => {
             log::debug!("Evaluated XPath: {value:?}");
             Ok(value)
         },

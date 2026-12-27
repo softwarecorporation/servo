@@ -4,7 +4,6 @@
 
 use std::borrow::ToOwned;
 use std::collections::HashSet;
-use std::mem;
 
 use crate::Node;
 
@@ -47,14 +46,17 @@ impl<N: Node> NodeSet<N> {
         self.nodes.push(node);
     }
 
-    pub(crate) fn extend<I>(&mut self, iter: I)
-    where
-        I: IntoIterator<Item = N>,
-    {
-        self.nodes.extend(iter);
+    pub(crate) fn extend(&mut self, other: Self) {
+        if self.is_empty() {
+            *self = other;
+        } else if !other.is_empty() {
+            // Even individually ordered steps can overlap or interleave.
+            self.is_sorted = false;
+            self.nodes.extend(other.nodes);
+        }
     }
 
-    /// Whether this set is known to be sorted in tree order.
+    /// Whether this set is known to be in strict tree order, without duplicates.
     ///
     /// This method is pessimistic and will never look at the elements in the set.
     /// As such, it *may* return `false` even if the set happens to be sorted.
@@ -66,19 +68,19 @@ impl<N: Node> NodeSet<N> {
     pub(crate) fn assume_sorted(&mut self) {
         debug_assert!(
             self.nodes
-                .is_sorted_by(|a, b| a.compare_tree_order(b).is_le())
+                .is_sorted_by(|a, b| a.compare_tree_order(b).is_lt())
         );
         self.is_sorted = true;
     }
 
-    pub(crate) fn sort(&mut self) {
+    pub(crate) fn sort_and_deduplicate(&mut self) {
         if self.is_sorted() {
             return;
         }
 
-        // Using sort_unstable_by here is fine because duplicates won't appear in the final
-        // result anyways.
         self.nodes.sort_unstable_by(|a, b| a.compare_tree_order(b));
+        self.nodes.dedup_by_key(|node| node.to_opaque());
+        self.is_sorted = true;
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &N> {
@@ -96,17 +98,6 @@ impl<N: Node> NodeSet<N> {
         self.iter().min_by(|a, b| a.compare_tree_order(b)).cloned()
     }
 
-    pub(crate) fn deduplicate(&mut self) {
-        let mut seen = HashSet::new();
-        self.nodes = mem::take(&mut self.nodes)
-            .into_iter()
-            .filter_map(|node| {
-                let opaque = node.to_opaque();
-                seen.insert(opaque).then_some(node)
-            })
-            .collect();
-    }
-
     /// Retains only the elements specified by the predicate.
     ///
     /// In other words, remove all elements `e` for which `f(&e)` returns `false`.
@@ -120,7 +111,7 @@ impl<N: Node> NodeSet<N> {
     }
 
     pub(crate) fn reverse(&mut self) {
-        self.nodes = mem::take(&mut self.nodes).into_iter().rev().collect();
+        self.nodes.reverse();
     }
 }
 

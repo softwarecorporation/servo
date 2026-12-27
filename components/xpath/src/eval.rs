@@ -76,14 +76,9 @@ impl Expression {
                         (left_value.convert_to_number() % right_value.convert_to_number()).into()
                     },
                     BinaryOperator::Union => {
-                        let as_nodes = |cx: &mut D::Context, e: &Expression| {
-                            e.evaluate(cx, context).and_then(try_extract_nodeset)
-                        };
-                        let mut left_nodes = as_nodes(cx, left)?;
-                        let right_nodes = as_nodes(cx, right)?;
-
-                        left_nodes.extend(right_nodes);
-                        left_nodes.sort();
+                        let mut left_nodes = try_extract_nodeset(left_value)?;
+                        left_nodes.extend(try_extract_nodeset(right_value)?);
+                        left_nodes.sort_and_deduplicate();
                         Value::NodeSet(left_nodes)
                     },
                     _ => unreachable!("And/Or were handled above"),
@@ -162,6 +157,9 @@ impl PathExpression {
                     },
                 }
             }
+            // Axis predicates run per context node. A following step or grouped
+            // predicate must see the union of those results, not a concatenation.
+            next_nodes.sort_and_deduplicate();
             current_nodes = next_nodes;
         }
 
