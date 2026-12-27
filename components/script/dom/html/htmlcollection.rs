@@ -23,6 +23,7 @@ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::{HashMapTracedValues, JSTraceable};
 use crate::dom::element::Element;
+use crate::dom::html::htmltablecellelement::HTMLTableCellElement;
 use crate::dom::html::htmltablerowelement::HTMLTableRowElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
@@ -286,11 +287,37 @@ impl HTMLCollection {
 
     /// Only for a table or section's rows collection containing this row.
     pub(super) fn row_index(&self, no_gc: &NoGC, row: &HTMLTableRowElement) -> i32 {
-        self.validate_cache();
         let target = row.upcast::<Element>();
+        self.table_index(no_gc, target, || {
+            self.elements_iter(no_gc)
+                .position(|element| (&element as &Element) == target)
+        })
+    }
+
+    /// Only for the parent row's cells collection.
+    pub(super) fn cell_index(&self, no_gc: &NoGC, cell: &HTMLTableCellElement) -> i32 {
+        self.table_index(no_gc, cell.upcast(), || {
+            // Count direct siblings without descending into cell contents.
+            let index = cell
+                .upcast::<Node>()
+                .inclusively_preceding_siblings_unrooted(no_gc)
+                .skip(1)
+                .filter(|node| node.is::<HTMLTableCellElement>())
+                .count();
+            Some(index)
+        })
+    }
+
+    fn table_index(
+        &self,
+        no_gc: &NoGC,
+        target: &Element,
+        fallback: impl FnOnce() -> Option<usize>,
+    ) -> i32 {
+        self.validate_cache();
         // Adjacent sibling rows stay adjacent in table order. Never skip a
         // section between direct rows: its body rows may intervene.
-        let node = row.upcast::<Node>();
+        let node = target.upcast::<Node>();
         let cursors = || {
             self.cursor_elements
                 .iter()
@@ -326,11 +353,7 @@ impl HTMLCollection {
                 .find(|(element, _)| following.as_ref() == Some(element))
                 .and_then(|(_, position)| position.checked_sub(1));
         }
-        let Some(index) = adjacent.or_else(|| {
-            self.elements_iter(no_gc)
-                .position(|element| (&element as &Element) == target)
-                .map(|i| i as u32)
-        }) else {
+        let Some(index) = adjacent.or_else(|| fallback().map(|i| i as u32)) else {
             return -1;
         };
         let _ = self.set_cached_cursor(index, Some(DomRoot::from_ref(target)));

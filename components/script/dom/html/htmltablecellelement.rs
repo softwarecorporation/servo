@@ -9,6 +9,7 @@ use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 use style::color::AbsoluteColor;
 
 use crate::dom::bindings::codegen::Bindings::HTMLTableCellElementBinding::HTMLTableCellElementMethods;
+use crate::dom::bindings::codegen::Bindings::HTMLTableRowElementBinding::HTMLTableRowElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, LayoutDom};
@@ -141,20 +142,20 @@ impl HTMLTableCellElementMethods<crate::DomTypeHolder> for HTMLTableCellElement 
     make_nonzero_dimension_setter!(SetWidth, "width");
 
     /// <https://html.spec.whatwg.org/multipage/#dom-tdth-cellindex>
-    fn CellIndex(&self) -> i32 {
-        let self_node = self.upcast::<Node>();
-
-        let parent_children = match self_node.GetParentNode() {
-            Some(ref parent_node) if parent_node.is::<HTMLTableRowElement>() => {
-                parent_node.children()
-            },
-            _ => return -1,
+    fn CellIndex(&self, cx: &mut js::context::JSContext) -> i32 {
+        let node = self.upcast::<Node>();
+        let Some(parent) = node.GetParentNode() else {
+            return -1;
         };
-
-        parent_children
-            .filter(|c| c.is::<HTMLTableCellElement>())
-            .position(|c| &*c == self_node)
-            .map_or(-1, |p| p as i32)
+        let Some(row) = parent.downcast::<HTMLTableRowElement>() else {
+            return -1;
+        };
+        // The first child needs no collection, even on a cold row.
+        if node.get_previous_sibling_unrooted(cx.no_gc()).is_none() {
+            return 0;
+        }
+        let cells = row.Cells(cx);
+        cells.cell_index(cx.no_gc(), self)
     }
 }
 
