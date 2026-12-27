@@ -157,10 +157,18 @@ pub fn write(
                 if buffer.was_detached() || !buffer.is_detachable() || buffer.is_immutable() {
                     return None;
                 }
-                // Keep resizable limits and length-tracking views in V8's wire format.
-                if !buffer.is_resizable_by_user_javascript()
-                    && !matches!(destination, Destination::Stored)
-                {
+                // V8 retains the resize limit in the backing store and view flags in
+                // the graph. Worker byte chunks cannot preserve the resize limit.
+                let resizable = buffer.is_resizable_by_user_javascript();
+                let out_of_line = match destination {
+                    // Preserve the wire serializer's length check for resizable buffers.
+                    Destination::NativeReturn(_) => {
+                        !resizable || u32::try_from(buffer.byte_length()).is_ok()
+                    },
+                    Destination::Worker(_) => !resizable,
+                    Destination::Stored => false,
+                };
+                if out_of_line {
                     match destination {
                         Destination::NativeReturn(stores) => stores.push(buffer.get_backing_store()),
                         Destination::Worker(chunks) => {
