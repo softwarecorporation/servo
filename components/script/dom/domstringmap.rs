@@ -41,7 +41,7 @@ fn to_camel_case(name: &str) -> Option<DOMString> {
     // in the name that is followed by an ASCII lower alpha, remove the
     // U+002D HYPHEN-MINUS character (-) and replace the character that followed
     // it by the same character converted to ASCII uppercase.
-    let mut result = String::with_capacity(name.len().saturating_sub(DATA_PREFIX.len()));
+    let mut result = String::with_capacity(name.len());
     let mut name_chars = name.chars().peekable();
     while let Some(curr_char) = name_chars.next() {
         // Note that we first need to peek, since we shouldn't advance the iterator twice
@@ -71,43 +71,22 @@ fn to_camel_case(name: &str) -> Option<DOMString> {
 
 /// <https://html.spec.whatwg.org/multipage/#dom-domstringmap-setitem>
 /// and <https://html.spec.whatwg.org/multipage/#dom-domstringmap-removeitem>
-fn to_snake_case(name: &DOMString, should_throw: bool) -> Option<String> {
+fn to_snake_case(name: &DOMString) -> Option<String> {
     let name = name.str();
     let mut result = String::with_capacity(DATA_PREFIX.len() + name.len());
     // > Insert the string data- at the front of name.
     result.push_str(DATA_PREFIX);
-    let mut name_chars = name.chars();
-    while let Some(curr_char) = name_chars.next() {
-        if curr_char == DATA_HYPHEN_SEPARATOR {
-            result.push(curr_char);
-
-            if let Some(next_char) = name_chars.next() {
-                // Only relevant for https://html.spec.whatwg.org/multipage/#dom-domstringmap-setitem
-                //
-                // > If name contains a U+002D HYPHEN-MINUS character (-) followed by an ASCII lower alpha,
-                // > then throw a "SyntaxError" DOMException.
-                if next_char.is_ascii_lowercase() {
-                    if should_throw {
-                        return None;
-                    }
-                    result.push(next_char);
-                } else {
-                    // > For each ASCII upper alpha in name, insert a U+002D HYPHEN-MINUS character (-) before the character
-                    // > and replace the character with the same character converted to ASCII lowercase.
-                    result.push(DATA_HYPHEN_SEPARATOR);
-                    result.push(next_char.to_ascii_lowercase());
-                }
-            }
-        } else {
-            // > For each ASCII upper alpha in name, insert a U+002D HYPHEN-MINUS character (-) before the character
-            // > and replace the character with the same character converted to ASCII lowercase.
-            if curr_char.is_ascii_uppercase() {
-                result.push(DATA_HYPHEN_SEPARATOR);
-                result.push(curr_char.to_ascii_lowercase());
-            } else {
-                result.push(curr_char);
-            }
+    let mut after_hyphen = false;
+    for ch in name.chars() {
+        // A hyphen followed by an ASCII lowercase letter cannot occur in a supported key.
+        if after_hyphen && ch.is_ascii_lowercase() {
+            return None;
         }
+        if ch.is_ascii_uppercase() {
+            result.push(DATA_HYPHEN_SEPARATOR);
+        }
+        result.push(ch.to_ascii_lowercase());
+        after_hyphen = ch == DATA_HYPHEN_SEPARATOR;
     }
     Some(result)
 }
@@ -137,7 +116,9 @@ impl DOMStringMapMethods<crate::DomTypeHolder> for DOMStringMap {
         // Step 1. For each ASCII upper alpha in name, insert a U+002D HYPHEN-MINUS character (-) before the character
         // and replace the character with the same character converted to ASCII lowercase.
         // Step 2. Insert the string data- at the front of name.
-        let name = to_snake_case(&name, false).expect("Must always succeed");
+        let Some(name) = to_snake_case(&name) else {
+            return;
+        };
         // Step 3. Remove an attribute by name given name and the DOMStringMap's associated element.
         self.element
             .remove_attribute(cx, &ns!(), &LocalName::from(name));
@@ -148,7 +129,7 @@ impl DOMStringMapMethods<crate::DomTypeHolder> for DOMStringMap {
         // Step 2. For each ASCII upper alpha in name, insert a U+002D HYPHEN-MINUS character (-)
         // before the character and replace the character with the same character converted to ASCII lowercase.
         // Step 3. Insert the string data- at the front of name.
-        let Some(name) = to_snake_case(&name, true) else {
+        let Some(name) = to_snake_case(&name) else {
             // Step 1. If name contains a U+002D HYPHEN-MINUS character (-) followed by an ASCII lower alpha,
             // then throw a "SyntaxError" DOMException.
             return Err(Error::Syntax(None));
@@ -169,11 +150,13 @@ impl DOMStringMapMethods<crate::DomTypeHolder> for DOMStringMap {
         // > To determine the value of a named property name for a DOMStringMap,
         // > return the value component of the name-value pair whose name component is
         // > name in the list returned from getting the DOMStringMap's name-value pairs.
+        // Invert the key once instead of constructing a DOMString for every candidate.
+        let attribute = to_snake_case(&name)?;
         self.element
             .attrs()
             .borrow()
             .iter()
-            .find(|attr| to_camel_case(attr.local_name()).as_ref() == Some(&name))
+            .find(|attr| &**attr.local_name() == attribute.as_str())
             .map(|attr| attr.to_dom_string())
     }
 
