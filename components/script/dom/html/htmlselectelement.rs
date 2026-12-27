@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
 use std::default::Default;
 use std::iter;
 
@@ -165,6 +166,7 @@ pub(crate) struct HTMLSelectElement {
     htmlelement: HTMLElement,
     options: MutNullableDom<HTMLOptionsCollection>,
     selected_options: MutNullableDom<HTMLCollection>,
+    cached_selected_index: Cell<Option<(u64, i32)>>,
     form_owner: MutNullableDom<HTMLFormElement>,
     labels_node_list: MutNullableDom<NodeList>,
     validity_state: MutNullableDom<ValidityState>,
@@ -195,6 +197,7 @@ impl HTMLSelectElement {
             ),
             options: Default::default(),
             selected_options: Default::default(),
+            cached_selected_index: Cell::new(None),
             form_owner: Default::default(),
             labels_node_list: Default::default(),
             validity_state: Default::default(),
@@ -224,6 +227,8 @@ impl HTMLSelectElement {
     }
 
     pub(crate) fn invalidate_selected_options(&self) {
+        // Selectedness can change without a subtree mutation.
+        self.cached_selected_index.set(None);
         if let Some(collection) = self.selected_options.get() {
             collection.invalidate_membership();
         }
@@ -877,12 +882,18 @@ impl HTMLSelectElementMethods<crate::DomTypeHolder> for HTMLSelectElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-select-selectedindex>
     fn SelectedIndex(&self, cx: &JSContext) -> i32 {
-        self.list_of_options(cx.no_gc())
-            .enumerate()
-            .filter(|(_, opt_elem)| opt_elem.Selected())
-            .map(|(i, _)| i as i32)
-            .next()
-            .unwrap_or(-1)
+        let version = self.upcast::<Node>().inclusive_descendants_version();
+        if let Some((cached_version, index)) = self.cached_selected_index.get() &&
+            cached_version == version
+        {
+            return index;
+        }
+        let index = self
+            .list_of_options(cx.no_gc())
+            .position(|option| option.Selected())
+            .map_or(-1, |i| i as i32);
+        self.cached_selected_index.set(Some((version, index)));
+        index
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-select-selectedindex>
