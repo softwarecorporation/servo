@@ -4892,6 +4892,16 @@ impl Document {
         }
         if attr.local_name() == &local_name!("style") {
             entry.hint.insert(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+        } else if matches!(*attr.local_name(), local_name!("part") | local_name!("exportparts")) &&
+            attr.namespace() == &ns!() && el.upcast::<Node>().is_in_a_shadow_tree() && el.is_styled()
+        {
+            // ::part() matches names across tree scopes, not ordinary attribute selectors.
+            // A forwarding host changes which names are visible from its shadow tree.
+            if attr.local_name() == &local_name!("part") {
+                entry.hint.insert(RestyleHint::RESTYLE_SELF);
+            } else if el.is_shadow_host() {
+                entry.hint.insert(RestyleHint::RESTYLE_DESCENDANTS);
+            }
         }
 
         if vtable_for(el.upcast()).attribute_affects_presentational_hints(attr) ||
