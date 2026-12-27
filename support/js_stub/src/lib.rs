@@ -4954,6 +4954,9 @@ pub mod rust {
             /// Opt in when strings and object ToString results need no configuration.
             #[cfg(feature = "v8")]
             const FROM_SEQUENCE_STRING: Option<fn(crate::v8_glue::CallbackString) -> Self> = None;
+            /// Opt in only when ToNumber completes element conversion without validation.
+            #[cfg(feature = "v8")]
+            const FROM_SEQUENCE_NUMBER: Option<fn(f64) -> Self> = None;
 
             unsafe fn from_jsval(
                 _cx: *mut jsapi::JSContext,
@@ -7222,6 +7225,7 @@ pub mod conversions {
 
         impl FromJSValConvertible for f64 {
             type Config = ();
+            const FROM_SEQUENCE_NUMBER: Option<fn(f64) -> Self> = Some(std::convert::identity);
 
             unsafe fn from_jsval(
                 _cx: *mut jsapi::JSContext,

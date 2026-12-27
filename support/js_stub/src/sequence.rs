@@ -7,6 +7,7 @@ use crate::{jsapi, v8, v8_glue};
 
 enum Item<T> {
     Value(jsapi::JSVal),
+    Number(f64, fn(f64) -> T),
     String(CallbackString, fn(CallbackString) -> T),
 }
 
@@ -67,6 +68,10 @@ impl IteratorRecord {
             return Some(None);
         }
         let value = get(b"value")?;
+        // Convert before the compatibility layer interns strings or roots objects.
+        if let Some(convert) = T::FROM_SEQUENCE_NUMBER {
+            return Some(Some(Item::Number(value.number_value(scope)?, convert)));
+        }
         // Coerce objects while checked() can catch exceptions, before v8_to_jsval
         // roots the object and the normal string conversion interns its result.
         if let Some(convert) = T::FROM_SEQUENCE_STRING {
@@ -113,6 +118,10 @@ where
             };
             let item = match item {
                 None => return Ok(ConversionResult::Success(values)),
+                Some(Item::Number(number, convert)) => {
+                    values.push(convert(number));
+                    continue;
+                },
                 Some(Item::String(string, convert)) => {
                     values.push(convert(string));
                     continue;
