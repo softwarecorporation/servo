@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ResizeObserver sees changes from a later sibling's animation frame</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering">
+<link rel="help" href="https://drafts.csswg.org/resize-observer-1/#gather-active-observations-h">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<iframe srcdoc="<!doctype html><div style='height: 100px'></div>"></iframe>
+<iframe srcdoc="<!doctype html><body></body>"></iframe>
+<script>
+async_test(t => {
+  window.addEventListener('load', t.step_func(() => {
+    const target = frames[0].document.querySelector('div');
+    let firstFrameRan = false;
+    const observer = new frames[0].ResizeObserver(t.step_func_done(entries => {
+      assert_equals(entries[0].contentRect.height, 131, 'First reported height');
+      assert_true(firstFrameRan, 'The observed frame also ran its animation callback');
+    }));
+    t.add_cleanup(() => observer.disconnect());
+
+    frames[0].requestAnimationFrame(() => { firstFrameRan = true; });
+    frames[1].requestAnimationFrame(() => {
+      target.style.height = '131px';
+    });
+    observer.observe(target);
+  }), {once: true});
+}, 'Both sibling animation frame callbacks run before the first resize observation');
+</script>

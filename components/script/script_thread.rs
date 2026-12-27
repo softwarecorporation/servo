@@ -1153,44 +1153,37 @@ impl ScriptThread {
         //
         // > In the steps below that iterate over docs, each Document must be processed in
         // > the order it is found in the list.
-        let documents_in_order = self.documents.borrow().documents_in_order();
 
-        // TODO: The specification reads: "for doc in docs" at each step whereas this runs all
-        // steps per doc in docs. Currently `<iframe>` resizing depends on a parent being able to
-        // queue resize events on a child and have those run in the same call to this method, so
-        // that needs to be sorted out to fix this.
-        let mut painters_generating_frames = FxHashSet::default();
-        for pipeline_id in documents_in_order.iter() {
-            let document = self
-                .documents
-                .borrow()
-                .find_document(*pipeline_id)
-                .expect("Got pipeline for Document not managed by this ScriptThread.");
-
-            if !document.is_fully_active() {
-                continue;
-            }
-
-            if document.waiting_on_canvas_image_updates() {
-                continue;
-            }
-
-            // Step 3. Filter non-renderable documents:
-            // Remove from docs any Document object doc for which any of the following are true:
-            if
-            // doc is render-blocked;
-            document.is_render_blocked()
-            // doc's visibility state is "hidden";
-            // TODO: Currently, this would mean that the script thread does nothing, since
-            // documents aren't currently correctly set to the visible state when navigating
-
-            // doc's rendering is suppressed for view transitions; or
-            // TODO
-
-            // doc's node navigable doesn't currently have a rendering opportunity.
-            //
-            // This is implicitly the case when we call this method
-            {
+        // Step 3. Filter non-renderable documents. Visibility and view transition
+        // suppression are not yet handled here.
+        let eligible = |doc: &DomRoot<Document>| {
+            doc.is_fully_active()
+                && !doc.is_render_blocked()
+                && !doc.waiting_on_canvas_image_updates()
+        };
+        // Root the original documents, not their replacements. Never hold the collection
+        // borrow across script: an earlier callback can remove or navigate a later frame.
+        let documents: Vec<_> = {
+            let collection = self.documents.borrow();
+            collection
+                .documents_in_order()
+                .into_iter()
+                .filter_map(|id| collection.find_document(id))
+                .filter(eligible)
+                .collect()
+        };
+        let still_renderable = |doc: &DomRoot<Document>| {
+            let window = doc.window();
+            let id = doc.pipeline_id();
+            eligible(doc)
+                && window.is_alive()
+                && window
+                    .undiscarded_window_proxy()
+                    .is_some_and(|proxy| proxy.currently_active() == Some(id))
+                && self.documents.borrow().find_document(id).as_ref() == Some(doc)
+        };
+        for document in &documents {
+            if !still_renderable(document) {
                 continue;
             }
 
@@ -1204,7 +1197,7 @@ impl ScriptThread {
 
             // TODO: Should this be broken and to match the specification more closely? For instance see
             // https://html.spec.whatwg.org/multipage/#flush-autofocus-candidates.
-            self.process_pending_input_events(cx, *pipeline_id);
+            self.process_pending_input_events(cx, document.pipeline_id());
 
             // > 8. For each doc of docs, run the resize steps for doc. [CSSOMVIEW]
             let resized = document.window().run_the_resize_steps(cx);
@@ -1230,7 +1223,7 @@ impl ScriptThread {
                 document.react_to_environment_changes();
             }
 
-            let mut realm = enter_auto_realm(cx, &*document);
+            let mut realm = enter_auto_realm(cx, &**document);
             let cx = &mut realm.current_realm();
 
             // > 11. For each doc of docs, update animations and send events for doc, passing
@@ -1255,6 +1248,27 @@ impl ScriptThread {
                 document.run_the_animation_frame_callbacks(cx);
             }
 
+            // Parent layout queues local iframe sizes before the child's resize steps.
+            if document.iframes().iter().len() > 0
+                && !document.window().layout_blocked()
+                && document.restyle_reason().needs_restyle()
+                && still_renderable(document)
+            {
+                document
+                    .window()
+                    .reflow_for_non_flushing_update_the_rendering_queries(cx);
+            }
+        }
+
+        // Finish animation callbacks in every document before gathering any observations.
+        let mut painters_generating_frames = FxHashSet::default();
+        for document in documents {
+            if !still_renderable(&document) {
+                continue;
+            }
+            let mut realm = enter_auto_realm(cx, &*document);
+            let cx = &mut realm.current_realm();
+
             // Run the resize observer steps.
             if document.deliver_resize_observations(cx) {
                 document.deliver_resize_loop_error_notification(cx);
@@ -1263,6 +1277,9 @@ impl ScriptThread {
                 document.add_rendering_update_reason(
                     RenderingUpdateReason::ResizeObserverStartedObservingTarget,
                 );
+            }
+            if !still_renderable(&document) {
+                continue;
             }
 
             // Resize callbacks may change named ranges. Refresh only once so
@@ -1288,7 +1305,7 @@ impl ScriptThread {
 
             // > Step 22: For each doc of docs, update the rendering or user interface of
             // > doc and its node navigable to reflect the current state.
-            if document.update_the_rendering(cx).0.needs_frame() {
+            if still_renderable(&document) && document.update_the_rendering(cx).0.needs_frame() {
                 painters_generating_frames.insert(document.webview_id().into());
             }
 
