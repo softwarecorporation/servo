@@ -1,0 +1,49 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Radio groups in sequential focus navigation</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/resources/testdriver.js"></script>
+<script src="/resources/testdriver-vendor.js"></script>
+<script src="/resources/testdriver-actions.js"></script>
+<script src="resources/focus-utils.js"></script>
+<template id="controls">
+<input id="before">
+<form>
+  <input type=radio name=g id=d disabled>
+  <input type=radio name=g id=a>
+  <input type=radio name=g id=b>
+  <input type=radio name=g id=c>
+</form>
+<input id="after">
+<form><input type=radio name=g id=other></form>
+</template>
+<div id="fixture"></div>
+<script>
+function tab(from, to, backward, checked, description, previous) {
+  promise_test(async () => {
+    fixture.replaceChildren(controls.content.cloneNode(true));
+    if (previous) document.getElementById(previous).focus();
+    document.getElementById(from).focus();
+    assert_equals(document.activeElement.id, from, 'initial focus');
+    if (checked) document.getElementById(checked).checked = true;
+    await (backward ? navigateFocusBackward() : navigateFocusForward());
+    assert_equals(document.activeElement.id, to, 'destination');
+    assert_array_equals(Array.from(fixture.querySelectorAll(':checked'), x => x.id), checked ? [checked] : []);
+  }, description);
+}
+tab('before', 'a', false, null, 'Tab enters at the first enabled radio');
+tab('after', 'a', true, null, 'Shift+Tab returns to the first enabled radio after leaving it', 'a');
+tab('a', 'after', false, null, 'Tab skips unchecked peers');
+tab('a', 'before', true, null, 'Shift+Tab leaves the first enabled radio');
+tab('b', 'after', false, null, 'Tab leaves a programmatically focused middle radio');
+tab('after', 'other', false, null, 'Same name in another form gets a separate stop');
+tab('before', 'a', false, 'other', 'A checked member of another form does not suppress entry');
+tab('before', 'a', false, 'd', 'A disabled checked radio does not block group entry');
+tab('before', 'b', false, 'b', 'Tab prefers the checked member');
+tab('after', 'b', true, 'b', 'Shift+Tab prefers the checked member');
+tab('a', 'c', false, 'c', 'Tab reaches a newly checked peer after the current radio');
+tab('c', 'a', true, 'a', 'Shift+Tab reaches a newly checked peer before the current radio');
+tab('b', 'after', false, 'b', 'Tab leaves a checked radio');
+tab('b', 'before', true, 'b', 'Shift+Tab leaves a checked radio');
+</script>

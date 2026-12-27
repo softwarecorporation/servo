@@ -1,0 +1,81 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Radio tab stops across forms and trees</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/resources/testdriver.js"></script>
+<script src="/resources/testdriver-vendor.js"></script>
+<script src="/resources/testdriver-actions.js"></script>
+<script src="resources/focus-utils.js"></script>
+<div id="fixture"></div>
+<script>
+async function stepTo(target, backwards = false) {
+  await (backwards ? navigateFocusBackward() : navigateFocusForward());
+  let active = document.activeElement;
+  while (active.shadowRoot) active = active.shadowRoot.activeElement;
+  assert_equals(active, target);
+}
+
+promise_test(async () => {
+  fixture.innerHTML = `<input><form id=f></form><form id=g></form>
+    <input type=radio name=x form=f><input type=radio name=x form=g>
+    <input type=radio name=x form=f checked><input type=radio name=x form=g><input>`;
+  const [start, f1, g1, f2, g2, end] = fixture.querySelectorAll('input');
+  start.focus();
+  await stepTo(g1);
+  await stepTo(f2);
+  await stepTo(end);
+  f1.checked = true;
+  g2.checked = true;
+  await stepTo(g2, true);
+  await stepTo(f1, true);
+}, 'Interleaved same-name form owners choose separate stops and recompute after mutation');
+
+promise_test(async () => {
+  fixture.innerHTML = `<input><input type=radio name=x><input type=radio name=y>
+    <input type=radio name=x checked><input type=radio name=y><input>`;
+  const [start, x1, y1, x2] = fixture.querySelectorAll('input');
+  start.focus();
+  await stepTo(y1);
+  await stepTo(x2);
+  x1.checked = true;
+  await stepTo(y1, true);
+  await stepTo(x1, true);
+}, 'Interleaved groups in one tree retain independent checked and unchecked stops');
+
+promise_test(async () => {
+  fixture.innerHTML = `<input><input type=radio name=x><div></div><div></div>
+    <input type=radio name=x><input>`;
+  const [start, light, , end] = fixture.querySelectorAll('input');
+  const [first, second] = Array.from(fixture.querySelectorAll('div'), host => {
+    const root = host.attachShadow({mode: 'open'});
+    root.innerHTML = '<input type=radio name=x><input type=radio name=x>';
+    return root.querySelectorAll('input');
+  });
+  first[1].checked = true;
+  start.focus();
+  await stepTo(light);
+  await stepTo(first[1]);
+  await stepTo(second[0]);
+  await stepTo(end);
+  second[1].checked = true;
+  await stepTo(second[1], true);
+  await stepTo(first[1], true);
+  await stepTo(light, true);
+}, 'Light DOM and sibling shadow roots keep same-name groups independent in both directions');
+
+promise_test(async () => {
+  fixture.innerHTML = `<input><input type=radio name=x><div><input type=radio name=x checked></div><input>`;
+  const [start, light, slotted, end] = fixture.querySelectorAll('input');
+  const root = fixture.querySelector('div').attachShadow({mode: 'open'});
+  root.innerHTML = '<input type=radio name=x><slot></slot><input type=radio name=x>';
+  const shadow = root.querySelector('input');
+  start.focus();
+  await stepTo(shadow);
+  await stepTo(slotted);
+  await stepTo(end);
+  light.checked = true;
+  await stepTo(shadow, true);
+  await stepTo(light, true);
+}, 'Slotted radios share their light tree group across nested focus scopes');
+</script>

@@ -6,11 +6,13 @@ use std::cell::Cell;
 use html5ever::local_name;
 use js::context::JSContext;
 use keyboard_types::{Key, Modifiers, NamedKey};
+use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::HTMLInputElementBinding::HTMLInputElementMethods;
 use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
 use script_bindings::domstring::DOMString;
 use script_bindings::root::DomRoot;
+use style::dom::OpaqueNode;
 use stylo_atoms::Atom;
 use stylo_dom::ElementState;
 
@@ -147,6 +149,51 @@ impl SpecificInputActivationType for RadioInputActivation {
         // Step 3: Fire an event named change at the element with the bubbles attribute
         // initialized to true.
         target.fire_bubbling_event(cx, atom!("change"));
+    }
+}
+
+/// Shared by nested focus scopes for a single search. Slots can revisit the same DOM tree.
+#[derive(Default)]
+pub(crate) struct RadioTabStops {
+    trees: FxHashSet<OpaqueNode>,
+    stops: FxHashSet<OpaqueNode>,
+}
+
+impl RadioTabStops {
+    pub(crate) fn should_skip(&mut self, input: &HTMLInputElement) -> bool {
+        if !matches!(*input.input_type(), InputType::Radio(_)) || input.radio_group_name().is_none() {
+            return false;
+        }
+        let node = input.upcast::<Node>();
+        let root = node.GetRootNode(&GetRootNodeOptions::empty());
+        if self.trees.insert(root.to_opaque()) {
+            let mut groups = FxHashMap::default();
+            for node in root.traverse_preorder(ShadowIncluding::No) {
+                let Some(radio) = node.downcast::<HTMLInputElement>() else {
+                    continue;
+                };
+                if !matches!(*radio.input_type(), InputType::Radio(_)) {
+                    continue;
+                }
+                let Some(name) = radio.radio_group_name() else {
+                    continue;
+                };
+                let element = radio.upcast::<Element>();
+                if !element.is_sequentially_focusable() {
+                    continue;
+                }
+                let owner = radio.form_owner().map(|form| form.upcast::<Node>().to_opaque());
+                // Prefer checked, then focused. Equal priority keeps the first in tree order.
+                let priority = (radio.Checked(), element.focus_state());
+                let candidate = (priority, node.to_opaque());
+                let best = groups.entry((owner, name)).or_insert(candidate);
+                if priority > best.0 {
+                    *best = candidate;
+                }
+            }
+            self.stops.extend(groups.into_values().map(|(_, stop)| stop));
+        }
+        !self.stops.contains(&node.to_opaque())
     }
 }
 

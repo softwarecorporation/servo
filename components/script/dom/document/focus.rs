@@ -23,6 +23,7 @@ use servo_constellation_traits::{
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::focusevent::FocusEventType;
+use crate::dom::input_element::radio_input_type::RadioTabStops;
 use crate::dom::node::focus::FocusNavigationScopeOwner;
 use crate::dom::types::{
     Element, EventTarget, FocusEvent, HTMLElement, HTMLIFrameElement, HTMLInputElement,
@@ -744,6 +745,7 @@ impl DocumentFocusHandler {
             direction,
             selection_mechanism,
             starting_point,
+            &mut RadioTabStops::default(),
         )
         .search(position);
 
@@ -944,7 +946,8 @@ pub(crate) enum SequentialFocusNavigationSearchContext {
 ///
 /// [flattened tabindex-ordered focus navigation scope]: https://html.spec.whatwg.org/multipage/#flattened-tabindex-ordered-focus-navigation-scope
 /// [tabindex-ordered focus navigation scope]: https://html.spec.whatwg.org/multipage/#tabindex-ordered-focus-navigation-scope
-pub(crate) struct SequentialFocusNavigationSearch {
+pub(crate) struct SequentialFocusNavigationSearch<'a> {
+    radio_tab_stops: &'a mut RadioTabStops,
     focus_navigation_scope_owner: FocusNavigationScopeOwner,
     direction: SequentialFocusDirection,
     mechanism: SequentialFocusNavigationMechanism,
@@ -954,17 +957,19 @@ pub(crate) struct SequentialFocusNavigationSearch {
     search_context: SequentialFocusNavigationSearchContext,
 }
 
-impl SequentialFocusNavigationSearch {
+impl<'a> SequentialFocusNavigationSearch<'a> {
     pub(crate) fn new(
         focus_navigation_scope_owner: FocusNavigationScopeOwner,
         direction: SequentialFocusDirection,
         mechanism: SequentialFocusNavigationMechanism,
         starting_point: Option<DomRoot<Node>>,
+        radio_tab_stops: &'a mut RadioTabStops,
     ) -> Self {
         // If there's no starting point, the starting point is actually the root element, which
         // we always have passed.
         let passed_starting_point = starting_point.is_none();
         Self {
+            radio_tab_stops,
             focus_navigation_scope_owner,
             direction,
             mechanism,
@@ -1004,7 +1009,7 @@ impl SequentialFocusNavigationSearch {
         None
     }
 
-    fn maybe_search_in_containing_focus_navigation_scope(&self) -> Option<DomRoot<Element>> {
+    fn maybe_search_in_containing_focus_navigation_scope(self) -> Option<DomRoot<Element>> {
         let containing_node = self.focus_navigation_scope_owner.node();
         let containing_focus_navigation_scope_owner =
             containing_node.containing_focus_navigation_scope_owner()?;
@@ -1035,6 +1040,7 @@ impl SequentialFocusNavigationSearch {
         }
 
         Self {
+            radio_tab_stops: self.radio_tab_stops,
             focus_navigation_scope_owner: containing_focus_navigation_scope_owner,
             direction: self.direction,
             mechanism,
@@ -1070,6 +1076,11 @@ impl SequentialFocusNavigationSearch {
             return Continue::Yes;
         };
         if !element.is_sequentially_focusable() {
+            return Continue::Yes;
+        }
+        if let Some(input) = element.downcast::<HTMLInputElement>() &&
+            self.radio_tab_stops.should_skip(input)
+        {
             return Continue::Yes;
         }
 
@@ -1125,7 +1136,8 @@ impl SequentialFocusNavigationSearch {
             _ => SequentialFocusNavigationMechanism::FirstOrLast,
         };
 
-        let element = Self {
+        let element = SequentialFocusNavigationSearch {
+            radio_tab_stops: self.radio_tab_stops,
             focus_navigation_scope_owner,
             direction: self.direction,
             mechanism,
