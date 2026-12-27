@@ -16,3 +16,17 @@ test(() => {
   assert_equals(pr.value, 2);
   assert_equals(pr.position, 0.5);
 }, "If value < max, then current value = value");
+
+test(() => {
+  const pr = document.createElement("progress");
+  assert_true(pr.matches(":indeterminate"));
+  pr.value = -2;
+  assert_false(pr.matches(":indeterminate"));
+  assert_equals(pr.getAttribute("value"), "-2");
+  assert_equals(pr.position, 0);
+  pr.value = 0.5;
+  pr.value = -3;
+  assert_equals(pr.getAttribute("value"), "-3");
+  assert_equals(pr.value, 0);
+  assert_equals(pr.position, 0);
+}, "The value setter reflects a negative number, but the getter clamps it to zero");
