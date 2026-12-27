@@ -20,6 +20,7 @@ use script_bindings::cell::{DomRefCell, Ref};
 use script_bindings::domstring::parse_floating_point_number;
 use servo_base::generic_channel::GenericSender;
 use servo_base::text::Utf16CodeUnitLength;
+use servo_constellation_traits::BlobImpl;
 use style::attr::{AttrValue, parse_unsigned_integer};
 use style::str::split_commas;
 use stylo_atoms::Atom;
@@ -49,6 +50,7 @@ use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::event::Event;
 use crate::dom::event::event::{EventBubbles, EventCancelable, EventComposed};
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::file::File;
 use crate::dom::filelist::FileList;
 use crate::dom::form::autocomplete::autocomplete;
 use crate::dom::html::htmldatalistelement::HTMLDataListElement;
@@ -1761,6 +1763,7 @@ impl HTMLInputElement {
         &self,
         submitter: Option<FormSubmitterElement>,
         encoding: Option<&'static Encoding>,
+        can_gc: CanGc,
     ) -> (Vec<FormDatum>, bool) {
         let ty = self.Type();
         let name = self.Name();
@@ -1814,18 +1817,20 @@ impl HTMLInputElement {
             InputType::File(_) => {
                 let mut datums = vec![];
 
-                // Step 5.2-5.7
-                let name = self.Name();
-
-                match self.GetFiles() {
-                    // Step 5.8.1: If there are no selected files, then create an entry with name and a new File object with an empty name, application/octet-stream as type, and an empty body, and append it to entry list.
+                match self.GetFiles().filter(|list| list.Length() != 0) {
+                    // Step 5.8.1: Create a fresh empty File without changing the input's FileList.
                     None => {
+                        let file = File::new(
+                            self.owner_window().upcast(),
+                            BlobImpl::new_from_bytes(Vec::new(), "application/octet-stream".into()),
+                            DOMString::new(),
+                            None,
+                            can_gc,
+                        );
                         datums.push(FormDatum {
-                            // XXX(izgzhen): Spec says 'application/octet-stream' as the type,
-                            // but this is _type_ of element rather than content right?
                             ty,
                             name,
-                            value: FormDatumValue::String(DOMString::from("")),
+                            value: FormDatumValue::File(file),
                         })
                     },
                     // Step 5.8.2: Otherwise, for each file in selected files, create an entry with name and a File object representing the file, and append it to entry list.
