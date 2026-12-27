@@ -1426,6 +1426,10 @@ impl CanvasState {
             if clips_to_pop != 0 {
                 self.send_canvas_command(CanvasCommand::PopClips(clips_to_pop));
             }
+            // The current path is not part of the saved drawing state.
+            if self.state.borrow().transform != state.transform {
+                self.update_transform(state.transform);
+            }
             self.state.borrow_mut().clone_from(&state);
         }
     }
@@ -2133,6 +2137,17 @@ impl CanvasState {
             CanvasFillRule::Evenodd => FillRule::Evenodd,
         };
         path.is_point_in_path(x, y, fill_rule)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinstroke>
+    pub(super) fn is_point_in_stroke(&self, x: f64, y: f64) -> bool {
+        self.is_point_in_stroke_(&self.current_default_path.borrow(), x, y)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinstroke>
+    pub(super) fn is_point_in_stroke_(&self, path: &Path, x: f64, y: f64) -> bool {
+        let state = self.state.borrow();
+        path.is_point_in_stroke(x, y, state.line_options(), state.transform)
     }
 
     // https://html.spec.whatwg.org/multipage/#dom-context-2d-scale
