@@ -6,11 +6,13 @@ use std::cell::Cell;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, QualName, local_name, namespace_url, ns};
+use indexmap::IndexSet;
 use js::context::{JSContext, NoGC};
 use rustc_hash::FxBuildHasher;
 use script_bindings::cell::DomRefCell;
 use script_bindings::dom::UnrootedDom;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
+use smallvec::SmallVec;
 use style::str::split_html_space_chars;
 use stylo_atoms::Atom;
 
@@ -605,30 +607,37 @@ impl HTMLCollectionMethods<crate::DomTypeHolder> for HTMLCollection {
 
     /// <https://dom.spec.whatwg.org/#interface-htmlcollection>
     fn SupportedPropertyNames(&self, no_gc: &NoGC) -> Vec<DOMString> {
-        // Step 1
-        let mut result = vec![];
+        // Keep short lists inline and allocate strings only for distinct atoms.
+        let mut small = SmallVec::<[Atom; 8]>::new();
+        let mut names = IndexSet::<Atom, FxBuildHasher>::default();
 
         // Step 2
         for elem in self.elements_iter(no_gc) {
-            // Step 2.1
-            if let Some(id_atom) = elem.get_id() {
-                let id_str = DOMString::from(&*id_atom);
-                if !result.contains(&id_str) {
-                    result.push(id_str);
+            let name = if elem.namespace() == &ns!(html) {
+                elem.get_name()
+            } else {
+                None
+            };
+            for atom in [elem.get_id(), name].into_iter().flatten() {
+                if names.is_empty() {
+                    if small.contains(&atom) {
+                        continue;
+                    }
+                    if small.len() < small.inline_size() {
+                        small.push(atom);
+                        continue;
+                    }
+                    names.extend(small.drain(..));
                 }
-            }
-            // Step 2.2
-            if *elem.namespace() == ns!(html) &&
-                let Some(name_atom) = elem.get_name()
-            {
-                let name_str = DOMString::from(&*name_atom);
-                if !result.contains(&name_str) {
-                    result.push(name_str)
-                }
+                names.insert(atom);
             }
         }
 
         // Step 3
-        result
+        small
+            .into_iter()
+            .chain(names)
+            .map(|atom| DOMString::from(&*atom))
+            .collect()
     }
 }
