@@ -188,9 +188,8 @@ impl HTMLImageElement {
             .unwrap_or_default()
     }
 
-    // A detached image has no layout box. Avoid flushing the owner document
-    // just to read a dimension supplied by the constructor or an attribute.
-    fn detached_dimension(&self, name: &LocalName) -> Option<u32> {
+    // Without a layout box, each dimension uses its own attribute before the natural size.
+    fn dimension_attribute(&self, name: &LocalName) -> Option<u32> {
         self.upcast::<Element>()
             .with_attribute(&ns!(), name, |attr| {
                 parse_unsigned_integer(attr.value().chars()).ok()
@@ -1818,13 +1817,10 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
     // <https://html.spec.whatwg.org/multipage/#dom-img-width>
     fn Width(&self) -> u32 {
         let node = self.upcast::<Node>();
-        if !node.is_connected() {
-            return self
-                .detached_dimension(&local_name!("width"))
-                .unwrap_or_else(|| self.NaturalWidth());
+        if node.is_connected() && let Some(rect) = node.content_box() {
+            return rect.size.width.to_px() as u32;
         }
-        node.content_box()
-            .map(|rect| rect.size.width.to_px() as u32)
+        self.dimension_attribute(&local_name!("width"))
             .unwrap_or_else(|| self.NaturalWidth())
     }
 
@@ -1834,13 +1830,10 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
     // <https://html.spec.whatwg.org/multipage/#dom-img-height>
     fn Height(&self) -> u32 {
         let node = self.upcast::<Node>();
-        if !node.is_connected() {
-            return self
-                .detached_dimension(&local_name!("height"))
-                .unwrap_or_else(|| self.NaturalHeight());
+        if node.is_connected() && let Some(rect) = node.content_box() {
+            return rect.size.height.to_px() as u32;
         }
-        node.content_box()
-            .map(|rect| rect.size.height.to_px() as u32)
+        self.dimension_attribute(&local_name!("height"))
             .unwrap_or_else(|| self.NaturalHeight())
     }
 

@@ -1,0 +1,41 @@
+<!doctype html>
+<title>Image dimensions without a layout box</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/embedded-content-other.html#determine-dimensions">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+promise_test(async t => {
+  const img = new Image();
+  t.add_cleanup(() => img.remove());
+  const check = (w, h, label) => assert_array_equals([img.width, img.height], [w, h], label);
+  img.setAttribute('width', ' \t+37%');
+  img.setAttribute('height', '-8');
+  check(37, 0, 'detached without source');
+  img.style.display = 'none';
+  document.body.append(img);
+  check(37, 0, 'hidden without source');
+  img.src = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAGQAAAAyAQMAAACQ++z9AAAAA1BMVEUA/wA0XsCoAAAAD0lEQVQoFWNgGAWjYGgCAAK8AAEb3eOQAAAAAElFTkSuQmCC';
+  await img.decode();
+  assert_array_equals([img.naturalWidth, img.naturalHeight], [100, 50]);
+  check(37, 50, 'hidden after decode');
+  img.setAttribute('height', '71px');
+  img.removeAttribute('width');
+  check(100, 71, 'width removed');
+  img.width = 0;
+  img.removeAttribute('height');
+  check(0, 50, 'height removed, explicit zero width');
+  img.remove();
+  img.setAttribute('width', 'bad');
+  img.height = 90;
+  check(100, 90, 'detached after decode');
+  img.removeAttribute('width');
+  img.style.display = 'block';
+  document.body.append(img);
+  check(180, 90, 'rendered using intrinsic ratio');
+  img.style.aspectRatio = '1 / 3';
+  check(30, 90, 'rendered using CSS ratio');
+  img.style.display = 'none';
+  check(100, 90, 'hidden again ignores CSS ratio');
+}, 'Non-rendered images use each parsed attribute independently before natural size or zero');
+</script>
