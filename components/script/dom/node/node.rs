@@ -995,7 +995,10 @@ impl Node {
             };
             node = parent;
         }
-        if let Some(fragment) = node.downcast::<DocumentFragment>() {
+        // Text data and unrelated attributes cannot change ID membership or tree order.
+        if affects_tag_or_class &&
+            let Some(fragment) = node.downcast::<DocumentFragment>()
+        {
             fragment.invalidate_fragment_ids();
         }
         doc.inclusive_descendants_version.set(version);
