@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebIDL boolean conversion of BigInts and Symbols</title>
+<link rel="help" href="https://webidl.spec.whatwg.org/#es-boolean">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+for (const [value, expected] of [[0n, false], [1n << 100n, true], [-1n, true], [Symbol(), true]]) {
+  test(() => {
+    const input = document.createElement('input');
+    input.disabled = !expected;
+    input.disabled = value;
+    assert_equals(input.disabled, expected);
+    assert_equals(new Event('x', {bubbles: value}).bubbles, expected);
+    const target = new EventTarget();
+    let called = false;
+    const listener = () => { called = true; };
+    target.addEventListener('x', listener, value);
+    target.removeEventListener('x', listener, {capture: expected});
+    target.dispatchEvent(new Event('x'));
+    assert_false(called);
+  }, `Boolean setter, dictionary and overload for ${String(value)}`);
+}
+</script>

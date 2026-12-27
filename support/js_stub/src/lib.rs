@@ -7128,6 +7128,13 @@ pub mod conversions {
             if value.is_string() {
                 return v8_glue::string_len(value.to_string()) != 0;
             }
+            if value.native_primitive_index().is_some() {
+                // Keep BigInts at full precision: only 0n is falsy. Symbols are always truthy.
+                return v8_glue::with_scope(|scope| {
+                    crate::bindings_bridge::jsval_to_v8(scope, value)
+                        .is_none_or(|primitive| primitive.boolean_value(scope))
+                });
+            }
             if value.is_object() && let Some(object) = v8_glue::lookup_object(value.to_object()) {
                 return v8_glue::with_scope(|scope| rusty_v8::Local::new(scope, object).boolean_value(scope));
             }
