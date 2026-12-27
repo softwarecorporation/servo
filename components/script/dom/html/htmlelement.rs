@@ -982,15 +982,17 @@ impl HTMLElement {
             ancestors.extend(node.ancestors().filter_map(DomRoot::downcast::<HTMLLabelElement>));
         }
         let scoped = tree.into_iter().flatten().filter_map(DomRoot::downcast::<HTMLLabelElement>);
-        let indexed = document.into_iter().flat_map(|doc| {
-            (0..).map_while(move |index| doc.label_candidate(index))
-        });
-        ancestors
-            .into_iter()
-            .rev()
-            .chain(scoped)
-            .chain(indexed)
-            .filter(move |label| label.resolve_control(id.as_ref()).as_deref() == Some(self))
+        let mut local = ancestors.into_iter().rev().chain(scoped);
+        let mut index = 0;
+        std::iter::from_fn(move || {
+            let matches = |label: &HTMLLabelElement| {
+                label.resolve_control(id.as_ref().map(|key| (key, node))).as_deref() == Some(self)
+            };
+            match &document {
+                Some(doc) => doc.next_matching_label(&mut index, matches),
+                None => local.find(|label| matches(label)),
+            }
+        })
     }
 
     pub(crate) fn label_at(&self, index: u32) -> Option<DomRoot<Node>> {

@@ -104,16 +104,19 @@ impl HTMLLabelElementMethods<crate::DomTypeHolder> for HTMLLabelElement {
 }
 
 impl HTMLLabelElement {
-    pub(crate) fn resolve_control(&self, expected_id: Option<&Atom>) -> Option<DomRoot<HTMLElement>> {
+    pub(crate) fn resolve_control(&self, expected: Option<(&Atom, &Node)>) -> Option<DomRoot<HTMLElement>> {
         let Some(first) = self.upcast::<Element>().with_attribute(&ns!(), &local_name!("for"), |attr| {
             // Equal atoms still need exact UTF-16 and first-in-tree resolution.
-            if let Some(id) = expected_id &&
+            if let Some((id, _)) = expected &&
                 matches!(&*attr.value(), AttrValue::Atom(key) if key != id)
             {
                 return None;
             }
             self.upcast::<Node>().resolve_id_reference(attr)
         }) else {
+            if let Some((_, control)) = expected && !self.upcast::<Node>().is_ancestor_of(control) {
+                return None;
+            }
             return self.first_labelable_descendant();
         };
 

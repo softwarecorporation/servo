@@ -5259,7 +5259,11 @@ impl Document {
 
     // Cache only tree order. Changes to `for`, duplicate IDs, input types and
     // custom element upgrades can change the control without moving any label.
-    pub(crate) fn label_candidate(&self, index: usize) -> Option<DomRoot<HTMLLabelElement>> {
+    pub(crate) fn next_matching_label(
+        &self,
+        index: &mut usize,
+        matches: impl Fn(&HTMLLabelElement) -> bool,
+    ) -> Option<DomRoot<HTMLLabelElement>> {
         let mut cache = self.label_candidates.borrow_mut();
         let labels = cache.get_or_insert_with(|| {
             self.upcast::<Node>()
@@ -5268,7 +5272,14 @@ impl Document {
                 .map(|label| Dom::from_ref(&*label))
                 .collect()
         });
-        labels.get(index).map(Dom::as_rooted)
+        // The association check runs no script. Root only the returned label.
+        while let Some(label) = labels.get(*index) {
+            *index += 1;
+            if matches(label) {
+                return Some(label.as_rooted());
+            }
+        }
+        None
     }
 
     pub(crate) fn get_elements_with_id(
