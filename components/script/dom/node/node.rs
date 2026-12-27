@@ -3975,8 +3975,8 @@ impl Node {
         self.parent_node.get_unrooted(no_gc)
     }
 
-    /// Compare two distinct children of this parent in document order.
-    fn compare_child_position(&self, first: &Node, second: &Node) -> u16 {
+    /// Compare two distinct siblings in document order.
+    fn compare_child_position(first: &Node, second: &Node) -> u16 {
         // Endpoints and neighbors already carry their order in the sibling links.
         if first.next_sibling == None || first.prev_sibling == Some(second) {
             return NodeConstants::DOCUMENT_POSITION_PRECEDING;
@@ -3984,15 +3984,22 @@ impl Node {
         if second.next_sibling == None || second.prev_sibling == Some(first) {
             return NodeConstants::DOCUMENT_POSITION_FOLLOWING;
         }
-        for child in self.children() {
-            if &*child == first {
-                return NodeConstants::DOCUMENT_POSITION_FOLLOWING;
-            }
-            if &*child == second {
+        // Walk backwards together until one cursor reaches the other node or
+        // the start of the list. Neither walk runs script or changes the tree.
+        let (mut a, mut b) = (first, second);
+        while let Some(prev_a) = a.prev_sibling.if_is_some(|node| node) {
+            let Some(prev_b) = b.prev_sibling.if_is_some(|node| node) else {
+                return NodeConstants::DOCUMENT_POSITION_PRECEDING;
+            };
+            if prev_a == second {
                 return NodeConstants::DOCUMENT_POSITION_PRECEDING;
             }
+            if prev_b == first {
+                break;
+            }
+            (a, b) = (prev_a, prev_b);
         }
-        unreachable!("both nodes are children of this parent")
+        NodeConstants::DOCUMENT_POSITION_FOLLOWING
     }
 
     /// Compares `other` with `self` in [tree order](https://dom.spec.whatwg.org/#concept-tree-order).
@@ -4757,9 +4764,9 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                 // A shared parent proves a shared root without collecting either path.
                 // Two detached roots also have equal parent links, but no parent.
                 if node1 != node2 && node1.parent_node == node2.parent_node &&
-                    let Some(parent) = node2.GetParentNode()
+                    node2.parent_node != None
                 {
-                    return parent.compare_child_position(node2, node1);
+                    return Self::compare_child_position(node2, node1);
                 }
 
                 // still step 6, testing if node1 and 2 share a root
@@ -4777,8 +4784,8 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                     );
                 }
                 // steps 7-10
-                let mut parent = self_and_ancestors.pop().unwrap();
-                other_and_ancestors.pop().unwrap();
+                self_and_ancestors.pop();
+                other_and_ancestors.pop();
 
                 let mut current_position =
                     cmp::min(self_and_ancestors.len(), other_and_ancestors.len());
@@ -4789,10 +4796,8 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                     let child_2 = other_and_ancestors.pop().unwrap();
 
                     if child_1 != child_2 {
-                        return parent.compare_child_position(&child_1, &child_2);
+                        return Self::compare_child_position(&child_1, &child_2);
                     }
-
-                    parent = child_1;
                 }
 
                 // Steps 7–10. An owner contains its attribute, but an attribute
