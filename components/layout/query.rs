@@ -1749,9 +1749,8 @@ fn rendered_text_collection_steps(
                 };
 
                 if !transformed_text.is_empty() {
-                    // Here we decide whether to keep or truncate the final white
-                    // space character, if there is one.
-                    if is_final_character_whitespace && !preserve_whitespace {
+                    // WhitespaceCollapse emits a space for collapsible runs. A pre-line LF is text.
+                    if !preserve_whitespace && transformed_text.ends_with(' ') {
                         state.may_start_with_whitespace = false;
                         state.did_truncate_trailing_white_space = true;
                         transformed_text.pop();
