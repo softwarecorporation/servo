@@ -263,8 +263,11 @@ impl SampledEffect {
             LonghandId::BackgroundImage | LonghandId::BorderImageSource | LonghandId::Cursor |
             LonghandId::BackgroundAttachment | LonghandId::FontVariantCaps | LonghandId::PointerEvents
         ));
-        let neutral = accepts_wide_keywords || id.is_discrete_animatable() || matches!(id,
-            PropertyDeclarationId::Longhand(LonghandId::Visibility | LonghandId::FontStyle)
+        let neutral = accepts_wide_keywords || id.is_discrete_animatable() || matches!(physical,
+            PropertyDeclarationId::Longhand(
+                LonghandId::Visibility | LonghandId::FontStyle |
+                LonghandId::BorderTopColor | LonghandId::BorderRightColor |
+                LonghandId::BorderBottomColor | LonghandId::BorderLeftColor)
         );
         // Named offsets can extend beyond the attachment. Extrapolate only
         // after exhausting real neighbors on this property's track.
@@ -364,14 +367,14 @@ impl SampledEffect {
                 PropertyDeclaration::Color(ColorPropertyValue(Color::Absolute(_))) |
                 PropertyDeclaration::OutlineColor(Color::Absolute(_)) |
                 PropertyDeclaration::TextDecorationColor(Color::Absolute(_)) |
-                PropertyDeclaration::BorderBottomColor(Color::Absolute(_)) |
-                PropertyDeclaration::BorderLeftColor(Color::Absolute(_)) |
-                PropertyDeclaration::BorderRightColor(Color::Absolute(_)) |
-                PropertyDeclaration::BorderTopColor(Color::Absolute(_)) |
-                PropertyDeclaration::BorderBlockEndColor(Color::Absolute(_)) |
-                PropertyDeclaration::BorderBlockStartColor(Color::Absolute(_)) |
-                PropertyDeclaration::BorderInlineEndColor(Color::Absolute(_)) |
-                PropertyDeclaration::BorderInlineStartColor(Color::Absolute(_)) |
+                PropertyDeclaration::BorderBottomColor(Color::Absolute(_) | Color::CurrentColor) |
+                PropertyDeclaration::BorderLeftColor(Color::Absolute(_) | Color::CurrentColor) |
+                PropertyDeclaration::BorderRightColor(Color::Absolute(_) | Color::CurrentColor) |
+                PropertyDeclaration::BorderTopColor(Color::Absolute(_) | Color::CurrentColor) |
+                PropertyDeclaration::BorderBlockEndColor(Color::Absolute(_) | Color::CurrentColor) |
+                PropertyDeclaration::BorderBlockStartColor(Color::Absolute(_) | Color::CurrentColor) |
+                PropertyDeclaration::BorderInlineEndColor(Color::Absolute(_) | Color::CurrentColor) |
+                PropertyDeclaration::BorderInlineStartColor(Color::Absolute(_) | Color::CurrentColor) |
                 PropertyDeclaration::BackgroundColor(Color::Absolute(_)) => {},
                 PropertyDeclaration::LineHeight(_) => {},
                 PropertyDeclaration::Width(value) | PropertyDeclaration::Height(value) |

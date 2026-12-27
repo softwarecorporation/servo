@@ -86,7 +86,8 @@ impl<'dom> ServoDangerousStyleElement<'dom> {
         effect: &crate::dom::animations::sample::SampledEffect,
         reference: Option<&euclid::default::Rect<style::values::computed::Length>>,
     ) -> Vec<style::properties::PropertyDeclaration> {
-        use style::properties::PropertyDeclarationId;
+        use style::properties::animated_properties::AnimationValue;
+        use style::properties::{LonghandId, PropertyDeclarationId};
         let parent = self.inheritance_parent();
         let data = parent.as_ref().and_then(|p| p.borrow_data());
         let style = data.as_ref().and_then(|d| d.styles.primary.as_deref());
@@ -102,12 +103,23 @@ impl<'dom> ServoDangerousStyleElement<'dom> {
         {
             sample.apply(context, inherited, &mut values, &|| &base, reference);
         }
+        // Freeze currentColor at this effect's stack position, not at a later repaint.
+        let current = match values.get(&PropertyDeclarationId::Longhand(LonghandId::Color).to_owned()) {
+            Some(AnimationValue::Color(color)) => *color,
+            _ => base.clone_color(),
+        };
         effect.frames.ids().filter_map(|id| {
             let property = match id {
                 PropertyDeclarationId::Longhand(property) => PropertyDeclarationId::Longhand(property.to_physical(base.writing_mode)),
                 _ => id,
             };
-            Some(values.get(&property.to_owned())?.uncompute())
+            let value = values.get_mut(&property.to_owned())?;
+            if let AnimationValue::BorderTopColor(color) | AnimationValue::BorderRightColor(color) |
+                AnimationValue::BorderBottomColor(color) | AnimationValue::BorderLeftColor(color) = value
+            {
+                *color = style::values::computed::Color::Absolute(color.resolve_to_absolute(&current));
+            }
+            Some(value.uncompute())
         }).collect()
     }
 
