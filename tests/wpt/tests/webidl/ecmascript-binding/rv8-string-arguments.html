@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebIDL string conversion during nested calls and iteration</title>
+<link rel="help" href="https://webidl.spec.whatwg.org/#es-USVString">
+<link rel="help" href="https://webidl.spec.whatwg.org/#es-sequence">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+test(() => {
+  const url = new URL('https://example.org/');
+  url.hash = '\ud800🚀\udfff';
+  assert_equals(url.hash, '#%EF%BF%BD%F0%9F%9A%80%EF%BF%BD');
+  const params = url.searchParams;
+  params.set({toString() {
+    params.set('inner', 'ÿ\0\ud800');
+    return 'outer';
+  }}, '\udfff🚀');
+  assert_equals(params.get('inner'), 'ÿ\0\ufffd');
+  assert_equals(params.get('outer'), '\ufffd🚀');
+}, 'USVString conversion preserves the outer argument across a nested setter');
+
+test(() => {
+  const log = [];
+  function* pair() {
+    yield {toString() { log.push('convert'); return '\ud800'; }};
+    log.push('resume');
+    yield '\udc00\ud800🚀';
+  }
+  const params = new URLSearchParams([pair(), ['\ufffd', 'ÿ\0']]);
+  assert_array_equals(log, ['convert', 'resume']);
+  assert_array_equals(params.getAll('\ufffd'), ['\ufffd\ufffd🚀', 'ÿ\0']);
+}, 'Nested USVString sequences convert each item before advancing the iterator');
+</script>

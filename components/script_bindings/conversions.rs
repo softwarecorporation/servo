@@ -110,9 +110,21 @@ impl FromJSValConvertible for DOMString {
     }
 }
 
-// http://heycam.github.io/webidl/#es-USVString
+impl USVString {
+    fn from_callback_string(string: js::v8_glue::CallbackString) -> Self {
+        match string {
+            js::v8_glue::CallbackString::Utf8(text) => Self(text),
+            js::v8_glue::CallbackString::Utf16(units) => Self(String::from_utf16_lossy(&units)),
+        }
+    }
+}
+
+// https://webidl.spec.whatwg.org/#es-USVString
 impl FromJSValConvertible for USVString {
     type Config = ();
+    const FROM_SEQUENCE_STRING: Option<fn(js::v8_glue::CallbackString) -> Self> =
+        Some(Self::from_callback_string);
+
     unsafe fn from_jsval(
         _cx: *mut JSContext,
         value: HandleValue,
@@ -128,6 +140,9 @@ impl FromJSValConvertible for USVString {
         value: HandleValue,
         _: (),
     ) -> Result<ConversionResult<USVString>, ()> {
+        if let Some(string) = js::v8_glue::take_setter_string(value) {
+            return Ok(ConversionResult::Success(Self::from_callback_string(string)));
+        }
         let Some(jsstr) = ptr::NonNull::new(unsafe { ToString(cx, value) }) else {
             debug!("ToString failed");
             return Err(());

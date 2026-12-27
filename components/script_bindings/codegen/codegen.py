@@ -4923,7 +4923,8 @@ class CGMemberJITInfo(CGThing):
 
         def jitInfoInitializer(isTypedMethod: bool) -> str:
             stringSetter = (opType == "Setter"
-                            and (self.member.type.isDOMString() or self.member.type.isEnum())
+                            and (self.member.type.isDOMString() or self.member.type.isEnum()
+                                 or (self.member.type.isUSVString() and not self.member.type.nullable()))
                             and not any(self.member.getExtendedAttribute(key) for key in
                                         ("PutForwards", "Replaceable", "LegacyLenientSetter")))
             stringArgument = "Some(0)" if stringSetter else "None"
@@ -4937,14 +4938,14 @@ class CGMemberJITInfo(CGThing):
             elif opType == "Method" and not any(
                     arg.variadic for _, params in self.member.signatures() for arg in params):
                 maxArguments = f"Some({self.member.maxArgCount})"
-            # A string must reach DOMString conversion in its original slot.
+            # A string must reach its conversion in the original slot.
             # Interface unions only test objects first. Overloads, defaults and
             # nullable branches could inspect the placeholder instead.
             if opType == "Method" and len(self.member.signatures()) == 1:
                 parameters = self.member.signatures()[0][1]
                 if parameters and not parameters[-1].optional and not parameters[-1].variadic:
                     t = parameters[-1].type
-                    if (t.isDOMString() or t.isEnum()) and not t.nullable():
+                    if (t.isDOMString() or t.isEnum() or t.isUSVString()) and not t.nullable():
                         stringArgument = f"Some({len(parameters) - 1})"
                     elif t.isUnion() and not t.nullable() and not t.unroll().hasNullableType:
                         members = t.unroll().flatMemberTypes
