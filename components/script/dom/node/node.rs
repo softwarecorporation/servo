@@ -1469,8 +1469,8 @@ impl Node {
         let doc = self.owner_doc();
         let node = doc.node_from_nodes_and_strings(cx, nodes)?;
 
-        // Step 2. Ensure pre-insert validity of node into this before null.
-        Node::ensure_pre_insertion_validity(cx.no_gc(), &node, self, None)?;
+        // Step 2. Validate before mutating, ignoring children that will be removed.
+        Node::ensure_insertion_validity(cx.no_gc(), &node, self, None, true)?;
 
         // Step 3. Replace all with node within this.
         Node::replace_all(cx, Some(&node), self);
@@ -2712,6 +2712,16 @@ impl Node {
         parent: &Node,
         child: Option<&Node>,
     ) -> ErrorResult {
+        Self::ensure_insertion_validity(no_gc, node, parent, child, false)
+    }
+
+    fn ensure_insertion_validity(
+        no_gc: &NoGC,
+        node: &Node,
+        parent: &Node,
+        child: Option<&Node>,
+        replacing_all: bool,
+    ) -> ErrorResult {
         // Step 1. If parent is not a Document, DocumentFragment, or Element node, then throw a "HierarchyRequestError" DOMException.
         match parent.type_id() {
             NodeTypeId::Document(_) | NodeTypeId::DocumentFragment(_) | NodeTypeId::Element(..) => {
@@ -2782,6 +2792,7 @@ impl Node {
                     }
                     match node.child_elements_unrooted(no_gc).count() {
                         0 => (),
+                        1 if replacing_all => (),
                         // Step 6."DocumentFragment". Otherwise, if node has one element child and either parent has an element child,
                         // child is a doctype, or child is non-null and a doctype is following child.
                         1 => {
@@ -2799,6 +2810,7 @@ impl Node {
                         _ => return Err(Error::HierarchyRequest(None)),
                     }
                 },
+                NodeTypeId::Element(_) | NodeTypeId::DocumentType if replacing_all => (),
                 NodeTypeId::Element(_) => {
                     // Step 6."Element". parent has an element child, child is a doctype, or child is non-null and a doctype is following child.
                     if parent.child_elements_unrooted(no_gc).next().is_some() {
