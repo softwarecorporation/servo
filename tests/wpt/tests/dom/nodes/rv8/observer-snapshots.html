@@ -1,8 +1,9 @@
 <!doctype html>
-<title>Overlapping observers retain independent old-value requests</title>
+<title>Mutation records preserve old values and node list snapshots</title>
 <link rel=help href="https://dom.spec.whatwg.org/#queue-a-mutation-record">
 <script src="/resources/testharness.js"></script>
 <script src="/resources/testharnessreport.js"></script>
+<body>
 <script>
 for (const kind of ["attributes", "characterData"]) {
   test(t => {
@@ -50,4 +51,32 @@ test(t => {
   assert_array_equals(observer.takeRecords().map(record => record.oldValue),
                       ["width: 13px;", "width: 14px;"]);
 }, "A detached subtree keeps independent old style values until delivery");
+
+async_test(t => {
+  const frame = document.createElement("iframe");
+  t.add_cleanup(() => frame.remove());
+  frame.onload = t.step_func_done(() => {
+    const source = frame.contentWindow;
+    const target = source.document.createElement("div");
+    const child = source.document.createTextNode("first");
+    const observer = new source.MutationObserver(t.unreached_func("records already taken"));
+    observer.observe(target, {childList: true});
+    target.appendChild(child);
+    const [record] = observer.takeRecords();
+    observer.disconnect();
+
+    document.adoptNode(target);
+    target.replaceChildren("second");
+    assert_equals(record.target.ownerDocument, document);
+    assert_equals(Object.getPrototypeOf(record), source.MutationRecord.prototype);
+    for (const key of ["addedNodes", "removedNodes"]) {
+      const list = record[key];
+      assert_equals(Object.getPrototypeOf(list), source.NodeList.prototype, key);
+      assert_array_equals(Array.from(list), key === "addedNodes" ? [child] : []);
+      assert_equals(record[key], list);
+    }
+  });
+  frame.src = "/common/blank.html";
+  document.body.appendChild(frame);
+}, "Node lists first read after adoption keep the record's realm and original children");
 </script>
