@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Namespace};
+use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 
 use crate::dom::bindings::codegen::Bindings::MutationRecordBinding::MutationRecord_Binding::MutationRecordMethods;
@@ -19,6 +20,7 @@ use crate::script_runtime::CanGc;
 pub(crate) enum OldValue {
     Owned(DOMString),
     Shared(#[conditional_malloc_size_of] Rc<DOMString>),
+    Prefix(#[conditional_malloc_size_of] Rc<DomRefCell<String>>, usize),
 }
 
 #[dom_struct]
@@ -164,6 +166,7 @@ impl MutationRecordMethods<crate::DomTypeHolder> for MutationRecord {
         self.old_value.as_ref().map(|old| match old {
             OldValue::Owned(value) => value.clone(),
             OldValue::Shared(value) => value.as_ref().clone(),
+            OldValue::Prefix(buffer, end) => DOMString::from(&buffer.borrow()[..*end]),
         })
     }
 

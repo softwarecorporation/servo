@@ -22,7 +22,7 @@ use crate::dom::bindings::codegen::Bindings::MutationObserverBinding::{
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
-use crate::dom::characterdata::CharacterData;
+use crate::dom::characterdata::{AppendSnapshots, CharacterData};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::mutationrecord::{MutationRecord, OldValue};
@@ -60,6 +60,7 @@ pub(crate) enum Mutation<'a> {
     },
     CharacterData {
         data: &'a CharacterData,
+        snapshots: Option<&'a AppendSnapshots>,
     },
     ChildList {
         added: Option<&'a [&'a Node]>,
@@ -294,16 +295,19 @@ impl MutationObserver {
         if interested_observers.is_empty() {
             return;
         }
+        let mut prefix = None;
         let mut snapshot = match *attr_type {
             _ if requesters == 0 => None,
             Mutation::Attribute {
                 old_value, old_units, ..
             } => old_units.cloned().or_else(|| old_value.map(|value| DOMString::from(&**value))),
-            Mutation::CharacterData { data } => Some(data.Data()),
+            Mutation::CharacterData { data, snapshots } => {
+                prefix = snapshots.and_then(|run| run.snapshot(data));
+                prefix.is_none().then(|| data.Data())
+            },
             Mutation::ChildList { .. } => None,
         };
-        // Only distinct requesters share the pre-edit string. A sole requester
-        // takes the snapshot directly, without a reference-counted allocation.
+        // Outside shared prefixes, a sole requester owns the snapshot directly.
         let shared = if requesters > 1 {
             snapshot.take().map(Rc::new)
         } else {
@@ -313,6 +317,8 @@ impl MutationObserver {
         for (observer, wants_old) in interested_observers {
             let old = if !wants_old {
                 None
+            } else if let Some((buffer, end)) = &prefix {
+                Some(OldValue::Prefix(Rc::clone(buffer), *end))
             } else if let Some(value) = &shared {
                 Some(OldValue::Shared(Rc::clone(value)))
             } else {

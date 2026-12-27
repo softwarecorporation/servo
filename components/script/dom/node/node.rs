@@ -81,7 +81,7 @@ use crate::dom::bindings::root::{
     Dom, DomRoot, DomSlice, LayoutDom, MutNullableDom, ToLayout, UnrootedDom,
 };
 use crate::dom::bindings::str::{DOMString, USVString};
-use crate::dom::characterdata::{CharacterData, TextBuffer};
+use crate::dom::characterdata::{AppendSnapshots, CharacterData, TextBuffer};
 use crate::dom::context::{BindContext, IsShadowTree, MoveContext, UnbindContext};
 use crate::dom::css::cssstylesheet::CSSStyleSheet;
 use crate::dom::css::stylesheetlist::StyleSheetListOwner;
@@ -4471,6 +4471,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                     continue;
                 }
                 let original_length = length;
+                let mut snapshots = AppendSnapshots::default();
                 while children.peek().is_some_and(|sibling| {
                     sibling.is::<Text>() && !sibling.is::<CDATASection>()
                 }) {
@@ -4485,7 +4486,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                             self.ranges().move_to_text_child_at(self, index + 1, &node, length);
                         }
                         length += added;
-                        cdata.append_sibling(cx, sibling_cdata, length);
+                        cdata.append_sibling(cx, sibling_cdata, length, &mut snapshots);
                     }
                     Node::remove(cx, &sibling, self, Some(index + 1), SuppressObserver::Unsuppressed);
                 }

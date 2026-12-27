@@ -4,7 +4,8 @@
 
 //! DOM bindings for `CharacterData`.
 use std::borrow::Cow;
-use std::cell::{Cell, LazyCell};
+use std::cell::{Cell, LazyCell, RefCell};
+use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
@@ -35,6 +36,37 @@ pub(crate) struct CharacterData {
     node: Node,
     data: DomRefCell<TextData>,
     utf16_length: Cell<Option<u32>>,
+}
+
+/// Local to one surviving text node in one normalize call. Records retain only
+/// the append-only copy, never the live text or a reference to this state.
+#[derive(Default)]
+pub(crate) struct AppendSnapshots {
+    version: u64,
+    buffer: RefCell<Option<Rc<DomRefCell<String>>>>,
+}
+
+impl AppendSnapshots {
+    pub(crate) fn snapshot(&self, data: &CharacterData) -> Option<(Rc<DomRefCell<String>>, usize)> {
+        let data = data.data.borrow();
+        let TextData::Utf8(text) = &*data else {
+            // The layout string may contain replacement characters.
+            self.buffer.borrow_mut().take();
+            return None;
+        };
+        let mut slot = self.buffer.borrow_mut();
+        // A small record must not pin an arbitrarily large later prefix.
+        if let Some(buffer) = slot.as_ref() {
+            let start = buffer.borrow().len();
+            if text.len() <= start.next_power_of_two() {
+                buffer.borrow_mut().push_str(&text[start..]);
+                return Some((Rc::clone(buffer), text.len()));
+            }
+        }
+        let buffer = Rc::new(DomRefCell::new(text.clone()));
+        *slot = Some(Rc::clone(&buffer));
+        Some((buffer, text.len()))
+    }
 }
 
 /// Layout borrows UTF-8. Keep the original units only when that view is lossy.
@@ -297,10 +329,24 @@ impl CharacterData {
         }
     }
 
-    pub(crate) fn append_sibling(&self, cx: &mut JSContext, sibling: &Self, length: u32) {
-        self.queue_mutation_record();
+    pub(crate) fn append_sibling(
+        &self,
+        cx: &mut JSContext,
+        sibling: &Self,
+        length: u32,
+        snapshots: &mut AppendSnapshots,
+    ) {
+        let node = self.upcast::<Node>();
+        let before = node.inclusive_descendants_version();
+        if snapshots.version != before {
+            snapshots.buffer.get_mut().take();
+        }
+        self.queue_mutation_record(Some(snapshots));
+        if node.inclusive_descendants_version() != before {
+            snapshots.buffer.get_mut().take();
+        }
         self.data.borrow_mut().append(&sibling.data.borrow());
-        self.content_changed(cx, Some(length));
+        snapshots.version = self.content_changed(cx, Some(length));
     }
 
     // Compact once per run, not each time a split pair becomes valid.
@@ -315,15 +361,17 @@ impl CharacterData {
 
     #[inline]
     pub(crate) fn append_data(&self, cx: &mut JSContext, data: &str) {
-        self.queue_mutation_record();
+        self.queue_mutation_record(None);
         self.data.borrow_mut().push_str(data);
         self.content_changed(cx, None);
     }
 
-    fn content_changed(&self, cx: &mut JSContext, length: Option<u32>) {
+    fn content_changed(&self, cx: &mut JSContext, length: Option<u32>) -> u64 {
         self.utf16_length.set(length);
         let node = self.upcast::<Node>();
         node.dirty(NodeDamage::Other);
+        // Capture before notifying the parent: a nested edit must break sharing.
+        let version = node.inclusive_descendants_version();
 
         // If this is a Text node, we might need to re-parse (say, if our parent
         // is a <style> element.) We don't need to if this is a Comment or
@@ -334,11 +382,12 @@ impl CharacterData {
             let mutation = ChildrenMutation::ChangeText;
             vtable_for(&parent_node).children_changed(cx, &mutation);
         }
+        version
     }
 
     // Queue a MutationObserver record before changing the content.
-    fn queue_mutation_record(&self) {
-        let mutation = LazyCell::new(|| Mutation::CharacterData { data: self });
+    fn queue_mutation_record(&self, snapshots: Option<&AppendSnapshots>) {
+        let mutation = LazyCell::new(|| Mutation::CharacterData { data: self, snapshots });
         MutationObserver::queue_a_mutation_record(
             self.upcast::<Node>(),
             MutationKind::CharacterData,
@@ -359,7 +408,7 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
 
     /// <https://dom.spec.whatwg.org/#dom-characterdata-data>
     fn SetData(&self, cx: &mut JSContext, data: DOMString) {
-        self.queue_mutation_record();
+        self.queue_mutation_record(None);
         let length = data.known_utf16_length().map(|len| len.0 as u32);
         let data = TextData::from(data);
         let node = self.upcast::<Node>();
@@ -441,7 +490,7 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
 
     /// <https://dom.spec.whatwg.org/#dom-characterdata-appenddata>
     fn AppendData(&self, cx: &mut JSContext, data: DOMString) {
-        self.queue_mutation_record();
+        self.queue_mutation_record(None);
         let length = self.utf16_length.get().and_then(|old| {
             old.checked_add(u32::try_from(data.len_utf16().0).ok()?)
         });
@@ -482,7 +531,7 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
         }
         let end = start + removed;
         let inserted = arg.len_utf16().0;
-        self.queue_mutation_record();
+        self.queue_mutation_record(None);
         {
             let mut data = self.data.borrow_mut();
             // Walk from the closer end. A boundary inside a surrogate pair
