@@ -217,11 +217,16 @@ fn get(
     v8::Intercepted::kYes
 }
 
-fn supported(scope: &mut v8::PinScope, index: u32, args: &v8::PropertyCallbackArguments) -> bool {
+fn supported_binding(
+    scope: &mut v8::PinScope,
+    index: u32,
+    args: &v8::PropertyCallbackArguments,
+) -> Option<&'static ProxyTraps> {
     let (handle, traps) = binding(args);
     in_caller_scope(scope, || {
         binding_has(scope, traps, handle, jsapi::jsid::from_int(index as i32))
-    }) == Some(true)
+    })?
+    .then_some(traps)
 }
 
 fn query(
@@ -230,10 +235,10 @@ fn query(
     args: v8::PropertyCallbackArguments,
     mut rv: v8::ReturnValue<v8::Integer>,
 ) -> v8::Intercepted {
-    if !supported(scope, index, &args) {
+    let Some(traps) = supported_binding(scope, index, &args) else {
         return v8::Intercepted::kNo;
-    }
-    rv.set_int32(if binding(&args).1.indexed == Some(true) {
+    };
+    rv.set_int32(if traps.indexed == Some(true) {
         0
     } else {
         v8::PropertyAttribute::READ_ONLY.as_u32() as i32
@@ -247,7 +252,7 @@ fn delete(
     args: v8::PropertyCallbackArguments,
     mut rv: v8::ReturnValue<v8::Boolean>,
 ) -> v8::Intercepted {
-    rv.set_bool(!supported(scope, index, &args));
+    rv.set_bool(supported_binding(scope, index, &args).is_none());
     v8::Intercepted::kYes
 }
 
