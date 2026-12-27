@@ -1541,6 +1541,22 @@ impl DocumentEventHandler {
         {
             *self.click_counting_info.borrow_mut() = ClickCountingInfo::default();
         }
+        // Input precedes frame fixup. Blur can redirect to another control that
+        // hides itself on focus. Bound synchronous script work even if each
+        // redirect creates a fresh node, and never send the key to a stale one.
+        const MAX_KEY_FOCUS_FIXUPS: usize = 8;
+        let mut remaining = MAX_KEY_FOCUS_FIXUPS;
+        loop {
+            let document = self.window.Document();
+            if document.focus_handler().focused_area_is_valid() {
+                break;
+            }
+            if remaining == 0 {
+                return InputEventResult::Consumed | InputEventResult::DefaultPrevented;
+            }
+            remaining -= 1;
+            document.focus_handler().focus(cx, FocusableArea::Viewport);
+        }
         let target = &self.target_for_events_following_focus();
         let typing =
             if keyboard_event.event.state == KeyState::Down && !keyboard_event.event.is_composing {

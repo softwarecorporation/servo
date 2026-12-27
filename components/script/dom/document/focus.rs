@@ -559,17 +559,20 @@ impl DocumentFocusHandler {
     ///
     /// TODO: Handle the "focus changed during ongoing navigation" flag.
     pub(crate) fn perform_focus_fixup_rule(&self, cx: &mut JSContext) {
+        if !self.focused_area_is_valid() {
+            self.focus(cx, FocusableArea::Viewport);
+        }
+    }
+
+    pub(crate) fn focused_area_is_valid(&self) -> bool {
         // Inertness prevents entry via the host. It does not extend into the
         // child document when that document focuses its own controls.
-        let keep_focus = match &*self.focused_area.borrow() {
+        match &*self.focused_area.borrow() {
             FocusableArea::IFrameViewport { iframe_element, .. } => {
                 iframe_element.browsing_context_id().is_some() &&
                     iframe_element.upcast::<Element>().is_rendered_for_focus()
             },
             area => area.element().is_none_or(Element::is_focusable_area),
-        };
-        if !keep_focus {
-            self.focus(cx, FocusableArea::Viewport);
         }
     }
 
