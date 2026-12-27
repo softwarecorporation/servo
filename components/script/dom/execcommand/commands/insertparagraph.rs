@@ -19,6 +19,7 @@ use crate::dom::execcommand::contenteditable::node::{
     NodeOrString, is_allowed_child, node_matches_local_name, split_the_parent, wrap_node_list,
 };
 use crate::dom::html::htmlbrelement::HTMLBRElement;
+use crate::dom::html::htmlhrelement::HTMLHRElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::selection::Selection;
 use crate::dom::text::Text;
@@ -263,12 +264,12 @@ pub(crate) fn execute_insert_paragraph_command(
     // Step 15. While new line range's start offset is zero and its start node
     // is not a prohibited paragraph child,
     // set its start to (parent of start node, index of start node).
-    while new_line_range.start_offset() == 0 &&
-        !new_line_range
-            .start_container()
-            .is_prohibited_paragraph_child()
-    {
+    // A caret at (hr, 0) precedes the rule. Extracting from inside it would clone it.
+    while new_line_range.start_offset() == 0 {
         let start = new_line_range.start_container();
+        if start.is_prohibited_paragraph_child() && !start.is::<HTMLHRElement>() {
+            break;
+        }
         new_line_range.set_start(
             &start.GetParentNode().expect("Must always have a parent"),
             start.index(),
@@ -289,13 +290,13 @@ pub(crate) fn execute_insert_paragraph_command(
         );
     }
     // Step 17. Let end of line be true if new line range contains either nothing or a single br, and false otherwise.
-    let end_of_line = new_line_range
-        .contained_children()
-        .is_ok_and(|contained_children| {
-            let contained_children = contained_children.contained_children;
-            contained_children.is_empty() ||
-                (contained_children.len() == 1 && contained_children[0].is::<HTMLBRElement>())
-        });
+    // A partially selected paragraph inside a dt or dd can still contain text after the caret.
+    let end_of_line = {
+        let mut nodes = new_line_range.contained_subtrees(|_| true);
+        nodes
+            .next()
+            .is_none_or(|node| node.is::<HTMLBRElement>() && nodes.next().is_none())
+    };
     // Step 18. If the local name of container is "h1", "h2", "h3", "h4", "h5", or "h6",
     // and end of line is true, let new container name be the default single-line container name.
     let container_as_element = container
@@ -372,27 +373,19 @@ pub(crate) fn execute_insert_paragraph_command(
     }
     // Step 30. While container's lastChild is a prohibited paragraph child,
     // set container to its lastChild.
-    loop {
-        let Some(last_child) = container.children().last() else {
-            break;
-        };
-        if !last_child.is_prohibited_paragraph_child() {
-            break;
+    // A horizontal rule cannot host the caret or a placeholder break.
+    let innermost_block = |mut block: DomRoot<Node>| {
+        while let Some(child) = block.GetLastChild() &&
+            child.is_prohibited_paragraph_child() && !child.is::<HTMLHRElement>()
+        {
+            block = child;
         }
-        container = last_child;
-    }
+        block
+    };
+    container = innermost_block(container);
     // Step 31. While new container's lastChild is a prohibited paragraph child,
     // set new container to its lastChild.
-    let mut new_container_node = new_container_node;
-    loop {
-        let Some(last_child) = new_container_node.children().last() else {
-            break;
-        };
-        if !last_child.is_prohibited_paragraph_child() {
-            break;
-        }
-        new_container_node = last_child;
-    }
+    let new_container_node = innermost_block(new_container_node);
     // Step 32. If container has no visible children,
     // call createElement("br") on the context object,
     // and append the result as the last child of container.

@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Paragraph insertion keeps the horizontal rule intact and editable text outside it</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div contenteditable></div>
+<script>
+for (const position of ["inside", "before", "after"]) {
+  test(() => {
+    const editor = document.querySelector("[contenteditable]");
+    editor.innerHTML = "<div>abc<hr></div>";
+    const hr = editor.querySelector("hr");
+    editor.focus();
+    const selection = getSelection();
+    if (position === "inside") {
+      selection.collapse(hr, 0);
+    } else {
+      selection.collapse(hr.parentNode, position === "before" ? 1 : 2);
+    }
+    assert_true(document.execCommand("insertParagraph"));
+    assert_not_equals(editor.innerHTML, "<div>abc<hr></div>");
+    assert_array_equals(Array.from(editor.querySelectorAll("hr")), [hr]);
+    assert_false(hr.hasChildNodes(), "No placeholder inside the rule");
+    assert_true(selection.isCollapsed && editor.contains(selection.anchorNode));
+    assert_false(hr.contains(selection.anchorNode), "Caret outside the rule");
+    assert_true(document.execCommand("insertText", false, "XYZ"));
+    assert_equals(editor.querySelector("hr"), hr);
+    assert_false(hr.hasChildNodes());
+    assert_equals(editor.textContent, "abcXYZ");
+    assert_equals(editor.innerHTML.indexOf("XYZ") > editor.innerHTML.indexOf("<hr>"),
+                  position === "after", "Typed text stays on the intended side");
+  }, `insertParagraph with the caret ${position} a horizontal rule`);
+}
+</script>
