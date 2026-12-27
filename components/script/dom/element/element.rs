@@ -4481,6 +4481,19 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
                 }
                 return None;
             }
+            if let [selector] = selectors.slice() &&
+                let [Component::ID(id)] = selector.iter_raw_match_order().as_slice()
+            {
+                let sensitivity = quirks_mode.classes_and_ids_case_sensitivity();
+                let mut current = Some(element);
+                while let Some(candidate) = current {
+                    if candidate.has_id(id, sensitivity) {
+                        return Some(candidate);
+                    }
+                    current = candidate.parent_element();
+                }
+                return None;
+            }
             dom_apis::element_closest(element, &selectors, quirks_mode)
         });
         Ok(closest_element.map(ServoDangerousStyleElement::rooted))
