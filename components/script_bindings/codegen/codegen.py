@@ -9007,6 +9007,19 @@ class CallbackOperationBase(CallbackMethod):
         self.methodName = jsName
         CallbackMethod.__init__(self, signature, nativeName, descriptor, singleOperation)
 
+    def getCall(self) -> str:
+        if not (self.retvalType.isDOMString() and self.retvalType.nullable()):
+            return super().getCall()
+        values = "&argv[..argc]" if self.argCount else "&[]"
+        return (f"{self.getCallableDecl()}"
+                f"rooted!(&in(cx) let rootedThis = {self.getThisObj()});\n"
+                "let result = js::v8_glue::call_string_callback(\n"
+                f"    cx.raw_cx(), rootedThis.get(), callable.get(), {values}, rval.handle_mut());\n"
+                "maybe_resume_unwind();\n"
+                "if let Some(text) = result.map_err(|_| JSFailed)? {\n"
+                "    return Ok(Some(DOMString::from_callback_string(text)));\n"
+                "}\n")
+
     def getThisObj(self) -> str:
         if not self.singleOperation:
             return "ObjectValue(self.callback())"
