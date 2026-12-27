@@ -11,7 +11,6 @@ use xpath::{Expression, evaluate_parsed_xpath};
 
 use crate::dom::bindings::codegen::Bindings::XPathExpressionBinding::XPathExpressionMethods;
 use crate::dom::bindings::error::{Error, Fallible};
-use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::node::Node;
 use crate::dom::window::Window;
@@ -50,8 +49,9 @@ impl XPathExpression {
     }
 
     pub(crate) fn evaluate_internal(
-        &self,
         cx: &mut JSContext,
+        window: &Window,
+        parsed_expression: &Expression,
         context_node: &Node,
         result_type_num: u16,
         result: Option<&XPathResult>,
@@ -74,12 +74,9 @@ impl XPathExpression {
         let result_type = XPathResultType::try_from(result_type_num)
             .map_err(|()| Error::Type(c"Invalid XPath result type".to_owned()))?;
 
-        let global = self.global();
-        let window = global.as_window();
-
         let result_value = evaluate_parsed_xpath::<XPathImplementation>(
             cx,
-            &self.parsed_expression,
+            parsed_expression,
             DomRoot::from_ref(context_node).into(),
         )
         .map_err(|_| Error::Operation(None))?;
@@ -131,6 +128,13 @@ impl XPathExpressionMethods<crate::DomTypeHolder> for XPathExpression {
         result_type_num: u16,
         result: Option<&XPathResult>,
     ) -> Fallible<DomRoot<XPathResult>> {
-        self.evaluate_internal(cx, context_node, result_type_num, result)
+        Self::evaluate_internal(
+            cx,
+            &self.window,
+            &self.parsed_expression,
+            context_node,
+            result_type_num,
+            result,
+        )
     }
 }
