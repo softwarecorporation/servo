@@ -954,13 +954,14 @@ impl Painter {
         webview_id: WebViewId,
         pipeline_id: PipelineId,
         epoch: Epoch,
+        inert_children: Vec<PipelineId>,
     ) {
         let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) else {
             return warn!("Could not find WebView for Epoch update.");
         };
-        webview_renderer
-            .ensure_pipeline_details(pipeline_id)
-            .display_list_epoch = Some(Epoch(epoch.0));
+        let details = webview_renderer.ensure_pipeline_details(pipeline_id);
+        details.display_list_epoch = Some(Epoch(epoch.0));
+        details.inert_children = inert_children;
     }
 
     #[servo_tracing::instrument(skip_all)]

@@ -1,0 +1,25 @@
+<!doctype html>
+<title>Child focus survives rendering inside an inert iframe host</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/interaction.html#inert-subtrees">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/interaction.html#focus-fixup-rule">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<button>Before</button>
+<div inert><iframe srcdoc="<button>Child</button>"></iframe></div>
+<script>
+promise_test(async () => {
+  await new Promise(resolve => window.addEventListener('load', resolve));
+  const before = document.querySelector('button');
+  const frame = document.querySelector('iframe');
+  const child = frame.contentDocument.querySelector('button');
+  before.focus();
+  frame.focus();
+  assert_equals(document.activeElement, before, 'The inert host cannot take focus');
+
+  child.focus();
+  // Allow focus fixup to run between rendering opportunities.
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  assert_equals(document.activeElement, frame, 'The host represents the focused child document');
+  assert_equals(frame.contentDocument.activeElement, child, 'The child keeps focus');
+}, 'Inertness blocks focusing the iframe host but does not propagate into its document');
+</script>

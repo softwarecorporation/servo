@@ -683,7 +683,14 @@ pub enum ScriptToConstellationMessage {
     ///
     /// The second field is a sequence number that the constellation should use
     /// when sending a focus-related message to the sender pipeline next time.
-    FocusAncestorBrowsingContextsForFocusingSteps(Option<BrowsingContextId>, FocusSequenceNumber),
+    ///
+    /// The last field lists local ancestors that already focused this branch,
+    /// nearest first, and their sequence numbers for subsequent operations.
+    FocusAncestorBrowsingContextsForFocusingSteps(
+        Option<BrowsingContextId>,
+        FocusSequenceNumber,
+        Vec<(PipelineId, FocusSequenceNumber)>,
+    ),
     /// Focus a remote `BrowsingContext` and run the focusing steps. This is used in two situations:
     /// - When calling the DOM `focus()` API on a remote `Window` as well as from
     ///   WebDriver. The difference between this and `FocusDocumentAsPartOfFocusingSteps` is that this

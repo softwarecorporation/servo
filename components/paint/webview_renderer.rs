@@ -407,7 +407,22 @@ impl WebViewRenderer {
                     InputEvent::Touch(_) => self.touch_handler.get_hit_test_result_cache_value(),
                     _ => None,
                 }
-                .or_else(|| self.hit_test(render_api, point).into_iter().nth(0));
+                .or_else(|| {
+                    // Keep WebRender's stacking order and local coordinates, but skip the
+                    // entire subtree of an inert iframe before selecting an input pipeline.
+                    self.hit_test(render_api, point).into_iter().find(|hit| {
+                        let mut child = hit.pipeline_id;
+                        while let Some(parent) = self.pipelines.get(&child).and_then(|p| p.parent_pipeline_id) &&
+                            let Some(details) = self.pipelines.get(&parent)
+                        {
+                            if details.inert_children.contains(&child) {
+                                return false;
+                            }
+                            child = parent;
+                        }
+                        true
+                    })
+                });
                 if hit_test_result.is_none() {
                     warn!("Empty hit test result for input event, ignoring.");
                     return false;

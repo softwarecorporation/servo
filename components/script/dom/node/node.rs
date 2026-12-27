@@ -20,7 +20,7 @@ use embedder_traits::UntrustedNodeAddress;
 use euclid::default::Size2D;
 use euclid::{Point2D, Rect};
 use html5ever::serialize::{HtmlSerializer, Serializer};
-use html5ever::{Namespace, Prefix, QualName, ns, serialize as html_serialize};
+use html5ever::{LocalName, Namespace, Prefix, QualName, ns, serialize as html_serialize};
 use js::context::{JSContext, NoGC};
 use js::jsapi::JSObject;
 use js::rust::HandleObject;
@@ -2327,6 +2327,29 @@ impl Node {
         })
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#inert>
+    pub(crate) fn is_inert(&self) -> bool {
+        let document = self.owner_doc();
+        if !document.may_have_inert_subtrees() {
+            return false;
+        }
+        let modal = document.blocking_modal_dialog();
+        let inert = LocalName::from("inert");
+        for node in self.inclusive_ancestors_in_flat_tree() {
+            let Some(element) = node.downcast::<Element>() else {
+                continue;
+            };
+            if element.is_html_element() && element.has_attribute(&inert) {
+                return true;
+            }
+            // The topmost modal escapes its ancestors' inertness, not its own.
+            if modal.as_deref() == Some(element) {
+                return false;
+            }
+        }
+        modal.is_some()
+    }
+
     /// We are marking this as an implemented pseudo element.
     pub(crate) fn set_implemented_pseudo_element(&self, pseudo_element: PseudoElement) {
         // Implemented pseudo element should exist only in the UA shadow DOM.
@@ -2607,6 +2630,9 @@ impl Node {
                 // Step 3.1.2 If inclusiveDescendant is an element, then set the node document of each
                 // attribute in inclusiveDescendant’s attribute list to document.
                 if let Some(element) = descendant.downcast::<Element>() {
+                    if element.downcast::<HTMLElement>().is_some_and(|html| html.Inert()) {
+                        document.note_inert_attribute();
+                    }
                     for attribute in element.attrs().borrow().iter() {
                         if let Some(attr) = attribute.as_attr() {
                             attr.upcast::<Node>().set_owner_doc(document);

@@ -23,7 +23,7 @@ use devtools_traits::{ScriptToDevtoolsControlMsg, TimelineMarker, TimelineMarker
 use dom_struct::dom_struct;
 use embedder_traits::user_contents::UserScript;
 use embedder_traits::{
-    AlertResponse, ConfirmResponse, EmbedderMsg, JavaScriptEvaluationError, PromptResponse,
+    AlertResponse, ConfirmResponse, Cursor, EmbedderMsg, JavaScriptEvaluationError, PromptResponse,
     ScriptToEmbedderChan, SimpleDialogRequest, Theme, UntrustedNodeAddress, ViewportDetails,
     WebDriverJSResult, WebDriverLoadStatus,
 };
@@ -84,6 +84,8 @@ use servo_geometry::DeviceIndependentIntRect;
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::WebStorageType;
+use style::computed_values::pointer_events::T as PointerEvents;
+use style::computed_values::visibility::T as Visibility;
 use style::error_reporting::{ContextualParseError, ParseErrorReporter};
 use style::properties::{ComputedValues, PropertyId};
 use style::properties::style_structs::Font;
@@ -1321,11 +1323,12 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // TODO: Implement this.
 
         // Step 4. Run the focusing steps with current.
-        if document.is_fully_active() {
-            document.focus_local_ancestors(cx);
-            if !document.is_fully_active() || self.undiscarded_window_proxy().is_none() {
-                return;
-            }
+        if document.is_fully_active() &&
+            (!document.focus_local_ancestors(cx) ||
+                !document.is_fully_active() ||
+                self.undiscarded_window_proxy().is_none())
+        {
+            return;
         }
         document.focus_handler().focus(cx, FocusableArea::Viewport);
 
@@ -3231,19 +3234,71 @@ impl Window {
 
     #[expect(unsafe_code)]
     pub(crate) fn element_from_point_query(&self, point: LayoutPoint) -> Option<DomRoot<Node>> {
-        self.layout_reflow(QueryMsg::ElementsFromPoint);
-        let node = self.layout().query_element_from_point(point)?;
+        let node = if self.Document().may_have_inert_subtrees() {
+            self.elements_from_point_query(point).first()?.node
+        } else {
+            self.layout_reflow(QueryMsg::ElementsFromPoint);
+            self.layout().query_element_from_point(point)?
+        };
         // SAFETY: Reflow removed stale fragments and no script ran since the query.
         let address = UntrustedNodeAddress(node.0 as *const c_void);
         Some(unsafe { from_untrusted_node_address(address) })
     }
 
+    #[expect(unsafe_code)]
     pub(crate) fn elements_from_point_query(
         &self,
         point: LayoutPoint,
     ) -> Vec<ElementsFromPointResult> {
         self.layout_reflow(QueryMsg::ElementsFromPoint);
-        self.layout().query_elements_from_point(point)
+        let mut hits = self.layout().query_elements_from_point(point);
+        let document = self.Document();
+        if !document.may_have_inert_subtrees() {
+            return hits;
+        }
+
+        // Keep the viewport hit as a last resort, never a lower dialog or its controls.
+        let modal = document.blocking_modal_dialog();
+        let viewport_hit = modal.as_ref().and_then(|_| {
+            let root = document.GetDocumentElement()?.upcast::<Node>().to_opaque();
+            let index = hits.iter().rposition(|hit| hit.node == root)?;
+            Some(hits.remove(index))
+        });
+
+        // Filter before shadow retargeting and before choosing a trusted event target.
+        hits.retain(|hit| {
+            // SAFETY: Reflow removed stale fragments. No script runs in this filter.
+            let address = UntrustedNodeAddress(hit.node.0 as *const c_void);
+            let node = unsafe { from_untrusted_node_address(address) };
+            !node.is_inert()
+        });
+        let Some(dialog) = modal else {
+            return hits;
+        };
+        let node = dialog.upcast::<Node>();
+        // Layout tested the dialog and its children. Only the synthetic backdrop
+        // needs its own cascade: it can override inherited visibility and pointer-events.
+        if hits.last().is_none_or(|last| last.node != node.to_opaque()) &&
+            !dialog.is_display_none() &&
+            !node.is_inert() &&
+            let Some(style) = self.computed_style_query(
+                node.to_trusted_node_address(),
+                Some(PseudoElement::Backdrop),
+            ) &&
+            !style.get_box().display.is_none() &&
+            style.get_inherited_box().visibility == Visibility::Visible &&
+            style.get_inherited_ui().pointer_events != PointerEvents::None
+        {
+            hits.push(ElementsFromPointResult {
+                node: node.to_opaque(),
+                point_in_target: point.cast_unit(),
+                cursor: Cursor::Default,
+            });
+        }
+        if hits.is_empty() {
+            hits.extend(viewport_hit);
+        }
+        hits
     }
 
     #[expect(unsafe_code)]

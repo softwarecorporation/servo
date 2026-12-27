@@ -1957,11 +1957,13 @@ where
             ScriptToConstellationMessage::FocusAncestorBrowsingContextsForFocusingSteps(
                 focused_child_browsing_context_id,
                 sequence,
+                local_ancestors,
             ) => {
                 self.handle_focus_ancestor_browsing_contexts_for_focusing_steps(
                     source_pipeline_id,
                     focused_child_browsing_context_id,
                     sequence,
+                    local_ancestors,
                 );
             },
             ScriptToConstellationMessage::FocusRemoteBrowsingContext(
@@ -4590,39 +4592,51 @@ where
         pipeline_id: PipelineId,
         focused_child_browsing_context_id: Option<BrowsingContextId>,
         sequence: FocusSequenceNumber,
+        local_ancestors: Vec<(PipelineId, FocusSequenceNumber)>,
     ) {
-        let (browsing_context_id, webview_id) = match self.pipelines.get_mut(&pipeline_id) {
-            Some(pipeline) => {
-                pipeline.focus_sequence = sequence;
-                (pipeline.browsing_context_id, pipeline.webview_id)
-            },
-            None => return warn!("{}: Focus parent after closure", pipeline_id),
+        let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) else {
+            return warn!("{}: Focus parent after closure", pipeline_id);
         };
+        pipeline.focus_sequence = sequence;
+        let browsing_context_id = pipeline.browsing_context_id;
+        let webview_id = pipeline.webview_id;
+        let event_loop_id = pipeline.event_loop.id();
 
-        // Ignore if the pipeline isn't fully active.
-        if self.get_activity(pipeline_id) != DocumentActivity::FullyActive {
+        // An inactive pipeline cannot take focus, but its sequence numbers
+        // still have to be recorded for later requests.
+        if self.get_activity(pipeline_id) == DocumentActivity::FullyActive {
+            self.constellation_to_embedder_proxy
+                .send(ConstellationToEmbedderMsg::WebViewFocused(webview_id, true));
+            let focused_browsing_context_id =
+                focused_child_browsing_context_id.unwrap_or(browsing_context_id);
+            self.focus_browsing_context(Some(pipeline_id), focused_browsing_context_id);
+        } else {
             debug!(
                 "Ignoring the focus request because pipeline {} is not \
                 fully active",
                 pipeline_id
             );
-            return;
         }
 
-        // Focus the top-level browsing context.
-        self.constellation_to_embedder_proxy
-            .send(ConstellationToEmbedderMsg::WebViewFocused(webview_id, true));
-
-        // If a container with a non-null nested browsing context is focused,
-        // the nested browsing context's active document becomes the focused
-        // area of the top-level browsing context instead.
-        let focused_browsing_context_id =
-            focused_child_browsing_context_id.unwrap_or(browsing_context_id);
-
-        // Send focus messages to the affected pipelines, except
-        // `pipeline_id`, which has already its local focus state
-        // updated.
-        self.focus_browsing_context(Some(pipeline_id), focused_browsing_context_id);
+        // This operation's notifications carry the previous sequence, so the
+        // ancestors which applied it synchronously discard the echo. Subsequent
+        // operations (including remote focus) must see the new sequences.
+        let mut child = browsing_context_id;
+        for (id, sequence) in local_ancestors {
+            if self.browsing_contexts.get(&child).and_then(|bc| bc.parent_pipeline_id) != Some(id) {
+                break;
+            }
+            let Some(parent) = self.pipelines.get_mut(&id) else {
+                break;
+            };
+            if parent.event_loop.id() != event_loop_id {
+                break;
+            }
+            if parent.focus_sequence < sequence {
+                parent.focus_sequence = sequence;
+            }
+            child = parent.browsing_context_id;
+        }
     }
 
     fn handle_focus_remote_browsing_context(

@@ -148,10 +148,8 @@ impl HTMLDialogElement {
 
         // TODO: Step 12. Assert: subject's close watcher is not null.
 
-        // Step 13. Set is modal of subject to true.
-        self.upcast::<Element>().set_modal_state(true);
-
-        // TODO: Step 14. Set subject's node document to be blocked by the modal dialog subject.
+        // Steps 13–14. Block the document before looking for a focus delegate.
+        self.owner_document().set_dialog_modal(subject, true);
 
         // TODO: Step 15. If subject's node document's top layer does not already contain subject, then add an element to the top layer given subject.
 
@@ -250,7 +248,9 @@ impl HTMLDialogElement {
         let was_modal = subject.state().contains(ElementState::MODAL);
 
         // Step 8. Set is modal of subject to false.
-        self.upcast::<Element>().set_modal_state(false);
+        if was_modal {
+            self.owner_document().set_dialog_modal(subject, false);
+        }
 
         // Step 9. If result is not null, then set subject's returnValue attribute to result.
         if let Some(new_value) = result {
@@ -368,6 +368,8 @@ impl HTMLDialogElement {
         if let Some(control) = control {
             let document = self.owner_document();
             document.focus_handler().focus(cx, control);
+        } else if self.upcast::<Element>().state().contains(ElementState::MODAL) {
+            self.owner_document().focus_handler().perform_focus_fixup_rule(cx);
         }
 
         // TODO: Step 7. Let topDocument be control's node navigable's top-level traversable's active document.
@@ -498,6 +500,10 @@ impl VirtualMethods for HTMLDialogElement {
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
         self.requesting_close.set(false);
+        let element = self.upcast::<Element>();
+        if element.state().contains(ElementState::MODAL) {
+            self.owner_document().set_dialog_modal(element, false);
+        }
         self.super_type().unwrap().unbind_from_tree(cx, context);
     }
 

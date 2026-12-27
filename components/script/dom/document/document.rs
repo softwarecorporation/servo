@@ -433,6 +433,10 @@ pub(crate) struct Document {
     event_handler: DocumentEventHandler,
     /// A helper used to process and store data related to focus handling.
     focus_handler: DocumentFocusHandler,
+    /// Sticky because detached trees and slot assignments can change without attribute mutations.
+    saw_inert_attribute: Cell<bool>,
+    /// Modal dialogs in showModal() order, independent of document order.
+    modal_dialogs: DomRefCell<Vec<Dom<Element>>>,
     /// A helper to handle showing and hiding user interface controls in the embedding layer.
     embedder_controls: DocumentEmbedderControls,
     id_map: TreeOrderedIndexMap,
@@ -3425,10 +3429,21 @@ impl Document {
         let (reflow_phases, statistics) = self.window().reflow(cx, ReflowGoal::UpdateTheRendering);
         let phases = phases.union(reflow_phases);
 
+        // Host inertness can change without resizing the iframe or rebuilding its display list.
+        let inert_children = if self.may_have_inert_subtrees() {
+            self.iframes()
+                .iter()
+                .filter(|frame| frame.upcast::<Node>().is_inert())
+                .filter_map(|frame| frame.pipeline_id())
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.window().paint_api().update_epoch(
             self.webview_id(),
             pipeline_id,
             current_rendering_epoch,
+            inert_children,
         );
 
         (phases, statistics)
@@ -4124,6 +4139,8 @@ impl Document {
             quirks_mode: Cell::new(QuirksMode::NoQuirks),
             event_handler: DocumentEventHandler::new(window),
             focus_handler: DocumentFocusHandler::new(window, has_focus),
+            saw_inert_attribute: Cell::new(false),
+            modal_dialogs: Default::default(),
             embedder_controls: DocumentEmbedderControls::new(window),
             id_map: TreeOrderedIndexMap::id(),
             parsed_selectors: Default::default(),
@@ -4285,27 +4302,52 @@ impl Document {
         &self.focus_handler
     }
 
-    /// Make the local part of the focus chain observable before Window.focus() returns.
+    pub(crate) fn note_inert_attribute(&self) {
+        self.saw_inert_attribute.set(true);
+    }
+
+    pub(crate) fn may_have_inert_subtrees(&self) -> bool {
+        self.saw_inert_attribute.get() || !self.modal_dialogs.borrow().is_empty()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#blocked-by-a-modal-dialog>
+    pub(crate) fn blocking_modal_dialog(&self) -> Option<DomRoot<Element>> {
+        self.modal_dialogs
+            .borrow()
+            .last()
+            .map(|dialog| DomRoot::from_ref(&**dialog))
+    }
+
+    pub(crate) fn set_dialog_modal(&self, dialog: &Element, modal: bool) {
+        let mut dialogs = self.modal_dialogs.borrow_mut();
+        dialogs.retain(|entry| *entry != dialog);
+        if modal {
+            dialogs.push(Dom::from_ref(dialog));
+        }
+        drop(dialogs);
+        dialog.set_modal_state(modal);
+    }
+
+    /// Return false if a local ancestor interrupted this focus request.
     /// Only the target document should advertise the request to the constellation.
-    pub(crate) fn focus_local_ancestors(&self, cx: &mut JSContext) {
+    pub(crate) fn focus_local_ancestors(&self, cx: &mut JSContext) -> bool {
         let Some(proxy) = self.window().undiscarded_window_proxy() else {
-            return;
+            return false;
         };
         let Some(iframe) = proxy
             .frame_element()
             .and_then(Element::downcast::<HTMLIFrameElement>)
         else {
-            return;
+            return true;
         };
         if iframe.GetContentDocument().as_deref() != Some(self) {
-            return;
+            return true;
         }
 
         let parent = iframe.owner_document();
-        parent.focus_local_ancestors(cx);
         // An ancestor's focus handlers may have removed or navigated this frame.
-        if iframe.GetContentDocument().as_deref() != Some(self) {
-            return;
+        if !parent.focus_local_ancestors(cx) || iframe.GetContentDocument().as_deref() != Some(self) {
+            return false;
         }
         let target = FocusableArea::IFrameViewport {
             iframe_element: DomRoot::from_ref(iframe),
@@ -4318,6 +4360,7 @@ impl Document {
             handler.current_focus_chain(),
             &target,
         );
+        *handler.focused_area() == target && iframe.GetContentDocument().as_deref() == Some(self)
     }
 
     /// Get the [`Document`]'s [`DocumentEmbedderControls`].

@@ -285,11 +285,33 @@ impl DocumentFocusHandler {
         // >     active document.
         let child_browsing_context_id = match new_focus_target {
             FocusableArea::IFrameViewport { iframe_element, .. } => {
+                // A focus handler may have redirected focus or removed the frame.
+                if self.focused_area().element() != Some(iframe_element.upcast::<Element>()) {
+                    return;
+                }
                 iframe_element.browsing_context_id()
             },
             _ => None,
         };
         let sequence = self.increment_fetch_focus_sequence();
+
+        // A local parent that already focused this frame is also an initiator.
+        // Advance only the uninterrupted, still-current part of the local chain.
+        let mut local_ancestors = Vec::new();
+        let mut child = self.window.Document();
+        while let Some(proxy) = child.window().undiscarded_window_proxy() &&
+            let Some(frame) = proxy.frame_element() &&
+            let Some(iframe) = frame.downcast::<HTMLIFrameElement>() &&
+            iframe.GetContentDocument().as_deref() == Some(&*child)
+        {
+            let parent = frame.owner_document();
+            let handler = parent.focus_handler();
+            if !handler.has_focus() || handler.focused_area().element() != Some(frame) {
+                break;
+            }
+            local_ancestors.push((parent.pipeline_id(), handler.increment_fetch_focus_sequence()));
+            child = parent;
+        }
 
         debug!(
             "Advertising the focus request to the constellation \
@@ -300,6 +322,7 @@ impl DocumentFocusHandler {
             ScriptToConstellationMessage::FocusAncestorBrowsingContextsForFocusingSteps(
                 child_browsing_context_id,
                 sequence,
+                local_ancestors,
             ),
         );
     }
@@ -441,6 +464,16 @@ impl DocumentFocusHandler {
                 // changed during ongoing navigation to true.
                 // TODO: Implement this.
 
+                // A blur or window focus listener can remove the pending frame
+                // or focus another element. Do not replace that choice.
+                if let FocusableArea::IFrameViewport { iframe_element, .. } = entry &&
+                    (!iframe_element.upcast::<Node>().is_connected() ||
+                        iframe_element.browsing_context_id().is_none() ||
+                        self.focused_area().element().is_some())
+                {
+                    return;
+                }
+
                 // Step 4.1.2: Designate entry as the focused area of the document.
                 self.set_focused_area(entry.clone());
             }
@@ -526,15 +559,18 @@ impl DocumentFocusHandler {
     ///
     /// TODO: Handle the "focus changed during ongoing navigation" flag.
     pub(crate) fn perform_focus_fixup_rule(&self, cx: &mut JSContext) {
-        if self
-            .focused_area
-            .borrow()
-            .element()
-            .is_none_or(|focused| focused.is_focusable_area())
-        {
-            return;
+        // Inertness prevents entry via the host. It does not extend into the
+        // child document when that document focuses its own controls.
+        let keep_focus = match &*self.focused_area.borrow() {
+            FocusableArea::IFrameViewport { iframe_element, .. } => {
+                iframe_element.browsing_context_id().is_some() &&
+                    iframe_element.upcast::<Element>().is_rendered_for_focus()
+            },
+            area => area.element().is_none_or(Element::is_focusable_area),
+        };
+        if !keep_focus {
+            self.focus(cx, FocusableArea::Viewport);
         }
-        self.focus(cx, FocusableArea::Viewport);
     }
 
     pub(crate) fn set_sequential_focus_navigation_starting_point(&self, node: &Node) {
@@ -618,9 +654,11 @@ impl DocumentFocusHandler {
         // > starting point is in its Document's sequential focus navigation order.
         // > Otherwise, starting point is not in its Document's sequential focus navigation order;
         // > let selection mechanism be "DOM".
-        let starting_point_is_navigable = starting_point
-            .as_ref()
-            .is_none_or(|starting_point| starting_point.is::<HTMLIFrameElement>());
+        // Leaving an inert iframe resumes at its DOM position. Restarting at
+        // the first/last candidate would jump back across the frame.
+        let starting_point_is_navigable = starting_point.as_ref().is_none_or(|node| {
+            node.is::<HTMLIFrameElement>() && !node.is_inert()
+        });
         let selection_mechanism = starting_point
             .as_ref()
             .and_then(|node| node.downcast::<Element>())
@@ -661,11 +699,15 @@ impl DocumentFocusHandler {
             //  2. When focus shifts to a child navigable (iframe) we have special behavior to reach
             //     across document boundaries to focus the first focusable element in the iframe.
             match candidate.downcast::<HTMLIFrameElement>() {
-                Some(iframe_element) => self.sequentially_focus_child_iframe_local_or_remote(
-                    cx,
-                    iframe_element,
-                    direction,
-                ),
+                Some(iframe_element) => {
+                    if self.focused_area().element() == Some(&*candidate) {
+                        self.sequentially_focus_child_iframe_local_or_remote(
+                            cx,
+                            iframe_element,
+                            direction,
+                        );
+                    }
+                },
                 None => event_handler.focus_and_scroll_to_element_for_key_event(cx, &candidate),
             }
             return;

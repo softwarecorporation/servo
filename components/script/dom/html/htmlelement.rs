@@ -259,6 +259,15 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
     // https://html.spec.whatwg.org/multipage/#dom-hidden
     make_bool_setter!(cx, SetHidden, "hidden");
 
+    // https://html.spec.whatwg.org/multipage/#dom-inert
+    fn Inert(&self) -> bool {
+        self.element.has_attribute(&LocalName::from("inert"))
+    }
+
+    fn SetInert(&self, cx: &mut JSContext, value: bool) {
+        self.element.set_bool_attribute(cx, &LocalName::from("inert"), value);
+    }
+
     // https://html.spec.whatwg.org/multipage/#globaleventhandlers
     global_event_handlers!(NoOnload);
 
@@ -1266,6 +1275,9 @@ impl VirtualMethods for HTMLElement {
             .attribute_mutated(cx, attr, mutation);
         let element = self.as_element();
         match (attr.local_name(), mutation) {
+            (name, AttributeMutation::Set(..)) if &**name == "inert" && attr.namespace() == &ns!() => {
+                self.owner_document().note_inert_attribute();
+            },
             (&local_name!("link") | &local_name!("alink"), _) if self.is_body_or_frameset() => {
                 self.owner_document().invalidate_body_link_colors();
             },
@@ -1320,6 +1332,9 @@ impl VirtualMethods for HTMLElement {
             super_type.bind_to_tree(cx, context);
         }
 
+        if self.Inert() {
+            self.owner_document().note_inert_attribute();
+        }
         if self.is_body_or_frameset() && context.tree_is_in_a_document_tree {
             self.owner_document().invalidate_body_link_colors();
         }

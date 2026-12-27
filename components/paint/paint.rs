@@ -442,9 +442,10 @@ impl Paint {
                 webview_id,
                 pipeline_id,
                 epoch,
+                inert_children,
             } => {
                 if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
-                    painter.update_epoch(webview_id, pipeline_id, epoch);
+                    painter.update_epoch(webview_id, pipeline_id, epoch, inert_children);
                 }
             },
             PaintMessage::SendDisplayList {

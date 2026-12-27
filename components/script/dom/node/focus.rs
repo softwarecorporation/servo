@@ -306,6 +306,29 @@ impl Node {
         // > 3. If new focus target is a navigable container with non-null content navigable, then
         // >    set new focus target to the content navigable's active document.
         // > 4. If new focus target is a focusable area and its DOM anchor is inert, then return.
+        // A delegating shadow host can reuse a focused area before focus fixup runs.
+        let document = self.owner_document();
+        if focusable_area.dom_anchor(&document).is_inert() {
+            return false;
+        }
+        // As for Window.focus(), expose a local child's focus chain before
+        // returning to script. Parent focus handlers can remove or navigate it.
+        if !document.window().is_top_level() &&
+            document.is_fully_active() &&
+            !document.focus_handler().has_focus()
+        {
+            if !document.focus_local_ancestors(cx) {
+                return false;
+            }
+            let anchor = focusable_area.dom_anchor(&document);
+            if !document.is_fully_active() ||
+                document.window().undiscarded_window_proxy().is_none() ||
+                anchor.owner_doc() != document ||
+                focusable_area.element().is_some_and(|element| !element.is_focusable_area())
+            {
+                return false;
+            }
+        }
         // > 5. If new focus target is the currently focused area of a top-level traversable, then
         // >    return.
         // > 6. Let old chain be the current focus chain of the top-level traversable in which new
@@ -316,7 +339,6 @@ impl Node {
         //
         // TODO: Handle all of these steps by converting the focus transaction code to follow
         // the HTML focus specification.
-        let document = self.owner_document();
         document.focus_handler().focus(cx, focusable_area);
         true
     }

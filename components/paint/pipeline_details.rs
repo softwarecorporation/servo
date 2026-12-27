@@ -25,6 +25,9 @@ pub(crate) struct PipelineDetails {
     /// The ids of the child pipelines for this pipeline.
     pub children: Vec<PipelineId>,
 
+    /// Child pipelines embedded by inert hosts at the last rendering update.
+    pub inert_children: Vec<PipelineId>,
+
     /// Whether animations are running
     pub animations_running: bool,
 
@@ -84,6 +87,7 @@ impl PipelineDetails {
             pipeline: None,
             parent_pipeline_id: None,
             children: Default::default(),
+            inert_children: Vec::new(),
             viewport_scale: None,
             animations_running: false,
             animation_callbacks_running: false,

@@ -125,6 +125,8 @@ pub enum PaintMessage {
         pipeline_id: PipelineId,
         /// The new [`Epoch`] value.
         epoch: Epoch,
+        /// Direct child pipelines whose embedding elements are inert for hit testing.
+        inert_children: Vec<PipelineId>,
     },
     /// Inform WebRender of a new display list for the given pipeline.
     SendDisplayList {
@@ -318,11 +320,18 @@ impl CrossProcessPaintApi {
 
     /// Inform the renderer that the rendering epoch has advanced. This typically happens after
     /// a new display list is sent and/or canvas and animated images are updated.
-    pub fn update_epoch(&self, webview_id: WebViewId, pipeline_id: PipelineId, epoch: Epoch) {
+    pub fn update_epoch(
+        &self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        epoch: Epoch,
+        inert_children: Vec<PipelineId>,
+    ) {
         if let Err(error) = self.0.send(PaintMessage::UpdateEpoch {
             webview_id,
             pipeline_id,
             epoch,
+            inert_children,
         }) {
             warn!("Error updating epoch for pipeline: {error:?}");
         }
