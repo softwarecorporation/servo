@@ -1278,6 +1278,16 @@ impl HTMLScriptElementMethods<crate::DomTypeHolder> for HTMLScriptElement {
     // https://html.spec.whatwg.org/multipage/#dom-script-referrerpolicy
     make_setter!(SetReferrerPolicy, "referrerpolicy");
 
+    // https://html.spec.whatwg.org/multipage/#dom-script-fetchpriority
+    make_enumerated_getter!(
+        FetchPriority,
+        "fetchpriority",
+        "high" | "low" | "auto",
+        missing => "auto",
+        invalid => "auto"
+    );
+    make_setter!(SetFetchPriority, "fetchpriority");
+
     /// <https://w3c.github.io/trusted-types/dist/spec/#dom-htmlscriptelement-innertext>
     fn InnerText(&self) -> TrustedScriptOrString {
         // Step 1: Return the result of running get the text steps with this.

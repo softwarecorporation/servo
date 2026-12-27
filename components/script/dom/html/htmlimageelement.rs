@@ -1955,6 +1955,16 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
     );
     make_setter!(SetDecoding, "decoding");
 
+    // <https://html.spec.whatwg.org/multipage/#dom-img-fetchpriority>
+    make_enumerated_getter!(
+        FetchPriority,
+        "fetchpriority",
+        "high" | "low" | "auto",
+        missing => "auto",
+        invalid => "auto"
+    );
+    make_setter!(SetFetchPriority, "fetchpriority");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-img-decode>
     fn Decode(&self, cx: &mut JSContext) -> Rc<Promise> {
         // Step 1. Let promise be a new promise.
