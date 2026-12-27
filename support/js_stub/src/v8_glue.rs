@@ -1929,9 +1929,8 @@ fn proxy_get(
             let Ok(key) = v8::Local::<v8::Name>::try_from(key) else {
                 return false;
             };
-            lookup_object(expando.to_object()).is_some_and(|object| {
-                v8::Local::new(scope, object).has_own_property(scope, key) == Some(true)
-            })
+            object_local(scope, expando.to_object())
+                .is_some_and(|object| object.has_own_property(scope, key) == Some(true))
         };
         let ordinary = if key.is_symbol() {
             true
