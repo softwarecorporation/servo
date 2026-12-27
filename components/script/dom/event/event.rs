@@ -414,7 +414,17 @@ impl Event {
 
             // Step 6.4. Let isActivationEvent be true, if event is a MouseEvent object and
             // event’s type attribute is "click"; otherwise false.
-            let is_activation_event = self.is::<MouseEvent>() && self.type_() == atom!("click");
+            let (is_activation_event, stop_at_disabled_control) = if self.is::<MouseEvent>() {
+                let name = &self.type_.borrow().atom;
+                let click = *name == atom!("click");
+                let button_event = click ||
+                    *name == atom!("mousedown") ||
+                    *name == atom!("mouseup") ||
+                    &**name == "dblclick";
+                (click, self.is_trusted.get() && button_event)
+            } else {
+                (false, false)
+            };
 
             // Step 6.5. If isActivationEvent is true and target has activation behavior,
             // then set activationTarget to target.
@@ -446,6 +456,16 @@ impl Event {
 
             // Step 6.9. While parent is non-null:
             while let Some(parent) = parent_or_none.clone() {
+                // A child of a disabled control can receive native mouse events, but
+                // the control and its ancestors must not see them, even in capture.
+                if stop_at_disabled_control &&
+                    parent
+                        .downcast::<Element>()
+                        .is_some_and(Element::suppresses_click)
+                {
+                    break;
+                }
+
                 // Step 6.9.1. If slottable is non-null:
                 if slottable.is_some() {
                     // Step 6.9.1.1. Assert: parent is a slot.

@@ -593,12 +593,10 @@ impl DocumentEventHandler {
             return;
         };
 
-        let old_mouse_move_point = self
-            .most_recent_mousemove_point
-            .replace(Some(hit_test_result.point_in_frame));
-        if old_mouse_move_point == Some(hit_test_result.point_in_frame) {
-            return;
-        }
+        // Queued moves already coalesce. Two delivered moves can hit different
+        // targets at the same coordinates, or have a button transition between them.
+        self.most_recent_mousemove_point
+            .set(Some(hit_test_result.point_in_frame));
 
         // Update the cursor when the mouse moves, if it has changed.
         self.set_cursor(Some(hit_test_result.cursor));
@@ -918,13 +916,6 @@ impl DocumentEventHandler {
             }
         }
 
-        // https://w3c.github.io/uievents/#hit-test
-        // Prevent mouse event if element is disabled.
-        // TODO: also inert.
-        if element.is_actually_disabled() {
-            return;
-        }
-
         let mouse_event_type = match event.action {
             embedder_traits::MouseButtonAction::Up => atom!("mouseup"),
             embedder_traits::MouseButtonAction::Down => atom!("mousedown"),
@@ -955,9 +946,6 @@ impl DocumentEventHandler {
 
         match event.action {
             MouseButtonAction::Down => {
-                self.last_mouse_button_down_point
-                    .set(Some(hit_test_result.point_in_frame));
-
                 // Step 6. Dispatch pointerdown event.
                 let mouse_buttons_down = self.mouse_buttons_down.get();
                 let pointer_event_name = if mouse_buttons_down == 0 {
@@ -1000,6 +988,18 @@ impl DocumentEventHandler {
                 if !released_disconnected {
                     self.process_pending_pointer_capture(cx, pointer_id, "mouse", true);
                 }
+
+                // Disabled controls still receive pointer events. A pointerdown listener
+                // can also disable the control before the compatibility mouse event.
+                if element
+                    .inclusive_ancestor_element_in_non_ua_shadow_root()
+                    .suppresses_click()
+                {
+                    self.last_mouse_button_down_point.set(None);
+                    return;
+                }
+                self.last_mouse_button_down_point
+                    .set(Some(hit_test_result.point_in_frame));
 
                 // Step 7. Let result = dispatch event at target
                 let result = mouse_event
@@ -1073,6 +1073,14 @@ impl DocumentEventHandler {
                 // Implicitly release pointer capture when last button was released
                 if mouse_buttons_down == 1 {
                     self.implicit_release_pointer_capture(cx, pointer_id, "mouse", true);
+                }
+
+                if element
+                    .inclusive_ancestor_element_in_non_ua_shadow_root()
+                    .suppresses_click()
+                {
+                    self.last_mouse_button_down_point.set(None);
+                    return;
                 }
 
                 // Step 7. dispatch event at target.
