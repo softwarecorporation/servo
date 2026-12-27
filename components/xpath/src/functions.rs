@@ -6,22 +6,28 @@ use crate::ast::CoreFunction;
 use crate::context::EvaluationCtx;
 use crate::eval::try_extract_nodeset;
 use crate::value::{NodeSet, parse_number_from_string};
-use crate::{Document, Dom, Element, Error, Node, Value};
+use crate::{Attribute, Document, Dom, Element, Error, Node, ProcessingInstruction, Value};
 
 /// Returns e.g. "rect" for `<svg:rect>`
 fn local_name<N: Node>(node: &N) -> Option<String> {
     node.as_element()
         .map(|element| element.local_name().to_string())
+        .or_else(|| node.as_attribute().map(|attr| attr.local_name().to_string()))
+        .or_else(|| node.as_processing_instruction().map(|pi| pi.target()))
 }
 
 /// Returns e.g. "svg:rect" for `<svg:rect>`
 fn name<N: Node>(node: &N) -> Option<String> {
-    node.as_element().map(|element| {
-        if let Some(prefix) = element.prefix().as_ref() {
-            format!("{}:{}", prefix, element.local_name())
-        } else {
-            element.local_name().to_string()
-        }
+    let (prefix, local) = if let Some(element) = node.as_element() {
+        (element.prefix(), element.local_name())
+    } else if let Some(attr) = node.as_attribute() {
+        (attr.prefix(), attr.local_name())
+    } else {
+        return node.as_processing_instruction().map(|pi| pi.target());
+    };
+    Some(match prefix {
+        Some(prefix) => format!("{prefix}:{local}"),
+        None => local.to_string(),
     })
 }
 
@@ -29,6 +35,7 @@ fn name<N: Node>(node: &N) -> Option<String> {
 fn namespace_uri<N: Node>(node: &N) -> Option<String> {
     node.as_element()
         .map(|element| element.namespace().to_string())
+        .or_else(|| node.as_attribute().map(|attr| attr.namespace().to_string()))
 }
 
 /// If s2 is found inside s1, return everything *before* s2. Return all of s1 otherwise.
