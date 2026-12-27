@@ -77,7 +77,7 @@ pub(crate) struct UserMicrotask {
 impl UserMicrotask {
     fn run(&self, cx: &mut js::context::JSContext, target: &GlobalScope) {
         let mut realm = enter_auto_realm(cx, target);
-        let _ = self.callback.Call_(&mut realm, target, ExceptionHandling::Report);
+        let _ = self.callback.Call__(&mut realm, ExceptionHandling::Report);
     }
 }
 
