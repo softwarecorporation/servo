@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Document position of attributes relative to owners and descendants</title>
+<link rel=help href="https://dom.spec.whatwg.org/#dom-node-comparedocumentposition">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div a b><span c>text</span></div>
+<script>
+const owner = document.querySelector('div[a]');
+const child = owner.firstChild;
+const a = owner.getAttributeNode('a');
+const b = owner.getAttributeNode('b');
+const c = child.getAttributeNode('c');
+const before = Node.DOCUMENT_POSITION_PRECEDING;
+const after = Node.DOCUMENT_POSITION_FOLLOWING;
+const specific = Node.DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC;
+const contains = before | Node.DOCUMENT_POSITION_CONTAINS;
+const containedBy = after | Node.DOCUMENT_POSITION_CONTAINED_BY;
+
+function pair(x, y, forward, reverse, name) {
+  test(() => assert_array_equals([x.compareDocumentPosition(y), y.compareDocumentPosition(x)],
+                                [forward, reverse]), name);
+}
+pair(owner, a, containedBy, contains, 'Owner contains its attribute');
+pair(owner, c, containedBy, contains, 'Ancestor contains a descendant’s attribute');
+pair(a, child, after, before, 'An attribute precedes but does not contain its owner’s child');
+pair(a, child.firstChild, after, before, 'An attribute precedes a deeper descendant');
+pair(a, c, after, before, 'Attributes on nested owners follow tree order without containment');
+pair(a, b, specific | after, specific | before, 'Same-owner attributes follow attribute list order');
+pair(a, a, 0, 0, 'Attribute identity');
+
+function disconnected(x, y, name) {
+  test(() => {
+    const flags = Node.DOCUMENT_POSITION_DISCONNECTED | specific;
+    const result = x.compareDocumentPosition(y);
+    assert_in_array(result, [flags | before, flags | after]);
+    assert_equals(y.compareDocumentPosition(x), result ^ (before | after));
+    assert_equals(x.compareDocumentPosition(y), result);
+  }, name);
+}
+const detached = owner.cloneNode(false);
+disconnected(a, detached.getAttributeNode('a'), 'Attributes on different roots');
+disconnected(a, document.createAttribute('a'), 'Owned and ownerless attributes');
+disconnected(document.createAttribute('a'), document.createAttribute('a'), 'Two ownerless attributes');
+</script>

@@ -4474,6 +4474,16 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
             return 0;
         }
 
+        // A parent link proves containment before attributes are replaced by their owners.
+        if other.parent_node == Some(self) {
+            return NodeConstants::DOCUMENT_POSITION_FOLLOWING +
+                NodeConstants::DOCUMENT_POSITION_CONTAINED_BY;
+        }
+        if self.parent_node == Some(other) {
+            return NodeConstants::DOCUMENT_POSITION_PRECEDING +
+                NodeConstants::DOCUMENT_POSITION_CONTAINS;
+        }
+
         // Step 2. Let node1 be other and node2 be this.
         let mut node1 = Some(other);
         let mut node2 = Some(self);
@@ -4598,14 +4608,20 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                     parent = child_1;
                 }
 
-                // We hit the end of one of the parent chains, so one node needs to be
-                // contained in the other.
-                //
-                // If we're the container, return that `other` is contained by us.
-                if self_and_ancestors.len() < other_and_ancestors.len() {
+                // Steps 7–10. An owner contains its attribute, but an attribute
+                // precedes its owner's descendants without containing them.
+                if self_and_ancestors.len() < other_and_ancestors.len() ||
+                    (node1 == node2 && attr1.is_some())
+                {
+                    if attr2.is_some() {
+                        return NodeConstants::DOCUMENT_POSITION_FOLLOWING;
+                    }
                     NodeConstants::DOCUMENT_POSITION_FOLLOWING +
                         NodeConstants::DOCUMENT_POSITION_CONTAINED_BY
                 } else {
+                    if attr1.is_some() {
+                        return NodeConstants::DOCUMENT_POSITION_PRECEDING;
+                    }
                     NodeConstants::DOCUMENT_POSITION_PRECEDING +
                         NodeConstants::DOCUMENT_POSITION_CONTAINS
                 }
