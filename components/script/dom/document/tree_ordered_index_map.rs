@@ -13,13 +13,19 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::inheritance::Castable;
 use script_bindings::root::{Dom, DomRoot};
 use style::Atom;
+use style::attr::AttrValue;
 
 use crate::dom::Node;
 use crate::dom::attr::Attr;
+use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
 use crate::dom::bindings::root::{LayoutDom, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::HashMapTracedValues;
+use crate::dom::document::Document;
+use crate::dom::document::documentfragment::DocumentFragment;
+use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::iterators::ShadowIncluding;
+use crate::dom::shadowroot::ShadowRoot;
 use crate::dom::types::Element;
 
 /// An entry in the [`TreeOrderedIndexMap`].
@@ -165,6 +171,45 @@ impl IdLookup {
                 }
             })
             .unwrap_or(false)
+    }
+}
+
+impl Node {
+    pub(crate) fn resolve_id_reference(&self, attr: AttrRef<'_>) -> Option<DomRoot<Element>> {
+        let key = match &*attr.value() {
+            AttrValue::Atom(atom) => atom.clone(),
+            value => Atom::from(&**value),
+        };
+        if key.is_empty() {
+            return None;
+        }
+        let root = self.GetRootNode(&GetRootNodeOptions::empty());
+        let lookup = IdLookup {
+            key,
+            original: attr.as_attr().and_then(Attr::original_units),
+        };
+        let ambiguous = lookup.key.contains('\u{fffd}');
+        let map = if let Some(document) = root.downcast::<Document>() {
+            Some(document.id_map())
+        } else {
+            root.downcast::<ShadowRoot>()
+                .map(|shadow| shadow.upcast::<DocumentFragment>().id_map())
+        };
+        if let Some(map) = map {
+            if !ambiguous {
+                return map.first_rooted(&root, &lookup.key);
+            }
+            return (0..map.count(&lookup.key))
+                .filter_map(|i| map.nth_rooted(&root, &lookup.key, i))
+                .filter_map(DomRoot::downcast::<Element>)
+                .find(|element| lookup.matches_units(element));
+        }
+        root.traverse_preorder(ShadowIncluding::No)
+            .filter_map(DomRoot::downcast::<Element>)
+            .find(|element| {
+                element.get_id().as_ref() == Some(&lookup.key) &&
+                    (!ambiguous || lookup.matches_units(element))
+            })
     }
 }
 

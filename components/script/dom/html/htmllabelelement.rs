@@ -10,12 +10,10 @@ use style::attr::AttrValue;
 use crate::dom::activation::Activatable;
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLLabelElementBinding::HTMLLabelElementMethods;
-use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
-use crate::dom::document::documentfragment::DocumentFragment;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::event::Event;
@@ -25,7 +23,6 @@ use crate::dom::html::htmlformelement::{FormControl, FormControlElementHelpers, 
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{BindContext, Node, UnbindContext};
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::shadowroot::ShadowRoot;
 
 #[dom_struct]
 pub(crate) struct HTMLLabelElement {
@@ -101,27 +98,13 @@ impl HTMLLabelElementMethods<crate::DomTypeHolder> for HTMLLabelElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-label-control>
     fn GetControl(&self) -> Option<DomRoot<HTMLElement>> {
-        let Some(for_value) = self
-            .upcast::<Element>()
-            .with_attribute(&ns!(), &local_name!("for"), |attr| attr.value().as_atom().clone())
-        else {
+        let Some(first) = self.upcast::<Element>().with_attribute(&ns!(), &local_name!("for"), |attr| {
+            self.upcast::<Node>().resolve_id_reference(attr)
+        }) else {
             return self.first_labelable_descendant();
         };
-        if for_value.is_empty() {
-            return None;
-        }
 
         // A foreign or non-labelable first match still masks later controls.
-        let root = self.upcast::<Node>().GetRootNode(&GetRootNodeOptions::empty());
-        let first = if let Some(document) = root.downcast::<Document>() {
-            document.id_map().first_rooted(&root, &for_value)
-        } else if let Some(shadow) = root.downcast::<ShadowRoot>() {
-            shadow.upcast::<DocumentFragment>().id_map().first_rooted(&root, &for_value)
-        } else {
-            root.traverse_preorder(ShadowIncluding::No)
-                .filter_map(DomRoot::downcast::<Element>)
-                .find(|element| element.get_id().as_ref() == Some(&for_value))
-        };
         first.and_then(DomRoot::downcast::<HTMLElement>)
             .filter(|element| element.is_labelable_element())
     }

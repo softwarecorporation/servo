@@ -30,7 +30,6 @@ use webdriver::error::ErrorStatus;
 
 use crate::clipboard_provider::EmbedderClipboardProvider;
 use crate::dom::activation::Activatable;
-use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
 use crate::dom::bindings::codegen::Bindings::FileListBinding::FileListMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLFormElementBinding::SelectionMode;
@@ -735,25 +734,11 @@ impl HTMLInputElement {
         ) {
             return None;
         }
-        let list_string = self
-            .upcast::<Element>()
-            .get_string_attribute(&local_name!("list"));
-        if list_string.is_empty() {
-            return None;
-        }
-        let ancestor = self
-            .upcast::<Node>()
-            .GetRootNode(&GetRootNodeOptions::empty());
-        let first_with_id = &ancestor
-            .traverse_preorder(ShadowIncluding::No)
-            .find(|node| {
-                node.downcast::<Element>()
-                    .is_some_and(|e| e.Id() == list_string)
-            });
-        first_with_id
-            .as_ref()
-            .and_then(|el| el.downcast::<HTMLDataListElement>())
-            .map(DomRoot::from_ref)
+        self.upcast::<Element>()
+            .with_attribute(&ns!(), &local_name!("list"), |attr| {
+                self.upcast::<Node>().resolve_id_reference(attr)
+            })?
+            .and_then(DomRoot::downcast::<HTMLDataListElement>)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#suffering-from-being-missing>

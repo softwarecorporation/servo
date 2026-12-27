@@ -11,6 +11,28 @@ for (const shadow of [false, true]) {
     const host = document.body.appendChild(document.createElement('div'));
     t.add_cleanup(() => host.remove());
     const root = shadow ? host.attachShadow({mode: 'open'}) : host;
+    root.innerHTML = '<label><input></label><input type=checkbox><input type=checkbox>';
+    const [label, first, second] = root.children;
+    assert_equals(label.control, label.firstChild);
+    label.htmlFor = '';
+    assert_equals(label.control, null);
+    first.id = 'target\ufffd';
+    second.id = 'target\ud800';
+    label.htmlFor = second.id;
+    assert_equals(label.control, second);
+    assert_array_equals(first.labels, []);
+    assert_array_equals(second.labels, [label]);
+    label.click();
+    assert_true(second.checked);
+    assert_false(first.checked);
+    label.htmlFor = first.id;
+    assert_equals(label.control, first);
+  }, `Label targets use exact code units in the ${shadow ? 'shadow' : 'document'} tree`);
+
+  test(t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    const root = shadow ? host.attachShadow({mode: 'open'}) : host;
     root.innerHTML = '<label for="target"></label><svg id="target"></svg><input id="target">';
     const [label, svg, input] = root.children;
     const labels = input.labels;
