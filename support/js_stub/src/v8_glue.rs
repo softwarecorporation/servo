@@ -2269,12 +2269,26 @@ fn proxy_own_keys(
     in_caller_scope(scope, || {
         let target = v8::Local::<v8::Object>::try_from(args.get(0)).ok()?;
         let (handle, handler) = proxy_trap_data(scope, &args)?;
-        let ids = binding_keys(scope, handle, unsafe { &(*handler).traps })?;
+        let traps = unsafe { &(*handler).traps };
+        let ids = binding_keys(scope, handle, traps)?;
         // Keep WebIDL order, coalescing numeric names with indices and preserving symbols.
         let keys = v8::Set::new(scope);
         for id in ids {
             if let Some(name) = property_name_from_jsid(id) {
-                keys.add(scope, v8::String::new(scope, &name)?.into())?;
+                let key = v8::String::new(scope, &name)?;
+                // Only visible names precede expandos. A masked name must not
+                // reserve the expando's position in the ordered set.
+                if id.is_string() && traps.named.is_some() {
+                    let hidden = if traps.override_builtins {
+                        target.has_own_property(scope, key.into())?
+                    } else {
+                        shadows_named_property(scope, target, key.into())?
+                    };
+                    if hidden {
+                        continue;
+                    }
+                }
+                keys.add(scope, key.into())?;
             }
         }
         let options = v8::GetPropertyNamesArgs {
