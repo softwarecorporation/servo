@@ -564,7 +564,15 @@ impl Event {
                 .filter(|window| window.need_emit_timeline_marker(TimelineMarkerType::DOMEvent));
 
             // Step 6.13. For each struct in event’s path, in reverse order:
-            for (index, segment) in self.path.borrow().iter().enumerate().rev() {
+            // Each non-null target starts a run. Capture leaves that run after invoking
+            // its first segment; bubbling enters it before invoking that segment.
+            let path = self.path.borrow();
+            let mut targets = path
+                .iter()
+                .rev()
+                .filter_map(|segment| segment.shadow_adjusted_target.as_deref());
+            let mut adjusted_target = targets.next();
+            for segment in path.iter().rev() {
                 // Step 6.13.1. If struct’s shadow-adjusted target is non-null, then set event’s
                 // eventPhase attribute to AT_TARGET.
                 if segment.shadow_adjusted_target.is_some() {
@@ -579,19 +587,23 @@ impl Event {
                 invoke(
                     cx,
                     segment,
-                    index,
+                    adjusted_target,
                     self,
                     ListenerPhase::Capturing,
                     timeline_window.as_deref(),
                     legacy_output_did_listeners_throw,
-                )
+                );
+                if segment.shadow_adjusted_target.is_some() {
+                    adjusted_target = targets.next();
+                }
             }
 
             // Step 6.14. For each struct in event’s path:
-            for (index, segment) in self.path.borrow().iter().enumerate() {
+            for segment in path.iter() {
                 // Step 6.14.1. If struct’s shadow-adjusted target is non-null, then set event’s
                 // eventPhase attribute to AT_TARGET.
-                if segment.shadow_adjusted_target.is_some() {
+                if let Some(target) = segment.shadow_adjusted_target.as_deref() {
+                    adjusted_target = Some(target);
                     self.phase.set(EventPhase::AtTarget);
                 }
                 // Step 6.14.2. Otherwise:
@@ -609,7 +621,7 @@ impl Event {
                 invoke(
                     cx,
                     segment,
-                    index,
+                    adjusted_target,
                     self,
                     ListenerPhase::Bubbling,
                     timeline_window.as_deref(),
@@ -1252,7 +1264,7 @@ impl TaskOnce for SimpleEventTask {
 fn invoke(
     cx: &mut JSContext,
     segment: &EventPathSegment,
-    segment_index_in_path: usize,
+    adjusted_target: Option<&EventTarget>,
     event: &Event,
     phase: ListenerPhase,
     timeline_window: Option<&Window>,
@@ -1260,14 +1272,7 @@ fn invoke(
 ) {
     // Step 1. Set event’s target to the shadow-adjusted target of the last struct in event’s path,
     // that is either struct or preceding struct, whose shadow-adjusted target is non-null.
-    event.target.set(
-        event.path.borrow()[..segment_index_in_path + 1]
-            .iter()
-            .rev()
-            .flat_map(|segment| segment.shadow_adjusted_target.clone())
-            .next()
-            .as_deref(),
-    );
+    event.target.set(adjusted_target);
 
     // Step 2. Set event’s relatedTarget to struct’s relatedTarget.
     event.related_target.set(segment.related_target.as_deref());
