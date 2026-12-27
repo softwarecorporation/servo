@@ -1315,9 +1315,7 @@ impl Document {
         // Step 6. Let fragmentBytes be the result of percent-decoding fragment.
         let fragment_bytes = percent_decode(fragment.as_bytes());
         // Step 7. Let decodedFragment be the result of running UTF-8 decode without BOM on fragmentBytes.
-        let Ok(decoded_fragment) = fragment_bytes.decode_utf8() else {
-            return None;
-        };
+        let decoded_fragment = fragment_bytes.decode_utf8_lossy();
         // Step 8. Set potentialIndicatedElement to the result of finding a potential indicated element given document and decodedFragment.
         if let Some(potential_indicated_element) =
             self.find_a_potential_indicated_element(cx, &decoded_fragment)
