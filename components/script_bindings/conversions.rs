@@ -167,6 +167,8 @@ impl ToJSValConvertible for ByteString {
 // http://heycam.github.io/webidl/#es-ByteString
 impl FromJSValConvertible for ByteString {
     type Config = ();
+    const FROM_SEQUENCE_BYTES: Option<fn(Vec<u8>) -> Self> = Some(Self::new);
+
     unsafe fn from_jsval(
         _cx: *mut JSContext,
         value: HandleValue,

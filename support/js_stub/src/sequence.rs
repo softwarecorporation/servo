@@ -1,6 +1,6 @@
 //! WebIDL sequence conversion: https://webidl.spec.whatwg.org/#es-sequence
 
-use crate::bindings_bridge::{jsval_to_v8, owned_string, v8_to_jsval};
+use crate::bindings_bridge::{jsval_to_v8, owned_bytes, owned_string, v8_to_jsval};
 use crate::conversions::{ConversionResult, FromJSValConvertible};
 use crate::v8_glue::CallbackString;
 use crate::{jsapi, v8, v8_glue};
@@ -9,6 +9,7 @@ enum Item<T> {
     Value(jsapi::JSVal),
     Number(f64, fn(f64) -> T),
     String(CallbackString, fn(CallbackString) -> T),
+    Bytes(Option<Vec<u8>>, fn(Vec<u8>) -> T),
 }
 
 // Keep only the iterator record alive between steps. Element conversion can
@@ -72,6 +73,10 @@ impl IteratorRecord {
         if let Some(convert) = T::FROM_SEQUENCE_NUMBER {
             return Some(Some(Item::Number(value.number_value(scope)?, convert)));
         }
+        if let Some(convert) = T::FROM_SEQUENCE_BYTES {
+            let s = value.to_string(scope)?;
+            return Some(Some(Item::Bytes(owned_bytes(scope, s), convert)));
+        }
         // Coerce objects while checked() can catch exceptions, before v8_to_jsval
         // roots the object and the normal string conversion interns its result.
         if let Some(convert) = T::FROM_SEQUENCE_STRING {
@@ -124,6 +129,14 @@ where
                 },
                 Some(Item::String(string, convert)) => {
                     values.push(convert(string));
+                    continue;
+                },
+                Some(Item::Bytes(bytes, convert)) => {
+                    let Some(bytes) = bytes else {
+                        crate::error::throw_type_error(cx, c"Invalid ByteString");
+                        return Err(());
+                    };
+                    values.push(convert(bytes));
                     continue;
                 },
                 Some(Item::Value(value)) => value,

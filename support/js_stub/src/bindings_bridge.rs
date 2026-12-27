@@ -129,6 +129,14 @@ pub(crate) fn owned_string(
     }
 }
 
+pub(crate) fn owned_bytes(scope: &v8::PinScope, s: v8::Local<v8::String>) -> Option<Vec<u8>> {
+    s.contains_only_onebyte().then(|| {
+        let mut bytes = vec![0; s.length()];
+        s.write_one_byte_v2(scope, 0, &mut bytes, v8::WriteFlags::empty());
+        bytes
+    })
+}
+
 pub(crate) fn v8_to_jsval<'a, 'b>(
     scope: &v8::PinScope<'a, '_>,
     value: v8::Local<'b, v8::Value>,
@@ -717,11 +725,7 @@ fn invoke_native(
             vp[2 + i] = jsapi::JSVal::from_string(ptr::null());
             let argument = if is_bytes {
                 // Defer rejection until earlier arguments have been coerced.
-                v8_glue::StringArgument::Bytes(s.contains_only_onebyte().then(|| {
-                    let mut bytes = vec![0; s.length()];
-                    s.write_one_byte_v2(scope, 0, &mut bytes, v8::WriteFlags::empty());
-                    bytes
-                }))
+                v8_glue::StringArgument::Bytes(owned_bytes(scope, s))
             } else {
                 v8_glue::StringArgument::Dom(owned_string(scope, s))
             };

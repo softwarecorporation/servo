@@ -4962,6 +4962,9 @@ pub mod rust {
             /// Opt in when strings and object ToString results need no configuration.
             #[cfg(feature = "v8")]
             const FROM_SEQUENCE_STRING: Option<fn(crate::v8_glue::CallbackString) -> Self> = None;
+            /// ByteString consumes the Latin-1 code units of the coerced value.
+            #[cfg(feature = "v8")]
+            const FROM_SEQUENCE_BYTES: Option<fn(Vec<u8>) -> Self> = None;
             /// Opt in only when ToNumber completes element conversion without validation.
             #[cfg(feature = "v8")]
             const FROM_SEQUENCE_NUMBER: Option<fn(f64) -> Self> = None;
