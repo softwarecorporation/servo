@@ -4922,7 +4922,8 @@ class CGMemberJITInfo(CGThing):
         assert not alwaysInSlot or movable  # Things always in slots had better be movable
 
         def jitInfoInitializer(isTypedMethod: bool) -> str:
-            stringSetter = (opType == "Setter" and self.member.type.isDOMString()
+            stringSetter = (opType == "Setter"
+                            and (self.member.type.isDOMString() or self.member.type.isEnum())
                             and not any(self.member.getExtendedAttribute(key) for key in
                                         ("PutForwards", "Replaceable", "LegacyLenientSetter")))
             stringArgument = "Some(0)" if stringSetter else "None"
@@ -4943,7 +4944,7 @@ class CGMemberJITInfo(CGThing):
                 parameters = self.member.signatures()[0][1]
                 if parameters and not parameters[-1].optional and not parameters[-1].variadic:
                     t = parameters[-1].type
-                    if t.isDOMString() and not t.nullable():
+                    if (t.isDOMString() or t.isEnum()) and not t.nullable():
                         stringArgument = f"Some({len(parameters) - 1})"
                     elif t.isUnion() and not t.nullable() and not t.unroll().hasNullableType:
                         members = t.unroll().flatMemberTypes

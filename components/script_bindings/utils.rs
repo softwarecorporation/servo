@@ -8,7 +8,6 @@ use std::ptr::{self, NonNull};
 use std::slice;
 
 use js::context::{JSContext, RawJSContext};
-use js::conversions::jsstr_to_string;
 use js::gc::Handle;
 use js::glue::{AppendToIdVector, JS_GetReservedSlot, RUST_FUNCTION_VALUE_TO_JITINFO};
 use js::jsapi::{
@@ -28,7 +27,7 @@ use js::rust::wrappers2::{
     JS_IsExceptionPending, JS_SetProperty,
 };
 use js::rust::{
-    HandleId, HandleObject, HandleValue, MutableHandleValue, Runtime, ToString, get_object_class,
+    HandleId, HandleObject, HandleValue, MutableHandleValue, Runtime, get_object_class,
 };
 use js::{JS_CALLEE, rooted};
 use malloc_size_of::MallocSizeOfOps;
@@ -190,19 +189,9 @@ pub(crate) fn find_enum_value<'a, T>(
     v: HandleValue,
     pairs: &'a [(&'static str, T)],
 ) -> Result<(Option<&'a T>, DOMString), ()> {
-    match NonNull::new(unsafe { ToString(cx, v) }) {
-        Some(jsstr) => {
-            let search = jsstr_to_string(cx, jsstr).into();
-            Ok((
-                pairs
-                    .iter()
-                    .find(|&&(key, _)| search == key)
-                    .map(|(_, ev)| ev),
-                search,
-            ))
-        },
-        None => Err(()),
-    }
+    let search = DOMString::from_js_string(cx, v).map_err(|_| ())?;
+    let value = pairs.iter().find(|&&(key, _)| search == key);
+    Ok((value.map(|(_, ev)| ev), search))
 }
 
 /// WebIDL dictionaries read each member once, including inherited getters.
