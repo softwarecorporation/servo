@@ -854,6 +854,28 @@ impl Node {
         self.children_count.get()
     }
 
+    /// Walk from the nearer end without rooting every intervening sibling.
+    /// The parent keeps its children alive and the walk cannot run script.
+    pub(crate) fn child_at(&self, index: u32) -> Option<DomRoot<Node>> {
+        let len = self.children_count();
+        if index >= len {
+            return None;
+        }
+        if index < len / 2 {
+            let mut link = self.first_child();
+            for _ in 0..index {
+                link = link.if_is_some(|child| child.next_sibling())?;
+            }
+            link.get()
+        } else {
+            let mut link = self.last_child();
+            for _ in 0..len - 1 - index {
+                link = link.if_is_some(|child| child.prev_sibling())?;
+            }
+            link.get()
+        }
+    }
+
     pub(crate) fn children_collection(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
         if let Some(collection) = self.ensure_rare_data().children_collection.get() {
             return collection;

@@ -209,12 +209,7 @@ impl ChildrenList {
         // Bound backwards traversal so a reverse scan still takes linear time.
         let from_end = len - 1 - index;
         if from_end <= 8 && from_end <= index - prefix.len() as u32 {
-            // The list keeps the parent alive and no script runs during the walk.
-            let mut link = self.node.last_child();
-            for _ in 0..from_end {
-                link = link.if_is_some(|child| child.prev_sibling())?;
-            }
-            return link.get();
+            return self.node.child_at(index);
         }
         loop {
             let next = match prefix.last() {

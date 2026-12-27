@@ -146,18 +146,6 @@ impl Range {
         )
     }
 
-    /// <https://dom.spec.whatwg.org/#partially-contained>
-    fn partially_contains(&self, node: &Node) -> bool {
-        // > A node is partially contained in a live range if it’s an inclusive ancestor
-        // > of the live range’s start node but not its end node, or vice versa.
-        self.start_container()
-            .inclusive_ancestors(ShadowIncluding::No)
-            .any(|n| &*n == node) !=
-            self.end_container()
-                .inclusive_ancestors(ShadowIncluding::No)
-                .any(|n| &*n == node)
-    }
-
     /// <https://dom.spec.whatwg.org/#concept-range-clone>
     pub(crate) fn contained_children(&self) -> Fallible<ContainedChildren> {
         let start_node = self.start_container();
@@ -165,31 +153,29 @@ impl Range {
         // Steps 5-6.
         let common_ancestor = self.CommonAncestorContainer();
 
-        let first_partially_contained_child = if start_node.is_inclusive_ancestor_of(&end_node) {
-            // Step 7.
-            None
-        } else {
-            // Step 8.
-            common_ancestor
-                .children()
-                .find(|node| Range::partially_contains(self, node))
+        // Steps 7-10. Each boundary below the common ancestor selects one partial child.
+        let partial_child = |node: &Node| {
+            node.inclusive_ancestors(ShadowIncluding::No)
+                .take_while(|ancestor| *ancestor != common_ancestor)
+                .last()
         };
+        let first_partially_contained_child = partial_child(&start_node);
+        let last_partially_contained_child = partial_child(&end_node);
 
-        let last_partially_contained_child = if end_node.is_inclusive_ancestor_of(&start_node) {
-            // Step 9.
-            None
-        } else {
-            // Step 10.
-            common_ancestor
-                .rev_children()
-                .find(|node| Range::partially_contains(self, node))
+        // Step 11. Snapshot only the siblings between the two partial children or offsets.
+        let after = |offset| Self::after_boundary(&common_ancestor, &common_ancestor, offset);
+        let first = match &first_partially_contained_child {
+            Some(child) => child.GetNextSibling(),
+            None => after(self.start_offset()),
         };
-
-        // Step 11.
-        let contained_children: Vec<DomRoot<Node>> = common_ancestor
-            .children()
-            .filter(|n| self.contains(n))
-            .collect();
+        let siblings = iter::successors(first, |child| child.GetNextSibling());
+        let contained_children: Vec<_> = if start_node == end_node {
+            // Both offsets count children of the same node. Avoid a second sibling search.
+            siblings.take((self.end_offset() - self.start_offset()) as usize).collect()
+        } else {
+            let stop = last_partially_contained_child.clone().or_else(|| after(self.end_offset()));
+            siblings.take_while(|child| Some(child) != stop.as_ref()).collect()
+        };
 
         // Step 12.
         if contained_children.iter().any(|n| n.is_doctype()) {
@@ -364,14 +350,9 @@ impl Range {
     }
 
     pub(crate) fn after_boundary(root: &Node, node: &Node, offset: u32) -> Option<DomRoot<Node>> {
-        let count = node.children_count();
-        if offset >= count {
+        node.child_at(offset).or_else(|| {
             node.following_nodes(root, ShadowIncluding::No).next_skipping_children()
-        } else if offset < count / 2 {
-            node.children().nth(offset as usize)
-        } else {
-            node.rev_children().nth((count - offset - 1) as usize)
-        }
+        })
     }
 
     /// Yield the outermost fully contained nodes matching the predicate.
