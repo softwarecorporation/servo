@@ -18,7 +18,6 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::inheritance::Castable;
 use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
 use script_bindings::weakref::WeakRef;
-use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::AbortSignalBinding::AbortSignalMethods;
 use crate::dom::bindings::error::{Error, ErrorToJsval, Fallible};
@@ -26,6 +25,7 @@ use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::event::EventType;
 use crate::dom::eventtarget::{EventListenerEntry, EventTarget};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::readablestream::PipeTo;
@@ -60,7 +60,7 @@ pub(crate) enum AbortAlgorithm {
 pub(crate) struct RemovableDomEventListener {
     pub(crate) event_target: Dom<EventTarget>,
     #[no_trace]
-    pub(crate) ty: Atom,
+    pub(crate) ty: EventType,
     // The target owns and traces the registration while it is installed.
     #[no_trace]
     #[ignore_malloc_size_of = "Weak reference to the target's listener"]

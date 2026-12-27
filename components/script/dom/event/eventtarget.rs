@@ -56,7 +56,7 @@ use crate::dom::csp::{CspReporting, InlineCheckType};
 use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::errorevent::ErrorEvent;
-use crate::dom::event::{Event, EventBubbles, EventCancelable, EventComposed};
+use crate::dom::event::{Event, EventBubbles, EventCancelable, EventComposed, EventType};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlformelement::FormControlElementHelpers;
 use crate::dom::indexeddb::idbdatabase::IDBDatabase;
@@ -372,7 +372,7 @@ impl EventListeners {
 }
 
 /// The set of event listeners registered on an [`EventTarget`], keyed by event type.
-type EventListenerMap = HashMapTracedValues<Atom, EventListeners, FxBuildHasher>;
+type EventListenerMap = HashMapTracedValues<EventType, EventListeners, FxBuildHasher>;
 
 #[dom_struct]
 pub struct EventTarget {
@@ -439,14 +439,14 @@ impl EventTarget {
             .handlers
             .borrow()
             .as_ref()
-            .and_then(|handlers| handlers.get(type_))
+            .and_then(|handlers| handlers.get(&EventType::from(type_.clone())))
         {
             Some(listeners) => listeners.has_listeners(),
             None => false,
         }
     }
 
-    pub(crate) fn get_listeners_for(&self, type_: &Atom) -> EventListeners {
+    pub(crate) fn get_listeners_for(&self, type_: &EventType) -> EventListeners {
         self.handlers
             .borrow()
             .as_ref()
@@ -465,7 +465,7 @@ impl EventTarget {
             entries
                 .iter()
                 .for_each(|entry| entry.borrow_mut().removed = true);
-            self.notify_listener_removed(ty);
+            self.notify_listener_removed(&ty.atom);
         }
     }
 
@@ -511,10 +511,13 @@ impl EventTarget {
         let entries = if listener.is_some() {
             handlers
                 .get_or_insert_with(Box::default)
-                .entry(ty.clone())
+                .entry(ty.clone().into())
                 .or_insert_with(|| EventListeners(vec![]))
         } else {
-            let Some(entries) = handlers.as_mut().and_then(|map| map.get_mut(&ty)) else {
+            let Some(entries) = handlers
+                .as_mut()
+                .and_then(|map| map.get_mut(&EventType::from(ty.clone())))
+            else {
                 return;
             };
             entries
@@ -551,7 +554,7 @@ impl EventTarget {
         }
     }
 
-    pub(crate) fn remove_listener(&self, ty: &Atom, entry: &Rc<RefCell<EventListenerEntry>>) {
+    pub(crate) fn remove_listener(&self, ty: &EventType, entry: &Rc<RefCell<EventListenerEntry>>) {
         let mut handlers = self.handlers.borrow_mut();
 
         if let Some(handlers) = handlers.as_mut() &&
@@ -559,7 +562,7 @@ impl EventTarget {
             let Some(position) = entries.iter().position(|e| Rc::ptr_eq(e, entry))
         {
             entries.remove(position).borrow_mut().removed = true;
-            self.notify_listener_removed(ty);
+            self.notify_listener_removed(&ty.atom);
         }
     }
 
@@ -570,7 +573,7 @@ impl EventTarget {
 
     /// Determines if there are any non-passive listeners for a given event type.
     pub(crate) fn has_non_passive_listener(&self, type_: &Atom) -> bool {
-        self.get_listeners_for(type_)
+        self.get_listeners_for(&type_.clone().into())
             .iter()
             .any(|listener| !self.is_passive(listener))
     }
@@ -584,7 +587,7 @@ impl EventTarget {
             .handlers
             .borrow()
             .as_ref()?
-            .get(ty)?
+            .get(&EventType::from(ty.clone()))?
             .iter()
             .find(|entry| matches!(entry.borrow().listener, EventListenerType::Inline(_)))?
             .clone();
@@ -857,7 +860,7 @@ impl EventTarget {
             Some(l) => l,
             None => return,
         };
-        let ty = Atom::from(ty);
+        let ty = EventType::from(ty);
         let mut handlers = self.ensure_handlers();
         let entries = match handlers.entry(ty.clone()) {
             Occupied(entry) => entry.into_mut(),
@@ -874,7 +877,7 @@ impl EventTarget {
             phase,
             listener: EventListenerType::Additive(listener),
             once: options.once,
-            passive: options.passive.unwrap_or(self.default_passive_value(&ty)),
+            passive: options.passive.unwrap_or(self.default_passive_value(&ty.atom)),
             removed: false,
         }));
 
@@ -887,7 +890,7 @@ impl EventTarget {
         let abort = options.signal.as_ref().map(|signal| (signal, Rc::downgrade(&new_entry)));
         entries.push(new_entry);
         drop(handlers);
-        self.notify_listener_added(&ty);
+        self.notify_listener_added(&ty.atom);
 
         // Step 6. A later registration of the same callback is a different listener.
         if let Some((signal, entry)) = abort {
@@ -912,10 +915,10 @@ impl EventTarget {
         let Some(listener) = listener else {
             return;
         };
-        let ty_atom = Atom::from(ty);
+        let name = EventType::from(ty);
         let mut handlers = self.handlers.borrow_mut();
         if let Some(handlers) = handlers.as_mut() &&
-            let Some(entries) = handlers.get_mut(&ty_atom)
+            let Some(entries) = handlers.get_mut(&name)
         {
             let phase = if options.capture {
                 ListenerPhase::Capturing
@@ -929,7 +932,7 @@ impl EventTarget {
             {
                 // Step 2. Set listener’s removed to true and remove listener from eventTarget’s event listener list.
                 entries.remove(position).borrow_mut().removed = true;
-                self.notify_listener_removed(&ty_atom);
+                self.notify_listener_removed(&name.atom);
             }
         }
     }
@@ -1036,7 +1039,7 @@ impl EventTarget {
             for event_listener in event_listeners.iter() {
                 let event_listener_entry = event_listener.borrow();
                 listener_infos.push(EventListenerInfo {
-                    event_type: event_type.to_string(),
+                    event_type: event_type.atom.to_string(),
                     capturing: event_listener_entry.phase() == ListenerPhase::Capturing,
                 });
             }

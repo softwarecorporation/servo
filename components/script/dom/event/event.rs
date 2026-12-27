@@ -48,6 +48,43 @@ use crate::dom::types::{KeyboardEvent, PointerEvent, UserActivation};
 use crate::dom::window::Window;
 use crate::task::TaskOnce;
 
+/// Keep native names as atoms. An unpaired surrogate has no UTF-8 spelling,
+/// so its exact code units, not the replacement character, identify the name.
+#[derive(Clone, Eq, PartialEq, MallocSizeOf)]
+pub(crate) struct EventType {
+    pub(crate) atom: Atom,
+    units: Option<Box<[u16]>>,
+}
+
+impl std::hash::Hash for EventType {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match &self.units {
+            Some(units) => units.hash(state),
+            None => self.atom.hash(state),
+        }
+    }
+}
+
+impl From<Atom> for EventType {
+    fn from(atom: Atom) -> Self {
+        Self { atom, units: None }
+    }
+}
+
+impl From<DOMString> for EventType {
+    fn from(name: DOMString) -> Self {
+        let units = name.wide_units().and_then(|units| {
+            char::decode_utf16(units.iter().copied())
+                .any(|c| c.is_err())
+                .then(|| Box::from(&*units))
+        });
+        Self {
+            atom: Atom::from(name),
+            units,
+        }
+    }
+}
+
 /// <https://dom.spec.whatwg.org/#concept-event>
 #[dom_struct]
 pub(crate) struct Event {
@@ -61,7 +98,7 @@ pub(crate) struct Event {
 
     /// <https://dom.spec.whatwg.org/#dom-event-type>
     #[no_trace]
-    type_: DomRefCell<Atom>,
+    type_: DomRefCell<EventType>,
 
     /// <https://dom.spec.whatwg.org/#dom-event-eventphase>
     phase: Cell<EventPhase>,
@@ -122,7 +159,7 @@ impl Event {
             reflector_: Reflector::new(),
             current_target: Default::default(),
             target: Default::default(),
-            type_: DomRefCell::new(atom!("")),
+            type_: DomRefCell::new(atom!("").into()),
             phase: Cell::new(EventPhase::None),
             flags: Cell::new(EventFlags::empty()),
             cancelable: Cell::new(false),
@@ -174,6 +211,10 @@ impl Event {
     /// <https://dom.spec.whatwg.org/#dom-event-initevent>
     /// and <https://dom.spec.whatwg.org/#concept-event-initialize>
     pub(crate) fn init_event(&self, type_: Atom, bubbles: bool, cancelable: bool) {
+        self.init_event_type(type_.into(), bubbles, cancelable);
+    }
+
+    pub(crate) fn init_event_type(&self, type_: EventType, bubbles: bool, cancelable: bool) {
         // https://dom.spec.whatwg.org/#dom-event-initevent
         if self.has_flag(EventFlags::Dispatch) {
             return;
@@ -715,7 +756,7 @@ impl Event {
 
     #[inline]
     pub(crate) fn type_(&self) -> Atom {
-        self.type_.borrow().clone()
+        self.type_.borrow().atom.clone()
     }
 
     #[inline]
@@ -860,7 +901,7 @@ impl EventMethods<crate::DomTypeHolder> for Event {
         let event = Event::inner_creation_steps(cx, global, proto, init);
 
         // Step 2. Initialize event’s type attribute to type.
-        *event.type_.borrow_mut() = Atom::from(type_);
+        *event.type_.borrow_mut() = type_.into();
 
         // Step 3. Return event.
         Ok(event)
@@ -873,7 +914,11 @@ impl EventMethods<crate::DomTypeHolder> for Event {
 
     /// <https://dom.spec.whatwg.org/#dom-event-type>
     fn Type(&self) -> DOMString {
-        DOMString::from(&*self.type_()) // FIXME(ajeffrey): Directly convert from Atom to DOMString
+        let name = self.type_.borrow();
+        match &name.units {
+            Some(units) => DOMString::from_code_units(units),
+            None => DOMString::from(&*name.atom),
+        }
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-target>
@@ -1091,7 +1136,7 @@ impl EventMethods<crate::DomTypeHolder> for Event {
 
     /// <https://dom.spec.whatwg.org/#dom-event-initevent>
     fn InitEvent(&self, type_: DOMString, bubbles: bool, cancelable: bool) {
-        self.init_event(Atom::from(type_), bubbles, cancelable)
+        self.init_event_type(type_.into(), bubbles, cancelable)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>
@@ -1288,7 +1333,9 @@ fn invoke(
     event.current_target.set(Some(&segment.invocation_target));
 
     // Step 6. Let listeners be a clone of event’s currentTarget attribute value’s event listener list.
-    let listeners = segment.invocation_target.get_listeners_for(&event.type_());
+    let listeners = segment
+        .invocation_target
+        .get_listeners_for(&event.type_.borrow());
 
     // Step 7. Let invocationTargetInShadowTree be struct’s invocation-target-in-shadow-tree.
     let invocation_target_in_shadow_tree = segment.invocation_target_in_shadow_tree;
@@ -1322,6 +1369,7 @@ fn invoke(
         };
         // Servo indexes listeners by type. No callback ran in the first pass,
         // so this bucket still represents the snapshot from step 6.
+        let legacy_type = EventType::from(legacy_type);
         let listeners = segment.invocation_target.get_listeners_for(&legacy_type);
         *event.type_.borrow_mut() = legacy_type;
 
@@ -1338,7 +1386,7 @@ fn invoke(
         );
 
         // Step 9.4 Set event’s type attribute value to originalEventType.
-        *event.type_.borrow_mut() = original_type;
+        *event.type_.borrow_mut() = original_type.into();
     }
 }
 
@@ -1379,7 +1427,7 @@ fn inner_invoke(
         // Step 2.5 If listener’s once is true, then remove an event listener given event’s currentTarget
         // attribute value and listener.
         if listener.borrow().once() {
-            event_target.remove_listener(&event.type_(), listener);
+            event_target.remove_listener(&event.type_.borrow(), listener);
         }
 
         let Some(compiled_listener) =
