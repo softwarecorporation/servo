@@ -855,12 +855,20 @@ impl Node {
         self.children_count.get()
     }
 
-    /// Walk from the nearer end without rooting every intervening sibling.
+    /// Reuse an indexed child or walk from the nearer end without rooting each sibling.
     /// The parent keeps its children alive and the walk cannot run script.
     pub(crate) fn child_at(&self, index: u32) -> Option<DomRoot<Node>> {
         let len = self.children_count();
         if index >= len {
             return None;
+        }
+        // Never create a childNodes list or grow its prefix to seek a range boundary.
+        if index.min(len - 1 - index) > 8 &&
+            let Some(data) = self.rare_data.borrow().as_ref() &&
+            let Some(list) = data.child_list.if_is_some(|list| list) &&
+            let Some(child) = list.as_children_list().cached_item(index)
+        {
+            return Some(child);
         }
         if index < len / 2 {
             let mut link = self.first_child();

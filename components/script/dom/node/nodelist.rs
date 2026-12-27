@@ -208,6 +208,7 @@ impl ChildrenList {
         // Bound backwards traversal so a reverse scan still takes linear time.
         let from_end = len - 1 - index;
         if from_end <= 8 && from_end <= index - prefix.len() as u32 {
+            drop(prefix);
             return self.node.child_at(index);
         }
         loop {
@@ -220,6 +221,13 @@ impl ChildrenList {
                 return Some(next);
             }
         }
+    }
+
+    pub(crate) fn cached_item(&self, index: u32) -> Option<DomRoot<Node>> {
+        self.cached_prefix
+            .borrow()
+            .get(index as usize)
+            .map(|child| DomRoot::from_ref(&**child))
     }
 
     pub(crate) fn invalidate_prefix(&self, at_end: bool) {
