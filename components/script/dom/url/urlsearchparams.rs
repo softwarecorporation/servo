@@ -27,6 +27,8 @@ pub(crate) struct URLSearchParams {
     /// <https://url.spec.whatwg.org/#concept-urlsearchparams-list>
     list: DomRefCell<Vec<(String, String)>>,
     query_dirty: Cell<bool>,
+    // Raw queries still need a first sort to normalize them, even if already ordered.
+    sorted: Cell<bool>,
     // Only pairs serialized by this list are reusable. Raw queries may use %20 instead of +.
     encoded_prefix: Cell<usize>,
 }
@@ -37,6 +39,7 @@ impl URLSearchParams {
             reflector_: Reflector::new(),
             list: DomRefCell::new(url.map_or(Vec::new(), |url| url.query_pairs())),
             query_dirty: Cell::new(false),
+            sorted: Cell::new(false),
             encoded_prefix: Cell::new(0),
         }
     }
@@ -65,6 +68,7 @@ impl URLSearchParams {
 
     pub(crate) fn set_list(&self, list: Vec<(String, String)>) {
         *self.list.borrow_mut() = list;
+        self.sorted.set(false);
         self.query_dirty.set(false);
         self.encoded_prefix.set(0);
     }
@@ -146,6 +150,7 @@ impl URLSearchParamsMethods<crate::DomTypeHolder> for URLSearchParams {
     /// <https://url.spec.whatwg.org/#dom-urlsearchparams-append>
     fn Append(&self, name: USVString, value: USVString) {
         self.list.borrow_mut().push((name.0, value.0));
+        self.sorted.set(false);
         self.query_dirty.set(true);
     }
 
@@ -212,7 +217,10 @@ impl URLSearchParamsMethods<crate::DomTypeHolder> for URLSearchParams {
             });
             match index {
                 Some(index) => list[index].1 = value.0,
-                None => list.push((name.0, value.0)), // Step 2.
+                None => {
+                    list.push((name.0, value.0));
+                    self.sorted.set(false);
+                },
             };
         } // Un-borrow self.list
         // Step 3.
@@ -221,10 +229,14 @@ impl URLSearchParamsMethods<crate::DomTypeHolder> for URLSearchParams {
 
     /// <https://url.spec.whatwg.org/#dom-urlsearchparams-sort>
     fn Sort(&self) {
+        if self.sorted.get() {
+            return;
+        }
         // Step 1.
         self.list
             .borrow_mut()
             .sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+        self.sorted.set(true);
 
         // Step 2.
         self.update_steps();
