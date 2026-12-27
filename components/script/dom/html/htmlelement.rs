@@ -24,7 +24,6 @@ use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::{
     EventHandlerNonNull, OnErrorEventHandlerNonNull,
 };
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
-use crate::dom::bindings::codegen::Bindings::HTMLLabelElementBinding::HTMLLabelElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLOrSVGElementBinding::FocusOptions;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::GetRootNodeOptions;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
@@ -969,7 +968,8 @@ impl HTMLElement {
         let mut ancestors = SmallVec::<[DomRoot<HTMLLabelElement>; 1]>::new();
         let mut tree = None;
         let mut document = None;
-        if self.as_element().get_id().is_some_and(|id| !id.is_empty()) {
+        let id = self.as_element().get_id();
+        if id.as_ref().is_some_and(|id| !id.is_empty()) {
             if node.is_in_a_document_tree() {
                 document = Some(node.owner_doc());
             } else {
@@ -990,7 +990,7 @@ impl HTMLElement {
             .rev()
             .chain(scoped)
             .chain(indexed)
-            .filter(move |label| label.GetControl().as_deref() == Some(self))
+            .filter(move |label| label.resolve_control(id.as_ref()).as_deref() == Some(self))
     }
 
     pub(crate) fn label_at(&self, index: u32) -> Option<DomRoot<Node>> {

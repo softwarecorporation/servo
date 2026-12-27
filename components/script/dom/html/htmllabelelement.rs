@@ -5,6 +5,7 @@
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
 use js::rust::HandleObject;
+use style::Atom;
 use style::attr::AttrValue;
 
 use crate::dom::activation::Activatable;
@@ -98,7 +99,19 @@ impl HTMLLabelElementMethods<crate::DomTypeHolder> for HTMLLabelElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-label-control>
     fn GetControl(&self) -> Option<DomRoot<HTMLElement>> {
+        self.resolve_control(None)
+    }
+}
+
+impl HTMLLabelElement {
+    pub(crate) fn resolve_control(&self, expected_id: Option<&Atom>) -> Option<DomRoot<HTMLElement>> {
         let Some(first) = self.upcast::<Element>().with_attribute(&ns!(), &local_name!("for"), |attr| {
+            // Equal atoms still need exact UTF-16 and first-in-tree resolution.
+            if let Some(id) = expected_id &&
+                matches!(&*attr.value(), AttrValue::Atom(key) if key != id)
+            {
+                return None;
+            }
             self.upcast::<Node>().resolve_id_reference(attr)
         }) else {
             return self.first_labelable_descendant();
