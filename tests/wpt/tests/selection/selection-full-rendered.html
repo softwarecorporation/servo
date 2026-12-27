@@ -1,0 +1,15 @@
+<!doctype html><meta charset=utf-8>
+<title>Full HTML selections use rendered text without an inert attribute</title>
+<script src=/resources/testharness.js></script><script src=/resources/testharnessreport.js></script>
+<div id=target>A  B<span hidden>H</span><br>C</div>
+<script>
+test(t => {
+  const selection = getSelection();
+  t.add_cleanup(() => selection.removeAllRanges());
+  selection.selectAllChildren(document.getElementById('target'));
+  const range = selection.getRangeAt(0);
+  assert_equals(selection.toString(), 'A B\nC');
+  assert_equals(range.toString(), 'A  BHC');
+  assert_equals(selection.getRangeAt(0), range);
+}, 'Whole-element Selection hides non-rendered text, collapses spaces and preserves a br');
+</script>

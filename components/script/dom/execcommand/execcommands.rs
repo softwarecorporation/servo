@@ -140,6 +140,7 @@ impl Document {
             "inserttext" => CommandName::InsertText,
             "italic" => CommandName::Italic,
             "removeformat" => CommandName::RemoveFormat,
+            "selectall" => CommandName::SelectAll,
             "strikethrough" => CommandName::Strikethrough,
             "stylewithcss" => CommandName::StyleWithCss,
             "subscript" => CommandName::Subscript,

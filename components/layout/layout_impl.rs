@@ -40,7 +40,7 @@ use profile_traits::time::{
     self as profile_time, TimerMetadata, TimerMetadataFrameType, TimerMetadataReflowType,
 };
 use profile_traits::{path, time_profile};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use script::layout_dom::{
     ServoDangerousStyleDocument, ServoDangerousStyleElement, ServoLayoutElement, ServoLayoutNode,
 };
@@ -512,10 +512,14 @@ impl Layout for LayoutThread {
     }
 
     #[servo_tracing::instrument(skip_all)]
-    fn query_element_inner_outer_text(&self, node: layout_api::TrustedNodeAddress) -> String {
+    fn query_element_inner_outer_text(
+        &self,
+        node: TrustedNodeAddress,
+        excluded: Option<&FxHashSet<OpaqueNode>>,
+    ) -> String {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };
-            get_the_text_steps(node)
+            get_the_text_steps(node, excluded)
         })
     }
 

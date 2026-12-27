@@ -18,6 +18,7 @@ use layout_api::{
     ScrollContainerQueryFlags, ScrollContainerResponse,
 };
 use paint_api::display_list::ScrollTree;
+use rustc_hash::FxHashSet;
 use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
 use servo_geometry::{FastLayoutTransform, au_rect_to_f32_rect, f32_rect_to_au_rect};
@@ -28,7 +29,7 @@ use style::computed_values::position::T as Position;
 use style::computed_values::visibility::T as Visibility;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapseValue;
 use style::context::{QuirksMode, SharedStyleContext, StyleContext, ThreadLocalStyleContext};
-use style::dom::NodeInfo;
+use style::dom::{NodeInfo, OpaqueNode};
 use style::properties::style_structs::Font;
 use style::properties::{
     ComputedValues, Importance, LonghandId, PropertyDeclarationBlock, PropertyDeclarationId,
@@ -1456,7 +1457,10 @@ pub(crate) fn process_scroll_container_query(
 }
 
 /// <https://html.spec.whatwg.org/multipage/#get-the-text-steps>
-pub fn get_the_text_steps(node: ServoLayoutNode<'_>) -> String {
+pub fn get_the_text_steps(
+    node: ServoLayoutNode<'_>,
+    excluded: Option<&FxHashSet<OpaqueNode>>,
+) -> String {
     // Step 1: If element is not being rendered or if the user agent is a non-CSS user agent, then
     // return element's descendant text content.
     // This is taken care of in HTMLElement code
@@ -1468,7 +1472,7 @@ pub fn get_the_text_steps(node: ServoLayoutNode<'_>) -> String {
     // Step 3: For each child node node of element:
     let mut state = Default::default();
     for child in node.dom_children() {
-        rendered_text_collection_steps(child, &mut state, &mut results);
+        rendered_text_collection_steps(child, &mut state, &mut results, excluded);
     }
 
     let mut output = String::new();
@@ -1546,9 +1550,25 @@ fn rendered_text_collection_steps(
     node: ServoLayoutNode<'_>,
     state: &mut RenderedTextCollectionState,
     items: &mut Vec<InnerOrOuterTextItem>,
+    excluded: Option<&FxHashSet<OpaqueNode>>,
 ) {
     // Step 1: Append directly in tree order instead of concatenating subtree lists.
     if !node.is_connected() || !(node.is_element() || node.is_text_node()) {
+        return;
+    }
+    if excluded.is_some_and(|nodes| nodes.contains(&node.opaque())) {
+        // Visible but unselectable inline content separates two whitespace runs.
+        node.with_layout_box_base(|base| {
+            if base.style.get_box().display.is_inline_flow() &&
+                base.style.get_inherited_box().visibility == Visibility::Visible
+            {
+                if state.did_truncate_trailing_white_space {
+                    items.push(InnerOrOuterTextItem::Text(String::from(" ")));
+                    state.did_truncate_trailing_white_space = false;
+                }
+                state.may_start_with_whitespace = false;
+            }
+        });
         return;
     }
 
@@ -1754,7 +1774,7 @@ fn rendered_text_collection_steps(
                 // skipping all other processing.
                 // We can't just stop here since a child can override a parents visibility.
                 for child in node.dom_children() {
-                    rendered_text_collection_steps(child, state, items);
+                    rendered_text_collection_steps(child, state, items, excluded);
                 }
                 return;
             }
@@ -1876,7 +1896,7 @@ fn rendered_text_collection_steps(
                     // Now we can finally iterate over all children, appending whatever
                     // they produce to items.
                     for child in node.dom_children() {
-                        rendered_text_collection_steps(child, state, items);
+                        rendered_text_collection_steps(child, state, items, excluded);
                     }
                 },
             }

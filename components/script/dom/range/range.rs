@@ -1229,49 +1229,7 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
 
     /// <https://dom.spec.whatwg.org/#dom-range-stringifier>
     fn Stringifier(&self) -> DOMString {
-        let start_node = self.start_container();
-        let end_node = self.end_container();
-
-        // Step 1. Let string be the empty string.
-        let mut s = TextBuffer::default();
-
-        if let Some(text_node) = start_node.downcast::<Text>() {
-            let char_data = text_node.upcast::<CharacterData>();
-
-            // Step 2. If this’s start node is this’s end node and it is a Text node,
-            // then return the substring of that Text node’s data beginning at
-            // this’s start offset and ending at this’s end offset.
-            if start_node == end_node {
-                return char_data
-                    .SubstringData(self.start_offset(), self.end_offset() - self.start_offset())
-                    .unwrap();
-            }
-
-            // Step 3. If this’s start node is a Text node, then append the substring of
-            // that node’s data from this’s start offset until the end to string.
-            s.append_substring(
-                char_data
-                    .SubstringData(self.start_offset(), char_data.Length() - self.start_offset())
-                    .unwrap(),
-            );
-        }
-
-        // Step 4. Append the concatenation of the data of all Text nodes that are contained in this,
-        // in tree order, to string.
-        for child in self.contained_subtrees(|node| node.is::<Text>()) {
-            child.downcast::<CharacterData>().unwrap().append_to(&mut s);
-        }
-
-        // Step 5. If this’s end node is a Text node, then append the substring of
-        // that node’s data from its start until this’s end offset to string.
-        if let Some(text_node) = end_node.downcast::<Text>() {
-            let char_data = text_node.upcast::<CharacterData>();
-            let end = char_data.SubstringData(0, self.end_offset()).unwrap();
-            s.append_substring(end);
-        }
-
-        // Step 6. Return string.
-        s.into_dom_string()
+        self.text_for_nodes(|_| true)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-range-createcontextualfragment>
@@ -1348,6 +1306,37 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
 }
 
 impl Range {
+    /// DOM Range includes all text; Selection may exclude individual text nodes.
+    pub(crate) fn text_for_nodes(&self, include: impl Fn(&Node) -> bool) -> DOMString {
+        let start = self.start_container();
+        let end = self.end_container();
+        let mut text = TextBuffer::default();
+        if let Some(first) = start.downcast::<Text>() {
+            let data = first.upcast::<CharacterData>();
+            let from = self.start_offset();
+            if start == end {
+                return if include(&start) {
+                    data.SubstringData(from, self.end_offset() - from).unwrap()
+                } else {
+                    DOMString::new()
+                };
+            }
+            if include(&start) {
+                text.append_substring(data.SubstringData(from, data.Length() - from).unwrap());
+            }
+        }
+        for child in self.contained_subtrees(|node| node.is::<Text>()) {
+            if include(&child) {
+                child.downcast::<CharacterData>().unwrap().append_to(&mut text);
+            }
+        }
+        if let Some(last) = end.downcast::<Text>() && include(&end) {
+            let data = last.upcast::<CharacterData>();
+            text.append_substring(data.SubstringData(0, self.end_offset()).unwrap());
+        }
+        text.into_dom_string()
+    }
+
     fn bounding_rect(
         cx: &mut JSContext,
         window: &Window,

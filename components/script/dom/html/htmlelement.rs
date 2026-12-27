@@ -178,7 +178,7 @@ impl HTMLElement {
         window.layout_reflow(QueryMsg::ElementInnerOuterTextQuery);
         let text = window
             .layout()
-            .query_element_inner_outer_text(node.to_trusted_node_address());
+            .query_element_inner_outer_text(node.to_trusted_node_address(), None);
 
         DOMString::from(text)
     }

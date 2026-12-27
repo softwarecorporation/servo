@@ -14,7 +14,9 @@ use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyl
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLFontElementBinding::HTMLFontElementMethods;
+use crate::dom::bindings::codegen::Bindings::RangeBinding::RangeMethods;
 use crate::dom::bindings::codegen::Bindings::SelectionBinding::SelectionMethods;
+use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::css::cssstyledeclaration::CSSStyleDeclaration;
 use crate::dom::document::Document;
@@ -41,9 +43,12 @@ use crate::dom::execcommand::commands::underline::execute_underline_command;
 use crate::dom::execcommand::commands::unlink::execute_unlink_command;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlfontelement::HTMLFontElement;
+use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
+use crate::dom::html::input_element::HTMLInputElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::selection::Selection;
+use crate::dom::textcontrol::TextControlElement;
 
 #[derive(Default, Clone, Copy, MallocSizeOf)]
 pub(crate) enum DefaultSingleLineContainerName {
@@ -720,6 +725,29 @@ impl CommandName {
             CommandName::InsertText => execute_insert_text_command(cx, document, selection, value),
             CommandName::Italic => execute_italic_command(cx, document, selection),
             CommandName::RemoveFormat => execute_removeformat_command(cx, document, selection),
+            CommandName::SelectAll => {
+                if let Some(element) = document.focus_handler().focused_area().element() {
+                    if let Some(input) = element.downcast::<HTMLInputElement>() &&
+                        input.is_textual_or_password()
+                    {
+                        selection.clear_range();
+                        input.select_all();
+                        return true;
+                    }
+                    if let Some(area) = element.downcast::<HTMLTextAreaElement>() {
+                        selection.clear_range();
+                        area.select_all();
+                        return true;
+                    }
+                }
+                let root = selection
+                    .active_range()
+                    .and_then(|range| range.CommonAncestorContainer().editing_host_of())
+                    .filter(|host| !host.is_inert())
+                    .or_else(|| document.GetBody().map(DomRoot::upcast::<Node>))
+                    .or_else(|| document.GetDocumentElement().map(DomRoot::upcast::<Node>));
+                root.is_some_and(|node| selection.SelectAllChildren(cx, &node).is_ok())
+            },
             CommandName::Strikethrough => execute_strikethrough_command(cx, document, selection),
             CommandName::StyleWithCss => execute_style_with_css_command(document, value),
             CommandName::Subscript => execute_subscript_command(cx, document, selection),
