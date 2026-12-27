@@ -296,6 +296,15 @@ impl DOMString {
         }
     }
 
+    /// Sequence items already need bridge handles. Intern borrowed text before
+    /// collecting the sequence so it needs no intermediate owned UTF-8 copy.
+    pub fn for_sequence_return(text: &str) -> Self {
+        match NonNull::new(v8_glue::string_to_jsval(text).to_string()) {
+            Some(handle) => Self(RefCell::new(DOMStringType::Interned(handle))),
+            None => Self::from(text),
+        }
+    }
+
     pub(crate) fn from_callback_string(string: v8_glue::CallbackString) -> Self {
         match string {
             v8_glue::CallbackString::Utf8(text) => text.into(),

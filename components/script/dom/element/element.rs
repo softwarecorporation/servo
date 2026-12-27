@@ -3477,7 +3477,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         self.attrs
             .borrow()
             .iter()
-            .map(|attr| DOMString::from(&**attr.name()))
+            .map(|attr| DOMString::for_sequence_return(attr.name()))
             .collect()
     }
 
