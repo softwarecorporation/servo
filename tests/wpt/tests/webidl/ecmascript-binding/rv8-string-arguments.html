@@ -33,6 +33,31 @@ test(() => {
 }, 'Nested USVString sequences convert each item before advancing the iterator');
 
 test(() => {
+  const params = new URLSearchParams('k=first&k=&k=last');
+  const data = new FormData();
+  const file = new File(['bytes'], 'a.txt');
+  const text = 'λ\0🚀'.repeat(1025);
+  data.append('k', text);
+  data.append('k', file);
+  data.append('k', '\ud800');
+  data.append('k', file);
+  let inner;
+  const outer = data.getAll({toString() {
+    inner = params.getAll('k');
+    return 'k';
+  }});
+  const second = data.getAll('k');
+  assert_equals(Object.getPrototypeOf(outer), Array.prototype);
+  assert_array_equals(outer, [text, file, '\ufffd', file]);
+  outer.pop();
+  params.delete('k');
+  data.delete('k');
+  assert_array_equals(data.getAll('k'), []);
+  assert_array_equals(inner, ['first', '', 'last']);
+  assert_array_equals(second, [text, file, '\ufffd', file]);
+}, 'Nested getAll returns independent snapshots and keeps shared File identities');
+
+test(() => {
   const headers = new Headers();
   const marker = {};
   assert_throws_exactly(marker, () => headers.set({toString() { throw marker; }}, '\u0100'));

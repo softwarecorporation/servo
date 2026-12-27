@@ -741,10 +741,21 @@ pub(crate) fn finish_native(
         rv.set_undefined();
     } else if vp[0].is_boolean() {
         rv.set_bool(vp[0].to_boolean());
-    } else if vp[0].is_string() && vp[0].to_string().is_null() {
+    } else if let Some(value) = callback_value(scope, vp[0]) {
+        rv.set(value);
+    } else {
+        rv.set_undefined();
+    }
+}
+
+pub(crate) fn callback_value<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: jsapi::JSVal,
+) -> Option<v8::Local<'s, v8::Value>> {
+    if value.is_string() && value.to_string().is_null() {
         #[cfg(target_endian = "little")]
         const SHORT: usize = 64;
-        if let Some(value) = v8_glue::take_return_string().and_then(|text| match text {
+        v8_glue::take_return_string().and_then(|text| match text {
             // Below 16 bytes rusty_v8 already skips its heap-backed transcode.
             #[cfg(target_endian = "little")]
             v8_glue::CallbackString::Utf8(text) if (16..=4096).contains(&text.len()) => {
@@ -773,11 +784,9 @@ pub(crate) fn finish_native(
             v8_glue::CallbackString::Utf16(units) => {
                 v8::String::new_from_two_byte(scope, &units, v8::NewStringType::Normal)
             },
-        }) {
-            rv.set(value.into());
-        }
+        }).map(Into::into)
     } else {
-        rv.set(jsval_to_v8(scope, vp[0]).unwrap_or_else(|| v8::undefined(scope).into()));
+        jsval_to_v8(scope, value)
     }
 }
 

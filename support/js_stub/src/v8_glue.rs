@@ -1472,15 +1472,6 @@ pub fn try_number_array(
 /// V8 isolate, which a thread that runs no script has, the value is an object
 /// that holds them in the shim's tables.
 pub fn sequence_to_jsval(values: Vec<jsapi::JSVal>) -> jsapi::JSVal {
-    sequence_value(values, false)
-}
-
-pub(crate) fn set_sequence(mut rval: jsapi::MutableHandleValue, values: Vec<jsapi::JSVal>) {
-    let returning = !rval.ptr.is_null() && RETURN_SLOT.with_borrow(|slot| rval.ptr == slot.ptr);
-    rval.set(sequence_value(values, returning));
-}
-
-fn sequence_value(values: Vec<jsapi::JSVal>, returning: bool) -> jsapi::JSVal {
     if !isolate_ready() {
         return jsapi::JSVal::from_object(new_array_object(values));
     }
@@ -1493,12 +1484,44 @@ fn sequence_value(values: Vec<jsapi::JSVal>, returning: bool) -> jsapi::JSVal {
             }
         }
         let array = v8::Array::new_with_elements(hs, &converted);
-        if returning {
-            jsapi::JSVal::from_object(store_return_object(hs, array.into()))
-        } else {
-            crate::bindings_bridge::v8_to_jsval(hs, array.into())
-        }
+        crate::bindings_bridge::v8_to_jsval(hs, array.into())
     })
+}
+
+pub(crate) fn set_sequence<T>(
+    mut rval: jsapi::MutableHandleValue,
+    items: &[T],
+    write: impl Fn(&T, &mut jsapi::JSVal),
+) {
+    if !isolate_ready() || rval.ptr.is_null() || RETURN_SLOT.with_borrow(|s| s.ptr != rval.ptr) {
+        let values = items
+            .iter()
+            .map(|item| {
+                let mut value = jsapi::JSVal::default();
+                write(item, &mut value);
+                value
+            })
+            .collect();
+        rval.set(sequence_to_jsval(values));
+        return;
+    }
+    rval.set(with_scope(|scope| {
+        let mut elements = Vec::with_capacity(items.len());
+        for item in items {
+            let mut value = jsapi::JSVal::default();
+            let local = with_return_slot(&raw mut value, || {
+                in_caller_scope(scope, || write(item, &mut value));
+                // Resolve strings and nested object roots before restoring the parent.
+                crate::bindings_bridge::callback_value(scope, value)
+            });
+            let Some(local) = local else {
+                return jsapi::JSVal::undefined();
+            };
+            elements.push(local);
+        }
+        let array = v8::Array::new_with_elements(scope, &elements);
+        jsapi::JSVal::from_object(store_return_object(scope, array.into()))
+    }));
 }
 
 pub fn new_array_object(values: Vec<jsapi::JSVal>) -> *mut jsapi::JSObject {

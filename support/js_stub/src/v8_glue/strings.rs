@@ -193,6 +193,65 @@ mod tests {
     use crate::v8_glue::{create_dom_global, evaluate_script_value, with_scope};
 
     #[test]
+    fn returned_sequence_members_use_only_temporary_roots() {
+        use crate::conversions::ToJSValConvertible;
+        use crate::jsapi::{JSVal, MutableHandle};
+        use crate::v8_glue::{collect_garbage, object_local, with_return_slot};
+
+        create_dom_global(ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        let counts = || STRINGS.with_borrow(|s| (s.latin.len(), s.wide.len()));
+        let before = counts();
+        let mut slot = JSVal::undefined();
+        let (retained, weak) = with_return_slot(&raw mut slot, || {
+            let rows = vec![vec!["first", "λ\0😀"], vec![], vec!["last-😀"], vec!["first"]];
+            // SAFETY: These conversions need only the live, exclusive output slot.
+            unsafe { rows.to_jsval(ptr::null_mut(), MutableHandle::from_raw(&raw mut slot)) };
+            with_scope(|scope| {
+                let array = object_local(scope, slot.to_object()).unwrap();
+                let first = array.get_index(scope, 0).unwrap().to_object(scope).unwrap();
+                (v8::Global::new(scope, array), v8::Weak::new(scope, first))
+            })
+        });
+        assert_eq!(counts(), before);
+        collect_garbage();
+        with_scope(|scope| {
+            let array = v8::Local::new(scope, &retained);
+            let json = v8::json::stringify(scope, array.into()).unwrap();
+            assert_eq!(
+                json.to_rust_string_lossy(scope),
+                r#"[["first","λ\u0000😀"],[],["last-😀"],["first"]]"#,
+            );
+        });
+        drop(retained);
+        collect_garbage();
+        assert!(weak.is_empty());
+    }
+
+    #[test]
+    fn stored_sequence_survives_callback_and_preserves_outer_string() {
+        use crate::conversions::ToJSValConvertible;
+        use crate::jsapi::{JSVal, MutableHandle};
+        use crate::v8_glue::{CallbackString, object_local, take_return_string, with_return_slot};
+
+        create_dom_global(ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        let mut outer = JSVal::undefined();
+        let mut stored = JSVal::undefined();
+        with_return_slot(&raw mut outer, || {
+            // SAFETY: Each conversion has its own live, exclusive output slot.
+            unsafe {
+                "outer".to_jsval(ptr::null_mut(), MutableHandle::from_raw(&raw mut outer));
+                vec!["stored-😀"]
+                    .to_jsval(ptr::null_mut(), MutableHandle::from_raw(&raw mut stored));
+            }
+            assert!(matches!(take_return_string(), Some(CallbackString::Utf8(s)) if s == "outer"));
+        });
+        with_scope(|scope| {
+            let array = object_local(scope, stored.to_object()).unwrap();
+            assert_eq!(array.get_index(scope, 0).unwrap().to_rust_string_lossy(scope), "stored-😀");
+        });
+    }
+
+    #[test]
     fn setter_strings_belong_to_one_argument_in_one_callback() {
         use crate::jsapi::{HandleValue, JSVal};
         use crate::v8_glue::{
