@@ -4974,7 +4974,7 @@ class CGMemberJITInfo(CGThing):
                     if last.optional and not last.variadic and not last.type.nullable():
                         if last.type.isBoolean():
                             optionalBoolean = f"Some({len(parameters) - 1})"
-                        elif last.type.isDOMString():
+                        elif last.type.isDOMString() or last.type.isUSVString():
                             # Only primitive strings bypass interning. The binding
                             # tests undefined before converting this same slot.
                             stringArgument = f"Some(({len(parameters) - 1}, false))"

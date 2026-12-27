@@ -22,6 +22,21 @@ test(() => {
 }, 'USVString conversion preserves the outer argument across a nested setter');
 
 test(() => {
+  const params = new URLSearchParams([['k', 'keep'], ['k', '\ufffd🚀']]);
+  const key = {toString() {
+    assert_true(params.has('k', 'keep'));
+    return 'k';
+  }};
+  assert_true(params.has(key, '\ud800🚀'));
+  assert_false(params.has(key, 'missing'));
+  const error = new Error('stop');
+  assert_throws_exactly(error, () => params.delete({toString() { throw error; }}, 'keep'));
+  params.delete(key, '\udfff🚀');
+  assert_array_equals(params.getAll('k'), ['keep']);
+  assert_true(params.has('k', undefined));
+}, 'Nested name conversion preserves optional USVString values and exceptions');
+
+test(() => {
   const log = [];
   function* pair() {
     yield {toString() { log.push('convert'); return '\ud800'; }};
