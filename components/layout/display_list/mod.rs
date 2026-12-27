@@ -33,6 +33,7 @@ use style::properties::ComputedValues;
 use style::properties::longhands::visibility::computed_value::T as Visibility;
 use style::properties::style_structs::Border;
 use style::values::computed::basic_shape::ClipPath;
+use style::values::computed::image::Image as ComputedImage;
 use style::values::computed::{
     BorderImageSideWidth, BorderImageWidth, BorderStyle, LengthPercentage,
     NonNegativeLengthOrNumber, NumberOrPercentage, OutlineStyle,
@@ -62,12 +63,12 @@ use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler
 use crate::fragment_tree::{
     BackgroundMode, BaseFragment, BoxFragment, BoxFragmentWithStyle, ContainingBlockCalculation,
     Fragment, FragmentFlags, FragmentStatus, FragmentTree, IFrameFragment, ImageFragment,
-    PositioningFragment, SpecificLayoutInfo, Tag, TextFragment,
+    ImageFragmentSource, PositioningFragment, SpecificLayoutInfo, Tag, TextFragment,
 };
 use crate::geom::{
     LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize,
 };
-use crate::replaced::NaturalSizes;
+use crate::replaced::{NaturalSizes, ReplacedContents};
 use crate::style_ext::{BorderStyleColor, ComputedValuesExt};
 
 mod background;
@@ -593,6 +594,21 @@ impl DisplayListBuilder<'_> {
         }
     }
 
+    fn push_gradient(
+        &mut self,
+        common: &CommonItemProperties,
+        bounds: LayoutRect,
+        gradient: WebRenderGradient,
+        size: LayoutSize,
+        spacing: LayoutSize,
+    ) {
+        match gradient {
+            WebRenderGradient::Linear(g) => self.wr().push_gradient(common, bounds, g, size, spacing),
+            WebRenderGradient::Radial(g) => self.wr().push_radial_gradient(common, bounds, g, size, spacing),
+            WebRenderGradient::Conic(g) => self.wr().push_conic_gradient(common, bounds, g, size, spacing),
+        }
+    }
+
     fn check_if_paintable(&mut self, bounds: LayoutRect, clip_rect: LayoutRect, opacity: f32) {
         // From <https://www.w3.org/TR/paint-timing/#paintable>:
         // An element el is paintable when all of the following apply:
@@ -726,12 +742,17 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
     fn visit_image(
         &mut self,
         state: &TraversalState,
-        containing_block: PhysicalRect<Au>,
+        box_fragment: &BoxFragment,
         fragment: &Arc<ImageFragment>,
     ) {
         fragment.base.visit_fragment(self);
 
-        let style = fragment.base.style();
+        let containing_block = PhysicalRect::new(state.origin, box_fragment.content_rect().size);
+        let style = match fragment.source {
+            // Paint-only style repairs update the owning box, not its image child.
+            ImageFragmentSource::ContentGradient => box_fragment.base.style(),
+            ImageFragmentSource::Texture(_) => fragment.base.style(),
+        };
         if style.get_inherited_box().visibility != Visibility::Visible {
             return;
         }
@@ -746,9 +767,29 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             .clip
             .translate(containing_block.origin.to_vector())
             .to_webrender();
-        let common = self.common_properties(state, clip, &style);
+        let mut common = self.common_properties(state, clip, &style);
+        // Replaced content is clipped to the content edge, even with visible overflow.
+        // https://drafts.csswg.org/css-backgrounds-3/#corner-clipping
+        let radii = offset_radii(
+            box_fragment.border_radius(),
+            -(box_fragment.border + box_fragment.padding).to_webrender(),
+        );
+        if let Some(chain) = self.maybe_create_clip(state, radii, clip, false) {
+            common.clip_chain_id = chain;
+        }
 
-        if let Some(image_key) = fragment.image_key {
+        if let ImageFragmentSource::ContentGradient = fragment.source {
+            if !rect.is_empty() &&
+                let Some(ComputedImage::Gradient(gradient)) = ReplacedContents::content_image(&style)
+            {
+                let gradient = gradient::build(&style, gradient, rect.size(), self);
+                self.push_gradient(&common, rect, gradient, rect.size(), LayoutSize::zero());
+                self.check_if_paintable(rect, common.clip_rect, style.clone_opacity());
+            }
+            return;
+        }
+
+        if let ImageFragmentSource::Texture(Some(image_key)) = fragment.source {
             self.wr().push_image(
                 &common,
                 rect,
@@ -1665,35 +1706,14 @@ impl<'a> BuilderForBoxFragment<'a> {
 
                     match resolved_image {
                         ResolvedImage::Gradient(gradient) => {
-                            match gradient::build(style, gradient, layer.tile_size, builder) {
-                                WebRenderGradient::Linear(linear_gradient) => {
-                                    builder.wr().push_gradient(
-                                        &layer.common,
-                                        layer.bounds,
-                                        linear_gradient,
-                                        layer.tile_size,
-                                        layer.tile_spacing,
-                                    )
-                                },
-                                WebRenderGradient::Radial(radial_gradient) => {
-                                    builder.wr().push_radial_gradient(
-                                        &layer.common,
-                                        layer.bounds,
-                                        radial_gradient,
-                                        layer.tile_size,
-                                        layer.tile_spacing,
-                                    )
-                                },
-                                WebRenderGradient::Conic(conic_gradient) => {
-                                    builder.wr().push_conic_gradient(
-                                        &layer.common,
-                                        layer.bounds,
-                                        conic_gradient,
-                                        layer.tile_size,
-                                        layer.tile_spacing,
-                                    )
-                                },
-                            }
+                            let gradient = gradient::build(style, gradient, layer.tile_size, builder);
+                            builder.push_gradient(
+                                &layer.common,
+                                layer.bounds,
+                                gradient,
+                                layer.tile_size,
+                                layer.tile_spacing,
+                            );
                         },
                         ResolvedImage::Color(color) => {
                             let color = rgba(style.resolve_color(color));

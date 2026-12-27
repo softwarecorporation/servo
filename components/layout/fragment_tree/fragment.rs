@@ -108,11 +108,17 @@ pub(crate) struct TextFragment {
     pub is_empty_for_text_cursor: bool,
 }
 
+#[derive(Clone, Copy, MallocSizeOf)]
+pub(crate) enum ImageFragmentSource {
+    Texture(Option<ImageKey>),
+    ContentGradient,
+}
+
 #[derive(MallocSizeOf)]
 pub(crate) struct ImageFragment {
     pub base: BaseFragment,
     pub clip: PhysicalRect<Au>,
-    pub image_key: Option<ImageKey>,
+    pub source: ImageFragmentSource,
     pub showing_broken_image_icon: bool,
     pub url: Option<ServoUrl>,
 }

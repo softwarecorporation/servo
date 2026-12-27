@@ -467,10 +467,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                     );
                 },
                 Fragment::Image(image_fragment) => {
-                    let containing_block =
-                        PhysicalRect::new(state.origin, box_fragment.content_rect().size);
-                    self.handler
-                        .visit_image(state, containing_block, image_fragment);
+                    self.handler.visit_image(state, box_fragment, image_fragment);
                 },
                 Fragment::IFrame(iframe_fragment) => {
                     self.handler.visit_iframe(state, iframe_fragment);
@@ -534,7 +531,7 @@ pub(crate) trait PaintTraversalHandler {
     fn visit_image(
         &mut self,
         _state: &TraversalState,
-        _containing_block: PhysicalRect<Au>,
+        _box_fragment: &BoxFragment,
         _fragment: &Arc<ImageFragment>,
     ) {
     }

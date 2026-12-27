@@ -38,6 +38,7 @@ use crate::dom::NodeExt;
 use crate::dom_traversal::NodeAndStyleInfo;
 use crate::fragment_tree::{
     BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, IFrameFragment, ImageFragment,
+    ImageFragmentSource,
 };
 use crate::geom::{LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
@@ -141,6 +142,7 @@ pub(crate) struct VideoInfo {
 #[derive(Debug, MallocSizeOf)]
 pub(crate) enum ReplacedContentKind {
     Image(ImageInfo),
+    ContentGradient,
     IFrame(IFrameInfo),
     Canvas(CanvasInfo),
     Video(VideoInfo),
@@ -314,16 +316,22 @@ impl ReplacedContents {
         )
     }
 
+    pub(crate) fn content_image(style: &ComputedValues) -> Option<&ComputedImage> {
+        if let Content::Items(GenericContentItems { items, .. }) = &style.get_counters().content &&
+            let [GenericContentItem::Image(image)] = items.as_slice()
+        {
+            return Some(image);
+        }
+        None
+    }
+
     pub(crate) fn from_content_property(
         info: &NodeAndStyleInfo<'_>,
         context: &LayoutContext,
     ) -> Option<Self> {
-        // If the `content` property is a single image URL, non-replaced boxes
+        // If the `content` property is a single image, non-replaced boxes
         // and images get replaced with the given image.
-        if let Content::Items(GenericContentItems { items, .. }) =
-            &info.style.get_counters().content &&
-            let [GenericContentItem::Image(image)] = items.as_slice()
-        {
+        if let Some(image) = Self::content_image(&info.style) {
             // Replacement skips descendant layout, so old fragments can survive
             // across independent formatting contexts and leak into geometry queries.
             let mut pending: Vec<_> = info.node.flat_tree_children().collect();
@@ -332,6 +340,14 @@ impl ReplacedContents {
                     LayoutBoxBase::clear_fragments_and_dirty_fragment_cache,
                 );
                 pending.extend(child.flat_tree_children());
+            }
+
+            if matches!(image, ComputedImage::Gradient(_)) {
+                return Some(Self {
+                    kind: ReplacedContentKind::ContentGradient,
+                    natural_size: NaturalSizes::from_width_and_height(0., 0.),
+                    base_fragment_info: info.node.into(),
+                });
             }
 
             // Invalid images are treated as zero-sized.
@@ -505,6 +521,15 @@ impl ReplacedContents {
 
         let base = BaseFragment::new(self.base_fragment_info, style.clone().into(), rect);
         match &self.kind {
+            ReplacedContentKind::ContentGradient => {
+                vec![Fragment::Image(Arc::new(ImageFragment {
+                    base,
+                    clip,
+                    source: ImageFragmentSource::ContentGradient,
+                    showing_broken_image_icon: false,
+                    url: None,
+                }))]
+            },
             ReplacedContentKind::Image(image_info) => image_info
                 .image
                 .as_ref()
@@ -531,7 +556,7 @@ impl ReplacedContents {
                     Fragment::Image(Arc::new(ImageFragment {
                         base,
                         clip,
-                        image_key: Some(image_key),
+                        source: ImageFragmentSource::Texture(Some(image_key)),
                         showing_broken_image_icon: image_info.showing_broken_image_icon,
                         url: image_info.url.clone(),
                     }))
@@ -542,7 +567,7 @@ impl ReplacedContents {
                 vec![Fragment::Image(Arc::new(ImageFragment {
                     base,
                     clip,
-                    image_key: video_info.image_key,
+                    source: ImageFragmentSource::Texture(video_info.image_key),
                     showing_broken_image_icon: false,
                     url: None,
                 }))]
@@ -582,7 +607,7 @@ impl ReplacedContents {
                 vec![Fragment::Image(Arc::new(ImageFragment {
                     base,
                     clip,
-                    image_key: Some(image_key),
+                    source: ImageFragmentSource::Texture(Some(image_key)),
                     showing_broken_image_icon: false,
                     url: None,
                 }))]
@@ -634,7 +659,7 @@ impl ReplacedContents {
                         Fragment::Image(Arc::new(ImageFragment {
                             base,
                             clip,
-                            image_key: Some(image_key),
+                            source: ImageFragmentSource::Texture(Some(image_key)),
                             showing_broken_image_icon: false,
                             url: None,
                         }))
