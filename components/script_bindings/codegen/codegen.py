@@ -4960,9 +4960,13 @@ class CGMemberJITInfo(CGThing):
                                    and not parameters[0].type.nullable())
                 if parameters:
                     last = parameters[-1]
-                    if (last.optional and not last.variadic and not last.type.nullable()
-                            and last.type.isBoolean()):
-                        optionalBoolean = f"Some({len(parameters) - 1})"
+                    if last.optional and not last.variadic and not last.type.nullable():
+                        if last.type.isBoolean():
+                            optionalBoolean = f"Some({len(parameters) - 1})"
+                        elif last.type.isDOMString():
+                            # Only primitive strings bypass interning. The binding
+                            # tests undefined before converting this same slot.
+                            stringArgument = f"Some(({len(parameters) - 1}, false))"
                 for i, arg in enumerate(parameters[:8]):
                     if (not arg.optional and not arg.variadic and not arg.type.nullable()
                             and arg.type.isNumeric()):

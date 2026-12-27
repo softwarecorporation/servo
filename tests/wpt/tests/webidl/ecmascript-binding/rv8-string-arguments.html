@@ -130,4 +130,20 @@ test(() => {
   assert_throws_js(TypeError, () => field.setRangeText('Z', 0, 1, 'bad'));
   assert_equals(field.value, 'aQef');
 }, 'A trailing optional enum survives nested calls and is validated after earlier arguments');
+
+test(() => {
+  const field = document.createElement('textarea');
+  field.value = 'abcdef';
+  const style = field.style;
+  const start = {valueOf() {
+    style.setProperty('color', 'green', 'important');
+    return 1;
+  }};
+  field.setSelectionRange(start, 4, 'backward');
+  assert_equals(field.selectionDirection, 'backward');
+  assert_equals(style.getPropertyPriority('color'), 'important');
+  style.setProperty('color', 'blue', undefined);
+  assert_equals(style.getPropertyPriority('color'), '');
+  assert_equals(style.color, 'blue');
+}, 'Nested calls preserve optional DOMString arguments and undefined still selects the default');
 </script>
