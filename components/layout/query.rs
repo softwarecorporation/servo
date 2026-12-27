@@ -1704,11 +1704,6 @@ fn rendered_text_collection_steps(
                 // property.
                 let trim_beginning_white_space =
                     !preserve_whitespace && (state.may_start_with_whitespace || is_inline);
-                let with_white_space_rules_applied = WhitespaceCollapse::new(
-                    text_content.chars(),
-                    white_space_collapse,
-                    trim_beginning_white_space,
-                );
 
                 // Step 4: If node is a Text node, then for each CSS text box produced by node, in
                 // content order, compute the text of the box after application of the CSS
@@ -1718,9 +1713,20 @@ fn rendered_text_collection_steps(
                 // collapsed, but they are only removed if the line is the last line of the block,
                 // or it ends with a br element. Soft hyphens should be preserved.
                 let text_transform = style.clone_text_transform().case();
-                let mut transformed_text: String =
-                    TextTransformation::new(with_white_space_rules_applied, text_transform)
-                        .collect();
+                let mut transformed_text: String = if text_transform == TextTransformCase::None &&
+                    text_content.bytes().min().is_some_and(|byte| byte > b' ')
+                {
+                    // All document whitespace is ASCII at or below space. The byte minimum
+                    // lets the compiler check a vector at a time without decoding UTF-8.
+                    text_content.into_owned()
+                } else {
+                    let collapsed = WhitespaceCollapse::new(
+                        text_content.chars(),
+                        white_space_collapse,
+                        trim_beginning_white_space,
+                    );
+                    TextTransformation::new(collapsed, text_transform).collect()
+                };
 
                 // Since iterator for capitalize not doing anything, we must handle it outside here
                 // FIXME: This assumes the element always start at a word boundary. But can fail:
