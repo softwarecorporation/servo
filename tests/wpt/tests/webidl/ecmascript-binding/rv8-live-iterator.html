@@ -52,4 +52,21 @@ test(() => {
   assert_equals(pairs.entries().next().value[1], file);
   assert_equals(pairs.values().next().value, file);
 }, 'FormData iterators preserve the identity of a File');
+
+for (const replacement of ['edited', new File(['abc'], 'a.txt')]) {
+  test(() => {
+    const data = new FormData();
+    data.append('before', 'a');
+    data.append('key', 'old');
+    data.append('other', 'b');
+    data.append('key', 'duplicate');
+    const entries = data.entries();
+    assert_array_equals(entries.next().value, ['before', 'a']);
+    data.set('key', replacement);
+    data.set('after', 'c');
+    assert_array_equals(entries.next().value, ['key', replacement]);
+    assert_array_equals(Array.from(data.keys()), ['before', 'key', 'other', 'after']);
+    assert_array_equals(data.getAll('key'), [replacement]);
+  }, `FormData.set keeps the first entry's position when replacing duplicates with a ${typeof replacement === 'string' ? 'string' : 'File'}`);
+}
 </script>
