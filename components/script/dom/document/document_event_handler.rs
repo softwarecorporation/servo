@@ -64,6 +64,8 @@ use crate::dom::execcommand::execcommands::mapped_value_of_command;
 use crate::dom::gamepad::gamepad::{Gamepad, contains_user_gesture};
 #[cfg(feature = "gamepad")]
 use crate::dom::gamepad::gamepadevent::GamepadEventType;
+use crate::dom::html::htmlareaelement::HTMLAreaElement;
+use crate::dom::html::htmlhyperlinkelementutils::{HyperlinkElement, HyperlinkElementTraits};
 use crate::dom::inputevent::{HitTestResult, InputEvent as DOMInputEvent};
 use crate::dom::interactive_element_command::InteractiveElementCommand;
 use crate::dom::iterators::ShadowIncluding;
@@ -764,6 +766,16 @@ impl DocumentEventHandler {
         let previous_hover_target = self.current_hover_target.get();
         self.current_hover_target.set(new_hover_target.as_deref());
 
+        if let Some(target) = new_hover_target.as_deref() &&
+            let Some(area) = target.downcast::<HTMLAreaElement>()
+        {
+            area.reinitialize_url();
+            let status = area.get_url().borrow().as_ref().map(ToString::to_string);
+            self.window
+                .send_to_embedder(EmbedderMsg::Status(self.window.webview_id(), status));
+            return;
+        }
+
         // If the new hover target is an anchor with a status value, inform the embedder
         // of the new value.
         if let Some(target) = self.current_hover_target.get() &&
@@ -785,10 +797,11 @@ impl DocumentEventHandler {
         // is the first mouse move event we are seeing after getting the cursor. In that case,
         // we also clear the status.
         if previous_hover_target.is_none_or(|previous_hover_target| {
-            previous_hover_target
-                .upcast::<Node>()
-                .inclusive_ancestors(ShadowIncluding::Yes)
-                .any(|node| node.is::<HTMLAnchorElement>())
+            previous_hover_target.is::<HTMLAreaElement>() ||
+                previous_hover_target
+                    .upcast::<Node>()
+                    .inclusive_ancestors(ShadowIncluding::Yes)
+                    .any(|node| node.is::<HTMLAnchorElement>())
         }) {
             self.window
                 .send_to_embedder(EmbedderMsg::Status(self.window.webview_id(), None));
