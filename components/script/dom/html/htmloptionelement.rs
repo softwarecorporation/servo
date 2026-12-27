@@ -482,6 +482,33 @@ impl VirtualMethods for HTMLOptionElement {
         self.upcast::<Element>()
             .check_parent_disabled_state_for_option();
 
+        // The whole subtree is linked before binding starts. Resetting at the first
+        // option would clear selectedness on later options before they bind.
+        let node = self.upcast::<Node>();
+        if let Some(root) = node.ancestors().take_while(|n| &**n != context.parent).last() {
+            let Some(select) = self.owner_select_element() else {
+                return;
+            };
+            if !select.upcast::<Node>().is_inclusive_ancestor_of(context.parent) {
+                return;
+            }
+            let belongs = |option: &DomRoot<Self>| option.owner_select_element().as_ref() == Some(&select);
+            if node.following_nodes(&root, ShadowIncluding::No)
+                .filter_map(DomRoot::downcast::<Self>)
+                .any(|option| belongs(&option))
+            {
+                return;
+            }
+            if !select.Multiple() && !self.Selected() &&
+                let Some(winner) = node.preceding_nodes(&root)
+                    .filter_map(DomRoot::downcast::<Self>)
+                    .find(|option| option.Selected() && belongs(option))
+            {
+                winner.pick_if_selected_and_reset(cx, true);
+                self.update_select_validity(cx);
+                return;
+            }
+        }
         self.pick_if_selected_and_reset(cx, self.Selected());
         self.update_select_validity(cx);
     }
