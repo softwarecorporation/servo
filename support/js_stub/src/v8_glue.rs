@@ -2364,6 +2364,17 @@ fn binding_descriptor(
     id: jsapi::jsid,
 ) -> Option<jsapi::PropertyDescriptor> {
     let mut desc = jsapi::PropertyDescriptor::default();
+    fill_binding_descriptor(scope, handle, traps, id, &mut desc)?;
+    Some(desc)
+}
+
+fn fill_binding_descriptor(
+    scope: &v8::PinScope,
+    handle: *mut jsapi::JSObject,
+    traps: &crate::glue::ProxyTraps,
+    id: jsapi::jsid,
+    desc: &mut jsapi::PropertyDescriptor,
+) -> Option<()> {
     let mut is_none = true;
     // SAFETY: all handles and outputs live through the binding call.
     let ok = unsafe {
@@ -2371,7 +2382,7 @@ fn binding_descriptor(
             crate::bindings_bridge::dummy_cx(),
             jsapi::Handle::from_raw(&raw const handle),
             jsapi::Handle::from_raw(&raw const id),
-            jsapi::MutableHandle::from_raw(&raw mut desc),
+            jsapi::MutableHandle::from_raw(&raw mut *desc),
             &mut is_none,
         )
     };
@@ -2379,7 +2390,7 @@ fn binding_descriptor(
         crate::bindings_bridge::throw_pending(scope);
         return None;
     }
-    (!is_none).then_some(desc)
+    (!is_none).then_some(())
 }
 
 fn proxy_descriptor(

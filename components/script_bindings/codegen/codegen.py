@@ -6474,6 +6474,14 @@ class CGDOMJSProxyHandler_getOwnPropertyDescriptor(CGAbstractExternMethod):
                 'successCode': fillDescriptor,
                 'pre': 'rooted!(&in(cx) let mut rval = UndefinedValue());'
             }
+            if indexedGetter.signatures()[0][0].isDOMString():
+                # The native indexed interceptor scopes this exact output slot.
+                templateValues = {
+                    'pre': (f'desc.set_data_descriptor(ptr::null_mut(), UndefinedValue(), '
+                            f'({attrs}) as u32);'),
+                    'jsvalRef': 'MutableHandleValue::from_raw(&raw mut desc.value_)',
+                    'successCode': '*is_none = false;\nreturn true;',
+                }
             get += ("if let Some(index) = index {\n"
                     "    let this = UnwrapProxy::<D>(proxy.into());\n"
                     "    let this = &*this;\n"

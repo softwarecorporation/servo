@@ -207,14 +207,19 @@ fn get(
 ) -> v8::Intercepted {
     let (handle, traps) = binding(&args);
     let id = jsapi::jsid::from_int(index as i32);
-    let desc = in_caller_scope(scope, || binding_descriptor(scope, handle, traps, id));
-    let Some(desc) = desc else {
-        return v8::Intercepted::kNo;
-    };
-    if let Some(value) = jsval_to_v8(scope, desc.value()) {
-        rv.set(value);
-    }
-    v8::Intercepted::kYes
+    let mut desc = jsapi::PropertyDescriptor::default();
+    super::with_return_slot(&raw mut desc.value_, || {
+        let found = in_caller_scope(scope, || {
+            super::fill_binding_descriptor(scope, handle, traps, id, &mut desc)
+        });
+        if found.is_none() {
+            return v8::Intercepted::kNo;
+        }
+        if let Some(value) = crate::bindings_bridge::callback_value(scope, desc.value()) {
+            rv.set(value);
+        }
+        v8::Intercepted::kYes
+    })
 }
 
 fn supported_binding(
