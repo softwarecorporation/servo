@@ -5295,6 +5295,12 @@ impl Document {
         self.label_candidates.borrow_mut().take();
     }
 
+    pub(crate) fn invalidate_links(&self) {
+        if let Some(links) = self.links.get() {
+            links.invalidate_membership();
+        }
+    }
+
     // Cache only tree order. Changes to `for`, duplicate IDs, input types and
     // custom element upgrades can change the control without moving any label.
     pub(crate) fn next_matching_label(
@@ -6807,10 +6813,14 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     /// <https://html.spec.whatwg.org/multipage/#dom-document-links>
     fn Links(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
         self.links.or_init(|| {
-            HTMLCollection::new_with_filter_fn(cx, &self.window, self.upcast(), |element, _| {
+            let links = HTMLCollection::new_with_filter_fn(cx, &self.window, self.upcast(), |element, _| {
                 (element.is::<HTMLAnchorElement>() || element.is::<HTMLAreaElement>()) &&
                     element.has_attribute(&local_name!("href"))
-            })
+            });
+            // Tree order, IDs and names share this counter. Adding or removing href
+            // invalidates just this collection in Element::attribute_mutated.
+            links.track_tag_and_class_version();
+            links
         })
     }
 

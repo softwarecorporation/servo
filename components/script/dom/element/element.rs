@@ -5212,6 +5212,14 @@ impl VirtualMethods for Element {
             }
         }
         match *attr.local_name() {
+            local_name!("href")
+                if *attr.namespace() == ns!() &&
+                    !matches!(mutation, AttributeMutation::Set(Some(_), _)) &&
+                    node.is_in_a_document_tree() &&
+                    (self.is::<HTMLAnchorElement>() || self.is::<HTMLAreaElement>()) =>
+            {
+                doc.invalidate_links();
+            },
             local_name!("nonce") if matches!(*self.namespace(), ns!(html) | ns!(svg) | ns!(mathml)) => {
                 let nonce = match mutation {
                     AttributeMutation::Set(..) => (&**attr.value()).to_owned(),

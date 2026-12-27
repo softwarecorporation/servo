@@ -49,7 +49,19 @@ test(() => {
   assert_equals(links.length, 0);
   link.href = '#test';
   assert_equals(links[0], link);
+  const area = doc.body.appendChild(doc.createElement('area'));
+  area.id = 'map';
+  area.setAttributeNS('urn:test', 'x:href', 'foreign');
+  assert_equals(links.namedItem('map'), null);
+  area.setAttribute('href', '');
+  assert_equals(links.namedItem('map'), area);
+  area.getAttributeNode('href').value = '#target';
+  area.id = 'target';
+  assert_equals(links.namedItem('map'), null);
+  assert_equals(links.namedItem('target'), area);
   link.removeAttribute('href');
+  assert_equals(links[0], area);
+  area.removeAttributeNode(area.getAttributeNode('href'));
   assert_equals(links.length, 0);
 
   const select = doc.createElement('select');

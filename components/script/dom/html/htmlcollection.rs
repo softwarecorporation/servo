@@ -228,6 +228,11 @@ impl HTMLCollection {
         )
     }
 
+    pub(crate) fn track_tag_and_class_version(&self) {
+        self.tracks_membership.set(true);
+        self.cached_version.set(self.root.tag_and_class_version());
+    }
+
     fn validate_cache(&self) {
         // Clear the cache if the root version is different from our cached version
         let cached_version = self.cached_version.get();
@@ -237,10 +242,10 @@ impl HTMLCollection {
             self.root.inclusive_descendants_version()
         };
         if curr_version != cached_version {
-            // Only allocate root tracking for collections read again after a change.
+            // Tag and class queries defer root tracking until a read after a change.
             // Switching counters still invalidates, even if their values coincide.
-            if self.tag_or_class && !self.tracks_membership.replace(true) {
-                self.cached_version.set(self.root.tag_and_class_version());
+            if self.tag_or_class && !self.tracks_membership.get() {
+                self.track_tag_and_class_version();
             } else {
                 self.cached_version.set(curr_version);
             }
