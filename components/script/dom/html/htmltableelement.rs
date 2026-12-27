@@ -187,18 +187,7 @@ impl HTMLTableElement {
             return section;
         }
 
-        let section = Element::create(
-            cx,
-            QualName::new(None, ns!(html), atom.clone()),
-            None,
-            &self.owner_document(),
-            ElementCreator::ScriptCreated,
-            CustomElementCreationMode::Asynchronous,
-            None,
-        );
-
-        let section = DomRoot::downcast::<HTMLTableSectionElement>(section).unwrap();
-
+        let section = self.new_section(cx, atom.clone());
         match *atom {
             local_name!("thead") => self.SetTHead(cx, Some(&section)),
             local_name!("tfoot") => self.SetTFoot(cx, Some(&section)),
@@ -207,6 +196,19 @@ impl HTMLTableElement {
         .expect("unexpected section type");
 
         section
+    }
+
+    fn new_section(&self, cx: &mut JSContext, name: LocalName) -> DomRoot<HTMLTableSectionElement> {
+        let section = Element::create(
+            cx,
+            QualName::new(None, ns!(html), name),
+            None,
+            &self.owner_document(),
+            ElementCreator::ScriptCreated,
+            CustomElementCreationMode::Asynchronous,
+            None,
+        );
+        DomRoot::downcast::<HTMLTableSectionElement>(section).unwrap()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-table-deletethead>
@@ -357,16 +359,7 @@ impl HTMLTableElementMethods<crate::DomTypeHolder> for HTMLTableElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-table-createtbody>
     fn CreateTBody(&self, cx: &mut JSContext) -> DomRoot<HTMLTableSectionElement> {
-        let tbody = Element::create(
-            cx,
-            QualName::new(None, ns!(html), local_name!("tbody")),
-            None,
-            &self.owner_document(),
-            ElementCreator::ScriptCreated,
-            CustomElementCreationMode::Asynchronous,
-            None,
-        );
-        let tbody = DomRoot::downcast::<HTMLTableSectionElement>(tbody).unwrap();
+        let tbody = self.new_section(cx, local_name!("tbody"));
         let node = self.upcast::<Node>();
         let last_tbody = node
             .rev_children()
@@ -414,14 +407,13 @@ impl HTMLTableElementMethods<crate::DomTypeHolder> for HTMLTableElement {
                     .AppendChild(cx, new_row.upcast::<Node>())
                     .expect("InsertRow failed to append first row.");
             } else {
-                let tbody = self.CreateTBody(cx);
-                node.AppendChild(cx, tbody.upcast())
-                    .expect("InsertRow failed to append new tbody.");
-
+                let tbody = self.new_section(cx, local_name!("tbody"));
                 tbody
                     .upcast::<Node>()
                     .AppendChild(cx, new_row.upcast::<Node>())
                     .expect("InsertRow failed to append first row.");
+                node.AppendChild(cx, tbody.upcast())
+                    .expect("InsertRow failed to append new tbody.");
             }
         } else if index == number_of_row_elements as i32 || index == -1 {
             // append new row to parent of last row in table

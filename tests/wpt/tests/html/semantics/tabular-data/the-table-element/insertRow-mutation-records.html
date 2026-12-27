@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>HTMLTableElement.insertRow() mutation records for the first row</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/tables.html#dom-table-insertrow">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+for (const existing of [false, true]) {
+  test(() => {
+    const table = document.createElement("table");
+    const rows = table.rows;
+    const body = existing ? table.createTBody() : null;
+    const observer = new MutationObserver(() => {});
+    observer.observe(table, { childList: true, subtree: true });
+
+    const row = table.insertRow(0);
+    const records = observer.takeRecords();
+    observer.disconnect();
+
+    assert_array_equals(rows, [row]);
+    assert_equals(table.tBodies.length, 1);
+    assert_equals(row.parentNode, body || table.tBodies[0]);
+    assert_equals(records.length, 1, "Only one childList mutation is observable");
+    assert_equals(records[0].target, body || table);
+    assert_array_equals(records[0].addedNodes, [existing ? row : table.tBodies[0]]);
+    assert_array_equals(records[0].removedNodes, []);
+  }, existing ? "insertRow(0) adds a row to the existing empty tbody"
+              : "insertRow(0) adds only a populated tbody to a table without a tbody");
+}
+</script>
