@@ -1,0 +1,92 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Dynamic :out-of-range matching on native and form-associated custom controls</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/semantics-other.html#selector-out-of-range">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function number(t) {
+  const input = document.createElement('input');
+  input.type = 'number';
+  input.value = '7';
+  document.body.appendChild(input);
+  t.add_cleanup(() => input.remove());
+  return input;
+}
+
+for (const [bound, limit, flag] of [['min', '8', 'rangeUnderflow'], ['max', '6', 'rangeOverflow']]) {
+  test(t => {
+    const input = number(t);
+    assert_false(input.matches(':out-of-range'), 'no bounds');
+    input[bound] = limit;
+    assert_true(input.validity[flag], 'range error');
+    assert_true(input.matches(':out-of-range'), 'outside bound');
+    input[bound] = '7';
+    assert_false(input.matches(':out-of-range'), 'exactly at bound');
+    input[bound] = limit;
+    assert_true(input.matches(':out-of-range'), 'outside again');
+    input.removeAttribute(bound);
+    assert_false(input.matches(':out-of-range'), 'bound removed');
+  }, `Changing and removing ${bound} updates :out-of-range`);
+}
+
+test(t => {
+  const input = number(t);
+  input.min = '8';
+  assert_true(input.matches(':out-of-range'), 'number');
+  input.type = 'text';
+  assert_false(input.matches(':out-of-range'), 'text');
+  input.type = 'number';
+  assert_true(input.matches(':out-of-range'), 'number again');
+}, 'Changing type switches range applicability');
+
+for (const attr of ['readonly', 'disabled']) {
+  test(t => {
+    const input = number(t);
+    input.max = '6';
+    assert_true(input.matches(':out-of-range'), 'initial');
+    input.setAttribute(attr, '');
+    assert_false(input.willValidate, 'barred from validation');
+    assert_false(input.matches(':out-of-range'), 'barred');
+    input.removeAttribute(attr);
+    assert_true(input.willValidate, 'candidate again');
+    assert_true(input.matches(':out-of-range'), 'restored');
+  }, `Toggling ${attr} updates :out-of-range`);
+}
+
+test(t => {
+  const input = number(t);
+  input.setCustomValidity('still invalid');
+  assert_true(input.matches(':invalid'));
+  assert_false(input.matches(':out-of-range'), 'custom error alone');
+  input.min = '8';
+  assert_true(input.matches(':out-of-range'), 'also underflows');
+  input.value = '8';
+  assert_true(input.matches(':invalid'), 'still invalid');
+  assert_false(input.matches(':out-of-range'), 'underflow cleared');
+}, 'Range matching changes even when overall invalidity does not');
+
+test(t => {
+  customElements.define('range-probe', class extends HTMLElement {
+    static get formAssociated() { return true; }
+    constructor() {
+      super();
+      this.internals = this.attachInternals();
+    }
+  });
+  const control = document.createElement('range-probe');
+  document.body.appendChild(control);
+  t.add_cleanup(() => control.remove());
+  assert_true(control.internals.willValidate);
+  for (const flag of ['rangeUnderflow', 'rangeOverflow']) {
+    control.internals.setValidity({[flag]: true}, 'range error');
+    assert_true(control.internals.validity[flag], flag);
+    assert_true(control.matches(':invalid'), 'invalid: ' + flag);
+    assert_false(control.matches(':out-of-range'), 'no range limitations: ' + flag);
+  }
+  control.internals.setValidity({});
+  assert_false(control.matches(':invalid'));
+  assert_false(control.matches(':out-of-range'));
+}, 'Form-associated custom element range flags do not confer range limitations');
+</script>

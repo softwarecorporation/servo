@@ -22,6 +22,7 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::element::Element;
 use crate::dom::html::htmlfieldsetelement::HTMLFieldSetElement;
 use crate::dom::html::htmlformelement::FormControlElementHelpers;
+use crate::dom::html::input_element::HTMLInputElement;
 use crate::dom::node::Node;
 use crate::dom::window::Window;
 
@@ -166,12 +167,20 @@ impl ValidityState {
     pub(crate) fn update_pseudo_classes(&self, cx: &mut JSContext) {
         let was_invalid = self.element.state().contains(ElementState::INVALID);
         if self.element.is_instance_validatable() {
-            let is_valid = self.invalid_flags.get().is_empty();
+            let flags = self.invalid_flags.get();
+            let is_valid = flags.is_empty();
             self.element.set_state(ElementState::VALID, is_valid);
             self.element.set_state(ElementState::INVALID, !is_valid);
+            // https://html.spec.whatwg.org/multipage/#selector-out-of-range
+            // Custom elements can report range errors without having range limitations.
+            let out_of_range = flags.intersects(
+                ValidationFlags::RANGE_UNDERFLOW | ValidationFlags::RANGE_OVERFLOW,
+            ) && self.element.is::<HTMLInputElement>();
+            self.element.set_state(ElementState::OUTOFRANGE, out_of_range);
         } else {
             self.element.set_state(ElementState::VALID, false);
             self.element.set_state(ElementState::INVALID, false);
+            self.element.set_state(ElementState::OUTOFRANGE, false);
         }
         if self.user_validity.get() {
             self.update_user_pseudo_classes();
