@@ -881,7 +881,9 @@ impl VirtualMethods for HTMLTextAreaElement {
         self.super_type().unwrap().pop(cx);
 
         // https://html.spec.whatwg.org/multipage/#the-textarea-element:stack-of-open-elements
-        self.restore_default_value(cx, false);
+        if !self.value_dirty.get() {
+            self.restore_default_value(cx, false);
+        }
     }
 }
 
