@@ -115,7 +115,7 @@ impl HTMLOptionElement {
             return 0;
         };
 
-        let Some(position) = owner_select.list_of_options(no_gc).position(|n| *n == self) else {
+        let Some(position) = owner_select.option_index(self, no_gc) else {
             // An option should always be in it's owner's list of options, but it's not worth a browser panic
             warn!("HTMLOptionElement called index_in_select at a select that did not contain it");
             return 0;

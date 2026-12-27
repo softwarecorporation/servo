@@ -70,4 +70,22 @@ test(() => {
   const box = s.appendChild(document.createElementNS('urn:example','datalist'));
   const o = opt(box,'foreign',true); check(s.options,[o]); assert_equals(s.value,'foreign');
 },'A foreign element with the same local name is not an HTML boundary');
+test(() => {
+  const s = document.createElement('select'), other = document.createElement('select');
+  const a = opt(s,'a'), box = add(s,'div'), b = opt(box,'b');
+  const group = add(s,'optgroup'), c = opt(group,'c');
+  const nested = add(group,'optgroup'), d = opt(nested,'d');
+  const blocked = opt(add(s,'datalist'),'blocked');
+  for (let i = 0; i < 16; ++i) add(s,'span');
+  const end = opt(s,'end'), tail = opt(other,'tail');
+  const indices = (...options) => options.map(o => o.index);
+  assert_array_equals(indices(a,b,c,end,c,d,blocked,b), [0,1,2,3,2,0,0,1], 'initial and reverse');
+  group.appendChild(box);
+  assert_array_equals(indices(b,c,b,end), [2,1,2,3], 'wrapped option moved within select');
+  s.insertBefore(nested,group);
+  assert_array_equals(indices(end,d,c,b,end), [4,1,2,3,4], 'nested group becomes eligible');
+  assert_equals(tail.index, 0);
+  other.insertBefore(group,tail);
+  assert_array_equals(indices(end,tail,b,c,b,tail), [2,2,1,0,1,2], 'both selects after group move');
+},'Option indices follow reparented wrappers and groups across excluded descendants and gaps');
 </script>

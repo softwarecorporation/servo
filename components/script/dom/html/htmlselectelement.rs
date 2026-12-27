@@ -167,6 +167,8 @@ pub(crate) struct HTMLSelectElement {
     options: MutNullableDom<HTMLOptionsCollection>,
     selected_options: MutNullableDom<HTMLCollection>,
     cached_selected_index: Cell<Option<(u64, i32)>>,
+    // Subtree version, option identity (zero if cold), and list position.
+    option_cursor: Cell<(u64, (usize, usize))>,
     form_owner: MutNullableDom<HTMLFormElement>,
     labels_node_list: MutNullableDom<NodeList>,
     validity_state: MutNullableDom<ValidityState>,
@@ -198,6 +200,7 @@ impl HTMLSelectElement {
             options: Default::default(),
             selected_options: Default::default(),
             cached_selected_index: Cell::new(None),
+            option_cursor: Cell::default(),
             form_owner: Default::default(),
             labels_node_list: Default::default(),
             validity_state: Default::default(),
@@ -232,6 +235,41 @@ impl HTMLSelectElement {
         if let Some(collection) = self.selected_options.get() {
             collection.invalidate_membership();
         }
+    }
+
+    pub(crate) fn option_index(&self, option: &HTMLOptionElement, no_gc: &NoGC) -> Option<usize> {
+        let root = self.upcast::<Node>();
+        let version = root.inclusive_descendants_version();
+        let (stamp, (last, index)) = self.option_cursor.get();
+        // Compare addresses only within an unchanged tree. Never dereference a cached address.
+        let identity = |item: &HTMLOptionElement| std::ptr::from_ref(item) as usize;
+        let key = identity(option);
+        let mut adjacent = None;
+        if stamp == version && last != 0 {
+            if key == last {
+                return Some(index);
+            }
+            // Both endpoints belong to this select. The first raw option in tree order
+            // proves adjacency only if it is the cursor. Excluded options force a miss.
+            const PROBE: usize = 8;
+            let node = option.upcast::<Node>();
+            if node.preceding_nodes_unrooted(no_gc, root)
+                .take(PROBE)
+                .find_map(UnrootedDom::downcast::<HTMLOptionElement>)
+                .is_some_and(|item| identity(&item) == last)
+            {
+                adjacent = Some(index + 1);
+            } else if node.following_nodes_unrooted(no_gc, root, ShadowIncluding::No)
+                .take(PROBE)
+                .find_map(UnrootedDom::downcast::<HTMLOptionElement>)
+                .is_some_and(|item| identity(&item) == last)
+            {
+                adjacent = index.checked_sub(1);
+            }
+        }
+        let position = adjacent.or_else(|| self.list_of_options(no_gc).position(|n| *n == option))?;
+        self.option_cursor.set((version, (key, position)));
+        Some(position)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-select-option-list>
