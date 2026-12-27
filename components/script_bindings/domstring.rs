@@ -471,9 +471,25 @@ impl DOMString {
             .push_str(string_to_push);
     }
 
+    pub fn trim_ascii_units(units: &[u16]) -> &[u16] {
+        let keep = |&unit: &u16| !matches!(unit, 9 | 10 | 12 | 13 | 32);
+        let start = units.iter().position(keep).unwrap_or(0);
+        let end = units.iter().rposition(keep).map_or(0, |i| i + 1);
+        &units[start..end]
+    }
+
     /// <https://infra.spec.whatwg.org/#strip-leading-and-trailing-ascii-whitespace>
     pub fn strip_leading_and_trailing_ascii_whitespace(&mut self) {
         if self.is_empty() {
+            return;
+        }
+        if let Some(units) = self.wide_units() {
+            let trimmed = Self::trim_ascii_units(&units);
+            if trimmed.len() != units.len() {
+                let trimmed = trimmed.to_vec();
+                drop(units);
+                self.0.replace(DOMStringType::Wide(trimmed));
+            }
             return;
         }
 

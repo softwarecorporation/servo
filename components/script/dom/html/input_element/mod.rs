@@ -1387,16 +1387,11 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
     fn Value(&self) -> DOMString {
         match self.value_mode() {
             ValueMode::Value => self.textinput.borrow().get_content(),
-            ValueMode::Default => self
-                .upcast::<Element>()
-                .get_attribute_string_value(&local_name!("value"))
-                .map(|value| value.into())
-                .unwrap_or_default(),
+            ValueMode::Default => self.DefaultValue(),
             ValueMode::DefaultOn => self
                 .upcast::<Element>()
-                .get_attribute_string_value(&local_name!("value"))
-                .map(|value| value.into())
-                .unwrap_or(DOMString::from("on")),
+                .get_nullable_string_attribute(&local_name!("value"))
+                .unwrap_or_else(|| DOMString::from("on")),
             ValueMode::Filename => {
                 let mut path = DOMString::from("");
                 match self.input_type().as_specific().get_files() {
@@ -2372,14 +2367,7 @@ impl VirtualMethods for HTMLInputElement {
 
                             // Step 2
                             (_, _, ValueMode::Value) if old_value_mode != ValueMode::Value => {
-                                self.SetValue(
-                                    cx,
-                                    self.upcast::<Element>()
-                                        .get_attribute_string_value(&local_name!("value"))
-                                        .unwrap_or_default()
-                                        .into(),
-                                )
-                                .expect(
+                                self.SetValue(cx, self.DefaultValue()).expect(
                                     "Failed to set input value on type change to ValueMode::Value.",
                                 );
                                 self.value_dirty.set(false);
@@ -2456,8 +2444,11 @@ impl VirtualMethods for HTMLInputElement {
                 // This is only run when the `value` or `defaultValue` attribute is set. It
                 // has a different behavior than `SetValue` which is triggered by setting the
                 // value property in script.
-                let value = mutation.new_value(attr).map(|value| (**value).to_owned());
-                let mut value = value.map_or(DOMString::new(), DOMString::from);
+                let mut value = if mutation.is_removal() {
+                    DOMString::new()
+                } else {
+                    attr.to_dom_string()
+                };
 
                 self.sanitize_value(&mut value);
                 // Clamp the old UTF-16 offsets, not byte positions in the previous rope.
