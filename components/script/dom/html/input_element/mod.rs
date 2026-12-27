@@ -2602,6 +2602,12 @@ impl VirtualMethods for HTMLInputElement {
             self.handle_mouse_event(mouse_event);
             event.mark_as_handled();
         } else if event.type_() == atom!("keydown") &&
+            event.IsTrusted() && !event.DefaultPrevented() &&
+            matches!(*self.input_type(), InputType::Radio(_)) &&
+            let Some(key) = event.downcast::<KeyboardEvent>()
+        {
+            self.navigate_radio_group(cx, key);
+        } else if event.type_() == atom!("keydown") &&
             !event.DefaultPrevented() &&
             self.input_type().is_textual_or_password()
         {

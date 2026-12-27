@@ -605,6 +605,15 @@ impl Node {
         cx: &mut JSContext,
         event_type: Atom,
     ) {
+        self.fire_synthetic_pointer_event(cx, event_type, None);
+    }
+
+    pub(crate) fn fire_synthetic_pointer_event(
+        &self,
+        cx: &mut JSContext,
+        event_type: Atom,
+        key: Option<&KeyboardEvent>,
+    ) {
         // Spec says the choice of which global to create the pointer event
         // on is not well-defined,
         // and refers to heycam/webidl#135
@@ -622,7 +631,7 @@ impl Node {
             Point2D::zero(),                    // coordinates uninitialized
             Point2D::zero(),                    // coordinates uninitialized
             Point2D::zero(),                    // coordinates uninitialized
-            Modifiers::empty(),                 // empty modifiers
+            key.map_or(Modifiers::empty(), KeyboardEvent::modifiers),
             0,                                  // button, left mouse button
             0,                                  // buttons
             None,                               // related_target
@@ -647,9 +656,9 @@ impl Node {
         pointer_event.upcast::<Event>().set_composed(true);
 
         // Step 5. If the not trusted flag is set, initialize event's isTrusted attribute to false.
-        pointer_event.upcast::<Event>().set_trusted(false);
-
-        // Step 6,8. TODO keyboard modifiers
+        pointer_event.upcast::<Event>().set_trusted(
+            key.is_some_and(|event| event.upcast::<Event>().IsTrusted()),
+        );
 
         pointer_event
             .upcast::<Event>()

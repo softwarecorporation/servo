@@ -5,6 +5,7 @@ use std::cell::Cell;
 
 use html5ever::local_name;
 use js::context::JSContext;
+use keyboard_types::{Key, Modifiers, NamedKey};
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::HTMLInputElementBinding::HTMLInputElementMethods;
 use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
@@ -26,6 +27,7 @@ use crate::dom::htmlinputelement::text_value_widget::TextValueWidget;
 use crate::dom::input_element::input_type::{SpecificInputActivationType, SpecificInputType};
 use crate::dom::input_element::{HTMLInputElement, InputActivationState};
 use crate::dom::iterators::ShadowIncluding;
+use crate::dom::keyboardevent::KeyboardEvent;
 use crate::dom::node::{Node, UnbindContext};
 use crate::dom::validation::Validatable;
 use crate::dom::validitystate::ValidationFlags;
@@ -149,6 +151,52 @@ impl SpecificInputActivationType for RadioInputActivation {
 }
 
 impl HTMLInputElement {
+    pub(super) fn navigate_radio_group(&self, cx: &mut JSContext, key: &KeyboardEvent) {
+        let element = self.upcast::<Element>();
+        if !element.focus_state() || element.disabled_state() ||
+            key.modifiers().intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META)
+        {
+            return;
+        }
+        let forward = match key.key() {
+            Key::Named(NamedKey::ArrowDown) => true,
+            Key::Named(NamedKey::ArrowUp) => false,
+            Key::Named(NamedKey::ArrowRight) => element.directionality() != "rtl",
+            Key::Named(NamedKey::ArrowLeft) => element.directionality() == "rtl",
+            _ => return,
+        };
+        key.upcast::<Event>().mark_as_handled();
+        let Some(name) = self.radio_group_name() else {
+            return;
+        };
+        let root = self.upcast::<Node>().GetRootNode(&GetRootNodeOptions::empty());
+        let form = self.form_owner();
+        // Passing self would put it first instead of at its tree position.
+        let members: Vec<_> = radio_group_members(None, Some(&name), form.as_deref(), &root)
+            .collect();
+        let Some(current) = members.iter().position(|radio| &**radio == self) else {
+            return;
+        };
+        let mut others = (current + 1..members.len()).chain(0..current);
+        let focusable = |index: &usize| members[*index].upcast::<Element>().is_focusable_area();
+        let next = if forward {
+            others.find(focusable)
+        } else {
+            others.rfind(focusable)
+        };
+        let Some(index) = next else {
+            return;
+        };
+        let next = &members[index];
+        let node = next.upcast::<Node>();
+        // Focus listeners can remove or disable the destination.
+        if node.run_the_focusing_steps(cx, None) && node.is_connected() &&
+            !next.upcast::<Element>().disabled_state()
+        {
+            node.fire_synthetic_pointer_event(cx, atom!("click"), Some(key));
+        }
+    }
+
     pub(super) fn uncheck_radio_peers(&self) {
         if !self.Checked() || !matches!(*self.input_type(), InputType::Radio(_)) {
             return;
