@@ -241,7 +241,7 @@ impl DocumentEventHandler {
         }
     }
 
-    /// Note a pending input event, to be processed at the next `update_the_rendering` task.
+    /// Queue input in arrival order, coalescing mouse moves and compatible wheel events.
     pub(crate) fn note_pending_input_event(&self, event: ConstellationInputEvent) {
         let mut pending_input_events = self.pending_input_events.borrow_mut();
         if matches!(event.event.event, InputEvent::MouseMove(..)) {
@@ -288,8 +288,6 @@ impl DocumentEventHandler {
         pending_input_events.push(event);
     }
 
-    /// Whether or not this [`Document`] has any pending input events to be processed during
-    /// "update the rendering."
     pub(crate) fn has_pending_input_events(&self) -> bool {
         !self.pending_input_events.borrow().is_empty()
     }

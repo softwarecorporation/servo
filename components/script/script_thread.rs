@@ -40,7 +40,7 @@ use devtools_traits::{
 };
 use embedder_traits::user_contents::{UserContentManagerId, UserContents, UserScript};
 use embedder_traits::{
-    EmbedderControlId, EmbedderControlResponse, EmbedderMsg, FocusSequenceNumber,
+    EmbedderControlId, EmbedderControlResponse, EmbedderMsg, FocusSequenceNumber, InputEvent,
     InputEventOutcome, JavaScriptEvaluationError, JavaScriptEvaluationId, MediaSessionActionType,
     Theme, ViewportDetails, WebDriverScriptCommand,
 };
@@ -1074,19 +1074,29 @@ impl ScriptThread {
         debug!("Stopped script thread.");
     }
 
-    /// Process input events as part of a "update the rendering task".
+    fn eligible_for_rendering(doc: &DomRoot<Document>) -> bool {
+        doc.is_fully_active() && !doc.is_render_blocked() && !doc.waiting_on_canvas_image_updates()
+    }
+
+    fn still_renderable(&self, doc: &DomRoot<Document>) -> bool {
+        let window = doc.window();
+        let id = doc.pipeline_id();
+        Self::eligible_for_rendering(doc) &&
+            window.is_alive() &&
+            window
+                .undiscarded_window_proxy()
+                .is_some_and(|proxy| proxy.currently_active() == Some(id)) &&
+            self.documents.borrow().find_document(id).as_ref() == Some(doc)
+    }
+
     fn process_pending_input_events(
         &self,
         cx: &mut js::context::JSContext,
-        pipeline_id: PipelineId,
+        document: &Document,
     ) {
-        let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
-            warn!("Processing pending input events for closed pipeline {pipeline_id}.");
-            return;
-        };
         // Do not handle events if the BC has been, or is being, discarded
         if document.window().Closed() {
-            warn!("Input event sent to a pipeline with a closed window {pipeline_id}.");
+            warn!("Input event sent to a pipeline with a closed window {}.", document.pipeline_id());
             return;
         }
         if !document.event_handler().has_pending_input_events() {
@@ -1156,11 +1166,6 @@ impl ScriptThread {
 
         // Step 3. Filter non-renderable documents. Visibility and view transition
         // suppression are not yet handled here.
-        let eligible = |doc: &DomRoot<Document>| {
-            doc.is_fully_active()
-                && !doc.is_render_blocked()
-                && !doc.waiting_on_canvas_image_updates()
-        };
         // Root the original documents, not their replacements. Never hold the collection
         // borrow across script: an earlier callback can remove or navigate a later frame.
         let documents: Vec<_> = {
@@ -1169,21 +1174,11 @@ impl ScriptThread {
                 .documents_in_order()
                 .into_iter()
                 .filter_map(|id| collection.find_document(id))
-                .filter(eligible)
+                .filter(Self::eligible_for_rendering)
                 .collect()
         };
-        let still_renderable = |doc: &DomRoot<Document>| {
-            let window = doc.window();
-            let id = doc.pipeline_id();
-            eligible(doc)
-                && window.is_alive()
-                && window
-                    .undiscarded_window_proxy()
-                    .is_some_and(|proxy| proxy.currently_active() == Some(id))
-                && self.documents.borrow().find_document(id).as_ref() == Some(doc)
-        };
         for document in &documents {
-            if !still_renderable(document) {
+            if !self.still_renderable(document) {
                 continue;
             }
 
@@ -1197,7 +1192,7 @@ impl ScriptThread {
 
             // TODO: Should this be broken and to match the specification more closely? For instance see
             // https://html.spec.whatwg.org/multipage/#flush-autofocus-candidates.
-            self.process_pending_input_events(cx, document.pipeline_id());
+            self.process_pending_input_events(cx, document);
 
             // > 8. For each doc of docs, run the resize steps for doc. [CSSOMVIEW]
             let resized = document.window().run_the_resize_steps(cx);
@@ -1252,7 +1247,7 @@ impl ScriptThread {
             if document.iframes().iter().len() > 0
                 && !document.window().layout_blocked()
                 && document.restyle_reason().needs_restyle()
-                && still_renderable(document)
+                && self.still_renderable(document)
             {
                 document
                     .window()
@@ -1263,7 +1258,7 @@ impl ScriptThread {
         // Finish animation callbacks in every document before gathering any observations.
         let mut painters_generating_frames = FxHashSet::default();
         for document in documents {
-            if !still_renderable(&document) {
+            if !self.still_renderable(&document) {
                 continue;
             }
             let mut realm = enter_auto_realm(cx, &*document);
@@ -1278,7 +1273,7 @@ impl ScriptThread {
                     RenderingUpdateReason::ResizeObserverStartedObservingTarget,
                 );
             }
-            if !still_renderable(&document) {
+            if !self.still_renderable(&document) {
                 continue;
             }
 
@@ -1305,7 +1300,7 @@ impl ScriptThread {
 
             // > Step 22: For each doc of docs, update the rendering or user interface of
             // > doc and its node navigable to reflect the current state.
-            if still_renderable(&document) && document.update_the_rendering(cx).0.needs_frame() {
+            if self.still_renderable(&document) && document.update_the_rendering(cx).0.needs_frame() {
                 painters_generating_frames.insert(document.webview_id().into());
             }
 
@@ -1972,7 +1967,7 @@ impl ScriptThread {
                 self.handle_media_session_action(cx, pipeline_id, action)
             },
             ScriptThreadMessage::SendInputEvent(webview_id, id, event) => {
-                self.handle_input_event(webview_id, id, event)
+                self.handle_input_event(cx, webview_id, id, event)
             },
             #[cfg(feature = "webgpu")]
             ScriptThreadMessage::SetWebGPUPort(port) => {
@@ -3867,9 +3862,11 @@ impl ScriptThread {
         }
     }
 
-    /// Queue input events for later dispatching as part of a `update_the_rendering` task.
+    /// An isolated key can run in its input task. Never overtake queued pointer
+    /// events or advance animation callbacks to acknowledge a key.
     fn handle_input_event(
         &self,
+        cx: &mut js::context::JSContext,
         webview_id: WebViewId,
         pipeline_id: PipelineId,
         event: ConstellationInputEvent,
@@ -3888,7 +3885,13 @@ impl ScriptThread {
                 ));
             return;
         };
+        let dispatch_now = matches!(event.event.event, InputEvent::Keyboard(_)) &&
+            !document.event_handler().has_pending_input_events() &&
+            self.still_renderable(&document);
         document.event_handler().note_pending_input_event(event);
+        if dispatch_now {
+            self.process_pending_input_events(cx, &document);
+        }
     }
 
     /// See the docs for [`ScriptThreadMessage::SetAccessibilityActive`].
