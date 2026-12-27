@@ -4463,36 +4463,70 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         let quirks_mode = document.quirks_mode();
         let closest_element = with_layout_state(|| {
             use selectors::Element as _;
+            use selectors::attr::{AttrSelectorOperation, NamespaceConstraint};
+            use selectors::matching::{select_name, to_unconditional_case_sensitivity};
             use selectors::parser::Component;
+
+            fn find<E: selectors::Element>(element: E, matches: impl Fn(&E) -> bool) -> Option<E> {
+                let mut current = Some(element);
+                while let Some(candidate) = current {
+                    if matches(&candidate) {
+                        return Some(candidate);
+                    }
+                    current = candidate.parent_element();
+                }
+                None
+            }
 
             #[expect(unsafe_code)]
             let layout_element: LayoutDom<'_, _> = unsafe { traced_self.to_layout() };
             let element = ServoDangerousStyleElement::from(layout_element.upcast());
-            if let [selector] = selectors.slice() &&
-                let [Component::Class(class)] = selector.iter_raw_match_order().as_slice()
+            if let [selector] = selectors.slice()
+                && let [component] = selector.iter_raw_match_order().as_slice()
             {
                 let sensitivity = quirks_mode.classes_and_ids_case_sensitivity();
-                let mut current = Some(element);
-                while let Some(candidate) = current {
-                    if candidate.has_class(class, sensitivity) {
-                        return Some(candidate);
-                    }
-                    current = candidate.parent_element();
+                match component {
+                    Component::Class(class) => {
+                        return find(element, |e| e.has_class(class, sensitivity));
+                    },
+                    Component::ID(id) => return find(element, |e| e.has_id(id, sensitivity)),
+                    Component::LocalName(name) => {
+                        return find(element, |e| {
+                            e.has_local_name(select_name(e, &name.name, &name.lower_name))
+                        });
+                    },
+                    Component::AttributeInNoNamespaceExists {
+                        local_name,
+                        local_name_lower,
+                    } => {
+                        return find(element, |e| {
+                            e.has_attr_in_no_namespace(select_name(e, local_name, local_name_lower))
+                        });
+                    },
+                    Component::AttributeInNoNamespace {
+                        local_name,
+                        value,
+                        operator,
+                        case_sensitivity,
+                    } => {
+                        let ns = style::Namespace::default();
+                        return find(element, |e| {
+                            e.attr_matches(
+                                &NamespaceConstraint::Specific(&ns),
+                                local_name,
+                                &AttrSelectorOperation::WithValue {
+                                    operator: *operator,
+                                    case_sensitivity: to_unconditional_case_sensitivity(
+                                        *case_sensitivity,
+                                        e,
+                                    ),
+                                    value,
+                                },
+                            )
+                        });
+                    },
+                    _ => {},
                 }
-                return None;
-            }
-            if let [selector] = selectors.slice() &&
-                let [Component::ID(id)] = selector.iter_raw_match_order().as_slice()
-            {
-                let sensitivity = quirks_mode.classes_and_ids_case_sensitivity();
-                let mut current = Some(element);
-                while let Some(candidate) = current {
-                    if candidate.has_id(id, sensitivity) {
-                        return Some(candidate);
-                    }
-                    current = candidate.parent_element();
-                }
-                return None;
             }
             dom_apis::element_closest(element, &selectors, quirks_mode)
         });
