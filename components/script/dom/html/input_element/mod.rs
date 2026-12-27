@@ -721,6 +721,20 @@ impl HTMLInputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-input-list>
     fn suggestions_source_element(&self) -> Option<DomRoot<HTMLDataListElement>> {
+        if matches!(
+            *self.input_type(),
+            InputType::Hidden(_) |
+                InputType::Password(_) |
+                InputType::Checkbox(_) |
+                InputType::Radio(_) |
+                InputType::File(_) |
+                InputType::Submit(_) |
+                InputType::Image(_) |
+                InputType::Reset(_) |
+                InputType::Button(_)
+        ) {
+            return None;
+        }
         let list_string = self
             .upcast::<Element>()
             .get_string_attribute(&local_name!("list"));
