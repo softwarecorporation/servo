@@ -2762,10 +2762,19 @@ impl Validatable for HTMLInputElement {
         _cx: &mut JSContext,
         validate_flags: ValidationFlags,
     ) -> ValidationFlags {
-        // Nonempty text can only fail a pattern or a user-edit length limit.
         if matches!(*self.input_type(), InputType::Text(_)) {
             let text = self.textinput.borrow();
-            if text.was_last_change_by_set_content() && !text.is_empty() &&
+            // Empty text is exempt from pattern and length constraints, even after an edit.
+            if text.is_empty() {
+                if validate_flags.contains(ValidationFlags::VALUE_MISSING) &&
+                    self.Required() && self.is_mutable()
+                {
+                    return ValidationFlags::VALUE_MISSING;
+                }
+                return ValidationFlags::empty();
+            }
+            // Nonempty text can only fail a pattern or a user-edit length limit.
+            if text.was_last_change_by_set_content() &&
                 !self.upcast::<Element>().has_attribute(&local_name!("pattern"))
             {
                 return ValidationFlags::empty();
