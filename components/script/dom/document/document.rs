@@ -6790,9 +6790,11 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     /// <https://html.spec.whatwg.org/multipage/#dom-document-images>
     fn Images(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
         self.images.or_init(|| {
-            HTMLCollection::new_with_filter_fn(cx, &self.window, self.upcast(), |element, _| {
+            let images = HTMLCollection::new_with_filter_fn(cx, &self.window, self.upcast(), |element, _| {
                 element.is::<HTMLImageElement>()
-            })
+            });
+            images.track_tag_and_class_version();
+            images
         })
     }
 
