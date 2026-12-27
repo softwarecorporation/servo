@@ -1118,6 +1118,13 @@ impl VirtualMethods for HTMLScriptElement {
             s.children_changed(cx, mutation);
         }
 
+        // A removal alone must not prepare a previously inert script.
+        if matches!(mutation, ChildrenMutation::Replace { added: [], .. } |
+            ChildrenMutation::ReplaceAll { added: [], .. })
+        {
+            return;
+        }
+
         if self.upcast::<Node>().is_connected() && !self.parser_inserted.get() {
             let script = DomRoot::from_ref(self);
             // This method can be invoked while there are script/layout blockers present
