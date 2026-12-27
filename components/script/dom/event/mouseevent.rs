@@ -13,7 +13,6 @@ use js::rust::HandleObject;
 use keyboard_types::Modifiers;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
-use script_traits::ConstellationInputEvent;
 use style::Atom;
 use style_traits::CSSPixel;
 
@@ -234,7 +233,8 @@ impl MouseEvent {
         window: &Window,
         event_name: FireMouseEventType,
         hit_test_result: &HitTestResult,
-        input_event: &ConstellationInputEvent,
+        modifiers: Modifiers,
+        buttons: u16,
     ) -> DomRoot<Self> {
         // These values come from the event tables in
         // <https://w3c.github.io/pointerevents/#mouse-event-types>.
@@ -262,9 +262,9 @@ impl MouseEvent {
             hit_test_result
                 .point_relative_to_initial_containing_block
                 .to_i32(),
-            input_event.active_keyboard_modifiers,
+            modifiers,
             0i16,
-            input_event.pressed_mouse_buttons,
+            buttons,
             None,
             None,
         );

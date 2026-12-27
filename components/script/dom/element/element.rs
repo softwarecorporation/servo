@@ -5488,6 +5488,12 @@ impl VirtualMethods for Element {
         doc.interrupt_scroll(self.upcast());
         doc.animations().forget_logical_target(self);
 
+        if self.state().contains(ElementState::HOVER) {
+            // Detached elements have no style data left to invalidate.
+            self.state.set(self.state() - ElementState::HOVER);
+            doc.event_handler().hover_target_removed(self, context.parent);
+        }
+
         // Reinsertion before the next layout would otherwise restore the old
         // box's scroll position. State-preserving moves do not unbind.
         if let Some(data) = self.rare_data_mut().as_mut()

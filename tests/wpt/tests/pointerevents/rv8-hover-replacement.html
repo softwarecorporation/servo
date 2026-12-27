@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Replacing the incoming hover target from pointerout</title>
+<link rel="help" href="https://w3c.github.io/pointerevents/#boundary-events-caused-by-layout-changes">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/resources/testdriver.js"></script>
+<script src="/resources/testdriver-actions.js"></script>
+<script src="/resources/testdriver-vendor.js"></script>
+<style>
+  section { position: absolute; top: 50px; left: 50px; width: 200px; height: 150px; }
+  section > div { width: 60px; height: 60px; }
+</style>
+<section><div></div></section>
+<script>
+promise_test(async () => {
+  const original = document.querySelector('section');
+  const replacement = original.cloneNode(true);
+  original.firstChild.addEventListener('pointerout', () => original.replaceWith(replacement), {once: true});
+  await new test_driver.Actions().pointerMove(70, 70).pointerMove(160, 120).send();
+  assert_equals(document.elementFromPoint(160, 120), replacement);
+  for (let i = 0; i < 3; ++i) await new Promise(requestAnimationFrame);
+  assert_false(original.matches(':hover'));
+  assert_true(replacement.matches(':hover'));
+  assert_true(document.body.matches(':hover'));
+}, 'A stationary pointer hovers the replacement even when pointerout removed the incoming target');
+</script>
