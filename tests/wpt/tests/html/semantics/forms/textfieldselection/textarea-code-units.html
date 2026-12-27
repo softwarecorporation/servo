@@ -1,0 +1,49 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Textarea values and edits preserve UTF-16 code units across lines</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/form-elements.html#the-textarea-element">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setrangetext">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+test(() => {
+  const form = document.createElement('form');
+  const area = document.createElement('textarea');
+  form.append(area);
+  area.name = 'entry';
+  area.defaultValue = '\ud83d\r\n\ude80';
+  assert_equals(area.defaultValue, '\ud83d\r\n\ude80');
+  assert_equals(area.value, '\ud83d\n\ude80');
+  area.value = 'x\r\udc01\r\ny';
+  assert_equals(new FormData(form).get('entry'), 'x\n\ufffd\ny');
+  assert_equals(area.value, 'x\n\udc01\ny');
+  form.reset();
+  assert_equals(area.value, '\ud83d\n\ude80');
+  assert_equals(area.textLength, 3);
+}, 'Reset restores isolated units and normalizes line endings; submission converts to scalar values');
+
+test(() => {
+  const area = document.createElement('textarea');
+  area.value = 'a\n🚀z';
+  area.setSelectionRange(3, 3);
+  assert_equals(area.selectionStart, 3);
+  area.setRangeText('\n', 3, 3, 'select');
+  assert_equals(area.value, 'a\n\ud83d\n\ude80z');
+  assert_equals(area.selectionStart, 3);
+  assert_equals(area.selectionEnd, 4);
+  area.setRangeText('');
+  assert_equals(area.value, 'a\n🚀z');
+  assert_equals(area.selectionStart, 3);
+  assert_equals(area.selectionEnd, 3);
+}, 'Inserting a newline inside a pair and deleting the selection restores the original pair');
+
+test(() => {
+  const area = document.createElement('textarea');
+  area.maxLength = 3;
+  area.value = 'a\nb';
+  area.setRangeText('\ud83d\r\n\ude80', 1, 2, 'select');
+  assert_equals(area.value, 'a\ud83d\n\ude80b');
+  assert_equals(area.textLength, 5);
+  assert_equals(area.cloneNode(true).value, area.value);
+}, 'Script replacement normalizes CRLF and ignores the user-only length limit');
+</script>
