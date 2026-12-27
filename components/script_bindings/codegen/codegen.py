@@ -4386,6 +4386,13 @@ class CGPerSignatureCall(CGThing):
         return 'infallible' not in self.extendedAttributes
 
     def wrap_return_value(self) -> str:
+        if self.returnType and self.returnType.isDOMString() and self.returnType.nullable():
+            return ("let mut rval = MutableHandleValue::from_raw(args.rval());\n"
+                    "match result {\n"
+                    "    Some(value) => value.into_jsval(cx.raw_cx(), rval),\n"
+                    "    None => rval.set(NullValue()),\n"
+                    "}\n"
+                    "return true;")
         resultName = "result"
         # Maplike methods have `any` return values in WebIDL, but our internal bindings
         # use stronger types so we need to exclude them from being handled like other
@@ -4461,14 +4468,7 @@ class CGGetterCall(CGPerSignatureCall):
                                     attr, getter=True)
 
     def wrap_return_value(self) -> str:
-        if self.returnType and self.returnType.isDOMString():
-            if self.returnType.nullable():
-                return ("let mut rval = MutableHandleValue::from_raw(args.rval());\n"
-                        "match result {\n"
-                        "    Some(value) => value.into_jsval(cx.raw_cx(), rval),\n"
-                        "    None => rval.set(NullValue()),\n"
-                        "}\n"
-                        "return true;")
+        if self.returnType and self.returnType.isDOMString() and not self.returnType.nullable():
             return ("result.into_jsval(cx.raw_cx(), MutableHandleValue::from_raw(args.rval()));\n"
                     "return true;")
         return super().wrap_return_value()
