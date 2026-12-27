@@ -2078,28 +2078,21 @@ impl Element {
 
     /// Element branch of <https://dom.spec.whatwg.org/#locate-a-namespace>
     pub(crate) fn locate_namespace(&self, prefix: Option<DOMString>) -> Namespace {
-        let namespace_prefix = prefix.clone().map(|s| Prefix::from(&*s.str()));
+        let prefix = prefix.map(LocalName::from);
 
         // Step 1. If prefix is "xml", then return the XML namespace.
-        if namespace_prefix == Some(namespace_prefix!("xml")) {
+        if prefix.as_deref() == Some("xml") {
             return ns!(xml);
         }
 
         // Step 2. If prefix is "xmlns", then return the XMLNS namespace.
-        if namespace_prefix == Some(namespace_prefix!("xmlns")) {
+        if prefix.as_deref() == Some("xmlns") {
             return ns!(xmlns);
         }
 
-        let prefix = prefix.map(LocalName::from);
-
-        let inclusive_ancestor_elements = self
-            .upcast::<Node>()
-            .inclusive_ancestors(ShadowIncluding::No)
-            .filter_map(DomRoot::downcast::<Self>);
-
         // Step 5. If its parent element is null, then return null.
         // Step 6. Return the result of running locate a namespace on its parent element using prefix.
-        for element in inclusive_ancestor_elements {
+        for element in self.upcast::<Node>().namespace_ancestors() {
             // Step 3. If its namespace is non-null and its namespace prefix is prefix, then return namespace.
             if element.namespace() != &ns!() &&
                 element.prefix().as_ref().map(|p| &**p) == prefix.as_deref()
@@ -2202,11 +2195,7 @@ impl Element {
 
     // https://dom.spec.whatwg.org/#locate-a-namespace-prefix
     pub(crate) fn lookup_prefix(&self, namespace: Namespace) -> Option<DOMString> {
-        for node in self
-            .upcast::<Node>()
-            .inclusive_ancestors(ShadowIncluding::No)
-        {
-            let element = node.downcast::<Element>()?;
+        for element in self.upcast::<Node>().namespace_ancestors() {
             // Step 1.
             if *element.namespace() == namespace &&
                 let Some(prefix) = element.GetPrefix()

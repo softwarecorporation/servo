@@ -3798,6 +3798,13 @@ impl Node {
         }
     }
 
+    // Namespace lookups neither run script nor mutate the tree, so the rooted
+    // starting element keeps the whole parent chain alive during the walk.
+    pub(crate) fn namespace_ancestors(&self) -> impl Iterator<Item = &Element> {
+        std::iter::successors(Some(self), |node| node.parent_node.if_is_some(|p| p))
+            .map_while(|node| node.downcast::<Element>())
+    }
+
     /// <https://dom.spec.whatwg.org/#locate-a-namespace>
     pub(crate) fn locate_namespace(node: &Node, prefix: Option<DOMString>) -> Namespace {
         match node.type_id() {
