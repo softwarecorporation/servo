@@ -170,7 +170,7 @@ use crate::dom::node::{
 };
 use crate::dom::nodelist::NodeList;
 use crate::dom::promise::Promise;
-use crate::dom::raredata::ElementRareData;
+use crate::dom::raredata::{ElementRareData, TagQuery};
 use crate::dom::sanitizer::Sanitizer;
 use crate::dom::scrolling_box::{ScrollAxisState, ScrollBatch, ScrollingBox};
 use crate::dom::servoparser::ServoParser;
@@ -380,6 +380,34 @@ impl Element {
 
     fn rare_data_mut(&self) -> RefMut<'_, Option<Box<ElementRareData>>> {
         self.rare_data.borrow_mut()
+    }
+
+    fn tag_collection(&self, cx: &mut JSContext, query: TagQuery) -> DomRoot<HTMLCollection> {
+        if let Some(data) = self.rare_data().as_ref() &&
+            let Some((_, list)) = data.tag_collections.iter().find(|(key, _)| key == &query)
+        {
+            return DomRoot::from_ref(list);
+        }
+        let window = self.owner_window();
+        let (list, key_len) = match &query {
+            TagQuery::Qualified(name) => (
+                HTMLCollection::by_qualified_name(cx, &window, self.upcast(), LocalName::from(name)),
+                name.len(),
+            ),
+            TagQuery::Namespaced(name) => (
+                HTMLCollection::by_qual_tag_name(cx, &window, self.upcast(), name.clone()),
+                name.ns.len() + name.local.len(),
+            ),
+        };
+        // Both query forms share one budget per element.
+        if key_len <= 256 {
+            let mut data = self.ensure_rare_data();
+            if data.tag_collections.len() == 4 {
+                data.tag_collections.remove(0);
+            }
+            data.tag_collections.push((query, Dom::from_ref(&*list)));
+        }
+        list
     }
 
     pub(crate) fn set_animation_relevance(&self, animation: &Animation, relevant: bool) {
@@ -3722,27 +3750,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         cx: &mut JSContext,
         localname: DOMString,
     ) -> DomRoot<HTMLCollection> {
-        if let Some(data) = self.rare_data().as_ref() &&
-            let Some((_, list)) = data.tag_collections.iter().find(|(name, _)| name == &localname)
-        {
-            return DomRoot::from_ref(list);
-        }
-        let list = HTMLCollection::by_qualified_name(
-            cx,
-            &self.owner_window(),
-            self.upcast(),
-            LocalName::from(&localname),
-        );
-        // Keep only a few short names per queried element, never a document-wide root list.
-        if localname.len() > 256 {
-            return list;
-        }
-        let mut data = self.ensure_rare_data();
-        if data.tag_collections.len() == 4 {
-            data.tag_collections.remove(0);
-        }
-        data.tag_collections.push((localname, Dom::from_ref(&*list)));
-        list
+        self.tag_collection(cx, TagQuery::Qualified(localname))
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-getelementsbytagnamens>
@@ -3752,8 +3760,9 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         maybe_ns: Option<DOMString>,
         localname: DOMString,
     ) -> DomRoot<HTMLCollection> {
-        let window = self.owner_window();
-        HTMLCollection::by_tag_name_ns(cx, &window, self.upcast(), localname, maybe_ns)
+        let ns = namespace_from_domstring(maybe_ns);
+        let name = QualName::new(None, ns, LocalName::from(localname));
+        self.tag_collection(cx, TagQuery::Namespaced(name))
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-getelementsbyclassname>

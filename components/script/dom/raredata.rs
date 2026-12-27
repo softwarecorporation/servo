@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use euclid::Rect;
-use html5ever::LocalName;
+use html5ever::{LocalName, QualName};
 use style::selector_parser::PseudoElement;
 use style_traits::CSSPixel;
 
@@ -85,13 +85,19 @@ pub(crate) struct ElementAnimations {
     pub(crate) animated_pseudos: atomic_refcell::AtomicRefCell<style::data::EagerPseudoStyles>,
 }
 
+#[derive(PartialEq, JSTraceable, MallocSizeOf)]
+pub(crate) enum TagQuery {
+    Qualified(DOMString),
+    Namespaced(#[no_trace] QualName),
+}
+
 #[derive(Default, JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct ElementRareData {
     /// A retained scroll tree may still have an offset for this element.
     pub(crate) was_scrolled: bool,
     pub(crate) animation_data: Option<Box<ElementAnimations>>,
-    pub(crate) tag_collections: Vec<(DOMString, Dom<HTMLCollection>)>,
+    pub(crate) tag_collections: Vec<(TagQuery, Dom<HTMLCollection>)>,
     /// <https://dom.spec.whatwg.org/#dom-element-shadowroot>
     /// The ShadowRoot this element is host of.
     pub(crate) shadow_root: Option<Dom<ShadowRoot>>,

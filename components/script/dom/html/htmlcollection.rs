@@ -18,7 +18,6 @@ use style::CaseSensitivityExt;
 use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::HTMLCollectionBinding::HTMLCollectionMethods;
-use crate::dom::bindings::domname::namespace_from_domstring;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
@@ -418,19 +417,6 @@ impl HTMLCollection {
                 qualified_name.split_once(':') == Some((&**prefix, &**elem.local_name()))
             },
         }
-    }
-
-    pub(crate) fn by_tag_name_ns(
-        cx: &mut js::context::JSContext,
-        window: &Window,
-        root: &Node,
-        tag: DOMString,
-        maybe_ns: Option<DOMString>,
-    ) -> DomRoot<HTMLCollection> {
-        let local = LocalName::from(tag);
-        let ns = namespace_from_domstring(maybe_ns);
-        let qname = QualName::new(None, ns, local);
-        HTMLCollection::by_qual_tag_name(cx, window, root, qname)
     }
 
     pub(crate) fn by_qual_tag_name(
