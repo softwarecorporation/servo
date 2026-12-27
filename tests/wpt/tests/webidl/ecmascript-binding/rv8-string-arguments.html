@@ -3,6 +3,7 @@
 <title>WebIDL string conversion during nested calls and iteration</title>
 <link rel="help" href="https://webidl.spec.whatwg.org/#es-USVString">
 <link rel="help" href="https://webidl.spec.whatwg.org/#es-sequence">
+<link rel="help" href="https://webidl.spec.whatwg.org/#es-ByteString">
 <script src="/resources/testharness.js"></script>
 <script src="/resources/testharnessreport.js"></script>
 <script>
@@ -30,4 +31,19 @@ test(() => {
   assert_array_equals(log, ['convert', 'resume']);
   assert_array_equals(params.getAll('\ufffd'), ['\ufffd\ufffd🚀', 'ÿ\0']);
 }, 'Nested USVString sequences convert each item before advancing the iterator');
+
+test(() => {
+  const headers = new Headers();
+  const marker = {};
+  assert_throws_exactly(marker, () => headers.set({toString() { throw marker; }}, '\u0100'));
+  headers.set({toString() {
+    headers.set('inner', 'ñ');
+    return 'outer';
+  }}, ('Ā' + 'ÿ'.repeat(80)).slice(1));
+  assert_equals(headers.get('inner'), 'ñ');
+  for (const invalid of ['\u0100', '\ud800', '\udfff', '🚀']) {
+    assert_throws_js(TypeError, () => headers.set('outer', invalid));
+    assert_equals(headers.get('outer'), 'ÿ'.repeat(80));
+  }
+}, 'ByteString conversion rejects wide values in argument order and preserves Latin-1');
 </script>

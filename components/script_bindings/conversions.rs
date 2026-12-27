@@ -179,6 +179,13 @@ impl FromJSValConvertible for ByteString {
         _option: (),
     ) -> Result<ConversionResult<ByteString>, ()> {
         unsafe {
+            if let Some(bytes) = js::v8_glue::take_byte_string(value) {
+                let Some(bytes) = bytes else {
+                    throw_type_error(cx.raw_cx(), c"Invalid ByteString");
+                    return Err(());
+                };
+                return Ok(ConversionResult::Success(ByteString::new(bytes)));
+            }
             let string = ToString(cx, value);
             if string.is_null() {
                 debug!("ToString failed");

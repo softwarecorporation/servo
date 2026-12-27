@@ -4927,7 +4927,7 @@ class CGMemberJITInfo(CGThing):
                                  or (self.member.type.isUSVString() and not self.member.type.nullable()))
                             and not any(self.member.getExtendedAttribute(key) for key in
                                         ("PutForwards", "Replaceable", "LegacyLenientSetter")))
-            stringArgument = "Some(0)" if stringSetter else "None"
+            stringArgument = "Some((0, false))" if stringSetter else "None"
             # Function.length counts required arguments only. Include optional
             # slots and all overloads, but never truncate a variadic signature.
             maxArguments = "None"
@@ -4945,19 +4945,20 @@ class CGMemberJITInfo(CGThing):
                 parameters = self.member.signatures()[0][1]
                 if parameters and not parameters[-1].optional and not parameters[-1].variadic:
                     t = parameters[-1].type
-                    if (t.isDOMString() or t.isEnum() or t.isUSVString()) and not t.nullable():
-                        stringArgument = f"Some({len(parameters) - 1})"
+                    if (not t.nullable() and
+                            (t.isDOMString() or t.isEnum() or t.isUSVString() or t.isByteString())):
+                        stringArgument = f"Some(({len(parameters) - 1}, {toStringBool(t.isByteString())}))"
                     elif t.isUnion() and not t.nullable() and not t.unroll().hasNullableType:
                         members = t.unroll().flatMemberTypes
                         if (any(m.isDOMString() for m in members)
                                 and all(m.isDOMString() or m.isInterface() for m in members)):
-                            stringArgument = f"Some({len(parameters) - 1})"
+                            stringArgument = f"Some(({len(parameters) - 1}, false))"
             initializer = fill(
                 """
                 JSJitInfo {
                     __bindgen_anon_1: JSJitInfo__bindgen_ty_1 {
                         ${opKind}: ${opValue},
-                        dom_string_argument: ${stringArgument},
+                        string_argument: ${stringArgument},
                         max_arguments: ${maxArguments},
                         ..Default::default()
                     },

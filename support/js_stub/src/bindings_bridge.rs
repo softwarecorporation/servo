@@ -649,7 +649,7 @@ fn invoke_native(
     // Converting an ignored extra argument can permanently root its object.
     let argc = binding.and_then(|info| info.max_arguments)
         .map_or(argc, |max| argc.min(usize::from(max)));
-    let string_argument = binding.and_then(|info| info.dom_string_argument);
+    let string_argument = binding.and_then(|info| info.string_argument);
     let len = 2 + argc + usize::from(constructing);
     // Callee, receiver and up to six arguments (e.g. canvas setTransform).
     let mut inline = [jsapi::JSVal::undefined(); 8];
@@ -663,18 +663,27 @@ fn invoke_native(
     vp[0] = jsapi::JSVal::from_object(callee);
     vp[1] = receiver;
     // Only generated conversions that consume this exact slot as an owned
-    // DOMString can bypass interning. All other JSVals can escape the call.
+    // string can bypass interning. Other JSVals can escape the call.
     let mut setter_value = None;
     for i in 0..argc {
         let value = args.get(i as i32);
-        if string_argument.map(usize::from) == Some(i) {
-            if let Ok(s) = v8::Local::<v8::String>::try_from(value) {
-                // Option<DOMString> checks for null or undefined before taking
-                // the owned string from this exact slot. Only strings get here.
-                vp[2 + i] = jsapi::JSVal::from_string(ptr::null());
-                setter_value = Some((i as u8, owned_string(scope, s)));
-                continue;
-            }
+        if let Some((index, is_bytes)) = string_argument
+            && usize::from(index) == i
+            && let Ok(s) = v8::Local::<v8::String>::try_from(value)
+        {
+            vp[2 + i] = jsapi::JSVal::from_string(ptr::null());
+            let argument = if is_bytes {
+                // Defer rejection until earlier arguments have been coerced.
+                v8_glue::StringArgument::Bytes(s.contains_only_onebyte().then(|| {
+                    let mut bytes = vec![0; s.length()];
+                    s.write_one_byte_v2(scope, 0, &mut bytes, v8::WriteFlags::empty());
+                    bytes
+                }))
+            } else {
+                v8_glue::StringArgument::Dom(owned_string(scope, s))
+            };
+            setter_value = Some((index, argument));
+            continue;
         }
         vp[2 + i] = v8_to_jsval(scope, value);
     }
@@ -693,7 +702,7 @@ fn dispatch_native(
     op: Native,
     vp: &mut [jsapi::JSVal],
     constructing: bool,
-    setter_value: Option<(u8, v8_glue::CallbackString)>,
+    setter_value: Option<(u8, v8_glue::StringArgument)>,
 ) {
     let argc = vp.len() - 2 - usize::from(constructing);
     let previous = CONSTRUCTING.with(|slot| {

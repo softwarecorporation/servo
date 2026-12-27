@@ -268,10 +268,15 @@ pub enum CallbackString {
     Utf16(Vec<u16>),
 }
 
+pub(crate) enum StringArgument {
+    Dom(CallbackString),
+    Bytes(Option<Vec<u8>>),
+}
+
 struct ReturnSlot {
     ptr: *mut jsapi::JSVal,
     rooted_object: bool,
-    argument: Option<(u8, CallbackString)>,
+    argument: Option<(u8, StringArgument)>,
     result: Option<CallbackString>,
 }
 
@@ -308,11 +313,25 @@ pub(crate) fn with_return_slot<R>(slot: *mut jsapi::JSVal, f: impl FnOnce() -> R
     })
 }
 
-pub(crate) fn set_setter_string(index: u8, value: CallbackString) {
+pub(crate) fn set_setter_string(index: u8, value: StringArgument) {
     RETURN_SLOT.with_borrow_mut(|slot| slot.argument = Some((index, value)));
 }
 
 pub fn take_setter_string(value: jsapi::HandleValue) -> Option<CallbackString> {
+    match take_argument(value)? {
+        StringArgument::Dom(text) => Some(text),
+        StringArgument::Bytes(_) => unreachable!("expected DOMString argument"),
+    }
+}
+
+pub fn take_byte_string(value: jsapi::HandleValue) -> Option<Option<Vec<u8>>> {
+    match take_argument(value)? {
+        StringArgument::Bytes(bytes) => Some(bytes),
+        StringArgument::Dom(_) => unreachable!("expected ByteString argument"),
+    }
+}
+
+fn take_argument(value: jsapi::HandleValue) -> Option<StringArgument> {
     RETURN_SLOT.with_borrow_mut(|slot| {
         let offset = 2 + usize::from(slot.argument.as_ref()?.0);
         if slot.ptr.is_null() || slot.ptr.wrapping_add(offset).cast_const() != value.ptr {
