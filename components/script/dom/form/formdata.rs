@@ -40,8 +40,8 @@ impl FormData {
     fn new_inherited(form_datums: Option<Vec<FormDatum>>) -> FormData {
         let data = match form_datums {
             Some(data) => data
-                .iter()
-                .map(|datum| (NoTrace(LocalName::from(&datum.name)), datum.clone()))
+                .into_iter()
+                .map(|datum| (NoTrace(LocalName::from(&datum.name)), datum))
                 .collect::<Vec<(NoTrace<LocalName>, FormDatum)>>(),
             None => Vec::new(),
         };
