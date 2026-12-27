@@ -214,7 +214,7 @@ impl WebGLExtensions {
             .insert(name, Box::new(TypedWebGLExtensionWrapper::<T>::new()));
     }
 
-    pub(crate) fn get_supported_extensions(&self) -> Vec<&'static str> {
+    pub(crate) fn get_supported_extensions(&self) -> Vec<DOMString> {
         self.extensions
             .borrow()
             .iter()
@@ -226,7 +226,7 @@ impl WebGLExtensions {
                 }
                 v.1.is_supported(self)
             })
-            .map(|ref v| v.1.name())
+            .map(|(_, extension)| DOMString::for_sequence_return(extension.name()))
             .collect()
     }
 
