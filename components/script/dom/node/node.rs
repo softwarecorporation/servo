@@ -4762,7 +4762,11 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
     fn Contains(&self, maybe_other: Option<&Node>) -> bool {
         match maybe_other {
             None => false,
-            Some(other) => self.is_inclusive_ancestor_of(other),
+            Some(other) => {
+                self == other ||
+                    (self.children_count() != 0 && self.is_connected() == other.is_connected() &&
+                        self.is_ancestor_of(other))
+            },
         }
     }
 
