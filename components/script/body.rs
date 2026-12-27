@@ -1095,15 +1095,14 @@ pub(crate) fn parse_json_bytes(
         return JS_ParseJSON(cx, JsonText::Latin1(payload), out);
     }
 
-    // Only the first BOM is a signature. Decode any second one as U+FEFF.
-    let mut decoder = UTF_8.new_decoder_without_bom_handling();
-    let capacity = decoder
-        .max_utf16_buffer_length(payload.len())
-        .expect("Overflow");
-    let mut units = vec![0; capacity];
-    let (_, read, written, _) = decoder.decode_to_utf16(payload, &mut units, true);
-    assert_eq!(read, payload.len());
-    JS_ParseJSON(cx, JsonText::Utf16(&units[..written]), out)
+    // Widen the ASCII prefix directly. Only the suffix needs initialized scratch
+    // space, including the extra unit required by convert_utf8_to_utf16.
+    let prefix = encoding_rs::Encoding::ascii_valid_up_to(payload);
+    let mut units = Vec::with_capacity(payload.len() + 1);
+    units.extend(payload[..prefix].iter().copied().map(u16::from));
+    units.resize(payload.len() + 1, 0);
+    let written = encoding_rs::mem::convert_utf8_to_utf16(&payload[prefix..], &mut units[prefix..]);
+    JS_ParseJSON(cx, JsonText::Utf16(&units[..prefix + written]), out)
 }
 
 /// <https://fetch.spec.whatwg.org/#body>
