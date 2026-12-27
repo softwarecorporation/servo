@@ -4,28 +4,25 @@
 
 use super::{set_pending_exception, with_scope};
 use crate::bindings_bridge::{jsval_to_v8, v8_to_jsval};
-use crate::jsapi::{HandleValue, SetJsapiValOut};
+use crate::jsapi::{HandleValue, MutableHandleValue};
+use crate::rust::wrappers::JsonText;
 use rusty_v8 as v8;
 
-/// # Safety
-/// `chars` must point to `len` readable UTF-16 code units when `len` is nonzero.
-pub unsafe fn parse<C: ?Sized>(
+pub fn parse<C: ?Sized>(
     _cx: &C,
-    chars: *const u16,
-    len: u32,
-    out: impl SetJsapiValOut,
+    text: JsonText<'_>,
+    mut out: MutableHandleValue<'_>,
 ) -> bool {
-    let units = if len == 0 {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(chars, len as usize) }
-    };
     with_scope(|hs| {
         v8::tc_scope!(scope, hs);
-        let parsed = v8::String::new_from_two_byte(scope, units, v8::NewStringType::Normal)
-            .and_then(|text| v8::json::parse(scope, text));
+        let kind = v8::NewStringType::Normal;
+        let input = match text {
+            JsonText::Latin1(bytes) => v8::String::new_from_one_byte(scope, bytes, kind),
+            JsonText::Utf16(units) => v8::String::new_from_two_byte(scope, units, kind),
+        };
+        let parsed = input.and_then(|text| v8::json::parse(scope, text));
         if let Some(value) = parsed {
-            out.set_jsapi_val_out(v8_to_jsval(scope, value));
+            out.set(v8_to_jsval(scope, value));
             return true;
         }
         let error = scope.exception().unwrap_or_else(|| {

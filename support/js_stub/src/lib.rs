@@ -4794,8 +4794,16 @@ pub mod rust {
         ) -> bool {
             false
         }
+        pub enum JsonText<'a> {
+            Latin1(&'a [u8]),
+            Utf16(&'a [u16]),
+        }
         #[cfg(not(feature = "v8"))]
-        pub unsafe fn JS_ParseJSON<C, S, V>(_cx: &C, _chars: S, _len: u32, _vp: V) -> bool {
+        pub fn JS_ParseJSON<C: ?Sized>(
+            _cx: &C,
+            _text: JsonText<'_>,
+            _out: jsapi::MutableHandleValue<'_>,
+        ) -> bool {
             false
         }
         #[cfg(feature = "v8")]
@@ -5569,12 +5577,7 @@ pub mod rust {
         {
             crate::v8_glue::set_pending_exception(val.into());
         }
-        #[cfg(feature = "v8")]
-        pub use super::wrappers::JS_ParseJSON;
-        #[cfg(not(feature = "v8"))]
-        pub unsafe fn JS_ParseJSON<C, S, L, V>(_cx: &C, _chars: S, _len: L, _vp: V) -> bool {
-            false
-        }
+        pub use super::wrappers::{JS_ParseJSON, JsonText};
         #[cfg(feature = "v8")]
         pub unsafe fn GetFunctionRealm<C, F>(_cx: &C, _fun: F) -> *mut jsapi::JSObject
         where

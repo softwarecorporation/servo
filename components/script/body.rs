@@ -4,9 +4,9 @@
 
 use std::io::Cursor;
 use std::rc::Rc;
-use std::{fs, slice, str};
+use std::{fs, str};
 
-use encoding_rs::{Encoding, UTF_8};
+use encoding_rs::UTF_8;
 use http::HeaderMap;
 use http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use ipc_channel::ipc::{self, IpcReceiver, IpcSender};
@@ -14,8 +14,8 @@ use ipc_channel::router::ROUTER;
 use js::jsapi::{Heap, Value as JSValue};
 use js::jsval::{JSVal, UndefinedValue};
 use js::realm::CurrentRealm;
-use js::rust::HandleValue;
-use js::rust::wrappers2::{JS_ClearPendingException, JS_GetPendingException, JS_ParseJSON};
+use js::rust::wrappers2::{JS_ClearPendingException, JS_GetPendingException, JS_ParseJSON, JsonText};
+use js::rust::{HandleValue, MutableHandleValue};
 use js::v8_glue::promises::BinaryResult;
 use mime::{self, Mime};
 use net_traits::request::{
@@ -871,19 +871,9 @@ fn run_json_data_algorithm(
     cx: &mut js::context::JSContext,
     bytes: Vec<u8>,
 ) -> Fallible<FetchedData> {
-    // The JSON spec allows implementations to either ignore UTF-8 BOM or treat it as an error.
-    // `JS_ParseJSON` treats this as an error, so it is necessary for us to strip it if present.
-    //
-    // https://datatracker.ietf.org/doc/html/rfc8259#section-8.1
-    let json_text = decode_to_utf16_with_bom_removal(&bytes, UTF_8);
     rooted!(&in(cx) let mut rval = UndefinedValue());
     unsafe {
-        if !JS_ParseJSON(
-            cx,
-            json_text.as_ptr(),
-            json_text.len() as u32,
-            rval.handle_mut(),
-        ) {
+        if !parse_json_bytes(cx, &bytes, rval.handle_mut()) {
             rooted!(&in(cx) let mut exception = UndefinedValue());
             assert!(JS_GetPendingException(cx, exception.handle_mut()));
             JS_ClearPendingException(cx);
@@ -1094,21 +1084,26 @@ fn run_form_data_algorithm(
     Err(Error::Type(c"Inappropriate MIME-type for Body".to_owned()))
 }
 
-#[expect(unsafe_code)]
-pub(crate) fn decode_to_utf16_with_bom_removal(
+/// <https://infra.spec.whatwg.org/#parse-json-from-bytes>
+pub(crate) fn parse_json_bytes(
+    cx: &js::context::JSContext,
     bytes: &[u8],
-    encoding: &'static Encoding,
-) -> Vec<u16> {
-    let mut decoder = encoding.new_decoder_with_bom_removal();
+    out: MutableHandleValue,
+) -> bool {
+    let payload = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    if payload.is_ascii() {
+        return JS_ParseJSON(cx, JsonText::Latin1(payload), out);
+    }
+
+    // Only the first BOM is a signature. Decode any second one as U+FEFF.
+    let mut decoder = UTF_8.new_decoder_without_bom_handling();
     let capacity = decoder
-        .max_utf16_buffer_length(bytes.len())
+        .max_utf16_buffer_length(payload.len())
         .expect("Overflow");
-    let mut utf16 = Vec::with_capacity(capacity);
-    let extra = unsafe { slice::from_raw_parts_mut(utf16.as_mut_ptr(), capacity) };
-    let (_, read, written, _) = decoder.decode_to_utf16(bytes, extra, true);
-    assert_eq!(read, bytes.len());
-    unsafe { utf16.set_len(written) }
-    utf16
+    let mut units = vec![0; capacity];
+    let (_, read, written, _) = decoder.decode_to_utf16(payload, &mut units, true);
+    assert_eq!(read, payload.len());
+    JS_ParseJSON(cx, JsonText::Utf16(&units[..written]), out)
 }
 
 /// <https://fetch.spec.whatwg.org/#body>

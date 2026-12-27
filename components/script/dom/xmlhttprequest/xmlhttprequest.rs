@@ -23,7 +23,7 @@ use hyper_serde::Serde;
 use js::context::JSContext;
 use js::jsapi::Heap;
 use js::jsval::{JSVal, NullValue};
-use js::rust::wrappers2::{JS_ClearPendingException, JS_ParseJSON};
+use js::rust::wrappers2::JS_ClearPendingException;
 use js::rust::{HandleObject, MutableHandleValue};
 use js::typedarray::{ArrayBufferU8, HeapArrayBuffer};
 use net_traits::blob_url_store::UrlWithBlobClaim;
@@ -45,7 +45,7 @@ use servo_url::ServoUrl;
 use stylo_atoms::Atom;
 use url::Position;
 
-use crate::body::{BodySource, Extractable, ExtractedBody, decode_to_utf16_with_bom_removal};
+use crate::body::{BodySource, Extractable, ExtractedBody, parse_json_bytes};
 use crate::document_loader::DocumentLoader;
 use crate::dom::bindings::buffer_source::HeapBufferSource;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
@@ -1476,18 +1476,12 @@ impl XMLHttpRequest {
         // https://encoding.spec.whatwg.org/#utf-8-decode which means
         // that the encoding is always UTF-8 and the UTF-8 BOM is removed,
         // if present, but UTF-16BE/LE BOM must not be honored.
-        let json_text = decode_to_utf16_with_bom_removal(&bytes, UTF_8);
         // Step 5
-        unsafe {
-            if !JS_ParseJSON(
-                cx,
-                json_text.as_ptr(),
-                json_text.len() as u32,
-                rval.reborrow(),
-            ) {
+        if !parse_json_bytes(cx, &bytes, rval.reborrow()) {
+            unsafe {
                 JS_ClearPendingException(cx);
-                return rval.set(NullValue());
             }
+            return rval.set(NullValue());
         }
         // Step 6
         self.response_json.set(rval.get());
