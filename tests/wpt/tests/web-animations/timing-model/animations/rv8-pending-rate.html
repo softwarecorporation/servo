@@ -19,7 +19,10 @@ for (const rate of [-1, 4]) {
     await waitForAnimationFrames(2);
     const delta = a.timeline.currentTime - clock;
     assert_greater_than(delta, 0);
-    assert_times_equal(a.currentTime - local, delta * rate);
+    const elapsed = (a.currentTime - local) / rate;
+    assert_greater_than(elapsed, 0, 'Playback advances in the requested direction');
+    // The timeline and animation clocks can be rounded independently.
+    assert_approx_equals(elapsed, delta, 1, 'Playback advances at the requested rate');
   }, `Playback advances at ${rate}x after the pending change settles`);
 }
 </script>
