@@ -44,6 +44,23 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         let state = state.push_stacking_context(stacking_context);
         let stacking_context_state = self.handler.visit_stacking_context(stacking_context);
 
+        // Steps 9–10 cover everything below them. Only the topmost query ignores
+        // outlines and can finish after the first child context that yields a hit.
+        let mut children = stacking_context.children.as_slice();
+        if self.handler.seeking_topmost_hit() {
+            while let Some((child, rest)) = children.split_last() {
+                if child.z_index < 0 {
+                    break;
+                }
+                self.traverse_stacking_context(&state, child);
+                if !self.handler.seeking_topmost_hit() {
+                    self.handler.leave_stacking_context(&state, stacking_context_state);
+                    return;
+                }
+                children = rest;
+            }
+        }
+
         // > Step 1: If root is an element, paint a stacking context given root’s principal
         // > box and canvas, then return.
         // > Step 2: Assert: root is a box, and generates a stacking context.
@@ -72,7 +89,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         // > Step 5: For each of root’s positioned descendants with negative (non-zero) z-index
         // > values, sort those descendants by z-index order (most negative first) then tree
         // > order, and paint a stacking context given each descendant and canvas.
-        let mut children = stacking_context.children.iter().peekable();
+        let mut children = children.iter().peekable();
         while children.peek().is_some_and(|child| child.z_index < 0) {
             self.traverse_stacking_context(
                 &state,
@@ -515,6 +532,10 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
 
 pub(crate) trait PaintTraversalHandler {
     type StackingContextState;
+
+    fn seeking_topmost_hit(&self) -> bool {
+        false
+    }
 
     fn visit_stacking_context(
         &mut self,

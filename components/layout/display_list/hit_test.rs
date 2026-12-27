@@ -160,6 +160,10 @@ impl<'a> HitTest<'a> {
 impl PaintTraversalHandler for HitTest<'_> {
     type StackingContextState = ();
 
+    fn seeking_topmost_hit(&self) -> bool {
+        matches!(self.query, HitQuery::Topmost) && self.topmost.is_none()
+    }
+
     fn visit_stacking_context(&mut self, _: &StackingContext) -> Self::StackingContextState {}
     fn leave_stacking_context(&mut self, _: &TraversalState, _: Self::StackingContextState) {}
     fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>) {
