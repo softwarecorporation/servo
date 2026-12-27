@@ -248,17 +248,14 @@ impl HTMLDetailsElement {
 
     fn update_shadow_tree_contents(&self, cx: &mut JSContext) {
         let shadow_tree = self.shadow_tree(cx);
-
-        if let Some(summary) = self.find_corresponding_summary_element() {
-            shadow_tree
-                .summary
-                .Assign(cx, vec![ElementOrText::Element(DomRoot::upcast(summary))]);
-        }
+        let summary = self
+            .find_corresponding_summary_element()
+            .map(DomRoot::upcast::<Element>);
 
         let mut slottable_children = vec![];
         for child in self.upcast::<Node>().children() {
             if let Some(element) = child.downcast::<Element>() {
-                if element.local_name() == &local_name!("summary") {
+                if summary.as_deref() == Some(element) {
                     continue;
                 }
 
@@ -269,6 +266,10 @@ impl HTMLDetailsElement {
                 slottable_children.push(ElementOrText::Text(DomRoot::from_ref(text)));
             }
         }
+        shadow_tree.summary.Assign(
+            cx,
+            summary.into_iter().map(ElementOrText::Element).collect(),
+        );
         shadow_tree.details_content.Assign(cx, slottable_children);
     }
 
