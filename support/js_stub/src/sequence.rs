@@ -67,12 +67,16 @@ impl IteratorRecord {
             return Some(None);
         }
         let value = get(b"value")?;
-        // Copy primitive strings before v8_to_jsval interns them for the thread.
-        // Run the target conversion outside the V8 scope, just like other items.
-        if let Some(convert) = T::FROM_SEQUENCE_STRING
-            && let Ok(s) = v8::Local::<v8::String>::try_from(value)
-        {
-            return Some(Some(Item::String(owned_string(scope, s), convert)));
+        // Coerce objects while checked() can catch exceptions, before v8_to_jsval
+        // roots the object and the normal string conversion interns its result.
+        if let Some(convert) = T::FROM_SEQUENCE_STRING {
+            if let Ok(s) = v8::Local::<v8::String>::try_from(value) {
+                return Some(Some(Item::String(owned_string(scope, s), convert)));
+            }
+            if value.is_object() {
+                let s = value.to_string(scope)?;
+                return Some(Some(Item::String(owned_string(scope, s), convert)));
+            }
         }
         Some(Some(Item::Value(v8_to_jsval(scope, value))))
     }
