@@ -1740,7 +1740,11 @@ impl DocumentEventHandler {
             let Some(next) = range.start_container().children().nth(range.start_offset() as usize) &&
             next.is::<Text>() && !next.is_empty() && next.same_editing_host(host)
         {
+            // Moving this caret clears the typing overrides just restored by the command.
+            let document = self.window.Document();
+            let overrides = CommandName::record_current_overrides(&document);
             selection.collapse_current_range(&next, 0);
+            range.restore_states_and_values(cx, &selection, &document, overrides);
         }
         let input = DOMInputEvent::new(
             cx,

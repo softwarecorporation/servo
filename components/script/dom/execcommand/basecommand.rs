@@ -552,7 +552,7 @@ impl CommandName {
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#record-current-overrides>
-    pub(super) fn record_current_overrides(document: &Document) -> Vec<RecordedStateOfCommand> {
+    pub(crate) fn record_current_overrides(document: &Document) -> Vec<RecordedStateOfCommand> {
         // Step 1. Let overrides be a list of (string, string or boolean) ordered pairs, initially empty.
         let mut overrides = vec![];
         // Step 2. If there is a value override for "createLink",

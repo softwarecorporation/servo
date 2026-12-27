@@ -37,4 +37,22 @@ for (const [tag, start, end, cancel, expected, typed] of [
     assert_equals(host.innerHTML, typed);
   }, `Shift+Enter in ${tag} at ${start}-${end}, cancel beforeinput: ${cancel}`);
 }
+
+for (const [space, separator] of [['normal', '<br>'], ['pre', '\n']]) {
+  promise_test(async t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    host.contentEditable = 'true';
+    host.style.whiteSpace = space;
+    host.textContent = 'abc';
+    host.focus();
+    getSelection().collapse(host.firstChild, 1);
+    assert_true(document.execCommand('italic'));
+    await new test_driver.Actions().keyDown('\uE008').keyDown('\uE006')
+      .keyUp('\uE006').keyUp('\uE008').send();
+    assert_true(document.queryCommandState('italic'));
+    await test_driver.send_keys(host, 'xy');
+    assert_equals(host.innerHTML, `a${separator}<i>xy</i>bc`);
+  }, `Shift+Enter keeps pending italics inside a ${space} text run`);
+}
 </script>
