@@ -1446,6 +1446,14 @@ impl VirtualMethods for HTMLElement {
         match *name {
             local_name!("itemprop") => AttrValue::from_serialized_tokenlist(value.into()),
             local_name!("itemtype") => AttrValue::from_serialized_tokenlist(value.into()),
+            local_name!("blocking")
+                if matches!(
+                    *self.element.local_name(),
+                    local_name!("link") | local_name!("script") | local_name!("style")
+                ) =>
+            {
+                AttrValue::from_serialized_tokenlist(value.into())
+            },
             local_name!("background")
                 if is_element_affected_by_legacy_background_presentational_hint(
                     self.element.namespace(),

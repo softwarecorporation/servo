@@ -3536,15 +3536,16 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             None => match force {
                 // Step 4.1.
                 None | Some(true) => {
-                    self.set_first_matching_attribute(
+                    let value = self.parse_attribute(&ns!(), &name, DOMString::new());
+                    self.push_new_attribute(
                         cx,
                         name.clone(),
-                        AttrValue::String(String::new()),
+                        value,
                         None,
-                        name.clone(),
+                        name,
                         ns!(),
                         None,
-                        |attr| *attr.name() == name,
+                        AttributeMutationReason::Directly,
                     );
                     Ok(true)
                 },
