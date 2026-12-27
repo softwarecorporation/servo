@@ -3247,7 +3247,7 @@ impl Node {
                 .as_ref()
                 .and_then(|data| data.node_iterators.as_ref())
             {
-                iterators.for_each(|iterator| iterator.pre_remove(self));
+                iterators.retain(|iterator| iterator.pre_remove(self));
             }
         }
     }

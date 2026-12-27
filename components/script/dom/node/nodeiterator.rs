@@ -49,6 +49,7 @@ pub(crate) struct NodeIterator {
     filter: Filter,
     candidate: MutNullableDom<Node>,
     candidate_before: Cell<bool>,
+    tracked: Cell<bool>,
 }
 
 impl NodeIterator {
@@ -62,6 +63,7 @@ impl NodeIterator {
             filter,
             candidate: Default::default(),
             candidate_before: Cell::new(false),
+            tracked: Cell::new(false),
         }
     }
 
@@ -72,37 +74,51 @@ impl NodeIterator {
         filter: Filter,
         can_gc: CanGc,
     ) -> DomRoot<NodeIterator> {
-        let iterator = reflect_dom_object(
+        reflect_dom_object(
             Box::new(NodeIterator::new_inherited(root_node, what_to_show, filter)),
             document.window(),
             can_gc,
-        );
-        root_node
+        )
+    }
+
+    fn track_position(&self, node: &Node) {
+        // Removing descendants cannot move a cursor at the root. Register
+        // before invoking a filter, which may remove its own candidate.
+        if self.tracked.get() || self.root_node == node {
+            return;
+        }
+        self.root_node
             .ensure_rare_data()
             .node_iterators
             .get_or_insert_with(|| Box::new(DOMTracker::new()))
-            .track(&iterator);
-        root_node
+            .track(self);
+        self.root_node
             .owner_doc()
             .upcast::<Node>()
             .set_flag(NodeFlags::HAS_NODE_ITERATORS, true);
-        iterator
+        self.tracked.set(true);
     }
 
     /// <https://dom.spec.whatwg.org/#nodeiterator-pre-removing-steps>
-    pub(super) fn pre_remove(&self, node: &Node) {
-        if let Some(next) = self.adjust(
-            node,
-            &self.reference_node.get(),
-            &self.pointer_before_reference_node,
-        ) {
-            self.reference_node.set(&next);
-        }
-        if let Some(candidate) = self.candidate.get()
-            && let Some(next) = self.adjust(node, &candidate, &self.candidate_before)
+    pub(super) fn pre_remove(&self, node: &Node) -> bool {
+        let reference = self.reference_node.get();
+        let at_root = if let Some(next) =
+            self.adjust(node, &reference, &self.pointer_before_reference_node)
         {
-            self.candidate.set(Some(&next));
+            self.reference_node.set(&next);
+            self.root_node == &*next
+        } else {
+            self.root_node == &*reference
+        };
+        if let Some(candidate) = self.candidate.get() {
+            if let Some(next) = self.adjust(node, &candidate, &self.candidate_before) {
+                self.candidate.set(Some(&next));
+            }
+        } else if at_root {
+            self.tracked.set(false);
+            return false;
         }
+        true
     }
 
     fn adjust(&self, node: &Node, position: &Node, before: &Cell<bool>) -> Option<DomRoot<Node>> {
@@ -208,6 +224,7 @@ impl NodeIterator {
                 node = next.as_rooted();
             }
             before = !forward;
+            self.track_position(&node);
             if let Filter::Callback(callback) = &self.filter {
                 check_filter_realm(callback)?;
                 // Script can remove the candidate. Return the node the filter saw,

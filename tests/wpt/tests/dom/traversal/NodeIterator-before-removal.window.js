@@ -78,3 +78,19 @@ test(() => {
   assert_false(iterator.pointerBeforeReferenceNode);
   assert_equals(iterator.previousNode(), first);
 }, 'Removing the final subtree while walking backwards adjusts both positions');
+
+test(() => {
+  const root = document.createDocumentFragment();
+  const other = document.implementation.createHTMLDocument();
+  const child = document.createElement('b');
+  const iterator = document.createNodeIterator(root, NodeFilter.SHOW_ELEMENT);
+  for (const owner of [other, document, other]) {
+    root.appendChild(child);
+    assert_equals(iterator.nextNode(), child);
+    owner.adoptNode(root);
+    child.remove();
+    assert_equals(iterator.referenceNode, root);
+    assert_false(iterator.pointerBeforeReferenceNode);
+    assert_equals(iterator.nextNode(), null);
+  }
+}, 'An iterator tracks removals again after returning to its root and changing documents');

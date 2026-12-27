@@ -159,9 +159,17 @@ impl<T: WeakReferenceable> DOMTracker<T> {
     }
 
     pub(crate) fn for_each<F: FnMut(DomRoot<T>)>(&self, mut f: F) {
-        self.dom_objects.borrow_mut().update(|weak_ref| {
-            let root = weak_ref.root().unwrap();
+        self.retain(|root| {
             f(root);
+            true
+        });
+    }
+
+    pub(crate) fn retain(&self, mut keep: impl FnMut(DomRoot<T>) -> bool) {
+        self.dom_objects.borrow_mut().update(|weak_ref| {
+            if !keep(weak_ref.root().unwrap()) {
+                weak_ref.remove();
+            }
         });
     }
 }
