@@ -1,0 +1,87 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Row indexes follow live table and section order</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/tables.html#dom-tr-rowindex">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/tables.html#dom-tr-sectionrowindex">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+function add(parent, name = 'tr') {
+  return parent.appendChild(document.createElement(name));
+}
+
+function check(table, rows, sections) {
+  for (const row of rows) {
+    assert_equals(row.rowIndex, rows.indexOf(row));
+    assert_equals(row.sectionRowIndex, sections[rows.indexOf(row)]);
+  }
+  for (let i = rows.length - 1; i >= 0; --i) {
+    assert_equals(rows[i].rowIndex, i);
+    assert_equals(rows[i].sectionRowIndex, sections[i]);
+    assert_equals(table.rows.item(i), rows[i]);
+  }
+  assert_equals(table.rows.length, rows.length);
+}
+
+test(() => {
+  const t = document.createElement('table');
+  const foot = add(t, 'tfoot'), f = add(foot), g = add(foot);
+  const d = add(t), body = add(t, 'tbody'), a = add(body), b = add(body);
+  const e = add(t), head = add(t, 'thead'), h = add(head), i = add(head);
+  check(t, [h,i,d,a,b,e,f,g], [0,1,2,0,1,5,0,1]);
+  assert_equals(d.rowIndex, 2);
+  assert_equals(e.rowIndex, 5);
+  t.insertBefore(body, d);
+  t.insertBefore(document.createTextNode(' '), e);
+  check(t, [h,i,a,b,d,e,f,g], [0,1,0,1,4,5,0,1]);
+  head.insertBefore(i, h);
+  foot.insertBefore(g, f);
+  check(t, [i,h,a,b,d,e,g,f], [0,1,0,1,4,5,0,1]);
+}, 'Direct rows use table indexes across intervening bodies and reordered heads and feet');
+
+test(() => {
+  const t = document.createElement('table');
+  const x = add(t, 'tbody'), y = add(t, 'tbody');
+  const a = add(x), b = add(x), c = add(x), d = add(y);
+  check(t, [a,b,c,d], [0,1,2,0]);
+  x.insertBefore(c, a);
+  check(t, [c,a,b,d], [0,1,2,0]);
+  y.appendChild(a);
+  check(t, [c,b,d,a], [0,1,0,1]);
+  t.insertBefore(y, x);
+  check(t, [d,a,c,b], [0,1,0,1]);
+  t.removeChild(y);
+  assert_equals(a.rowIndex, -1);
+  assert_equals(a.sectionRowIndex, 1);
+  y.removeChild(a);
+  assert_equals(a.rowIndex, -1);
+  assert_equals(a.sectionRowIndex, -1);
+  check(t, [c,b], [0,1]);
+}, 'Moving rows and sections invalidates each affected collection');
+
+test(() => {
+  const t = document.createElement('table');
+  const a = add(t), b = add(t), c = add(t);
+  t.insertBefore(document.createComment('gap'), c);
+  const body = add(t, 'tbody'), x = add(body), y = add(body), z = add(body);
+  body.insertBefore(document.createTextNode(' '), z);
+  assert_equals(c.rowIndex, 2);
+  assert_equals(b.rowIndex, 1);
+  assert_equals(a.rowIndex, 0);
+  assert_equals(z.sectionRowIndex, 2);
+  assert_equals(y.sectionRowIndex, 1);
+  assert_equals(x.sectionRowIndex, 0);
+  assert_equals(c.rowIndex, 2);
+  t.insertBefore(body, b);
+  assert_equals(b.rowIndex, 4);
+  assert_equals(a.sectionRowIndex, 0);
+  assert_equals(z.sectionRowIndex, 2);
+  body.removeChild(x);
+  assert_equals(y.sectionRowIndex, 0);
+  assert_equals(c.sectionRowIndex, 4);
+  t.removeChild(body);
+  assert_equals(b.rowIndex, 1);
+  assert_equals(y.rowIndex, -1);
+  assert_equals(z.sectionRowIndex, 1);
+}, 'Reverse sibling lookups skip non-elements but never skip a body or use stale offsets');
+</script>

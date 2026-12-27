@@ -23,6 +23,7 @@ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::{HashMapTracedValues, JSTraceable};
 use crate::dom::element::Element;
+use crate::dom::html::htmltablerowelement::HTMLTableRowElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::window::Window;
@@ -281,6 +282,59 @@ impl HTMLCollection {
         } else {
             None
         }
+    }
+
+    /// Only for a table or section's rows collection containing this row.
+    pub(super) fn row_index(&self, no_gc: &NoGC, row: &HTMLTableRowElement) -> i32 {
+        self.validate_cache();
+        let target = row.upcast::<Element>();
+        // Adjacent sibling rows stay adjacent in table order. Never skip a
+        // section between direct rows: its body rows may intervene.
+        let node = row.upcast::<Node>();
+        let cursors = || {
+            self.cursor_elements
+                .iter()
+                .zip(&self.cursor_indices)
+                .filter_map(|(cursor, index)| {
+                    let position = index.get().to_option()?;
+                    Some((cursor.get_unrooted(no_gc)?, position))
+                })
+        };
+        let mut previous = None;
+        let mut adjacent = None;
+        for (element, position) in cursors() {
+            if element == *target {
+                return position as i32;
+            }
+            let sibling = previous.get_or_insert_with(|| {
+                node.inclusively_preceding_siblings_unrooted(no_gc)
+                    .skip(1)
+                    .find_map(UnrootedDom::downcast::<Element>)
+            });
+            if sibling.as_ref() == Some(&element) {
+                adjacent = Some(position + 1);
+            }
+        }
+        // Only a populated cursor that missed in the forward direction can
+        // help a reverse walk. A cold or invalidated collection skips both.
+        if adjacent.is_none() && previous.is_some() {
+            let following = node
+                .inclusively_following_siblings_unrooted(no_gc)
+                .skip(1)
+                .find_map(UnrootedDom::downcast::<Element>);
+            adjacent = cursors()
+                .find(|(element, _)| following.as_ref() == Some(element))
+                .and_then(|(_, position)| position.checked_sub(1));
+        }
+        let Some(index) = adjacent.or_else(|| {
+            self.elements_iter(no_gc)
+                .position(|element| (&element as &Element) == target)
+                .map(|i| i as u32)
+        }) else {
+            return -1;
+        };
+        let _ = self.set_cached_cursor(index, Some(DomRoot::from_ref(target)));
+        index as i32
     }
 
     /// <https://dom.spec.whatwg.org/#concept-getelementsbytagname>
