@@ -1,0 +1,30 @@
+<!doctype html>
+<title>Dialog :open follows the content attribute</title>
+<link rel="help" href="https://drafts.csswg.org/selectors-4/#open-state">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  dialog { color: black }
+  dialog:open { color: green }
+</style>
+<dialog open></dialog>
+<script>
+test(() => {
+  const dialog = document.querySelector('dialog');
+  function check(open) {
+    assert_equals(dialog.matches(':open'), open);
+    assert_equals(getComputedStyle(dialog).color, open ? 'rgb(0, 128, 0)' : 'rgb(0, 0, 0)');
+  }
+  check(true);
+  dialog.open = false;
+  check(false);
+  dialog.setAttribute('open', '');
+  check(true);
+  dialog.close();
+  check(false);
+  dialog.show();
+  check(true);
+  dialog.removeAttribute('open');
+  check(false);
+}, 'The parser, reflected property, content attribute and methods update :open and its style');
+</script>

@@ -144,7 +144,6 @@ impl HTMLDialogElement {
 
         // Step 11. Add an open attribute to subject, whose value is the empty string.
         subject.set_bool_attribute(cx, &local_name!("open"), true);
-        subject.set_open_state(true);
 
         // TODO: Step 12. Assert: subject's close watcher is not null.
 
@@ -240,7 +239,6 @@ impl HTMLDialogElement {
 
         // Step 5. Remove subject's open attribute.
         subject.remove_attribute(cx, &ns!(), &local_name!("open"));
-        subject.set_open_state(false);
 
         // TODO: Step 6. If is modal of subject is true, then request an element to be removed from the top layer given subject.
 
@@ -440,7 +438,6 @@ impl HTMLDialogElementMethods<crate::DomTypeHolder> for HTMLDialogElement {
 
         // Step 6. Add an open attribute to this, whose value is the empty string.
         element.set_bool_attribute(cx, &local_name!("open"), true);
-        element.set_open_state(true);
 
         // Step 7. Set this's previously focused element to the focused element.
         self.upcast::<HTMLElement>().set_previously_focused_element(
@@ -490,10 +487,11 @@ impl VirtualMethods for HTMLDialogElement {
     }
 
     fn attribute_mutated(&self, cx: &mut JSContext, attr: AttrRef<'_>, mutation: AttributeMutation) {
-        if *attr.namespace() == ns!() && attr.local_name() == &local_name!("open") &&
-            matches!(mutation, AttributeMutation::Removed)
-        {
-            self.requesting_close.set(false);
+        if *attr.namespace() == ns!() && attr.local_name() == &local_name!("open") {
+            self.upcast::<Element>().set_open_state(self.Open());
+            if matches!(mutation, AttributeMutation::Removed) {
+                self.requesting_close.set(false);
+            }
         }
         self.super_type().unwrap().attribute_mutated(cx, attr, mutation);
     }
