@@ -10,7 +10,6 @@ use script_bindings::inheritance::Castable;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use stylo_atoms::Atom;
 
-use crate::dom::ChildrenMutation;
 use crate::dom::attr::Attr;
 use crate::dom::bindings::codegen::Bindings::NodeListBinding::NodeListMethods;
 use crate::dom::bindings::root::{Dom, DomRoot};
@@ -223,19 +222,11 @@ impl ChildrenList {
         }
     }
 
-    pub(crate) fn children_changed(&self, mutation: &ChildrenMutation) {
-        match mutation {
-            // Appending preserves every cached index, even for a fragment.
-            ChildrenMutation::Append { .. } |
-            ChildrenMutation::ChangeText |
-            ChildrenMutation::UnchangedText => {},
-            // Removing the last child preserves a prefix that did not include it.
-            ChildrenMutation::Replace { next: None, added, .. }
-                if added.is_empty() && self.cached_prefix.borrow().len() <= self.len() as usize => {},
-            ChildrenMutation::Insert { .. } |
-            ChildrenMutation::Prepend { .. } |
-            ChildrenMutation::Replace { .. } |
-            ChildrenMutation::ReplaceAll { .. } => *self.cached_prefix.borrow_mut() = Vec::new(),
+    pub(crate) fn invalidate_prefix(&self, at_end: bool) {
+        // A tail removal preserves a prefix that did not include the removed child.
+        let mut prefix = self.cached_prefix.borrow_mut();
+        if !prefix.is_empty() && (!at_end || prefix.len() > self.len() as usize) {
+            *prefix = Vec::new();
         }
     }
 }

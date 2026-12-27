@@ -350,7 +350,7 @@ impl Node {
 
         new_child.parent_node.set(Some(self));
         self.children_count.set(self.children_count.get() + 1);
-        self.update_element_count(new_child, 1);
+        self.update_child_caches(new_child, 1, before.is_none());
         if self.get_flag(NodeFlags::EDITABLE_SUBTREE) != new_child.get_flag(NodeFlags::EDITABLE_SUBTREE) {
             new_child.refresh_editability();
         }
@@ -568,7 +568,7 @@ impl Node {
         child.next_sibling.set(None);
         child.parent_node.set(None);
         self.children_count.set(self.children_count.get() - 1);
-        self.update_element_count(child, -1);
+        self.update_child_caches(child, -1, next_sibling.is_none());
 
         Self::complete_remove_subtree(cx, child, &context);
     }
@@ -577,11 +577,12 @@ impl Node {
         assert!(child.parent_node.get().as_deref() == Some(self));
         self.note_dirty_descendants();
 
+        let was_last = child.next_sibling == None;
         child.prev_sibling.set(None);
         child.next_sibling.set(None);
         child.parent_node.set(None);
         self.children_count.set(self.children_count.get() - 1);
-        self.update_element_count(child, -1);
+        self.update_child_caches(child, -1, was_last);
         Self::complete_move_subtree(cx, child)
     }
 
@@ -909,9 +910,15 @@ impl Node {
         count
     }
 
-    // Maintain both direct-child caches at the link change, before callbacks can read them.
-    fn update_element_count(&self, child: &Node, delta: i32) {
-        if let Some(data) = self.rare_data.borrow().as_ref() && child.is::<Element>() {
+    // Atomic moves skip children_changed. Update both parents at the link change,
+    // including when the child is text or a comment.
+    fn update_child_caches(&self, child: &Node, delta: i32, at_end: bool) {
+        let rare = self.rare_data.borrow();
+        let Some(data) = rare.as_ref() else { return };
+        if (!at_end || delta < 0) && let Some(list) = data.child_list.if_is_some(|list| list) {
+            list.as_children_list().invalidate_prefix(at_end);
+        }
+        if child.is::<Element>() {
             if let Some(count) = data.child_element_count.get() {
                 data.child_element_count.set(Some(count.strict_add_signed(delta)));
             }
@@ -5024,12 +5031,6 @@ impl VirtualMethods for Node {
     fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
         if let Some(s) = self.super_type() {
             s.children_changed(cx, mutation);
-        }
-
-        if let Some(data) = self.rare_data.borrow().as_ref() &&
-            let Some(list) = data.child_list.get()
-        {
-            list.as_children_list().children_changed(mutation);
         }
 
         if !matches!(mutation, ChildrenMutation::UnchangedText) {
