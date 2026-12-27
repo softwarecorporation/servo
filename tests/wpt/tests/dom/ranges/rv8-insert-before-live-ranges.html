@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Live ranges and mutation records when moving an existing sibling</title>
+<link rel="help" href="https://dom.spec.whatwg.org/#concept-node-insert">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const selected of [false, true]) {
+  for (const nested of [false, true]) {
+    test(t => {
+      const parent = document.body.appendChild(document.createElement('div'));
+      t.add_cleanup(() => parent.remove());
+      const first = parent.appendChild(document.createElement('span'));
+      const second = parent.appendChild(document.createElement('span'));
+      const text = second.appendChild(document.createTextNode('abc'));
+      let range = document.createRange();
+      if (nested) {
+        range.setStart(text, 1);
+        range.setEnd(text, 2);
+      } else {
+        range.setStart(parent, 1);
+        range.collapse(true);
+      }
+      if (selected) {
+        const selection = getSelection();
+        selection.removeAllRanges();
+        t.add_cleanup(() => selection.removeAllRanges());
+        selection.addRange(range);
+        range = selection.getRangeAt(0);
+      }
+
+      parent.insertBefore(second, first);
+
+      assert_equals(range.startContainer, parent, 'start container');
+      assert_equals(range.startOffset, 2, 'start offset');
+      assert_equals(range.endContainer, parent, 'end container');
+      assert_equals(range.endOffset, 2, 'end offset');
+    }, `insertBefore moves the second child before the first: ${selected ? 'selected' : 'unselected'} range ${nested ? 'inside the moved child' : 'between the siblings'}`);
+  }
+}
+
+test(() => {
+  const parent = document.createElement('div');
+  const first = parent.appendChild(document.createElement('span'));
+  const last = parent.appendChild(document.createElement('span'));
+  const observer = new MutationObserver(() => {});
+  observer.observe(parent, {childList: true});
+  parent.appendChild(last);
+  const records = observer.takeRecords();
+  assert_equals(records.length, 2);
+  assert_equals(records[0].removedNodes[0], last);
+  assert_equals(records[1].addedNodes[0], last);
+  for (const record of records) {
+    assert_equals(record.previousSibling, first);
+    assert_equals(record.nextSibling, null);
+  }
+}, 'Reappending the last child does not make it its own previous sibling');
+</script>

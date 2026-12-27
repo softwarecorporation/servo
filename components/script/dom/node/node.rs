@@ -3021,6 +3021,12 @@ impl Node {
             MutationObserver::queue_a_mutation_record(node, MutationKind::ChildList, mutation);
         }
 
+        // Remove a moving sibling before choosing the insertion boundaries.
+        // Its ranges move to the parent, and it cannot be its own previous sibling.
+        if parent.is_parent_of(node) {
+            node.remove_self(cx);
+        }
+
         // Step 5. If child is non-null:
         //     1. For each live range whose start node is parent and start offset is
         //        greater than child’s index, increase its start offset by count.
