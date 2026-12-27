@@ -1785,7 +1785,7 @@ impl CanvasState {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-setlinedash>
-    pub(super) fn set_line_dash(&self, segments: Vec<f64>) {
+    pub(super) fn set_line_dash(&self, mut segments: Vec<f64>) {
         // > If any value in segments is not finite (e.g. an Infinity or a NaN value),
         // > or if any value is negative (less than zero), then return (without throwing
         // > an exception; user agents could show a message on a developer console,
@@ -1799,13 +1799,12 @@ impl CanvasState {
 
         // > If the number of elements in segments is odd, then let segments
         // > be the concatenation of two copies of segments.
-        let mut line_dash: Vec<_> = segments.clone();
         if segments.len() & 1 == 1 {
-            line_dash.extend(line_dash.clone());
+            segments.extend_from_within(..);
         }
 
         // > Let the object's dash list be segments.
-        self.state.borrow_mut().line_dash = line_dash.clone();
+        self.state.borrow_mut().line_dash = segments;
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-linedashoffset>
