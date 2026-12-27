@@ -2703,11 +2703,12 @@ fn call_page_function<T>(
             // SAFETY: the out-param is a valid `JSVal` or null.
             unsafe { *rval = crate::bindings_bridge::v8_to_jsval(scope, result) };
         }
+        Some(())
     })
 }
 
-/// A primitive string goes straight to WebIDL. Leave coercion of all other
-/// results to the generated binding, after the call's exception scope exits.
+/// Convert objects in the callback's realm before the bridge roots the object
+/// and interns its text. WebIDL still handles null, undefined and other primitives.
 pub fn call_string_callback(
     cx: *mut jsapi::JSContext,
     this: jsapi::JSVal,
@@ -2729,9 +2730,13 @@ pub fn call_string_callback(
         |scope, result| {
             if let Ok(s) = v8::Local::<v8::String>::try_from(result) {
                 text = Some(crate::bindings_bridge::owned_string(scope, s));
+            } else if result.is_object() {
+                let s = result.to_string(scope)?;
+                text = Some(crate::bindings_bridge::owned_string(scope, s));
             } else {
                 rval.set(crate::bindings_bridge::v8_to_jsval(scope, result));
             }
+            Some(())
         },
     );
     ok.then_some(text).ok_or(())
@@ -2742,7 +2747,7 @@ fn invoke_page_function<T>(
     function: *mut jsapi::JSObject,
     values: &[T],
     mut convert: impl for<'s> FnMut(&mut v8::PinScope<'s, '_>, &T) -> Option<v8::Local<'s, v8::Value>>,
-    finish: impl FnOnce(&v8::PinScope, v8::Local<v8::Value>),
+    finish: impl FnOnce(&v8::PinScope, v8::Local<v8::Value>) -> Option<()>,
 ) -> bool {
     // Servo entered the callback object's realm. V8 enters the function's realm
     // itself, but errors before invocation (e.g. a revoked proxy) belong here.
@@ -2772,11 +2777,8 @@ fn invoke_page_function<T>(
         }
         // Servo's callback setup decides whether to report or rethrow this value.
         v8::tc_scope!(try_catch, cs);
-        match function.call(try_catch, receiver, argv) {
-            Some(result) => {
-                finish(try_catch, result);
-                true
-            },
+        match function.call(try_catch, receiver, argv).and_then(|result| finish(try_catch, result)) {
+            Some(()) => true,
             None => {
                 if !try_catch.has_terminated() && let Some(exception) = try_catch.exception() {
                     set_pending_exception(crate::bindings_bridge::v8_to_jsval(try_catch, exception));
