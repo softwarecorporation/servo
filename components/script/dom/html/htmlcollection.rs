@@ -14,6 +14,7 @@ use script_bindings::dom::UnrootedDom;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 use smallvec::SmallVec;
 use style::str::split_html_space_chars;
+use style::CaseSensitivityExt;
 use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::HTMLCollectionBinding::HTMLCollectionMethods;
@@ -484,9 +485,11 @@ impl HTMLCollection {
                     .quirks_mode()
                     .classes_and_ids_case_sensitivity();
 
-                self.classes
-                    .iter()
-                    .all(|class| elem.has_class(class, case_sensitivity))
+                elem.with_tokenlist_attribute(&local_name!("class"), |tokens| {
+                    self.classes.iter().all(|class| {
+                        tokens.iter().any(|atom| case_sensitivity.eq_atom(class, atom))
+                    })
+                })
             }
         }
 
