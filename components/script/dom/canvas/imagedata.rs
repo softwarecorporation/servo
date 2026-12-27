@@ -169,6 +169,29 @@ impl ImageData {
         Size2D::new(self.Width(), self.Height())
     }
 
+    pub(crate) fn copy_rect_into(
+        &self,
+        src: Rect<u32>,
+        dest: &mut Snapshot,
+        rect: Rect<u32>,
+    ) -> Option<()> {
+        let stride = self.get_size().width as usize * 4;
+        let start = src.origin.y as usize * stride + src.origin.x as usize * 4;
+        let left = rect.origin.x as usize * 4;
+        let right = left + src.size.width as usize * 4;
+        let dest_stride = dest.size().width as usize * 4;
+        let rows = dest
+            .as_raw_bytes_mut()
+            .chunks_exact_mut(dest_stride)
+            .skip(rect.origin.y as usize)
+            .take(src.size.height as usize)
+            .map(|row| &mut row[left..right]);
+        self.data
+            .get_typed_array()
+            .ok()?
+            .copy_rows(start, stride, rows)
+    }
+
     pub(crate) fn get_snapshot_rect(&self, rect: Rect<u32>) -> Snapshot {
         if rect == Rect::from_size(self.get_size()) {
             return self.get_snapshot();

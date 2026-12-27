@@ -36,6 +36,34 @@ impl<O> TypedArray<super::ClampedU8, O> {
     pub fn snapshot(&self) -> Vec<u8> {
         source(self.object, true, false, true).unwrap_or_default()
     }
+
+    /// Copy only the requested rows, relative to the view, without exposing the store.
+    pub fn copy_rows<'a>(
+        &self,
+        start: usize,
+        stride: usize,
+        rows: impl Iterator<Item = &'a mut [u8]>,
+    ) -> Option<()> {
+        with_scope(|scope| {
+            let view =
+                v8::Local::<v8::Uint8ClampedArray>::try_from(object_value(scope, self.object)?)
+                    .ok()?;
+            let store = view.get_backing_store()?;
+            if store.is_shared() || store.is_resizable_by_user_javascript() {
+                return None;
+            }
+            let offset = view.byte_offset();
+            let bytes = store.get(offset..offset.checked_add(view.byte_length())?)?;
+            for (i, row) in rows.enumerate() {
+                let pos = start.checked_add(i.checked_mul(stride)?)?;
+                let src = bytes.get(pos..)?.get(..row.len())?;
+                for (out, cell) in row.iter_mut().zip(src) {
+                    *out = cell.get();
+                }
+            }
+            Some(())
+        })
+    }
 }
 
 impl HeapUint8Array {
