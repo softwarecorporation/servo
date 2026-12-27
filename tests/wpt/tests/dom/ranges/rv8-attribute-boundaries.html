@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Live range boundaries on attributes of a connected element</title>
+<link rel=help href="https://dom.spec.whatwg.org/#concept-range-bp-set">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function assertBoundary(range, node) {
+  assert_equals(range.startContainer, node, 'start container');
+  assert_equals(range.endContainer, node, 'end container');
+  assert_equals(range.startOffset, 0, 'start offset');
+  assert_equals(range.endOffset, 0, 'end offset');
+  assert_true(range.collapsed, 'collapsed');
+}
+
+for (const method of ['setStart', 'setEnd']) {
+  for (const [from, to] of [
+    ['document', 'detached'], ['document', 'first'],
+    ['owner', 'first'], ['first', 'owner'],
+    ['first', 'second'], ['second', 'first'],
+  ]) {
+    test(t => {
+      const owner = document.body.appendChild(document.createElement('div'));
+      t.add_cleanup(() => owner.remove());
+      const first = document.createAttribute('data-first');
+      const second = document.createAttribute('data-second');
+      const nodes = {owner, first, second, detached: first};
+      const range = new Range();
+      if (to === 'detached') {
+        range[method](first, 0);
+        assertBoundary(range, first);
+      }
+      owner.setAttributeNode(first);
+      owner.setAttributeNode(second);
+      if (from !== 'document') range.selectNodeContents(nodes[from]);
+      if (to !== 'detached') range[method](nodes[to], 0);
+      assertBoundary(range, nodes[to]);
+      owner.removeAttributeNode(first);
+      assertBoundary(range, nodes[to]);
+    }, `${method}: ${from} to ${to} preserves the destination root`);
+  }
+}
+</script>

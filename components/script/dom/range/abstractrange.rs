@@ -11,6 +11,7 @@ use script_bindings::reflector::Reflector;
 
 use crate::dom::bindings::codegen::Bindings::AbstractRangeBinding::AbstractRangeMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{NodeConstants, NodeMethods};
+use crate::dom::bindings::inheritance::NodeTypeId;
 use crate::dom::bindings::root::{DomRoot, MutDom};
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::Node;
@@ -135,6 +136,11 @@ pub(crate) fn bp_position(
     if std::ptr::eq(a_node, b_node) {
         // Step 1.
         return Some(a_offset.cmp(&b_offset));
+    }
+    // An attribute is its own tree root. CompareDocumentPosition would instead
+    // use its owner element, which is not a DOM parent.
+    if a_node.type_id() == NodeTypeId::Attr || b_node.type_id() == NodeTypeId::Attr {
+        return None;
     }
     let position = b_node.CompareDocumentPosition(a_node);
     if position & NodeConstants::DOCUMENT_POSITION_DISCONNECTED != 0 {
