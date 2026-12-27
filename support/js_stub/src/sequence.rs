@@ -2,11 +2,13 @@
 
 use crate::bindings_bridge::{jsval_to_v8, owned_bytes, owned_string, v8_to_jsval};
 use crate::conversions::{ConversionResult, FromJSValConvertible};
+use crate::rust::conversions::NestedSequence;
 use crate::v8_glue::CallbackString;
 use crate::{jsapi, v8, v8_glue};
 
-enum Item<T> {
+enum Item<T: FromJSValConvertible> {
     Value(jsapi::JSVal),
+    Nested(v8::Global<v8::Object>, NestedSequence<T, T::Config>),
     Number(f64, fn(f64) -> T),
     String(CallbackString, fn(CallbackString) -> T),
     Bytes(Option<Vec<u8>>, fn(Vec<u8>) -> T),
@@ -32,8 +34,7 @@ fn checked<R>(operation: impl FnOnce(&v8::PinScope) -> Option<R>) -> Result<Opti
 }
 
 impl IteratorRecord {
-    fn open(scope: &v8::PinScope, value: jsapi::JSVal) -> Option<Option<Self>> {
-        let object = v8::Local::<v8::Object>::try_from(jsval_to_v8(scope, value)?).ok()?;
+    fn open(scope: &v8::PinScope, object: v8::Local<v8::Object>) -> Option<Option<Self>> {
         let method = object.get(scope, v8::Symbol::get_iterator(scope).into())?;
         // Only a missing method permits a union to try its record member.
         if method.is_null_or_undefined() {
@@ -70,6 +71,11 @@ impl IteratorRecord {
         }
         let value = get(b"value")?;
         // Convert before the compatibility layer interns strings or roots objects.
+        if let Some(convert) = T::FROM_SEQUENCE_ITERABLE
+            && let Ok(object) = v8::Local::<v8::Object>::try_from(value)
+        {
+            return Some(Some(Item::Nested(v8::Global::new(scope, object), convert)));
+        }
         if let Some(convert) = T::FROM_SEQUENCE_NUMBER {
             return Some(Some(Item::Number(value.number_value(scope)?, convert)));
         }
@@ -97,6 +103,13 @@ where
     T::Config: Clone,
 {
     type Config = T::Config;
+    const FROM_SEQUENCE_ITERABLE: Option<NestedSequence<Self, Self::Config>> =
+        Some(|cx, object, option| {
+            let record =
+                checked(|scope| IteratorRecord::open(scope, v8::Local::new(scope, object)))?;
+            // SAFETY: the enclosing sequence forwards its live conversion context.
+            unsafe { IteratorRecord::convert::<T>(cx, record, option) }
+        });
 
     unsafe fn from_jsval(
         cx: *mut jsapi::JSContext,
@@ -106,7 +119,24 @@ where
         if !val.get().is_object() {
             return Ok(ConversionResult::Failure(c"Expected an object".into()));
         }
-        let Some(record) = checked(|scope| IteratorRecord::open(scope, val.get()))? else {
+        let record = checked(|scope| {
+            let object = v8::Local::<v8::Object>::try_from(jsval_to_v8(scope, val.get())?).ok()?;
+            IteratorRecord::open(scope, object)
+        })?;
+        unsafe { IteratorRecord::convert::<T>(cx, record, option) }
+    }
+}
+
+impl IteratorRecord {
+    unsafe fn convert<T: FromJSValConvertible>(
+        cx: *mut jsapi::JSContext,
+        record: Option<Option<Self>>,
+        option: T::Config,
+    ) -> Result<ConversionResult<Vec<T>>, ()>
+    where
+        T::Config: Clone,
+    {
+        let Some(record) = record else {
             crate::error::throw_type_error(cx, c"Invalid iterator");
             return Err(());
         };
@@ -121,7 +151,7 @@ where
                 crate::error::throw_type_error(cx, c"Expected an iterator result object");
                 return Err(());
             };
-            let item = match item {
+            let converted = match item {
                 None => return Ok(ConversionResult::Success(values)),
                 Some(Item::Number(number, convert)) => {
                     values.push(convert(number));
@@ -139,10 +169,15 @@ where
                     values.push(convert(bytes));
                     continue;
                 },
-                Some(Item::Value(value)) => value,
+                Some(Item::Nested(object, convert)) => unsafe {
+                    convert(cx, object, option.clone())
+                },
+                Some(Item::Value(value)) => {
+                    let handle = unsafe { jsapi::HandleValue::from_marked_location(&value) };
+                    unsafe { T::from_jsval(cx, handle, option.clone()) }
+                },
             };
-            let handle = unsafe { jsapi::HandleValue::from_marked_location(&item) };
-            match unsafe { T::from_jsval(cx, handle, option.clone()) }? {
+            match converted? {
                 ConversionResult::Success(value) => values.push(value),
                 ConversionResult::Failure(message) => {
                     crate::error::throw_type_error(cx, message);
@@ -188,6 +223,22 @@ mod tests {
         let nested =
             convert::<Vec<u8>>("[new Set([300, -1]), []]", ConversionBehavior::Clamp).unwrap();
         assert_eq!(nested.get_success_value().unwrap(), [vec![255, 0], vec![]]);
+    }
+
+    #[test]
+    fn nested_conversion_releases_the_input_after_the_page_drops_it() {
+        v8_glue::create_dom_global(null_mut(), null_mut(), null_mut());
+        let rows = v8_glue::evaluate_script_value("globalThis.rows = [[17]]").unwrap();
+        let weak = v8_glue::with_scope(|scope| {
+            let rows = v8_glue::object_local(scope, rows.to_object()).unwrap();
+            let row = v8::Local::<v8::Object>::try_from(rows.get_index(scope, 0).unwrap()).unwrap();
+            v8::Weak::new(scope, row)
+        });
+        let values = convert::<Vec<i32>>("rows", ConversionBehavior::Default).unwrap();
+        v8_glue::evaluate_script_value("rows.length = 0").unwrap();
+        v8_glue::collect_garbage();
+        assert!(weak.is_empty());
+        assert_eq!(values.get_success_value().unwrap(), [vec![17]]);
     }
 
     #[test]

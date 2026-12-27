@@ -4957,8 +4957,18 @@ pub mod rust {
                 }
             }
         }
+        #[cfg(feature = "v8")]
+        pub type NestedSequence<T, C> = unsafe fn(
+            *mut jsapi::JSContext,
+            crate::v8::Global<crate::v8::Object>,
+            C,
+        ) -> Result<ConversionResult<T>, ()>;
+
         pub trait FromJSValConvertible: Sized {
             type Config;
+            /// Only nested sequences consume the iterable without exposing a JSVal handle.
+            #[cfg(feature = "v8")]
+            const FROM_SEQUENCE_ITERABLE: Option<NestedSequence<Self, Self::Config>> = None;
             /// Opt in when strings and object ToString results need no configuration.
             #[cfg(feature = "v8")]
             const FROM_SEQUENCE_STRING: Option<fn(crate::v8_glue::CallbackString) -> Self> = None;
