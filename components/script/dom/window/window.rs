@@ -3687,6 +3687,10 @@ impl Window {
         });
         // Sending change events for all changed Media Queries
         for mql in mql_list.iter() {
+            // An earlier change handler may have added a listener to this list.
+            if !mql.upcast::<EventTarget>().has_listeners_for(&atom!("change")) {
+                continue;
+            }
             let event = MediaQueryListEvent::new(
                 cx,
                 &mql.global(),
