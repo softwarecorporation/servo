@@ -58,12 +58,11 @@ use crate::dom::html::htmldatalistelement::HTMLDataListElement;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlfieldsetelement::HTMLFieldSetElement;
 use crate::dom::html::htmlformelement::{
-    FormControl, FormDatum, FormDatumValue, FormSubmitterElement, HTMLFormElement, SubmittedFrom,
+    FormControl, FormDatum, FormDatumValue, FormSubmitterElement, HTMLFormElement,
 };
 use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::input_element::input_type::{InputActivationType, InputType, SpecificInputType};
 use crate::dom::input_element::temporal_editor::{TemporalEditor, TemporalKind, TemporalReaction};
-use crate::dom::iterators::ShadowIncluding;
 use crate::dom::keyboardevent::KeyboardEvent;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
@@ -920,7 +919,7 @@ impl HTMLInputElement {
             Key::Named(NamedKey::Backspace) => "Backspace",
             Key::Named(NamedKey::Delete) => "Delete",
             Key::Named(NamedKey::Enter) => {
-                self.implicit_submission(cx);
+                self.implicit_submission(cx, key);
                 event.mark_as_handled();
                 return;
             },
@@ -968,7 +967,9 @@ impl HTMLInputElement {
     fn handle_key_reaction(&self, cx: &mut JSContext, action: KeyReaction, event: &Event) {
         match action {
             KeyReaction::TriggerDefaultAction => {
-                self.implicit_submission(cx);
+                if let Some(key) = event.downcast::<KeyboardEvent>() {
+                    self.implicit_submission(cx, key);
+                }
                 event.mark_as_handled();
             },
             KeyReaction::DispatchInput(text, is_composing, input_type) => {
@@ -2101,66 +2102,11 @@ impl HTMLInputElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#implicit-submission>
-    fn implicit_submission(&self, cx: &mut JSContext) {
-        let doc = self.owner_document();
-        let node = doc.upcast::<Node>();
-        let owner = self.form_owner();
-        let form = match owner {
-            None => return,
-            Some(ref f) => f,
-        };
-
-        if self.upcast::<Element>().click_in_progress() {
-            return;
-        }
-        let submit_button = node
-            .traverse_preorder(ShadowIncluding::No)
-            .filter_map(DomRoot::downcast::<HTMLInputElement>)
-            .filter(|input| matches!(*input.input_type(), InputType::Submit(_)))
-            .find(|r| r.form_owner() == owner);
-        match submit_button {
-            Some(ref button) => {
-                if button.is_instance_activatable() {
-                    // spec does not actually say to set the not trusted flag,
-                    // but we can get here from synthetic keydown events
-                    button
-                        .upcast::<Node>()
-                        .fire_synthetic_pointer_event_not_trusted(cx, atom!("click"));
-                }
-            },
-            None => {
-                let mut inputs = node
-                    .traverse_preorder(ShadowIncluding::No)
-                    .filter_map(DomRoot::downcast::<HTMLInputElement>)
-                    .filter(|input| {
-                        input.form_owner() == owner &&
-                            matches!(
-                                *input.input_type(),
-                                InputType::Text(_) |
-                                    InputType::Search(_) |
-                                    InputType::Url(_) |
-                                    InputType::Tel(_) |
-                                    InputType::Email(_) |
-                                    InputType::Password(_) |
-                                    InputType::Date(_) |
-                                    InputType::Month(_) |
-                                    InputType::Week(_) |
-                                    InputType::Time(_) |
-                                    InputType::DatetimeLocal(_) |
-                                    InputType::Number(_)
-                            )
-                    });
-
-                if inputs.nth(1).is_some() {
-                    // lazily test for > 1 submission-blocking inputs
-                    return;
-                }
-                form.submit(
-                    cx,
-                    SubmittedFrom::NotFromForm,
-                    FormSubmitterElement::Form(form),
-                );
-            },
+    fn implicit_submission(&self, cx: &mut JSContext, key: &KeyboardEvent) {
+        if !self.upcast::<Element>().click_in_progress() &&
+            let Some(form) = self.form_owner()
+        {
+            form.implicit_submission(cx, key);
         }
     }
 
@@ -2607,11 +2553,17 @@ impl VirtualMethods for HTMLInputElement {
             let Some(key) = event.downcast::<KeyboardEvent>()
         {
             self.navigate_radio_group(cx, key);
-        } else if event.type_() == atom!("keydown") &&
+        } else if (event.type_() == atom!("keydown") || event.type_() == atom!("keypress")) &&
             !event.DefaultPrevented() &&
-            self.input_type().is_textual_or_password()
+            self.is_textual_or_password() &&
+            let Some(keyevent) = event.downcast::<KeyboardEvent>()
         {
-            if let Some(keyevent) = event.downcast::<KeyboardEvent>() {
+            // Enter submits only after listeners have had a chance to cancel keypress.
+            let enter = keyevent.key() == Key::Named(NamedKey::Enter);
+            let keydown = event.type_() == atom!("keydown");
+            if enter && keydown {
+                event.mark_as_handled();
+            } else if keydown || (enter && event.IsTrusted()) {
                 if let Some(kind) = self.temporal_kind() {
                     self.edit_temporal(cx, kind, keyevent);
                 } else {

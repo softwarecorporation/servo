@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Enter activates the default button of the focused field's form</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#implicit-submission">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/resources/testdriver.js"></script>
+<script src="/resources/testdriver-actions.js"></script>
+<script src="/resources/testdriver-vendor.js"></script>
+<body>
+<script>
+for (const [name, before, inside, cancel, expected] of [
+  ['external button precedes two fields', '<button form=f id=b></button>', '<input>', false, 'b'],
+  ['disabled default blocks a later button', '<button form=f disabled></button>', '<button></button>', false, null],
+  ['image submitter precedes a button', '', '<input type=image id=b><button></button>', false, 'b'],
+  ['canceled keypress stops activation', '', '<button></button>', true, null],
+  ['second field blocks submission', '', '<input>', false, null],
+  ['hidden input does not block submission', '', '<input type=hidden>', false, '']
+]) {
+  promise_test(async t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    const root = host.attachShadow({mode: 'open'});
+    root.innerHTML = before + `<form id=f><input id=field>${inside}</form>`;
+    const field = root.getElementById('field');
+    const events = [];
+    field.onkeypress = event => {
+      events.push(event.key);
+      if (cancel) event.preventDefault();
+    };
+    root.addEventListener('click', event => events.push(`click:${event.target.id}:${event.isTrusted}`));
+    root.addEventListener('submit', event => {
+      event.preventDefault();
+      events.push(`submit:${event.submitter?.id ?? ''}`);
+    });
+    field.focus();
+    await new test_driver.Actions().keyDown('\uE006').keyUp('\uE006').send();
+    const steps = ['Enter'];
+    if (expected) steps.push(`click:${expected}:true`);
+    if (expected !== null) steps.push(`submit:${expected}`);
+    assert_array_equals(events, steps);
+  }, `Implicit submission in a shadow tree: ${name}`);
+}
+</script>

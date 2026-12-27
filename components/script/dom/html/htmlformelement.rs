@@ -77,6 +77,7 @@ use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
 use crate::dom::html::input_element::HTMLInputElement;
 use crate::dom::input_element::input_type::InputType;
 use crate::dom::iterators::ShadowIncluding;
+use crate::dom::keyboardevent::KeyboardEvent;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeFlags, NodeTraits, UnbindContext, VecPreOrderInsertionHelper};
 use crate::dom::nodelist::{NodeList, RadioListMode};
@@ -737,6 +738,46 @@ impl HTMLFormElement {
             .set_state(ElementState::VALID, !is_any_invalid);
         self.upcast::<Element>()
             .set_state(ElementState::INVALID, is_any_invalid);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#implicit-submission>
+    pub(crate) fn implicit_submission(&self, cx: &mut JSContext, key: &KeyboardEvent) {
+        // Owned controls are in tree order, including external controls and image inputs.
+        // Release the borrow before click or submit listeners can change that list.
+        let mut blockers = 0usize;
+        let mut default_button = None;
+        for control in self.controls.borrow().iter() {
+            let is_submit = if let Some(input) = control.downcast::<HTMLInputElement>() {
+                if input.is_textual_or_password() &&
+                    !matches!(*input.input_type(), InputType::Hidden(_))
+                {
+                    blockers += 1;
+                }
+                input.is_submit_button()
+            } else {
+                control
+                    .downcast::<HTMLButtonElement>()
+                    .is_some_and(HTMLButtonElement::is_submit_button)
+            };
+            if is_submit {
+                default_button = Some(control.as_rooted());
+                break;
+            }
+        }
+
+        if let Some(button) = default_button {
+            if button.as_maybe_activatable().is_some() {
+                button
+                    .upcast::<Node>()
+                    .fire_synthetic_pointer_event(cx, atom!("click"), Some(key));
+            }
+        } else if blockers < 2 {
+            self.submit(
+                cx,
+                SubmittedFrom::NotFromForm,
+                FormSubmitterElement::Form(self),
+            );
+        }
     }
 
     /// [Form submission](https://html.spec.whatwg.org/multipage/#concept-form-submit)
