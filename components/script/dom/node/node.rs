@@ -2858,9 +2858,7 @@ impl Node {
         // Step 4. If node is a DocumentFragment node:
         if let NodeTypeId::DocumentFragment(_) = node.type_id() {
             // Step 4.1. Remove its children with the suppress observers flag set.
-            for kid in new_nodes {
-                Node::remove(cx, kid, node, None, SuppressObserver::Suppressed);
-            }
+            node.remove_all_children(cx, new_nodes);
             vtable_for(node).children_changed(cx, &ChildrenMutation::replace_all(new_nodes, &[]));
 
             // Step 4.2. Queue a tree mutation record for node with « », nodes, null, and null.
@@ -3050,9 +3048,7 @@ impl Node {
         };
 
         // Step 5. Remove all parent’s children, in tree order, with suppressObservers set to true.
-        for child in &*removed_nodes {
-            Node::remove(cx, child, parent, None, SuppressObserver::Suppressed);
-        }
+        parent.remove_all_children(cx, removed_nodes.r());
 
         // Step 6. If node is non-null, then insert node into parent before null with suppressObservers set to true.
         // Keep the document roots below the delayed post-connection roots until
@@ -3131,7 +3127,31 @@ impl Node {
         // Step 3. Run the live range pre-remove steps.
         // https://dom.spec.whatwg.org/#live-range-pre-remove-steps
         let cached_index = Node::live_range_pre_remove_steps(node, parent, known_index);
+        Node::remove_after_range_update(cx, node, parent, cached_index, suppress_observers);
+        parent.owner_doc().remove_script_and_layout_blocker(cx);
+    }
 
+    /// Both callers block script and layout for the entire removal. Each child
+    /// leaves at index zero, so endpoints drained by unbind already have their
+    /// final offset. Only ranges initially on the parent need adjustment.
+    fn remove_all_children(&self, cx: &mut JSContext, children: &[&Node]) {
+        debug_assert_eq!(children.len(), self.children_count() as usize);
+        if !children.is_empty() && !self.ranges_is_empty() {
+            self.ranges().reset_offsets(self);
+        }
+        for &child in children {
+            debug_assert!(child.GetPreviousSibling().is_none());
+            Node::remove_after_range_update(cx, child, self, Some(0), SuppressObserver::Suppressed);
+        }
+    }
+
+    fn remove_after_range_update(
+        cx: &mut JSContext,
+        node: &Node,
+        parent: &Node,
+        cached_index: Option<u32>,
+        suppress_observers: SuppressObserver,
+    ) {
         // Step 4.
         node.notify_iterators_before_removal(cx);
 
@@ -3208,7 +3228,6 @@ impl Node {
             });
             MutationObserver::queue_a_mutation_record(parent, MutationKind::ChildList, mutation);
         }
-        parent.owner_doc().remove_script_and_layout_blocker(cx);
     }
 
     fn notify_iterators_before_removal(&self, cx: &JSContext) {

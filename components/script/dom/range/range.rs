@@ -1501,7 +1501,7 @@ impl WeakRangeVec {
         });
     }
 
-    /// Replacing the entire string collapses every endpoint in this node to zero.
+    /// Replacing all character data or removing all children resets offsets to zero.
     pub(crate) fn reset_offsets(&self, node: &Node) {
         self.map_offset_above(node, 0, |_| 0);
     }
