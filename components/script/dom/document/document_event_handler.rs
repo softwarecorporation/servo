@@ -1126,6 +1126,11 @@ impl DocumentEventHandler {
         // > The click event type MUST be dispatched on the topmost event target indicated by the
         // > pointer, when the user presses down and releases the primary pointer button.
         let element = &element.inclusive_ancestor_element_in_non_ua_shadow_root();
+        // The hit may be inside the control's UA shadow tree, and mouseup may
+        // have disabled the control since the hit test.
+        if element.suppresses_click() {
+            return;
+        }
         self.most_recently_clicked_element.set(Some(element));
 
         let click_count = self.click_counting_info.borrow().count;

@@ -5846,6 +5846,11 @@ impl Element {
         self.state.get().contains(ElementState::DISABLED)
     }
 
+    /// A disabled fieldset disables its controls but still receives clicks itself.
+    pub(crate) fn suppresses_click(&self) -> bool {
+        self.disabled_state() && !self.is::<HTMLFieldSetElement>()
+    }
+
     pub(crate) fn set_disabled_state(&self, value: bool) {
         if self.disabled_state() == value {
             return;

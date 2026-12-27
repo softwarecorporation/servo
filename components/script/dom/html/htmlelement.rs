@@ -488,10 +488,7 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
     /// <https://html.spec.whatwg.org/multipage/#dom-click>
     fn Click(&self, cx: &mut JSContext) {
         let element = self.as_element();
-        if element.disabled_state() {
-            return;
-        }
-        if element.click_in_progress() {
+        if element.suppresses_click() || element.click_in_progress() {
             return;
         }
         element.set_click_in_progress(true);
