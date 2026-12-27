@@ -247,17 +247,12 @@ impl Range {
     /// <https://dom.spec.whatwg.org/#dom-range-comparepointnode-offset>
     fn compare_point(&self, node: &Node, offset: u32) -> Fallible<Ordering> {
         let start_node = self.start_container();
-        let start_node_root = start_node
-            .inclusive_ancestors(ShadowIncluding::No)
-            .last()
-            .unwrap();
-        let node_root = node
-            .inclusive_ancestors(ShadowIncluding::No)
-            .last()
-            .unwrap();
-        if start_node_root != node_root {
-            // Step 1.
-            return Err(Error::WrongDocument(None));
+        // Step 1. Identical nodes already share a root.
+        if &*start_node != node {
+            let start_root = start_node.inclusive_ancestors(ShadowIncluding::No).last();
+            if start_root != node.inclusive_ancestors(ShadowIncluding::No).last() {
+                return Err(Error::WrongDocument(None));
+            }
         }
         if node.is_doctype() {
             // Step 2.
