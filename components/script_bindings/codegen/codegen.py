@@ -7776,11 +7776,9 @@ impl{self.generic} Clone for {self.makeClassName(self.dictionary)}{self.genericS
             return CGGeneric(f"{name}: {conversion.define()},\n")
 
         def varInsert(varName: str, dictionaryName: str) -> CGThing:
-            insertion = (
-                f"rooted!(&in(cx) let mut {varName}_js = UndefinedValue());\n"
-                f"{varName}.safe_to_jsval(cx, {varName}_js.handle_mut());\n"
-                f'define_dictionary_property(cx, obj.handle(), c"{dictionaryName}", {varName}_js.handle()).unwrap();')
-            return CGGeneric(insertion)
+            return CGGeneric(
+                f'js::v8_glue::record::define(cx, obj.get(), js::v8_glue::record::Key::Member("{dictionaryName}"), {varName})'
+                '.expect("a fresh WebIDL dictionary is extensible");')
 
         def memberInsert(memberInfo: tuple[IDLArgument, JSToNativeConversionInfo]) -> CGThing:
             member, _ = memberInfo

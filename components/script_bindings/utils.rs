@@ -16,14 +16,14 @@ use js::jsapi::{
     HandleObject as RawHandleObject, Heap, JS_AtomizeStringN, JS_DeprecatedStringHasLatin1Chars,
     JS_GetLatin1StringCharsAndLength, JS_IsGlobalObject, JS_MayResolveStandardClass,
     JS_NewEnumerateStandardClasses, JS_ResolveStandardClass, JSAtom, JSAtomState, JSJitInfo,
-    JSObject, JSPROP_ENUMERATE, JSTracer, MutableHandleIdVector as RawMutableHandleIdVector,
+    JSObject, JSTracer, MutableHandleIdVector as RawMutableHandleIdVector,
     MutableHandleValue as RawMutableHandleValue, PropertyKey, StringIsArrayIndex, jsid,
 };
 use js::jsid::StringId;
 use js::jsval::{JSVal, UndefinedValue};
 use js::rust::wrappers2::{
     CallJitGetterOp, CallJitMethodOp, CallJitSetterOp,
-    JS_DefineProperty, JS_HasOwnProperty,
+    JS_HasOwnProperty,
     JS_IsExceptionPending, JS_SetProperty,
 };
 use js::rust::{
@@ -225,35 +225,6 @@ pub fn set_dictionary_property(
     }
 
     if unsafe { !JS_SetProperty(cx, object, property.as_ptr(), value) } {
-        return Err(());
-    }
-
-    Ok(())
-}
-
-/// Define an own enumerable data property with name `property` on `object`.
-/// Returns `Err(())` on JSAPI failure, or null object,
-/// and Ok(()) otherwise.
-#[expect(clippy::result_unit_err)]
-pub fn define_dictionary_property(
-    cx: &mut JSContext,
-    object: HandleObject,
-    property: &CStr,
-    value: HandleValue,
-) -> Result<(), ()> {
-    if object.get().is_null() {
-        return Err(());
-    }
-
-    if unsafe {
-        !JS_DefineProperty(
-            cx,
-            object,
-            property.as_ptr(),
-            value,
-            JSPROP_ENUMERATE as u32,
-        )
-    } {
         return Err(());
     }
 

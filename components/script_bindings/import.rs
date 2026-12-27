@@ -47,7 +47,7 @@ pub(crate) mod base {
     pub(crate) use crate::script_runtime::JSContext as SafeJSContext;
     pub(crate) use crate::str::{ByteString, DOMString, USVString};
     pub(crate) use crate::trace::RootedTraceableBox;
-    pub(crate) use crate::utils::{define_dictionary_property, get_dictionary_property};
+    pub(crate) use crate::utils::get_dictionary_property;
 }
 
 pub(crate) mod module {

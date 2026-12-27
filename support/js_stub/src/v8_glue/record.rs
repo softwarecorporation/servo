@@ -23,6 +23,35 @@ fn checked<R>(operation: impl FnOnce(&v8::PinScope) -> Option<R>) -> Result<R, (
     })
 }
 
+pub enum Key<'a> {
+    Member(&'static str),
+    Entry(&'a [u16]),
+}
+
+/// The property owns its value once CreateDataProperty returns. Keep temporary
+/// strings and nested dictionaries alive only through that handoff to V8.
+pub fn define(
+    cx: &mut crate::context::JSContext,
+    object: *mut crate::jsapi::JSObject,
+    key: Key<'_>,
+    value: &dyn crate::conversions::ToJSValConvertible,
+) -> Result<(), ()> {
+    let mut member = JSVal::undefined();
+    super::with_return_slot(&raw mut member, || {
+        // SAFETY: this conversion has exclusive access to the local member slot.
+        value.safe_to_jsval(cx, unsafe { crate::jsapi::MutableHandle::from_raw(&raw mut member) });
+        checked(|scope| {
+            let object = super::object_local(scope, object)?;
+            let key = match key {
+                Key::Member(name) => v8::String::new(scope, name)?,
+                Key::Entry(units) => v8::String::new_from_two_byte(scope, units, v8::NewStringType::Normal)?,
+            };
+            let value = crate::bindings_bridge::callback_value(scope, member)?;
+            object.create_data_property(scope, key.into(), value)?.then_some(())
+        })
+    })
+}
+
 pub fn own_keys(value: JSVal) -> Result<Vec<JSVal>, ()> {
     checked(|scope| {
         let object = v8::Local::<v8::Object>::try_from(jsval_to_v8(scope, value)?).ok()?;

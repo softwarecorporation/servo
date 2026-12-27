@@ -12,9 +12,7 @@ use std::ops::{Deref, DerefMut};
 use indexmap::IndexMap;
 use js::context::{JSContext, RawJSContext};
 use js::conversions::{ConversionResult, FromJSValConvertible, ToJSValConvertible};
-use js::jsapi::JSPROP_ENUMERATE;
-use js::jsval::{ObjectValue, UndefinedValue};
-use js::rust::wrappers2::{JS_DefineUCProperty2, JS_NewPlainObject};
+use js::jsval::ObjectValue;
 use js::rust::{HandleValue, MutableHandleValue};
 use js::v8_glue::record;
 
@@ -160,24 +158,13 @@ where
     }
 
     fn safe_to_jsval(&self, cx: &mut JSContext, mut rval: MutableHandleValue) {
-        rooted!(&in(cx) let js_object = JS_NewPlainObject(cx));
+        rooted!(&in(cx) let js_object = js::v8_glue::new_dictionary(rval.reborrow()));
         assert!(!js_object.handle().is_null());
 
-        rooted!(&in(cx) let mut js_value = UndefinedValue());
         for (key, value) in &self.map {
             let key = key.to_utf16_vec();
-            value.safe_to_jsval(cx, js_value.handle_mut());
-
-            assert!(unsafe {
-                JS_DefineUCProperty2(
-                    cx,
-                    js_object.handle(),
-                    key.as_ptr(),
-                    key.len(),
-                    js_value.handle(),
-                    JSPROP_ENUMERATE as u32,
-                )
-            });
+            record::define(cx, js_object.handle().get(), record::Key::Entry(&key), value)
+                .expect("a fresh WebIDL record is extensible");
         }
 
         rval.set(ObjectValue(js_object.handle().get()));

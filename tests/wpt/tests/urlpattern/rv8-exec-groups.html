@@ -1,0 +1,74 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>URLPattern.exec capture groups and result independence</title>
+<link rel="help" href="https://urlpattern.spec.whatwg.org/#dom-urlpattern-exec">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+const baseURL = 'https://example.org/';
+
+function checkGroup(groups, name, value) {
+  const property = Object.getOwnPropertyDescriptor(groups, name);
+  assert_true(!!property && 'value' in property, name + ' is an own data property');
+  assert_equals(property.value, value, name + ' capture');
+  assert_true(property.writable && property.enumerable && property.configurable,
+              name + ' is writable, enumerable and configurable');
+}
+
+test(() => {
+  const pattern = new URLPattern({pathname: '/books/:volume([0-9]+)/:chapter?'});
+  assert_equals(pattern.exec('books/notes', baseURL), null);
+  const {groups} = pattern.exec('books/12', baseURL).pathname;
+  assert_equals(Object.getPrototypeOf(groups), Object.prototype);
+  assert_equals(Reflect.ownKeys(groups).length, 2);
+  checkGroup(groups, 'volume', '12');
+  checkGroup(groups, 'chapter', undefined);
+  checkGroup(pattern.exec('books/12/index', baseURL).pathname.groups, 'chapter', 'index');
+}, 'An omitted optional capture is an own property with value undefined');
+
+test(() => {
+  const pattern = new URLPattern({pathname: '/photos/*'});
+  const {groups} = pattern.exec('photos/', baseURL).pathname;
+  assert_array_equals(Object.keys(groups), ['0']);
+  checkGroup(groups, '0', '');
+}, 'An empty wildcard capture is the empty string');
+
+test(() => {
+  const pattern = new URLPattern({pathname: '/places/:名'});
+  const {input, groups} = pattern.exec('places/café', baseURL).pathname;
+  assert_equals(input, '/places/caf%C3%A9');
+  assert_array_equals(Object.keys(groups), ['名']);
+  checkGroup(groups, '名', 'caf%C3%A9');
+}, 'A Unicode group name survives and its value uses URL pathname encoding');
+
+test(() => {
+  const pattern = new URLPattern({pathname: '/books/:title', search: 'page=:page'});
+  const path = 'books/atlas?page=2';
+  const first = pattern.exec(path, baseURL);
+  const second = pattern.exec(path, baseURL);
+  assert_not_equals(first, second);
+  assert_not_equals(first.inputs, second.inputs);
+  assert_not_equals(first.pathname.groups, first.search.groups);
+  for (const key of ['protocol', 'username', 'password', 'hostname', 'port', 'pathname', 'search', 'hash']) {
+    assert_not_equals(first[key], second[key], key + ' component');
+    assert_not_equals(first[key].groups, second[key].groups, key + ' groups');
+  }
+  first.inputs[0] = 'edited';
+  first.pathname.input = '/edited';
+  first.pathname.groups.title = 'edited';
+  assert_true(delete first.search.groups.page);
+  const other = pattern.exec('books/guide?page=9', baseURL);
+  checkGroup(other.pathname.groups, 'title', 'guide');
+  checkGroup(other.search.groups, 'page', '9');
+  for (const result of [second, pattern.exec(path, baseURL)]) {
+    assert_array_equals(result.inputs, [path, baseURL]);
+    assert_equals(result.pathname.input, '/books/atlas');
+    checkGroup(result.pathname.groups, 'title', 'atlas');
+    checkGroup(result.search.groups, 'page', '2');
+  }
+  assert_equals(first.inputs[0], 'edited');
+  assert_equals(first.pathname.input, '/edited');
+  checkGroup(first.pathname.groups, 'title', 'edited');
+  assert_false('page' in first.search.groups);
+}, 'Each exec returns independent inputs, components and groups that retain their own mutations');
+</script>

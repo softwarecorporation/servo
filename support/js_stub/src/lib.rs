@@ -4626,16 +4626,6 @@ pub mod rust {
         {
             crate::v8_glue::id_to_value(id.into(), vp)
         }
-        pub unsafe fn JS_DefineUCProperty2<C: ?Sized, O, N, V>(
-            _cx: &C,
-            _obj: O,
-            _name: N,
-            _namelen: usize,
-            _val: V,
-            _attrs: u32,
-        ) -> bool {
-            false
-        }
         #[cfg(not(feature = "v8"))]
         pub unsafe fn ToJSON<C: ?Sized, V, O, T, W, D>(
             _cx: &C,
@@ -5458,7 +5448,7 @@ pub mod rust {
             JS_AlreadyHasOwnPropertyById, JS_CallFunctionName, JS_CopyOwnPropertiesAndPrivateFields,
             JS_DefineProperty, JS_DefineProperty3, JS_DefineProperty4, JS_DefineProperty5,
             JS_DefinePropertyById2,
-            JS_DefinePropertyById5, JS_DefineUCProperty2, JS_DeletePropertyById,
+            JS_DefinePropertyById5, JS_DeletePropertyById,
             JS_ErrorFromException, JS_FireOnNewGlobalObject, JS_ForwardGetPropertyTo,
             JS_GetPromiseResult, JS_GetPrototype, JS_HasOwnProperty, JS_HasProperty,
             JS_HasPropertyById, JS_IdToValue, JS_InitializePropertiesFromCompatibleNativeObject,
