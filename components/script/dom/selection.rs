@@ -30,6 +30,7 @@ use crate::dom::html::input_element::HTMLInputElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::range::Range;
+use crate::dom::text::Text;
 
 #[derive(Clone, Copy, JSTraceable, MallocSizeOf)]
 enum Direction {
@@ -511,54 +512,28 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
 
     /// <https://w3c.github.io/selection-api/#dom-selection-containsnode>
     fn ContainsNode(&self, node: &Node, allow_partial_containment: bool) -> bool {
-        // TODO: Spec requires a "visually equivalent to" check, which is
-        // probably up to a layout query. This is therefore not a full implementation.
         if !self.is_in_document(node) {
             return false;
         }
-        if let Some(range) = self.range.get() {
-            let start_node = &*range.start_container();
-            let options = GetRootNodeOptions::empty();
-            if start_node.GetRootNode(&options) != node.GetRootNode(&options) {
-                // node can't be contained in a range with a different root
-                return false;
-            }
-            if allow_partial_containment {
-                // Spec seems to be incorrect here, w3c/selection-api#116
-                if node.is_before(start_node) {
-                    return false;
-                }
-                let end_node = &*range.end_container();
-                if end_node.is_before(node) {
-                    return false;
-                }
-                if node == start_node {
-                    return range.start_offset() < node.len();
-                }
-                if node == end_node {
-                    return range.end_offset() > 0;
-                }
-                true
-            } else {
-                if node.is_before(start_node) {
-                    return false;
-                }
-                let end_node = &*range.end_container();
-                if end_node.is_before(node) {
-                    return false;
-                }
-                if node == start_node {
-                    return range.start_offset() == 0;
-                }
-                if node == end_node {
-                    return range.end_offset() == node.len();
-                }
-                true
-            }
-        } else {
-            // No range
-            false
+        let Some(range) = self.range.get() else {
+            return false;
+        };
+        if allow_partial_containment {
+            return range.IntersectsNode(node);
         }
+        // Selecting all of an element's children doesn't select the element itself.
+        // Text endpoints can coincide exactly with the first or last code unit.
+        // TODO: Account for visually equivalent positions after layout.
+        if node.is::<Text>() {
+            return matches!(
+                bp_position(node, 0, &range.start_container(), range.start_offset()),
+                Some(Ordering::Greater | Ordering::Equal)
+            ) && matches!(
+                bp_position(node, node.len(), &range.end_container(), range.end_offset()),
+                Some(Ordering::Less | Ordering::Equal)
+            );
+        }
+        range.contains(node)
     }
 
     /// <https://w3c.github.io/selection-api/#dom-selection-stringifier>
