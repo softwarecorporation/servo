@@ -5043,9 +5043,13 @@ impl VirtualMethods for Node {
         // including descendants. If we're in a shadow tree at this point then the
         // unbind operation happened further up in the tree and we should not
         // drain any ranges.
-        if !self.is_in_a_shadow_tree() && !self.ranges_is_empty() {
-            self.ranges()
-                .drain_to_parent(context.parent, context.index(), self);
+        if !self.ranges_is_empty() {
+            if self.is_in_a_shadow_tree() {
+                self.ranges().clear_associated_selection();
+            } else {
+                self.ranges()
+                    .drain_to_parent(context.parent, context.index(), self);
+            }
         }
 
         if self.owner_document().accessibility_active() {

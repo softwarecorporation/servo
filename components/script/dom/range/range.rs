@@ -197,7 +197,7 @@ impl Range {
         if self.start().node() != node {
             // The start container determines the range's root, including when
             // setting an end in a different tree collapses both endpoints there.
-            if let Some(selection) = self.associated_selection.get() && !selection.is_same_root(node) {
+            if let Some(selection) = self.associated_selection.get() && !selection.is_in_document(node) {
                 selection.clear_range();
             }
             if self.start().node() == self.end().node() {
@@ -1358,6 +1358,16 @@ impl WeakRangeVec {
     /// Whether that vector of ranges is empty.
     pub(crate) fn is_empty(&self) -> bool {
         self.cell.borrow().is_empty()
+    }
+
+    /// Removing a shadow host disconnects its selection, but a script holding
+    /// the Range must still see the original boundary points in the shadow tree.
+    pub(crate) fn clear_associated_selection(&self) {
+        self.cell.borrow_mut().update(|entry| {
+            if let Some(selection) = entry.root().unwrap().associated_selection.get() {
+                selection.clear_range();
+            }
+        });
     }
 
     /// Used for steps 2.1-2. when inserting a node.

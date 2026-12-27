@@ -130,8 +130,9 @@ impl Selection {
             );
     }
 
-    pub(crate) fn is_same_root(&self, node: &Node) -> bool {
-        &*node.GetRootNode(&GetRootNodeOptions::empty()) == self.document.upcast::<Node>()
+    // A selection belongs to the document, but its Range can be inside a shadow tree.
+    pub(crate) fn is_in_document(&self, node: &Node) -> bool {
+        node.is_connected() && &*node.owner_doc() == &*self.document
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#active-range>
@@ -263,7 +264,7 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
     /// <https://w3c.github.io/selection-api/#dom-selection-addrange>
     fn AddRange(&self, range: &Range) {
         // Step 1
-        if !self.is_same_root(&range.start_container()) {
+        if !self.is_in_document(&range.start_container()) {
             return;
         }
 
@@ -313,7 +314,7 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
                 return Err(Error::IndexSize(None));
             }
 
-            if !self.is_same_root(node) {
+            if !self.is_in_document(node) {
                 // Step 3
                 return Ok(());
             }
@@ -363,7 +364,7 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
     // TODO: When implementing actual selection UI, this may be the correct
     // method to call as the continue-selection action
     fn Extend(&self, cx: &mut JSContext, node: &Node, offset: u32) -> ErrorResult {
-        if !self.is_same_root(node) {
+        if !self.is_in_document(node) {
             // Step 1
             return Ok(());
         }
@@ -379,8 +380,9 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
                 return Err(Error::IndexSize(None));
             }
 
-            // Step 4
-            if !self.is_same_root(&range.start_container()) {
+            // A Range cannot span two different trees, even in one document.
+            let options = GetRootNodeOptions::empty();
+            if range.start_container().GetRootNode(&options) != node.GetRootNode(&options) {
                 // Step 5, and its following 8 and 9
                 self.set_range(&Range::new(cx, &self.document, node, offset, node, offset));
                 self.direction.set(Direction::Forwards);
@@ -438,12 +440,16 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
         }
 
         // Step 2
-        if !self.is_same_root(anchor_node) || !self.is_same_root(focus_node) {
+        if !self.is_in_document(anchor_node) {
             return Ok(());
         }
 
         // Steps 5-7
-        if bp_position(focus_node, focus_offset, anchor_node, anchor_offset) == Some(Ordering::Less) {
+        let Some(order) = bp_position(focus_node, focus_offset, anchor_node, anchor_offset) else {
+            // Boundary points in different roots have no DOM order.
+            return Ok(());
+        };
+        if order == Ordering::Less {
             self.set_range(&Range::new(
                 cx,
                 &self.document,
@@ -473,7 +479,7 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
             // w3c/selection-api#118
             return Err(Error::InvalidNodeType(None));
         }
-        if !self.is_same_root(node) {
+        if !self.is_in_document(node) {
             return Ok(());
         }
 
@@ -507,12 +513,13 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
     fn ContainsNode(&self, node: &Node, allow_partial_containment: bool) -> bool {
         // TODO: Spec requires a "visually equivalent to" check, which is
         // probably up to a layout query. This is therefore not a full implementation.
-        if !self.is_same_root(node) {
+        if !self.is_in_document(node) {
             return false;
         }
         if let Some(range) = self.range.get() {
             let start_node = &*range.start_container();
-            if !self.is_same_root(start_node) {
+            let options = GetRootNodeOptions::empty();
+            if start_node.GetRootNode(&options) != node.GetRootNode(&options) {
                 // node can't be contained in a range with a different root
                 return false;
             }
