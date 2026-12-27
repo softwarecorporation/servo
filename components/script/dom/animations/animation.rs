@@ -730,7 +730,12 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
                 }
                 self.hold.set(None);
             } else if let (Some(now), Some(time)) = (self.now(), current) {
-                self.resume_at(now, time);
+                if *rate == 0. {
+                    // A synchronous seek at zero rate preserves the resolved start time.
+                    self.hold.set(Some(time));
+                } else {
+                    self.resume_at(now, time);
+                }
             }
             self.schedule();
         } else {

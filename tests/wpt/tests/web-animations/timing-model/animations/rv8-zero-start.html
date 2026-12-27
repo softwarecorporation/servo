@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Direct zero playback rate preserves start time</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/web-animations/testcommon.js"></script>
+<body><script>
+promise_test(async t => {
+  const a = createDiv(t).animate(null, 100000);
+  await a.ready;
+  a.currentTime = 40000;
+  const start = a.startTime;
+  assert_not_equals(start, null);
+  a.playbackRate = 0;
+  assert_equals(a.startTime, start);
+  await waitForAnimationFrames(2);
+  assert_equals(a.startTime, start);
+  assert_time_equals_literal(a.currentTime, 40000);
+}, 'Setting playbackRate to zero holds current time without replacing start time');
+</script>
