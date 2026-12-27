@@ -1937,42 +1937,26 @@ impl CanvasState {
             return;
         }
 
-        // FIXME(nox): There are many arithmetic operations here that can
-        // overflow or underflow, this should probably be audited.
-
-        let imagedata_size = Size2D::new(imagedata.Width(), imagedata.Height());
-        if imagedata_size.area() == 0 {
-            return;
-        }
-
-        // Step 1.
-        // Done later.
-
         // Step 2.
         // TODO: throw InvalidState if buffer is detached.
 
-        // Steps 3-6.
-        let (src_origin, src_size) = adjust_size_sign(
-            Point2D::new(dirty_x, dirty_y),
-            Size2D::new(dirty_width, dirty_height),
-        );
-        let src_rect = match pixels::clip(src_origin, src_size.to_u32(), imagedata_size.to_u32()) {
-            Some(rect) => rect,
-            None => return,
+        // Steps 3-6. Clip in source coordinates so both rectangles lose the same pixels.
+        let start = Point2D::new(i64::from(dirty_x), i64::from(dirty_y));
+        let end = start + vec2(i64::from(dirty_width), i64::from(dirty_height));
+        let offset = vec2(i64::from(dx), i64::from(dy));
+        let canvas = Rect::from_size(canvas_size.to_i64()).translate(-offset);
+        let Some(src_rect) = Rect::from_points([start, end])
+            .intersection(&Rect::from_size(imagedata.get_size().to_i64()))
+            .and_then(|rect| rect.intersection(&canvas))
+        else {
+            return;
         };
-        let (dst_origin, _) = adjust_size_sign(
-            Point2D::new(dirty_x.saturating_add(dx), dirty_y.saturating_add(dy)),
-            Size2D::new(dirty_width, dirty_height),
-        );
-        // By clipping to the canvas surface, we avoid sending any pixel
-        // that would fall outside it.
-        let dst_rect = match pixels::clip(dst_origin, src_rect.size, canvas_size) {
-            Some(rect) => rect,
-            None => return,
-        };
+        let dst_rect = src_rect.translate(offset).to_u32();
 
         // Step 7.
-        let snapshot = imagedata.get_snapshot_rect(Rect::new(src_rect.origin, dst_rect.size));
+        let Some(snapshot) = imagedata.get_snapshot_rect(src_rect.to_u32()) else {
+            return;
+        };
         // Flushing is not required for correctness, but optimization heuristics for heavy command.
         self.send_canvas_command_immediate(CanvasCommand::PutImageData(
             dst_rect,

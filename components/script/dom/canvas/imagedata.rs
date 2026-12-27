@@ -192,18 +192,20 @@ impl ImageData {
             .copy_rows(start, stride, rows)
     }
 
-    pub(crate) fn get_snapshot_rect(&self, rect: Rect<u32>) -> Snapshot {
+    pub(crate) fn get_snapshot_rect(&self, rect: Rect<u32>) -> Option<Snapshot> {
         if rect == Rect::from_size(self.get_size()) {
-            return self.get_snapshot();
+            return Some(self.get_snapshot());
         }
-        Snapshot::from_vec(
+        let mut snapshot = Snapshot::from_vec(
             rect.size,
             SnapshotPixelFormat::RGBA,
             SnapshotAlphaMode::Transparent {
                 premultiplied: false,
             },
-            pixels::rgba8_get_rect(&self.to_vec(), self.get_size(), rect).into_owned(),
-        )
+            vec![0; rect.size.width as usize * rect.size.height as usize * 4],
+        );
+        self.copy_rect_into(rect, &mut snapshot, Rect::from_size(rect.size))?;
+        Some(snapshot)
     }
 
     pub(crate) fn get_snapshot(&self) -> Snapshot {
