@@ -7,6 +7,7 @@ use html5ever::{local_name, ns};
 use js::context::JSContext;
 use script_bindings::cell::DomRefCell;
 use servo_url::ServoUrl;
+use url::Position;
 
 use crate::dom::bindings::conversions::DerivedFrom;
 use crate::dom::bindings::inheritance::Castable;
@@ -233,6 +234,13 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable + NodeTraits> Hyperli
             // Step 2. If this's url is null, return the empty string.
             None => "".to_owned(),
             // Step 3. Return the serialization of this's url's origin.
+            // Without userinfo, the canonical tuple origin is the prefix before the path.
+            Some(ref url)
+                if matches!(url.scheme(), "ftp" | "http" | "https" | "ws" | "wss") &&
+                    url[Position::BeforeUsername..Position::BeforeHost].is_empty() =>
+            {
+                url[..Position::BeforePath].to_owned()
+            },
             Some(ref url) => url.origin().ascii_serialization(),
         })
     }

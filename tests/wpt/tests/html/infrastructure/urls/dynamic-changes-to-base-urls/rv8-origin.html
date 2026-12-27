@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Connected hyperlinks resolve their origin against the current base URL</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/links.html#dom-hyperlink-origin">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<base href="https://example.test/">
+<a href="child?q=@#fragment">Link</a>
+<map name="links"><area href="child?q=@#fragment" alt="Link"></map>
+<script>
+const base = document.querySelector('base');
+for (const link of document.querySelectorAll('a, area')) {
+  test(() => {
+    base.href = 'https://BÜCHER.test:443/one/';
+    assert_equals(link.origin, 'https://xn--bcher-kva.test');
+    base.href = 'http://[2001:db8::1]:8080/two/';
+    assert_equals(link.origin, 'http://[2001:db8::1]:8080');
+    assert_equals(link.getAttribute('href'), 'child?q=@#fragment');
+    link.username = 'reader';
+    assert_equals(link.origin, 'http://[2001:db8::1]:8080');
+    link.port = '80';
+    assert_equals(link.origin, 'http://[2001:db8::1]');
+  }, `${link.localName}.origin follows base changes and omits user information`);
+}
+</script>
