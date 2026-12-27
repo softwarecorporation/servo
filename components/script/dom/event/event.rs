@@ -400,6 +400,7 @@ impl Event {
 
             // Step 6.8. Let parent be the result of invoking target’s get the parent with event.
             let mut parent_or_none = target.get_the_parent(self);
+            let mut crosses_tree = slottable.is_some() || target.is::<ShadowRoot>();
             let mut done = false;
 
             // Step 6.9. While parent is non-null:
@@ -446,14 +447,16 @@ impl Event {
                 // touchTarget against parent to touchTargets.
                 // TODO
 
-                // Non-node parents (Window and IndexedDB targets) never cross a shadow boundary.
-                let keep_target = parent.downcast::<Node>().is_none_or(|parent| {
-                    target.downcast::<Node>().is_some_and(|target| {
-                        target
-                            .GetRootNode(&GetRootNodeOptions::empty())
-                            .is_shadow_including_inclusive_ancestor_of(parent)
-                    })
-                });
+                // The previous invocation target is in scope after retargeting. Its ordinary
+                // parent has the same root. Only slot and shadow-host edges need a new check.
+                let keep_target = !crosses_tree ||
+                    parent.downcast::<Node>().is_none_or(|parent| {
+                        target.downcast::<Node>().is_some_and(|target| {
+                            target
+                                .GetRootNode(&GetRootNodeOptions::empty())
+                                .is_shadow_including_inclusive_ancestor_of(parent)
+                        })
+                    });
                 if keep_target {
                     // Step 6.9.6.1. If isActivationEvent is true, event’s bubbles attribute is true, activationTarget
                     // is null, and parent has activation behavior, then set activationTarget to parent.
@@ -509,6 +512,7 @@ impl Event {
                 // Step 6.9.9. If parent is non-null, then set parent to the result of invoking parent’s
                 // get the parent with event
                 if !done {
+                    crosses_tree = slottable.is_some() || parent.is::<ShadowRoot>();
                     parent_or_none = parent.get_the_parent(self);
                 } else {
                     parent_or_none = None;
