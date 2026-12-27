@@ -4388,6 +4388,13 @@ class CGPerSignatureCall(CGThing):
 
     def wrap_return_value(self) -> str:
         if (self.returnType and not self.returnType.nullable() and self.returnType.isSequence()
+                and not self.returnType.inner.nullable() and self.returnType.inner.isPrimitive()
+                and self.returnType.inner.tag() == IDLType.Tags.unrestricted_double):
+            return ("let rval = MutableHandleValue::from_raw(args.rval());\n"
+                    "if !js::v8_glue::try_return_doubles(rval, &result) {\n"
+                    "    result.to_jsval(cx.raw_cx(), rval);\n"
+                    "}\nreturn true;")
+        if (self.returnType and not self.returnType.nullable() and self.returnType.isSequence()
                 and not self.returnType.inner.nullable() and self.returnType.inner.isUSVString()):
             return ("js::v8_glue::set_sequence(MutableHandleValue::from_raw(args.rval()), result.into_iter(), |item, slot| {\n"
                     "    js::v8_glue::set_string(MutableHandleValue::from_raw(&raw mut *slot), item.0);\n"

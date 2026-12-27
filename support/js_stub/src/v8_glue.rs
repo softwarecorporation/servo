@@ -1544,6 +1544,22 @@ fn local_result<'s>(
     })
 }
 
+/// Primitive numbers need neither a temporary JSVal nor a nested return slot.
+pub fn try_return_doubles(mut rval: jsapi::MutableHandleValue, items: &[f64]) -> bool {
+    if !isolate_ready() || !is_return_slot(rval) {
+        return false;
+    }
+    rval.set(with_scope(|scope| {
+        let mut elements = Vec::with_capacity(items.len());
+        for &item in items {
+            elements.push(v8::Number::new(scope, item).into());
+        }
+        let array = v8::Array::new_with_elements(scope, &elements);
+        jsapi::JSVal::from_object(store_return_object(scope, array.into()))
+    }));
+    true
+}
+
 /// Accept owned binding results as well as borrowed sequence members.
 pub fn set_sequence<T>(
     mut rval: jsapi::MutableHandleValue,
