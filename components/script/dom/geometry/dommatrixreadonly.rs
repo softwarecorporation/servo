@@ -1217,6 +1217,14 @@ pub(crate) fn dommatrixinit_to_matrix(dict: &DOMMatrixInit) -> Fallible<(bool, T
 
 #[inline]
 fn normalize_point(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    // A finite axis can have an unrepresentable length. Scale before squaring
+    // so that even a subnormal axis has a component of magnitude one.
+    let scale = x.abs().max(y.abs()).max(z.abs());
+    let (x, y, z) = if scale > 0.0 && scale.is_finite() {
+        (x / scale, y / scale, z / scale)
+    } else {
+        (x, y, z)
+    };
     let len = (x * x + y * y + z * z).sqrt();
     if len == 0.0 {
         (0.0, 0.0, 0.0)
