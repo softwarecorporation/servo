@@ -305,7 +305,13 @@ fn start_element<S: Serializer>(element: &Element, serializer: &mut S) -> io::Re
 
     // Collect all the "normal" attributes
     attributes.extend(element.attrs().borrow().iter().map(|attr| {
-        let qname = QualName::new(None, attr.namespace().clone(), attr.local_name().clone());
+        // html5ever supplies canonical prefixes only for these three namespaces.
+        let qname = match *attr.namespace() {
+            ns!(xml) | ns!(xmlns) | ns!(xlink) => {
+                QualName::new(None, attr.namespace().clone(), attr.local_name().clone())
+            },
+            _ => QualName::new(None, ns!(), attr.name().clone()),
+        };
         let value = attr.value().clone();
         (qname, value)
     }));
