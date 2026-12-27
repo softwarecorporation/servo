@@ -3545,6 +3545,74 @@ impl Node {
         self.collect_text_contents(true)
     }
 
+    /// The range handles partial strings and keeps both endpoints rooted. Like
+    /// collect_text_contents, this walk must not run script or mutate the tree.
+    pub(crate) fn append_contained_text(
+        &self,
+        start_offset: u32,
+        end: &Node,
+        end_offset: u32,
+        include: impl Fn(&Node) -> bool,
+        buffer: &mut TextBuffer,
+    ) {
+        fn past_subtree(mut node: &Node) -> Option<&Node> {
+            loop {
+                if let Some(next) = node.next_sibling.if_is_some(|n| n) {
+                    return Some(next);
+                }
+                node = node.parent_node.if_is_some(|n| n)?;
+            }
+        }
+
+        fn after(node: &Node, offset: u32) -> Option<&Node> {
+            let count = node.children_count();
+            if offset >= count {
+                return past_subtree(node);
+            }
+            if offset < count / 2 {
+                let mut child = node.first_child.if_is_some(|n| n)?;
+                for _ in 0..offset {
+                    child = child.next_sibling.if_is_some(|n| n)?;
+                }
+                Some(child)
+            } else {
+                let mut child = node.last_child.if_is_some(|n| n)?;
+                for _ in offset + 1..count {
+                    child = child.prev_sibling.if_is_some(|n| n)?;
+                }
+                Some(child)
+            }
+        }
+
+        let mut next = after(self, start_offset);
+        let stop = if end.is::<Text>() {
+            Some(end)
+        } else if self == end &&
+            end_offset - start_offset < end.children_count().saturating_sub(end_offset)
+        {
+            // For a short selection, continue from the start instead of seeking twice.
+            let mut sibling = next;
+            for _ in start_offset..end_offset {
+                sibling = sibling.and_then(|node| node.next_sibling.if_is_some(|n| n));
+            }
+            sibling
+        } else {
+            after(end, end_offset)
+        };
+        while let Some(node) = next {
+            if Some(node) == stop {
+                break;
+            }
+            if let Some(text) = node.downcast::<Text>() && include(node) {
+                text.upcast::<CharacterData>().append_to(buffer);
+            }
+            next = node
+                .first_child
+                .if_is_some(|n| n)
+                .or_else(|| past_subtree(node));
+        }
+    }
+
     fn collect_text_contents(&self, descendants: bool) -> DOMString {
         enum Content<'a> {
             Empty,

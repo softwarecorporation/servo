@@ -1308,6 +1308,9 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
 impl Range {
     /// DOM Range includes all text; Selection may exclude individual text nodes.
     pub(crate) fn text_for_nodes(&self, include: impl Fn(&Node) -> bool) -> DOMString {
+        if self.collapsed() {
+            return DOMString::new();
+        }
         let start = self.start_container();
         let end = self.end_container();
         let mut text = TextBuffer::default();
@@ -1325,11 +1328,13 @@ impl Range {
                 text.append_substring(data.SubstringData(from, data.Length() - from).unwrap());
             }
         }
-        for child in self.contained_subtrees(|node| node.is::<Text>()) {
-            if include(&child) {
-                child.downcast::<CharacterData>().unwrap().append_to(&mut text);
-            }
-        }
+        start.append_contained_text(
+            self.start_offset(),
+            &end,
+            self.end_offset(),
+            &include,
+            &mut text,
+        );
         if let Some(last) = end.downcast::<Text>() && include(&end) {
             let data = last.upcast::<CharacterData>();
             text.append_substring(data.SubstringData(0, self.end_offset()).unwrap());
