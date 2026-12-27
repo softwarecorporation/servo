@@ -4584,7 +4584,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
             // Step 1.
             None => false,
             // Step 2-6.
-            Some(node) => is_equal_node(self, node),
+            Some(node) => self == node || is_equal_node(self, node),
         }
     }
 
