@@ -35,6 +35,7 @@ use crate::links::{LinkRelations, follow_hyperlink};
 
 #[derive(Debug, PartialEq)]
 pub enum Area {
+    Default,
     Circle {
         left: f32,
         top: f32,
@@ -190,6 +191,7 @@ impl Area {
 
     pub fn hit_test(&self, p: &Point2D<f32>) -> bool {
         match *self {
+            Area::Default => true,
             Area::Circle { left, top, radius } => {
                 (p.x - left) * (p.x - left) + (p.y - top) * (p.y - top) - radius * radius <= 0.0
             },
@@ -225,36 +227,6 @@ impl Area {
                     }
                 }
                 inside
-            },
-        }
-    }
-
-    pub(crate) fn absolute_coords(&self, p: Point2D<f32>) -> Area {
-        match *self {
-            Area::Rectangle {
-                top_left,
-                bottom_right,
-            } => Area::Rectangle {
-                top_left: (top_left.0 + p.x, top_left.1 + p.y),
-                bottom_right: (bottom_right.0 + p.x, bottom_right.1 + p.y),
-            },
-            Area::Circle { left, top, radius } => Area::Circle {
-                left: (left + p.x),
-                top: (top + p.y),
-                radius,
-            },
-            Area::Polygon { ref points } => {
-                //                let new_points = Vec::new();
-                let iter = points
-                    .iter()
-                    .enumerate()
-                    .map(|(index, point)| match index % 2 {
-                        0 => point + p.x,
-                        _ => point + p.y,
-                    });
-                Area::Polygon {
-                    points: iter.collect::<Vec<_>>(),
-                }
             },
         }
     }
@@ -305,11 +277,10 @@ impl HTMLAreaElement {
         let shp: Shape = match_ignore_ascii_case! { &*shape.str(),
            "circle" => Shape::Circle,
            "circ" => Shape::Circle,
-           "rectangle" => Shape::Rectangle,
-           "rect" => Shape::Rectangle,
-           "polygon" => Shape::Rectangle,
+           "default" => return Some(Area::Default),
+           "polygon" => Shape::Polygon,
            "poly" => Shape::Polygon,
-           _ => return None,
+           _ => Shape::Rectangle,
         };
         if elem.has_attribute(&"coords".into()) {
             let attribute = elem.get_string_attribute(&"coords".into());

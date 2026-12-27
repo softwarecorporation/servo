@@ -151,6 +151,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::history::History;
 use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
+use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::idbfactory::IDBFactory;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::location::Location;
@@ -3303,8 +3304,15 @@ impl Window {
         // SAFETY: This is safe because `Window::query_elements_from_point` has ensured that
         // layout has run and any OpaqueNodes that no longer refer to real nodes are gone.
         let address = UntrustedNodeAddress(result.node.0 as *const c_void);
+        let node = unsafe { from_untrusted_node_address(address) };
+        // Resolve the map before dispatch so listeners and activation share the same target.
+        let node = node
+            .downcast::<HTMLImageElement>()
+            .and_then(|image| image.area_at(result.point_in_target.cast_unit()))
+            .map(DomRoot::upcast::<Node>)
+            .unwrap_or(node);
         Some(HitTestResult {
-            node: unsafe { from_untrusted_node_address(address) },
+            node,
             cursor: result.cursor,
             point_in_node: result.point_in_target,
             point_in_frame,

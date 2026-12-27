@@ -26,7 +26,6 @@ use net_traits::request::{CorsSettings, Destination, Initiator, RequestId};
 use net_traits::{
     FetchMetadata, FetchResponseMsg, NetworkError, ReferrerPolicy, ResourceFetchTiming,
 };
-use num_traits::ToPrimitive;
 use pixels::{CorsStatus, ImageMetadata, Snapshot};
 use regex::Regex;
 use script_bindings::cell::{DomRefCell, RefMut};
@@ -40,11 +39,7 @@ use url::Url;
 
 use crate::css::parser_context_for_anonymous_content;
 use crate::document_loader::{LoadBlocker, LoadType};
-use crate::dom::activation::Activatable;
-use crate::dom::bindings::codegen::Bindings::DOMRectBinding::DOMRect_Binding::DOMRectMethods;
-use crate::dom::bindings::codegen::Bindings::ElementBinding::Element_Binding::ElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLImageElementBinding::HTMLImageElementMethods;
-use crate::dom::bindings::codegen::Bindings::MouseEventBinding::MouseEventMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, Fallible};
@@ -64,7 +59,7 @@ use crate::dom::element::{
 use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::html::htmlareaelement::HTMLAreaElement;
+use crate::dom::html::htmlareaelement::{Area, HTMLAreaElement};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
 use crate::dom::html::htmlmapelement::HTMLMapElement;
@@ -72,7 +67,6 @@ use crate::dom::html::htmlpictureelement::HTMLPictureElement;
 use crate::dom::html::htmlsourceelement::HTMLSourceElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::medialist::MediaList;
-use crate::dom::mouseevent::MouseEvent;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{BindContext, MoveContext, Node, NodeDamage, NodeTraits, UnbindContext};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
@@ -1532,7 +1526,21 @@ impl HTMLImageElement {
         image
     }
 
-    pub(crate) fn areas(&self) -> Option<Vec<DomRoot<HTMLAreaElement>>> {
+    pub(crate) fn area_at(&self, point: Point2D<f32>) -> Option<DomRoot<HTMLAreaElement>> {
+        let mut fallback = None;
+        for element in self.areas()? {
+            match element.get_shape_from_coords() {
+                Some(Area::Default) => {
+                    fallback.get_or_insert(element);
+                },
+                Some(shape) if shape.hit_test(&point) => return Some(element),
+                _ => {},
+            }
+        }
+        fallback
+    }
+
+    fn areas(&self) -> Option<Vec<DomRoot<HTMLAreaElement>>> {
         let elem = self.upcast::<Element>();
         let value = elem.get_attribute_string_value(&local_name!("usemap"))?;
 
@@ -2128,42 +2136,6 @@ impl VirtualMethods for HTMLImageElement {
             let Some(owner) = self.svg_owner.get()
         {
             owner.upcast::<EventTarget>().fire_event(cx, name);
-            return;
-        }
-        if name != atom!("click") {
-            return;
-        }
-
-        let area_elements = self.areas();
-        let elements = match area_elements {
-            Some(x) => x,
-            None => return,
-        };
-
-        // Fetch click coordinates
-        let mouse_event = match event.downcast::<MouseEvent>() {
-            Some(x) => x,
-            None => return,
-        };
-
-        let point = Point2D::new(
-            mouse_event.ClientX().to_f32().unwrap(),
-            mouse_event.ClientY().to_f32().unwrap(),
-        );
-        let bcr = self.upcast::<Element>().GetBoundingClientRect(cx);
-        let bcr_p = Point2D::new(bcr.X() as f32, bcr.Y() as f32);
-
-        // Walk HTMLAreaElements
-        for element in elements {
-            let shape = element.get_shape_from_coords();
-            let shp = match shape {
-                Some(x) => x.absolute_coords(bcr_p),
-                None => return,
-            };
-            if shp.hit_test(&point) {
-                element.activation_behavior(cx, event, self.upcast());
-                return;
-            }
         }
     }
 
