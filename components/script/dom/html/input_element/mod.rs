@@ -2610,14 +2610,19 @@ impl VirtualMethods for HTMLInputElement {
                     self.edit_temporal(cx, kind, keyevent);
                 } else {
                     // Release the borrow before implicit submission can run script.
-                    let action = self.textinput.borrow_mut().handle_keydown(keyevent);
+                    let action = self
+                        .textinput
+                        .borrow_mut()
+                        .handle_keydown(keyevent, self.is_mutable());
                     self.handle_key_reaction(cx, action, event);
                 }
             }
         } else if (event.type_() == atom!("compositionstart") ||
             event.type_() == atom!("compositionupdate") ||
             event.type_() == atom!("compositionend")) &&
-            self.input_type().is_textual_or_password() && self.temporal_kind().is_none()
+            self.input_type().is_textual_or_password() &&
+            self.temporal_kind().is_none() &&
+            self.is_mutable()
         {
             if let Some(compositionevent) = event.downcast::<CompositionEvent>() {
                 if event.type_() == atom!("compositionend") {
@@ -2643,7 +2648,7 @@ impl VirtualMethods for HTMLInputElement {
                 event.mark_as_handled();
             }
         } else if let Some(clipboard_event) = event.downcast::<ClipboardEvent>() &&
-            self.temporal_kind().is_none()
+            self.temporal_kind().is_none() && (self.is_mutable() || event.Type() == "copy")
         {
             let reaction = self
                 .textinput

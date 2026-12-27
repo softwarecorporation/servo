@@ -753,10 +753,34 @@ impl<T: ClipboardProvider> TextInput<T> {
     }
 
     /// Process a given `KeyboardEvent` and return an action for the caller to execute.
-    pub(crate) fn handle_keydown(&mut self, event: &KeyboardEvent) -> KeyReaction {
+    pub(crate) fn handle_keydown(&mut self, event: &KeyboardEvent, mutable: bool) -> KeyReaction {
         let key = event.key();
         let mods = event.modifiers();
+        if !mutable {
+            // Keep selection and single-line submission, but never fall through to
+            // character insertion or report a copy as a value change.
+            match &key {
+                Key::Named(
+                    NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::ArrowUp |
+                    NamedKey::ArrowDown | NamedKey::Home | NamedKey::End |
+                    NamedKey::PageUp | NamedKey::PageDown,
+                ) => {},
+                Key::Named(NamedKey::Enter) if matches!(self.mode, Lines::Single) => {},
+                Key::Character(c) if mods == CMD_OR_CONTROL && c.eq_ignore_ascii_case("a") => {},
+                Key::Character(c) if mods == CMD_OR_CONTROL && c.eq_ignore_ascii_case("c") => {
+                    self.copy_selection();
+                    return KeyReaction::Nothing;
+                },
+                _ => return KeyReaction::Nothing,
+            }
+        }
         self.handle_keydown_aux(key, mods, cfg!(target_os = "macos"))
+    }
+
+    fn copy_selection(&mut self) {
+        if let Some(text) = self.get_selection_text() {
+            self.clipboard_provider.set_text(text);
+        }
     }
 
     // This function exists for easy unit testing.
@@ -818,9 +842,7 @@ impl<T: ClipboardProvider> TextInput<T> {
             })
             .shortcut(CMD_OR_CONTROL, 'C', || {
                 // TODO(stevennovaryo): we should not provide text to clipboard for type=password
-                if let Some(text) = self.get_selection_text() {
-                    self.clipboard_provider.set_text(text);
-                }
+                self.copy_selection();
                 KeyReaction::DispatchInput(None, IsComposing::NotComposing, InputType::Nothing)
             })
             .shortcut(CMD_OR_CONTROL, 'V', || {
@@ -1245,12 +1267,8 @@ impl<T: ClipboardProvider> TextInput<T> {
         match_domstring_ascii!(event_type,
             "copy" => {
                 // These steps are from <https://www.w3.org/TR/clipboard-apis/#copy-action>:
-                let selection = self.get_selection_text();
-
                 // Step 3.1 Copy the selected contents, if any, to the clipboard
-                if let Some(text) = selection {
-                    self.clipboard_provider.set_text(text);
-                }
+                self.copy_selection();
 
                 // Step 3.2 Fire a clipboard event named clipboardchange
                 ClipboardEventReaction::new(ClipboardEventFlags::FireClipboardChangedEvent)
