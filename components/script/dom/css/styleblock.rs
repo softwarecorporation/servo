@@ -65,7 +65,7 @@ impl StyleBlock {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#update-a-style-block>
-    fn update_a_style_block(&self, cx: &mut JSContext, element: &Element) {
+    pub(crate) fn update_a_style_block(&self, cx: &mut JSContext, element: &Element) {
         if self.in_stack_of_open_elements.get() {
             return;
         }

@@ -374,14 +374,16 @@ impl CharacterData {
         // Capture before notifying the parent: a nested edit must break sharing.
         let version = node.inclusive_descendants_version();
 
-        // If this is a Text node, we might need to re-parse (say, if our parent
-        // is a <style> element.) We don't need to if this is a Comment or
-        // ProcessingInstruction.
-        if self.is::<Text>()
-            && let Some(parent_node) = node.GetParentNode()
-        {
-            let mutation = ChildrenMutation::ChangeText;
-            vtable_for(&parent_node).children_changed(cx, &mutation);
+        if let Some(parent) = node.GetParentNode() {
+            if self.is::<Text>() {
+                vtable_for(&parent).children_changed(cx, &ChildrenMutation::ChangeText);
+            } else if let Some(element) = parent.downcast::<Element>()
+                && let Some(block) = element.style_block()
+            {
+                // Direct comment and processing instruction edits replace the
+                // sheet even though they do not change the CSS text.
+                block.update_a_style_block(cx, element);
+            }
         }
         version
     }
