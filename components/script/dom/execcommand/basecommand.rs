@@ -31,6 +31,7 @@ use crate::dom::execcommand::commands::fontsize::{
     execute_fontsize_command, font_size_loosely_equivalent, value_for_fontsize_command,
 };
 use crate::dom::execcommand::commands::forwarddelete::execute_forward_delete_command;
+use crate::dom::execcommand::commands::insertlinebreak::execute_insert_line_break_command;
 use crate::dom::execcommand::commands::insertparagraph::execute_insert_paragraph_command;
 use crate::dom::execcommand::commands::inserttext::execute_insert_text_command;
 use crate::dom::execcommand::commands::italic::execute_italic_command;
@@ -639,7 +640,6 @@ impl CommandName {
                 CommandName::FormatBlock |
                 CommandName::ForwardDelete |
                 CommandName::InsertHtml |
-                CommandName::InsertLineBreak |
                 CommandName::InsertParagraph |
                 CommandName::InsertText |
                 CommandName::Paste |
@@ -682,7 +682,7 @@ impl CommandName {
         selection: &Selection,
         value: DOMString,
     ) -> bool {
-        if matches!(self, Self::Delete | Self::ForwardDelete | Self::InsertText) &&
+        if matches!(self, Self::Delete | Self::ForwardDelete | Self::InsertText | Self::InsertLineBreak) &&
             document.may_have_inert_subtrees()
         {
             // An inert anchor cannot initiate an edit. An inert focus leaves
@@ -719,6 +719,9 @@ impl CommandName {
             CommandName::FontName => execute_fontname_command(cx, document, selection, value),
             CommandName::FontSize => execute_fontsize_command(cx, document, selection, value),
             CommandName::ForwardDelete => execute_forward_delete_command(cx, document, selection),
+            CommandName::InsertLineBreak => {
+                execute_insert_line_break_command(cx, document, selection)
+            },
             CommandName::InsertParagraph => {
                 execute_insert_paragraph_command(cx, document, selection)
             },

@@ -1,0 +1,40 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Shift+Enter in a rich editing host</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/resources/testdriver.js"></script>
+<script src="/resources/testdriver-vendor.js"></script>
+<script src="/resources/testdriver-actions.js"></script>
+<body>
+<script>
+for (const [tag, start, end, cancel, expected, typed] of [
+  ['div', 4, 4, false, 'abcd<br><br>', 'abcd<br>x'],
+  ['p', 1, 3, false, 'a<br>d', 'a<br>xd'],
+  ['p', 1, 3, true, 'abcd', 'axd'],
+]) {
+  promise_test(async t => {
+    const host = document.body.appendChild(document.createElement(tag));
+    t.add_cleanup(() => host.remove());
+    host.contentEditable = 'true';
+    host.textContent = 'abcd';
+    host.focus();
+    getSelection().setBaseAndExtent(host.firstChild, start, host.firstChild, end);
+    const edits = [];
+    for (const type of ['beforeinput', 'input']) {
+      host.addEventListener(type, e => {
+        edits.push([type, e.inputType, e.data, e.isTrusted].join(':'));
+        if (cancel && e.inputType === 'insertLineBreak') e.preventDefault();
+      });
+    }
+    await new test_driver.Actions().keyDown('\uE008').keyDown('\uE006')
+      .keyUp('\uE006').keyUp('\uE008').send();
+    const before = 'beforeinput:insertLineBreak::true';
+    assert_array_equals(edits, cancel ? [before] : [before, 'input:insertLineBreak::true']);
+    assert_equals(host.innerHTML, expected);
+    assert_equals(getSelection().isCollapsed, !cancel);
+    await test_driver.send_keys(host, 'x');
+    assert_equals(host.innerHTML, typed);
+  }, `Shift+Enter in ${tag} at ${start}-${end}, cancel beforeinput: ${cancel}`);
+}
+</script>

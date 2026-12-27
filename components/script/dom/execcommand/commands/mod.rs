@@ -10,6 +10,7 @@ pub(crate) mod delete;
 pub(crate) mod fontname;
 pub(crate) mod fontsize;
 pub(crate) mod forwarddelete;
+pub(crate) mod insertlinebreak;
 pub(crate) mod insertparagraph;
 pub(crate) mod inserttext;
 pub(crate) mod italic;

@@ -74,6 +74,7 @@ use crate::dom::node::{self, Node, NodeTraits};
 use crate::dom::pointerevent::{PointerEvent, PointerId};
 use crate::dom::scrolling_box::{ScrollAxisState, ScrollRequirement, ScrollingBoxAxis};
 use crate::dom::selection::Selection;
+use crate::dom::text::Text;
 use crate::dom::types::{
     ClipboardEvent, CompositionEvent, DataTransfer, Element, Event, EventTarget, GlobalScope,
     HTMLAnchorElement, HTMLElement, HTMLLabelElement, MouseEvent, Touch, TouchEvent, TouchList,
@@ -1563,6 +1564,10 @@ impl DocumentEventHandler {
                 Self::editing_key(&keyboard_event.event.key, keyboard_event.event.modifiers)
                     .and_then(|(command, text)| {
                         self.contenteditable_typing_host(target)
+                            .filter(|host| {
+                                command != CommandName::InsertLineBreak ||
+                                    !host.is_in_plaintext_only_state()
+                            })
                             .map(|host| (host, command, text))
                     })
             } else {
@@ -1630,9 +1635,10 @@ impl DocumentEventHandler {
         match key {
             Key::Named(NamedKey::Backspace) => Some((CommandName::Delete, None)),
             Key::Named(NamedKey::Delete) => Some((CommandName::ForwardDelete, None)),
-            Key::Named(NamedKey::Enter) if !modifiers.contains(Modifiers::SHIFT) => {
-                Some((CommandName::InsertParagraph, None))
+            Key::Named(NamedKey::Enter) if modifiers.contains(Modifiers::SHIFT) => {
+                Some((CommandName::InsertLineBreak, None))
             },
+            Key::Named(NamedKey::Enter) => Some((CommandName::InsertParagraph, None)),
             Key::Character(text) if !text.is_empty() && !text.chars().any(char::is_control) => {
                 Some((CommandName::InsertText, Some(text.as_str())))
             },
@@ -1670,8 +1676,11 @@ impl DocumentEventHandler {
         cx: &mut JSContext,
         target: &EventTarget,
         host: &Node,
+        command: CommandName,
     ) -> Option<DomRoot<Selection>> {
-        if self.contenteditable_typing_host(target).as_deref() != Some(host) {
+        if self.contenteditable_typing_host(target).as_deref() != Some(host) ||
+            (command == CommandName::InsertLineBreak && host.is_in_plaintext_only_state())
+        {
             return None;
         }
         let selection = self.window.Document().GetSelection(cx)?;
@@ -1692,7 +1701,7 @@ impl DocumentEventHandler {
         command: CommandName,
         text: Option<&str>,
     ) -> InputEventResult {
-        if self.typing_selection(cx, target, host).is_none() {
+        if self.typing_selection(cx, target, host, command).is_none() {
             return InputEventResult::default();
         }
         let text = text.map(DOMString::from);
@@ -1716,7 +1725,7 @@ impl DocumentEventHandler {
             return InputEventResult::Consumed | InputEventResult::DefaultPrevented;
         }
         // beforeinput may move focus or selection, detach the host, or change editability.
-        let Some(selection) = self.typing_selection(cx, target, host) else {
+        let Some(selection) = self.typing_selection(cx, target, host, command) else {
             return InputEventResult::Consumed;
         };
         let version = host.inclusive_descendants_version();
@@ -1724,6 +1733,14 @@ impl DocumentEventHandler {
             host.inclusive_descendants_version() == version
         {
             return InputEventResult::Consumed;
+        }
+        // Typed breaks resume in the following text run; execCommand keeps the parent boundary.
+        if command == CommandName::InsertLineBreak &&
+            let Some(range) = selection.active_range() &&
+            let Some(next) = range.start_container().children().nth(range.start_offset() as usize) &&
+            next.is::<Text>() && !next.is_empty() && next.same_editing_host(host)
+        {
+            selection.collapse_current_range(&next, 0);
         }
         let input = DOMInputEvent::new(
             cx,
