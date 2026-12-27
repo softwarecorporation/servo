@@ -3666,13 +3666,16 @@ impl Node {
             shadow_roots,
             |serializer, data| {
                 let Some(units) = data.unpaired_units() else {
-                    // No HTML escaping is needed in any text context for this run.
                     if data.is::<Text>() {
                         let text = data.data();
-                        if !text.contains(['&', '<', '>', '\u{a0}']) {
-                            serializer.writer.extend_from_slice(text.as_bytes());
-                            return Ok(true);
+                        // The prefix is literal in every context. Let html5ever decide
+                        // whether to escape the suffix based on the parent element.
+                        let end = text.find(['&', '<', '>', '\u{a0}']).unwrap_or(text.len());
+                        serializer.writer.extend_from_slice(&text.as_bytes()[..end]);
+                        if end < text.len() {
+                            serializer.write_text(&text[end..])?;
                         }
+                        return Ok(true);
                     }
                     return Ok(false);
                 };
