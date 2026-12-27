@@ -1,0 +1,16 @@
+<!doctype html>
+<title>Table background follows bgcolor mutations</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/rendering.html#tables-2">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<table bgcolor="red"></table>
+<script>
+test(() => {
+  const table = document.querySelector('table');
+  assert_equals(getComputedStyle(table).backgroundColor, 'rgb(255, 0, 0)');
+  table.setAttribute('bgcolor', 'green');
+  assert_equals(getComputedStyle(table).backgroundColor, 'rgb(0, 128, 0)');
+  table.removeAttribute('bgcolor');
+  assert_equals(getComputedStyle(table).backgroundColor, 'rgba(0, 0, 0, 0)');
+}, 'Changing and removing bgcolor updates the table background');
+</script>
