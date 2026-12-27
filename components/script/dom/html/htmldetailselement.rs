@@ -164,6 +164,29 @@ impl HTMLDetailsElement {
         self.SetOpen(cx, !self.Open());
     }
 
+    /// The details portion of <https://html.spec.whatwg.org/multipage/#ancestor-revealing-algorithm>.
+    pub(crate) fn reveal_ancestors(cx: &mut JSContext, target: &Node) {
+        if !target.is_in_flat_tree() {
+            return;
+        }
+
+        // Only the second UA slot implements ::details-content. Snapshot the closed
+        // hosts inside out before changing open, which can close another group member.
+        let ancestors: Vec<_> = target
+            .inclusive_ancestors_in_flat_tree()
+            .filter(|node| node.implemented_pseudo_element() == Some(PseudoElement::DetailsContent))
+            .filter_map(|slot| slot.parent_in_flat_tree())
+            .filter_map(DomRoot::downcast::<HTMLDetailsElement>)
+            .filter(|details| !details.Open())
+            .collect();
+        for details in ancestors {
+            if !details.upcast::<Node>().is_connected() || details.Open() {
+                return;
+            }
+            details.SetOpen(cx, true);
+        }
+    }
+
     fn shadow_tree(&self, cx: &mut JSContext) -> Ref<'_, ShadowTree> {
         if !self.upcast::<Element>().is_shadow_host() {
             self.create_shadow_tree(cx);

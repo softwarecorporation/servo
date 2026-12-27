@@ -193,7 +193,7 @@ use crate::dom::html::htmlmediaelement::HTMLMediaElement;
 use crate::dom::html::htmlobjectelement::HTMLObjectElement;
 use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult};
 use crate::dom::html::htmltitleelement::HTMLTitleElement;
-use crate::dom::htmldetailselement::DetailsNameGroups;
+use crate::dom::htmldetailselement::{DetailsNameGroups, HTMLDetailsElement};
 use crate::dom::intersectionobserver::IntersectionObserver;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::keyboardevent::KeyboardEvent;
@@ -1368,7 +1368,8 @@ impl Document {
         // Step 3.3. Set document's target element to target.
         self.set_target_element(Some(target));
         // Step 3.4. Run the ancestor revealing algorithm on target.
-        // TODO
+        HTMLDetailsElement::reveal_ancestors(cx, &indicated_part);
+        // TODO: Handle hidden=until-found and beforematch in the same ordered walk.
         // Step 3.5. Scroll target into view, with behavior set to "auto", block set to "start", and inline set to "nearest". [CSSOMVIEW]
         target.scroll_into_view_with_options(
             cx,
