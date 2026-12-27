@@ -260,6 +260,86 @@ impl CharacterData {
         }
     }
 
+    pub(crate) fn split_detached_utf8(
+        &self,
+        cx: &mut JSContext,
+        offset: u32,
+        count: u32,
+    ) -> DomRoot<Text> {
+        let node = self.upcast::<Node>();
+        let tail = Text::new(cx, DOMString::new(), &node.owner_doc());
+        let other = tail.upcast::<CharacterData>();
+        self.queue_mutation_record(None);
+        {
+            let mut data = self.data.borrow_mut();
+            let TextData::Utf8(text) = &mut *data else {
+                unreachable!()
+            };
+            let from_end = count < offset;
+            let mut remaining = offset.min(count) as usize;
+            let mut byte = if from_end { text.len() } else { 0 };
+            if text.len() == (offset + count) as usize {
+                byte = offset as usize;
+                remaining = 0;
+            } else {
+                let mut chars = text.chars();
+                while remaining != 0 {
+                    let c = if from_end { chars.next_back() } else { chars.next() }.unwrap();
+                    if c.len_utf16() > remaining {
+                        if from_end {
+                            byte -= c.len_utf8();
+                        }
+                        break;
+                    }
+                    remaining -= c.len_utf16();
+                    let rest = chars.as_str().len();
+                    byte = if from_end { rest } else { text.len() - rest };
+                }
+            }
+            *other.data.borrow_mut() = if offset == 0 {
+                TextData::Utf8(std::mem::take(text))
+            } else if remaining == 0 {
+                TextData::Utf8(text.split_off(byte))
+            } else {
+                // The cut bisects a pair. Encode the exact units once and keep
+                // both layout strings, replacing just the bisected scalar.
+                let mut encoded = text.encode_utf16();
+                let mut units = Vec::with_capacity(offset as usize);
+                units.extend(encoded.by_ref().take(offset as usize));
+                let mut right = Vec::with_capacity(count as usize);
+                right.extend(encoded);
+                let mut suffix = String::with_capacity(text.len() - byte);
+                suffix.push(char::REPLACEMENT_CHARACTER);
+                suffix.push_str(&text[byte + 4..]);
+                text.truncate(byte);
+                text.push(char::REPLACEMENT_CHARACTER);
+                *data = TextData::Unpaired(Box::new(UnpairedText {
+                    text: std::mem::take(text),
+                    units,
+                    lone_surrogates: 1,
+                }));
+                TextData::Unpaired(Box::new(UnpairedText {
+                    text: suffix,
+                    units: right,
+                    lone_surrogates: 1,
+                }))
+            };
+            let head = match &mut *data {
+                TextData::Utf8(text) => text,
+                TextData::Unpaired(raw) => &mut raw.text,
+            };
+            if count != 0 && head.len() < head.capacity() / 2 {
+                head.shrink_to_fit();
+            }
+        }
+        other.utf16_length.set(Some(count));
+        if !node.ranges_is_empty() {
+            node.ranges().replace_code_units(node, offset, count, 0);
+        }
+        self.content_changed(cx, Some(offset));
+        tail
+    }
+
     pub(crate) fn clone_with_data(
         &self,
         cx: &mut js::context::JSContext,
