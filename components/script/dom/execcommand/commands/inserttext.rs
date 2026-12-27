@@ -16,6 +16,7 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
+use crate::dom::execcommand::basecommand::CommandName;
 use crate::dom::execcommand::commands::insertparagraph::execute_insert_paragraph_command;
 use crate::dom::execcommand::contenteditable::node::split_the_parent;
 use crate::dom::execcommand::contenteditable::selection::SelectionDeletionStripWrappers;
@@ -48,6 +49,7 @@ pub(crate) fn execute_insert_text_command(
     let Some(range) = selection.active_range() else {
         return false;
     };
+    let overrides = CommandName::record_current_overrides(document);
     let mut crossed_link = None;
     if !range.collapsed() {
         let start = range.start_container();
@@ -202,5 +204,13 @@ pub(crate) fn execute_insert_text_command(
         }
     }
     selection.collapse_current_range(&node, offset);
+    if !overrides.is_empty() &&
+        node.editing_host_of().is_some_and(|host| !host.is_in_plaintext_only_state())
+    {
+        // Formatting can split the text node. Follow the live range to its new end.
+        range.set_start(&node, offset - length);
+        range.restore_states_and_values(cx, selection, document, overrides);
+        selection.collapse_current_range(&range.end_container(), range.end_offset());
+    }
     true
 }
