@@ -357,7 +357,15 @@ fn error_info_from_pending_exception(
         return None;
     }
 
-    let error_info = unsafe { error_info_from_exception_stack(cx, value.into())? };
+    let mut error_info = unsafe { error_info_from_exception_stack(cx, value.into())? };
+    // V8 skips inherited IDL getters but can report own data properties.
+    // Fill only its empty diagnostic, without invoking script.
+    if error_info.message == "Uncaught " && value.is_object() {
+        rooted!(&in(cx) let object = value.to_object());
+        if let Some(info) = ErrorInfo::from_dom_exception(cx, object.handle()) {
+            error_info.message.push_str(&info.message);
+        }
+    }
 
     Some(ErrorInfo {
         message: error_info.message,
