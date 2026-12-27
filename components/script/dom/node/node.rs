@@ -1409,18 +1409,19 @@ impl Node {
         let window = document.window();
         let viewport = Size2D::new(window.InnerWidth(), window.InnerHeight()).cast_unit();
 
-        let in_quirks_mode = document.quirks_mode() == QuirksMode::Quirks;
-        let is_root = self.downcast::<Element>().is_some_and(|e| e.is_root());
-        let is_body_element = self
-            .downcast::<HTMLElement>()
-            .is_some_and(|e| e.is_body_element());
-
         // "4. If the element is the root element and document is not in quirks mode
         // return max(viewport scrolling area width/height, viewport width/height)."
         // "5. If the element is the body element, document is in quirks mode and the
         // element is not potentially scrollable, return max(viewport scrolling area
         // width, viewport width)."
-        if (is_root && !in_quirks_mode) || (is_body_element && in_quirks_mode) {
+        let use_viewport = if document.quirks_mode() == QuirksMode::Quirks {
+            document.GetBody().is_some_and(|body| {
+                body.upcast::<Node>() == self && !body.upcast::<Element>().is_potentially_scrollable_body()
+            })
+        } else {
+            self.downcast::<Element>().is_some_and(|e| e.is_root())
+        };
+        if use_viewport {
             let viewport_scrolling_area = window.scrolling_area_query(None);
             return Rect::new(
                 viewport_scrolling_area.origin,
