@@ -12,7 +12,6 @@ use js::rust::HandleObject;
 use style::str::{split_html_space_chars, str_join};
 use stylo_dom::ElementState;
 
-use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterDataMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLOptionElementBinding::HTMLOptionElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLSelectElementBinding::HTMLSelectElement_Binding::HTMLSelectElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
@@ -21,7 +20,7 @@ use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
-use crate::dom::characterdata::CharacterData;
+use crate::dom::characterdata::{CharacterData, TextBuffer};
 use crate::dom::document::Document;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, CustomElementCreationMode, Element, ElementCreator};
@@ -301,7 +300,7 @@ impl HTMLOptionElementMethods<crate::DomTypeHolder> for HTMLOptionElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-option-text>
     fn Text(&self) -> DOMString {
-        let mut content = DOMString::new();
+        let mut content = TextBuffer::default();
 
         let mut iterator = self.upcast::<Node>().traverse_preorder(ShadowIncluding::No);
         while let Some(node) = iterator.peek() {
@@ -315,15 +314,33 @@ impl HTMLOptionElementMethods<crate::DomTypeHolder> for HTMLOptionElement {
                 }
             }
 
-            if node.is::<Text>() {
-                let characterdata = node.downcast::<CharacterData>().unwrap();
-                content.push_str(&characterdata.Data().str());
+            if let Some(text) = node.downcast::<Text>() {
+                text.upcast::<CharacterData>().append_to(&mut content);
             }
 
             iterator.next();
         }
 
-        DOMString::from(str_join(split_html_space_chars(&content.str()), " "))
+        match content {
+            TextBuffer::Utf8(text) => DOMString::from(str_join(split_html_space_chars(&text), " ")),
+            TextBuffer::Wide(mut units) => {
+                // Collapse only ASCII whitespace. A surrogate pair can span text nodes.
+                let mut previous_space = true;
+                units.retain_mut(|unit| {
+                    let space = matches!(*unit, 9 | 10 | 12 | 13 | 32);
+                    if space {
+                        *unit = 32;
+                    }
+                    let keep = !space || !previous_space;
+                    previous_space = space;
+                    keep
+                });
+                if units.last() == Some(&32) {
+                    units.pop();
+                }
+                DOMString::from_owned_units(units)
+            },
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-option-text>

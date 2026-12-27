@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Option text preserves UTF-16 code units across descendants</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/#dom-option-text">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+for (const property of ["text", "label", "value"]) {
+  test(() => {
+    const option = document.createElement("option");
+    option.textContent = " \t\uD83D\r\n\f \uDE03\u00A0 ";
+    assert_equals(option[property], "\uD83D \uDE03\u00A0");
+  }, `option.${property} preserves lone surrogates while collapsing ASCII whitespace`);
+
+  test(() => {
+    const option = document.createElement("option");
+    const script = document.createElement("script");
+    script.textContent = "ignored";
+    const svgScript = document.createElementNS("http://www.w3.org/2000/svg", "script");
+    svgScript.textContent = "ignored";
+    const span = document.createElement("span");
+    span.textContent = "\uDE03";
+    option.append("\uD83D", document.createComment("ignored"), script, svgScript, span);
+    assert_equals(option[property], "\uD83D\uDE03");
+  }, `option.${property} joins a surrogate pair across skipped nodes and nested text`);
+}
+
+test(() => {
+  const option = document.createElement("option");
+  option.append("  A \t", "\n\uDC00\r", "  B\v C  ");
+  assert_equals(option.text, "A \uDC00 B\v C");
+  option.childNodes[1].data = "x";
+  assert_equals(option.text, "A x B\v C");
+}, "Option text collapses ASCII whitespace across nodes before and after editing");
+
+test(() => {
+  const option = document.createElement("option");
+  option.textContent = "\uD83D";
+  option.label = " label  ";
+  option.value = " value  ";
+  assert_equals(option.label, " label  ");
+  assert_equals(option.value, " value  ");
+}, "Explicit label and value bypass option text containing a lone surrogate");
+</script>
