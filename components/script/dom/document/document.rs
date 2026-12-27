@@ -1216,14 +1216,14 @@ impl Document {
         self.encoding.set(encoding);
     }
 
-    pub(crate) fn content_and_heritage_changed(&self, node: &Node) {
+    pub(crate) fn content_and_heritage_changed(&self, node: &Node, affects_tag_or_class: bool) {
         if node.is_connected() {
             node.note_dirty_descendants();
         }
 
         // FIXME(emilio): This is very inefficient, ideally the flag above would
         // be enough and incremental layout could figure out from there.
-        node.dirty(NodeDamage::ContentOrHeritage);
+        node.dirty_for_change(NodeDamage::ContentOrHeritage, affects_tag_or_class);
     }
 
     /// Remove any existing association between the provided id and any elements in this document.

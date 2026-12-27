@@ -369,7 +369,8 @@ impl CharacterData {
     fn content_changed(&self, cx: &mut JSContext, length: Option<u32>) -> u64 {
         self.utf16_length.set(length);
         let node = self.upcast::<Node>();
-        node.dirty(NodeDamage::Other);
+        // Editing data cannot change descendant elements, classes, IDs or names.
+        node.dirty_for_change(NodeDamage::Other, false);
         // Capture before notifying the parent: a nested edit must break sharing.
         let version = node.inclusive_descendants_version();
 
@@ -418,7 +419,7 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
         if !has_ranges && node.is_connected() && self.is::<Text>() &&
             *self.data.borrow() == data
         {
-            node.rev_version();
+            node.rev_version_for_change(false);
             if let Some(parent) = node.GetParentNode() {
                 vtable_for(&parent).children_changed(cx, &ChildrenMutation::UnchangedText);
             }

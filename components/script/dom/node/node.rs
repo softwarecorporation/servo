@@ -997,7 +997,11 @@ impl Node {
     }
 
     pub(crate) fn dirty(&self, damage: NodeDamage) {
-        self.rev_version();
+        self.dirty_for_change(damage, true);
+    }
+
+    pub(crate) fn dirty_for_change(&self, damage: NodeDamage, affects_tag_or_class: bool) {
+        self.rev_version_for_change(affects_tag_or_class);
         if !self.is_connected() {
             return;
         }
@@ -1014,7 +1018,7 @@ impl Node {
                 self.parent_node
                     .get()
                     .unwrap()
-                    .dirty(NodeDamage::ContentOrHeritage)
+                    .dirty_for_change(NodeDamage::ContentOrHeritage, affects_tag_or_class)
             },
             NodeTypeId::Element(_) => self.downcast::<Element>().unwrap().restyle(damage),
             NodeTypeId::DocumentFragment(DocumentFragmentTypeId::ShadowRoot) => self
@@ -4934,7 +4938,8 @@ impl VirtualMethods for Node {
         }
 
         if !matches!(mutation, ChildrenMutation::UnchangedText) {
-            self.owner_doc().content_and_heritage_changed(self);
+            self.owner_doc()
+                .content_and_heritage_changed(self, !matches!(mutation, ChildrenMutation::ChangeText));
         }
     }
 
@@ -4964,7 +4969,7 @@ impl VirtualMethods for Node {
             super_type.moving_steps(cx, context);
         }
 
-        self.owner_doc().content_and_heritage_changed(self);
+        self.owner_doc().content_and_heritage_changed(self, true);
     }
 
     fn handle_event(&self, cx: &mut JSContext, event: &Event) {
