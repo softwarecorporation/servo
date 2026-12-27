@@ -17,5 +17,39 @@ for (const Interface of [URLSearchParams, FormData, Headers]) {
     assert_array_equals(iterator.next().value, ['b', 'second']);
     assert_true(iterator.next().done);
   }, `${Interface.name}: polling at the end does not skip a later entry`);
+
+  test(() => {
+    const pairs = new Interface();
+    pairs.append('a', 'one');
+    pairs.append('b', 'two');
+    const iterator = pairs.entries();
+    const first = iterator.next();
+    const second = iterator.next();
+    const end = iterator.next();
+    assert_not_equals(first, second);
+    assert_not_equals(end, iterator.next());
+    assert_true(end.done);
+    assert_equals(end.value, undefined);
+    assert_false(first.done);
+    assert_array_equals(first.value, ['a', 'one']);
+    first.value[1] = 'edited';
+    assert_array_equals(second.value, ['b', 'two']);
+    assert_equals(pairs.get('a'), 'one');
+    for (const result of [first, second, end]) {
+      assert_equals(Object.getPrototypeOf(result), Object.prototype);
+      for (const field of ['done', 'value']) {
+        const descriptor = Object.getOwnPropertyDescriptor(result, field);
+        assert_true(descriptor.writable && descriptor.enumerable && descriptor.configurable);
+      }
+    }
+  }, `${Interface.name}: entry results stay independent after subsequent next() calls`);
 }
+
+test(() => {
+  const file = new File(['abc'], 'a.txt');
+  const pairs = new FormData();
+  pairs.append('attachment', file);
+  assert_equals(pairs.entries().next().value[1], file);
+  assert_equals(pairs.values().next().value, file);
+}, 'FormData iterators preserve the identity of a File');
 </script>

@@ -2,14 +2,42 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Iterator operations for ReadableStream.from. Promise continuations run
-//! outside these scopes, so only the iterator record crosses the bridge.
+//! Iterator operations for WebIDL and streams. Synchronous results can use
+//! the callback slot; stream results have to survive until promise delivery.
 
 use rusty_v8 as v8;
 
 use super::{set_pending_exception, with_scope};
 use crate::bindings_bridge::{jsval_to_v8, v8_to_jsval};
 use crate::jsapi::{JSObject, JSVal};
+
+fn result_object<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    fields: [(&str, v8::Local<'s, v8::Value>); 2],
+) -> v8::Local<'s, v8::Object> {
+    let object = v8::Object::new(scope);
+    for (name, field) in fields {
+        let key = v8::String::new(scope, name).unwrap();
+        object.create_data_property(scope, key.into(), field).unwrap();
+    }
+    object
+}
+
+/// Only for synchronous WebIDL next() returns. The result owns the pair;
+/// neither needs an identity handle after V8 takes the callback return.
+pub fn webidl_result(done: bool, key: Option<JSVal>, value: JSVal) -> *mut JSObject {
+    with_scope(|scope| {
+        let mut value = jsval_to_v8(scope, value).expect("rooted iterator value");
+        if let Some(key) = key {
+            let key = jsval_to_v8(scope, key).expect("rooted iterator key");
+            value = v8::Array::new_with_elements(scope, &[key, value]).into();
+        }
+        // Preserve the field order of the previous WebIDL dictionaries.
+        let done = v8::Boolean::new(scope, done).into();
+        let object = result_object(scope, [("done", done), ("value", value)]);
+        super::store_return_object(scope, object)
+    })
+}
 
 /// Read the intrinsic from this realm without consulting the page's globals.
 pub fn async_prototype() -> *mut JSObject {
@@ -29,17 +57,9 @@ pub fn async_prototype() -> *mut JSObject {
 
 pub fn result(value: JSVal, done: bool) -> JSVal {
     with_scope(|scope| {
-        let object = v8::Object::new(scope);
         let chunk = jsval_to_v8(scope, value).expect("rooted iterator result");
-        for (name, field) in [
-            ("value", chunk),
-            ("done", v8::Boolean::new(scope, done).into()),
-        ] {
-            let key = v8::String::new(scope, name).unwrap();
-            object
-                .create_data_property(scope, key.into(), field)
-                .unwrap();
-        }
+        let done = v8::Boolean::new(scope, done).into();
+        let object = result_object(scope, [("value", chunk), ("done", done)]);
         v8_to_jsval(scope, object.into())
     })
 }
