@@ -1231,8 +1231,14 @@ pub(crate) fn transform_to_matrix(value: &str) -> Fallible<(bool, Transform3D<f6
     let mut input = ParserInput::new(value);
     let mut parser = Parser::new(&mut input);
     let url_data = Url::parse("about:blank").unwrap().into();
-    let context =
-        parser_context_for_anonymous_content(CssRuleType::Style, ParsingMode::DEFAULT, &url_data);
+    // Geometry §6.2 requires absolute lengths before CSS math can fold away units.
+    // Stylo's Page context excludes viewport and container units; the parsing
+    // mode independently excludes font-relative units.
+    let context = parser_context_for_anonymous_content(
+        CssRuleType::Page,
+        ParsingMode::DISALLOW_COMPUTATIONALLY_DEPENDENT,
+        &url_data,
+    );
 
     let transform = match parser.parse_entirely(|t| transform::parse(&context, t)) {
         Ok(result) => result,
