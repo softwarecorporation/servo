@@ -133,6 +133,15 @@ impl<'a> AttrRef<'a> {
         }
     }
 
+    /// Disambiguate equal scalar keys containing U+FFFD in the ID and name indexes.
+    pub(crate) fn matches_original_units(&self, original: Option<&DOMString>) -> bool {
+        match (original, self.as_attr().and_then(Attr::original_units)) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.wide_units().as_deref() == b.wide_units().as_deref(),
+            _ => false,
+        }
+    }
+
     /// Returns the attribute value as a `DOMString`, equivalent to `Attr::Value()`.
     pub(crate) fn to_dom_string(self) -> DOMString {
         match self {

@@ -5,10 +5,13 @@
 use std::cell::RefCell;
 
 use dom_struct::dom_struct;
+use html5ever::{local_name, ns};
+use script_bindings::inheritance::Castable;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use stylo_atoms::Atom;
 
 use crate::dom::ChildrenMutation;
+use crate::dom::attr::Attr;
 use crate::dom::bindings::codegen::Bindings::NodeListBinding::NodeListMethods;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
@@ -16,6 +19,7 @@ use crate::dom::document::Document;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::HTMLFormElement;
 use crate::dom::node::Node;
+use crate::dom::types::Element;
 use crate::dom::window::Window;
 use crate::script_runtime::CanGc;
 
@@ -318,21 +322,43 @@ pub(crate) struct ElementsByNameList {
     document: Dom<Document>,
     #[no_trace]
     name: Atom,
+    original: Option<Box<DOMString>>,
 }
 
 impl ElementsByNameList {
     pub(crate) fn new(document: &Document, name: DOMString) -> ElementsByNameList {
         ElementsByNameList {
             document: Dom::from_ref(document),
+            original: Attr::unpaired_units(&name),
             name: Atom::from(name),
         }
     }
 
+    // Lone surrogates and literal U+FFFD share an index key. Recheck the live
+    // attribute even when a mutation leaves that key unchanged.
+    fn exact_matches(&self) -> impl Iterator<Item = DomRoot<Node>> + '_ {
+        (0..self.document.elements_by_name_count(&self.name))
+            .filter_map(|i| self.document.nth_element_by_name(i, &self.name))
+            .filter(|node| {
+                node.downcast::<Element>().is_some_and(|element| {
+                    element.with_attribute(&ns!(), &local_name!("name"), |attr| {
+                        attr.matches_original_units(self.original.as_deref())
+                    }).unwrap_or(false)
+                })
+            })
+    }
+
     pub(crate) fn len(&self) -> u32 {
+        if self.name.contains('\u{fffd}') {
+            return self.exact_matches().count() as u32;
+        }
         self.document.elements_by_name_count(&self.name)
     }
 
     pub(crate) fn item(&self, index: u32) -> Option<DomRoot<Node>> {
+        if self.name.contains('\u{fffd}') {
+            return self.exact_matches().nth(index as usize);
+        }
         self.document.nth_element_by_name(index, &self.name)
     }
 }

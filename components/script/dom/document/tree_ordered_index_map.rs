@@ -30,11 +30,8 @@ use crate::dom::types::Element;
 
 /// An entry in the [`TreeOrderedIndexMap`].
 ///
-/// This entry has two states: resolved and unresolved. When an entry in the map refers to a
-/// single element, it is resolved. When any additional entries are added or removed, the entry
-/// becomes unresolved. At that point, in order to know what element an `id` or `name`
-/// attribute refer to, the [`TreeOrderedIndexMap`] walks the DOM and fills out the `elements`
-/// and `element` field of the entry.
+/// A mutation clears both caches. A first-match lookup can fill `element` without
+/// ordering the rest. Full lookups resume from that match if it is still valid.
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct TreeOrderedIndexMapEntry {
@@ -163,12 +160,7 @@ impl IdLookup {
     pub(super) fn matches_units(&self, element: &Element) -> bool {
         element
             .with_attribute(&ns!(), &local_name!("id"), |attr| {
-                let stored = attr.as_attr().and_then(Attr::original_units);
-                match (&self.original, stored) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => a.wide_units().as_deref() == b.wide_units().as_deref(),
-                    _ => false,
-                }
+                attr.matches_original_units(self.original.as_deref())
             })
             .unwrap_or(false)
     }
@@ -221,7 +213,22 @@ impl TreeOrderedIndexMap {
         id: &IdLookup,
     ) -> Option<DomRoot<Element>> {
         if !id.key.contains('\u{fffd}') {
-            return self.get(no_gc, scope, &id.key);
+            assert_in_script();
+            let map = self.map.borrow();
+            let entry = map.get(&id.key)?;
+            if let Some(first) = entry.element.get() {
+                return Some(first);
+            }
+            // As in first_rooted, leave the full ordering dirty for get_all and layout.
+            for node in scope.traverse_preorder_non_rooting(no_gc, ShadowIncluding::No) {
+                if let Some(element) = node.downcast::<Element>() &&
+                    element.get_id().as_ref() == Some(&id.key)
+                {
+                    entry.element.set(Some(element));
+                    return Some(DomRoot::from_ref(element));
+                }
+            }
+            return None;
         }
         self.get_all(no_gc, scope, &id.key)
             .iter()
@@ -442,6 +449,23 @@ impl TreeOrderedIndexMap {
         entry: &mut TreeOrderedIndexMapEntry,
         index_type: IndexType,
     ) {
+        // A first-only lookup already ruled out the prefix. Following starts
+        // after the match, including its children and later sibling subtrees.
+        if let Some(first) = entry.element.get_unrooted(no_gc) {
+            if entry.record_match(&first) {
+                return;
+            }
+            let start = first.upcast::<Node>();
+            for node in start.following_nodes_unrooted(no_gc, scope, ShadowIncluding::No) {
+                if let Some(element) = node.downcast::<Element>() &&
+                    index_type.get(element).as_ref() == Some(key) &&
+                    entry.record_match(element)
+                {
+                    break;
+                }
+            }
+            return;
+        }
         for node in scope.traverse_preorder_non_rooting(no_gc, ShadowIncluding::No) {
             let Some(element) = node.downcast::<Element>() else {
                 continue;
@@ -466,6 +490,11 @@ impl TreeOrderedIndexMap {
             .collect();
         if entries_needing_rebuild.is_empty() {
             return;
+        }
+        if entries_needing_rebuild.len() == 1 &&
+            let Some((key, entry)) = entries_needing_rebuild.iter_mut().next()
+        {
+            return Self::resolve_one(no_gc, scope, key, entry, self.index_type);
         }
 
         for node in scope.traverse_preorder_non_rooting(no_gc, ShadowIncluding::No) {
