@@ -3382,10 +3382,19 @@ impl Node {
 
         // Step 3. Let index be node’s index.
         let index = known_index.unwrap_or_else(|| {
-            if node.next_sibling.get().is_none() {
-                parent.children_count() - 1
-            } else {
-                node.index()
+            // Both links are still intact. Count toward the nearer end without
+            // rooting each sibling or scanning a long prefix for edits near the tail.
+            let (mut left, mut right) = (node, node);
+            let mut distance = 0;
+            loop {
+                let Some(next) = right.next_sibling.if_is_some(|n| n) else {
+                    return parent.children_count() - 1 - distance;
+                };
+                let Some(prev) = left.prev_sibling.if_is_some(|n| n) else {
+                    return distance;
+                };
+                (left, right) = (prev, next);
+                distance += 1;
             }
         });
 
