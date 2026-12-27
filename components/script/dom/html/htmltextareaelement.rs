@@ -448,7 +448,7 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
 
         // Keep the raw value in sync with child text content until it is dirty.
         if !self.value_dirty.get() {
-            self.reset(cx);
+            self.restore_default_value(cx, false);
         }
     }
 
@@ -605,9 +605,17 @@ impl HTMLTextAreaElement {
 
     pub(crate) fn reset(&self, cx: &mut JSContext) {
         // https://html.spec.whatwg.org/multipage/#the-textarea-element:concept-form-reset-control
+        self.restore_default_value(cx, true);
+    }
+
+    fn restore_default_value(&self, cx: &mut JSContext, move_cursor: bool) {
         self.textinput.borrow_mut().take_user_change();
         self.value_dirty.set(false);
-        self.textinput.borrow_mut().set_content(self.DefaultValue());
+        let mut textinput = self.textinput.borrow_mut();
+        if textinput.set_content(self.DefaultValue()) && move_cursor {
+            textinput.clear_selection_to_end();
+        }
+        drop(textinput);
         self.handle_text_content_changed(cx);
     }
 
@@ -677,18 +685,6 @@ impl VirtualMethods for HTMLTextAreaElement {
                         textinput.set_max_length(None);
                     } else {
                         textinput.set_max_length(Some(Utf16CodeUnitLength(value as usize)))
-                    }
-                },
-                _ => panic!("Expected an AttrValue::Int"),
-            },
-            local_name!("minlength") => match *attr.value() {
-                AttrValue::Int(_, value) => {
-                    let mut textinput = self.textinput.borrow_mut();
-
-                    if value < 0 {
-                        textinput.set_min_length(None);
-                    } else {
-                        textinput.set_min_length(Some(Utf16CodeUnitLength(value as usize)))
                     }
                 },
                 _ => panic!("Expected an AttrValue::Int"),
@@ -800,7 +796,7 @@ impl VirtualMethods for HTMLTextAreaElement {
                     self.textinput.borrow_mut().set_content(DOMString::new());
                 }
             }
-            self.reset(cx);
+            self.restore_default_value(cx, false);
         }
     }
 
@@ -881,7 +877,7 @@ impl VirtualMethods for HTMLTextAreaElement {
         self.super_type().unwrap().pop(cx);
 
         // https://html.spec.whatwg.org/multipage/#the-textarea-element:stack-of-open-elements
-        self.reset(cx);
+        self.restore_default_value(cx, false);
     }
 }
 

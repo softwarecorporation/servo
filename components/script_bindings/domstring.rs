@@ -523,6 +523,15 @@ impl DOMString {
     pub fn strip_newlines(&mut self) {
         // > To strip newlines from a string, remove any U+000A LF and U+000D CR code
         // > points from the string.
+        // Decoding first would lose lone surrogates, even ones joined by stripping CR/LF.
+        if let Some(units) = self.wide_units() {
+            if units.iter().any(|&u| matches!(u, 10 | 13)) {
+                let stripped = units.iter().copied().filter(|&u| !matches!(u, 10 | 13)).collect();
+                drop(units);
+                self.0.replace(DOMStringType::Wide(stripped));
+            }
+            return;
+        }
         // CR and LF have the same bytes in both encodings. Keep an unchanged
         // V8 string in its original representation until a caller needs UTF-8.
         if self
@@ -543,6 +552,21 @@ impl DOMString {
         // > To normalize newlines in a string, replace every U+000D CR U+000A LF code point
         // > pair with a single U+000A LF code point, and then replace every remaining
         // > U+000D CR code point with a U+000A LF code point.
+        if let Some(units) = self.wide_units() {
+            if units.contains(&13) {
+                let mut normalized = Vec::with_capacity(units.len());
+                let mut previous_cr = false;
+                for &unit in units.iter() {
+                    if unit != 10 || !previous_cr {
+                        normalized.push(if unit == 13 { 10 } else { unit });
+                    }
+                    previous_cr = unit == 13;
+                }
+                drop(units);
+                self.0.replace(DOMStringType::Wide(normalized));
+            }
+            return;
+        }
         if self.encoded_bytes().bytes().contains(&ASCII_CR) {
             let string = self.0.get_mut().ensure_rust_string();
             *string = string.replace("\r\n", "\n").replace('\r', "\n");

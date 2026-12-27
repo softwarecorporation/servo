@@ -2005,7 +2005,11 @@ impl HTMLInputElement {
         // We set the value and sanitize all in one go.
         let mut value = self.DefaultValue();
         self.sanitize_value(&mut value);
-        self.textinput.borrow_mut().set_content(value);
+        let mut textinput = self.textinput.borrow_mut();
+        if textinput.set_content(value) {
+            textinput.clear_selection_to_end();
+        }
+        drop(textinput);
 
         let input_type = &*self.input_type();
         if matches!(input_type, InputType::Radio(_) | InputType::Checkbox(_)) {
@@ -2406,16 +2410,12 @@ impl VirtualMethods for HTMLInputElement {
                         textinput.set_content(value);
                         self.upcast::<Node>().dirty(NodeDamage::Other);
 
-                        // Set or remove the length restrictions depending on whether they apply
+                        // Only maxlength restricts editing. Validation reads minlength directly.
                         if self.does_minmaxlength_apply() {
-                            textinput.set_min_length(
-                                self.MinLength().to_usize().map(Utf16CodeUnitLength),
-                            );
                             textinput.set_max_length(
                                 self.MaxLength().to_usize().map(Utf16CodeUnitLength),
                             );
                         } else {
-                            textinput.set_min_length(None);
                             textinput.set_max_length(None);
                         }
 
@@ -2460,7 +2460,15 @@ impl VirtualMethods for HTMLInputElement {
                 let mut value = value.map_or(DOMString::new(), DOMString::from);
 
                 self.sanitize_value(&mut value);
-                self.textinput.borrow_mut().set_content(value);
+                // Clamp the old UTF-16 offsets, not byte positions in the previous rope.
+                let mut textinput = self.textinput.borrow_mut();
+                let start = textinput.selection_start_utf16();
+                let end = textinput.selection_end_utf16();
+                if textinput.set_content(value) && end.0 != 0 && self.selection_api_applies() {
+                    let direction = textinput.selection_direction();
+                    textinput.set_selection_range_utf16(start, end, direction);
+                }
+                drop(textinput);
                 self.update_placeholder_shown_state();
             },
             local_name!("maxlength") if self.does_minmaxlength_apply() => match *attr.value() {
@@ -2471,18 +2479,6 @@ impl VirtualMethods for HTMLInputElement {
                         textinput.set_max_length(None);
                     } else {
                         textinput.set_max_length(Some(Utf16CodeUnitLength(value as usize)))
-                    }
-                },
-                _ => panic!("Expected an AttrValue::Int"),
-            },
-            local_name!("minlength") if self.does_minmaxlength_apply() => match *attr.value() {
-                AttrValue::Int(_, value) => {
-                    let mut textinput = self.textinput.borrow_mut();
-
-                    if value < 0 {
-                        textinput.set_min_length(None);
-                    } else {
-                        textinput.set_min_length(Some(Utf16CodeUnitLength(value as usize)))
                     }
                 },
                 _ => panic!("Expected an AttrValue::Int"),

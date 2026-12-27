@@ -260,6 +260,7 @@ impl<'a, E: TextControlElement> TextControlSelection<'a, E> {
         //
         // NOTE: These were assigned above.
 
+        let new_length = replacement.len_utf16();
         {
             // Step 9: If start is less than end, delete the sequence of code units within
             // the element's relevant value starting with the code unit at the startth
@@ -269,8 +270,7 @@ impl<'a, E: TextControlElement> TextControlSelection<'a, E> {
             // relevant value of the text control, immediately before the startth code
             // unit.
             let mut textinput = self.textinput.borrow_mut();
-            textinput.set_selection_range_utf16(start, end, SelectionDirection::None);
-            textinput.replace_selection(&replacement);
+            textinput.replace_dom_range(start, end, replacement);
         }
 
         // All controls that support setRangeText also support placeholders.
@@ -281,13 +281,7 @@ impl<'a, E: TextControlElement> TextControlSelection<'a, E> {
             element.set_placeholder_shown_state(shown);
         }
 
-        // Step 11: Let *new length* be the length of the value of the first argument.
-        //
-        // Must come before the textinput.replace_selection() call, as replacement gets moved in
-        // that call.
-        let new_length = replacement.len_utf16();
-
-        // Step 12: Let new end be the sum of start and new length.
+        // Steps 11-12 use the original replacement length, before sanitization.
         let new_end = start + new_length;
 
         // Step 13: Run the appropriate set of substeps from the following list:

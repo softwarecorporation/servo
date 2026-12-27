@@ -1,0 +1,61 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Selection when editing the default value of a text control</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/input.html#attr-input-value">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function control(t, tag) {
+  const e = document.body.appendChild(document.createElement(tag));
+  t.add_cleanup(() => e.remove());
+  e.defaultValue = "abc";
+  return e;
+}
+
+test(t => {
+  const e = control(t, "input");
+  e.setSelectionRange(1, 2, "backward");
+  for (const value of ["A😀", "abc"]) {
+    e.defaultValue = value;
+    assert_equals(e.value, value);
+    assert_array_equals([e.selectionStart, e.selectionEnd, e.selectionDirection], [1, 2, "backward"]);
+  }
+}, "Unfocused input: defaultValue preserves UTF-16 offsets into and out of a surrogate pair");
+
+test(t => {
+  const e = control(t, "input");
+  e.focus();
+  assert_equals(document.activeElement, e);
+  e.setSelectionRange(1, 2, "backward");
+  for (const value of ["abc", "a\r\nbc", "a\r\nbc"]) {
+    e.defaultValue = value;
+    assert_equals(e.defaultValue, value);
+    assert_equals(e.value, "abc");
+    assert_array_equals([e.selectionStart, e.selectionEnd, e.selectionDirection], [1, 2, "backward"]);
+  }
+}, "Focused input: equal and repeated CRLF defaults preserve selection after sanitization");
+
+for (const tag of ["input", "textarea"]) {
+  test(t => {
+    const e = control(t, tag);
+    e.value = "abc";
+    e.focus();
+    assert_equals(document.activeElement, e);
+    e.setSelectionRange(1, 2, "backward");
+    e.defaultValue = "A😀";
+    assert_equals(e.defaultValue, "A😀");
+    assert_equals(e.value, "abc");
+    assert_array_equals([e.selectionStart, e.selectionEnd, e.selectionDirection], [1, 2, "backward"]);
+  }, `${tag}: editing the default leaves a dirty value and selection alone`);
+}
+
+test(t => {
+  const e = control(t, "textarea");
+  e.setSelectionRange(1, 2);
+  e.defaultValue = "A😀";
+  assert_equals(e.value, "A😀");
+  assert_array_equals([e.selectionStart, e.selectionEnd], [0, 0]);
+}, "Unfocused clean textarea: replacing child text first clamps the selection to zero");
+</script>

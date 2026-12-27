@@ -392,18 +392,31 @@ impl Rope {
         &self,
         utf16_offset: Utf16CodeUnitLength,
     ) -> Utf8CodeUnitLength {
+        self.utf16_boundary(utf16_offset).0.start
+    }
+
+    /// Return the scalar boundary (or bytes of the split scalar) and the UTF-16
+    /// offset clamped to the content, without a second traversal.
+    pub fn utf16_boundary(
+        &self,
+        utf16_offset: Utf16CodeUnitLength,
+    ) -> (Range<Utf8CodeUnitLength>, Utf16CodeUnitLength) {
         let mut current_utf16_offset = Utf16CodeUnitLength::zero();
         let mut current_utf8_offset = Utf8CodeUnitLength::zero();
 
         for character in self.chars() {
             let utf16_length = character.len_utf16();
             if current_utf16_offset + Utf16CodeUnitLength(utf16_length) > utf16_offset {
-                return current_utf8_offset;
+                let start = current_utf8_offset;
+                if current_utf16_offset != utf16_offset {
+                    current_utf8_offset += Utf8CodeUnitLength(character.len_utf8());
+                }
+                return (start..current_utf8_offset, utf16_offset);
             }
             current_utf8_offset += Utf8CodeUnitLength(character.len_utf8());
             current_utf16_offset += Utf16CodeUnitLength(utf16_length);
         }
-        current_utf8_offset
+        (current_utf8_offset..current_utf8_offset, current_utf16_offset)
     }
 
     /// Find the boundaries of the word most relevant to the given [`RopeIndex`]. Word
