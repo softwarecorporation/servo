@@ -58,6 +58,7 @@ struct ShadowTree {
 pub(crate) struct HTMLDetailsElement {
     htmlelement: HTMLElement,
     toggle_counter: Cell<u32>,
+    pending_toggle_was_open: Cell<Option<bool>>,
 
     /// Represents the UA widget for the details element
     shadow_tree: DomRefCell<Option<ShadowTree>>,
@@ -137,6 +138,7 @@ impl HTMLDetailsElement {
         HTMLDetailsElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
             toggle_counter: Cell::new(0),
+            pending_toggle_was_open: Cell::new(None),
             shadow_tree: Default::default(),
         }
     }
@@ -448,15 +450,18 @@ impl VirtualMethods for HTMLDetailsElement {
         }
         // Step 3. If localName is open, then:
         else if attr.local_name() == &local_name!("open") {
+            let open = match mutation {
+                AttributeMutation::Set(Some(_), _) => return,
+                AttributeMutation::Set(None, _) => true,
+                AttributeMutation::Removed => false,
+            };
             self.update_shadow_tree_styles(cx);
 
             let counter = self.toggle_counter.get().wrapping_add(1);
             self.toggle_counter.set(counter);
-            let (old_state, new_state) = if self.Open() {
-                ("closed", "open")
-            } else {
-                ("open", "closed")
-            };
+            if self.pending_toggle_was_open.get().is_none() {
+                self.pending_toggle_was_open.set(Some(!open));
+            }
 
             let this = Trusted::new(self);
             self.owner_global()
@@ -465,6 +470,9 @@ impl VirtualMethods for HTMLDetailsElement {
                 .queue(task!(details_notification_task_steps: move |cx| {
                     let this = this.root();
                     if counter == this.toggle_counter.get() {
+                        let was_open = this.pending_toggle_was_open.take().unwrap();
+                        let old_state = if was_open { "open" } else { "closed" };
+                        let new_state = if open { "open" } else { "closed" };
                         let event = ToggleEvent::new(
                             cx,
                             this.global().as_window(),
@@ -483,11 +491,7 @@ impl VirtualMethods for HTMLDetailsElement {
 
             // Step 3.2. If oldValue is null and value is not null, then ensure details exclusivity
             // by closing other elements if needed given element.
-            let was_previously_closed = match mutation {
-                AttributeMutation::Set(old, _) => old.is_none(),
-                AttributeMutation::Removed => false,
-            };
-            if was_previously_closed && self.Open() {
+            if open {
                 self.ensure_details_exclusivity(
                     cx,
                     ExclusivityConflictResolution::CloseExistingOpenElement,
