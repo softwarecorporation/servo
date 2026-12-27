@@ -233,6 +233,14 @@ pub(crate) fn create_noncallback_interface_object<D: DomTypes>(
     define_guarded_methods::<D>(cx, rval.handle(), static_methods, global);
     define_guarded_properties::<D>(cx, rval.handle(), static_properties, global);
     define_guarded_constants::<D>(cx, rval.handle(), constants, global);
+    // Internal objects such as lazy image observers still need their prototype.
+    // Reflecting one must not publish a constructor excluded from this global.
+    if D::interface_map()
+        .get(name.to_bytes())
+        .is_some_and(|interface| !(interface.enabled)(cx, global))
+    {
+        return;
+    }
     js::v8_glue::define_interface(global.get(), name, rval.get());
 
     if is_exposed_in(global, Globals::WINDOW) {
