@@ -1,0 +1,61 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Changing the selected first option's value updates required select validity</title>
+<link rel=help href="https://html.spec.whatwg.org/multipage/form-elements.html#placeholder-label-option">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function check(name, attrs, options, initial, mutate, expected) {
+  test(t => {
+    const form = document.body.appendChild(document.createElement('form'));
+    t.add_cleanup(() => form.remove());
+    form.innerHTML = `<select required ${attrs}>${options}</select>`;
+    const select = form.firstChild;
+    assert_equals(form.checkValidity(), initial, 'initial');
+    const validity = select.validity;
+    let events = 0;
+    select.oninvalid = () => events++;
+    mutate(select.firstChild, select);
+    assert_equals(events, 0, 'mutation must not fire invalid');
+    const missing = validity.valueMissing;
+    assert_equals(events, 0, 'reading validity must not fire invalid');
+    const cached = select.checkValidity();
+    const before = events;
+    events = 0;
+    const refreshed = form.checkValidity();
+    assert_array_equals([refreshed, events, select.checkValidity()],
+                        [expected, Number(!expected), expected], 'form and subsequent control');
+    assert_array_equals([missing, cached, before], [!expected, expected, Number(!expected)],
+                        'valueMissing, control result and invalid count before form');
+  }, name);
+}
+const empty = '<option selected value="">First</option>';
+const filled = '<option selected value="x">First</option>';
+check('stops being placeholder', '', empty, false, o => o.value = 'x', true);
+check('becomes placeholder', '', filled, true, o => o.value = '', false);
+check('remove value reveals text', '', empty, false, o => o.removeAttribute('value'), true);
+check('remove value reveals empty text', '', '<option selected value="x"></option>', true,
+      o => o.removeAttribute('value'), false);
+check('implicit value from option.text', '', '<option selected></option>', false, o => o.text = 'x', true);
+check('implicit value from text data despite label', '', '<option selected label="L">x</option>', true,
+      o => o.firstChild.data = '', false);
+check('explicit value overrides text', '', empty, false, o => o.text = 'x', false);
+check('unselected first option', '', '<option>x</option><option selected>y</option>', true,
+      o => o.value = '', true);
+check('unselected later option', '', empty + '<option>x</option>', false,
+      o => o.nextSibling.value = '', false);
+check('list box permits empty value', 'size=2', filled, true, o => o.value = '', true);
+check('multiple permits empty value', 'multiple', filled, true, o => o.value = '', true);
+check('grow size', '', empty, false, (_, s) => s.size = 2, true);
+check('shrink size', 'size=2', empty, true, (_, s) => s.size = 1, false);
+check('enable multiple', '', empty, false, (_, s) => s.multiple = true, true);
+check('disable multiple', 'multiple', empty, true, (_, s) => s.multiple = false, false);
+for (const initial of [true, false]) {
+  check(`refresh via unselected sibling after value becomes ${initial ? 'empty' : 'nonempty'}`,
+        '', (initial ? filled : empty) + '<option>Other</option>', initial, o => {
+          o.value = initial ? '' : 'x';
+          o.nextSibling.disabled = true;
+        }, !initial);
+}
+</script>

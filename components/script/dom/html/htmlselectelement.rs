@@ -962,8 +962,10 @@ impl VirtualMethods for HTMLSelectElement {
         match *attr.local_name() {
             local_name!("multiple") => {
                 self.multiple_attribute_mutated(cx, mutation);
+                self.validity_state(cx)
+                    .perform_validation_and_update(cx, ValidationFlags::VALUE_MISSING);
             },
-            local_name!("required") => {
+            local_name!("required") | local_name!("size") => {
                 self.validity_state(cx)
                     .perform_validation_and_update(cx, ValidationFlags::VALUE_MISSING);
             },

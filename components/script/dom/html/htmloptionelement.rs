@@ -445,6 +445,7 @@ impl VirtualMethods for HTMLOptionElement {
 
                 self.update_select_validity(cx);
             },
+            local_name!("value") if self.Selected() => self.update_select_validity(cx),
             local_name!("label") => {
                 // The label of the selected option is displayed inside the select element, so we need to repaint
                 // when it changes
@@ -487,6 +488,11 @@ impl VirtualMethods for HTMLOptionElement {
     fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
         if let Some(super_type) = self.super_type() {
             super_type.children_changed(cx, mutation);
+        }
+
+        // Without a value attribute, the text determines placeholder status even with a label.
+        if self.Selected() && !self.upcast::<Element>().has_attribute(&local_name!("value")) {
+            self.update_select_validity(cx);
         }
 
         // Both a missing and an empty label fall back to the option text.
