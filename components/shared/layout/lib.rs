@@ -434,6 +434,7 @@ pub trait Layout {
         node: TrustedNodeAddress,
         point: Point2D<Au, CSSPixel>,
     ) -> Option<usize>;
+    fn query_element_from_point(&self, point: LayoutPoint) -> Option<OpaqueNode>;
     fn query_elements_from_point(&self, point: LayoutPoint) -> Vec<ElementsFromPointResult>;
     fn query_caret_hit(
         &self,

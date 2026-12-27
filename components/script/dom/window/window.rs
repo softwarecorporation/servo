@@ -3228,6 +3228,15 @@ impl Window {
             .query_text_index(node.to_trusted_node_address(), point_in_viewport)
     }
 
+    #[expect(unsafe_code)]
+    pub(crate) fn element_from_point_query(&self, point: LayoutPoint) -> Option<DomRoot<Node>> {
+        self.layout_reflow(QueryMsg::ElementsFromPoint);
+        let node = self.layout().query_element_from_point(point)?;
+        // SAFETY: Reflow removed stale fragments and no script ran since the query.
+        let address = UntrustedNodeAddress(node.0 as *const c_void);
+        Some(unsafe { from_untrusted_node_address(address) })
+    }
+
     pub(crate) fn elements_from_point_query(
         &self,
         point: LayoutPoint,

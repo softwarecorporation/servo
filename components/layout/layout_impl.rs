@@ -727,6 +727,14 @@ impl Layout for LayoutThread {
     }
 
     #[servo_tracing::instrument(skip_all)]
+    fn query_element_from_point(
+        &self,
+        point: webrender_api::units::LayoutPoint,
+    ) -> Option<OpaqueNode> {
+        with_layout_state(|| HitTest::topmost(self.stacking_context_tree.borrow().as_ref()?, point))
+    }
+
+    #[servo_tracing::instrument(skip_all)]
     fn query_elements_from_point(
         &self,
         point: webrender_api::units::LayoutPoint,

@@ -182,7 +182,6 @@ impl DocumentOrShadowRoot {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint>
-    #[expect(unsafe_code)]
     pub(crate) fn element_from_point(
         &self,
         this: &Node,
@@ -203,17 +202,9 @@ impl DocumentOrShadowRoot {
             return None;
         }
 
-        let results = self
-            .window
-            .elements_from_point_query(LayoutPoint::new(x, y));
-        let Some(result) = results.first() else {
+        let Some(node) = self.window.element_from_point_query(LayoutPoint::new(x, y)) else {
             return document_element;
         };
-
-        // SAFETY: This is safe because `Self::query_elements_from_point` has ensured that
-        // layout has run and any OpaqueNodes that no longer refer to real nodes are gone.
-        let address = UntrustedNodeAddress(result.node.0 as *const c_void);
-        let node = unsafe { node::from_untrusted_node_address(address) };
 
         self.retarget_hit_test_result(this, node)
     }
