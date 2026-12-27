@@ -6,6 +6,7 @@ use dom_struct::dom_struct;
 use html5ever::{LocalName, local_name, ns};
 use indexmap::IndexSet;
 use js::context::JSContext;
+use rustc_hash::FxHashSet;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 use style::str::HTML_SPACE_CHARACTERS;
 use stylo_atoms::Atom;
@@ -238,10 +239,22 @@ impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
                 return Ok(());
             },
         };
-        for token in &tokens {
-            let token = self.check_token_exceptions(token)?;
-            if !atoms.contains(&token) {
-                atoms.push(token);
+        if tokens.len() >= 128 && atoms.len() >= 256 {
+            let mut seen = FxHashSet::default();
+            seen.reserve(atoms.len() + tokens.len());
+            seen.extend(atoms.iter().cloned());
+            for token in &tokens {
+                let token = self.check_token_exceptions(token)?;
+                if seen.insert(token.clone()) {
+                    atoms.push(token);
+                }
+            }
+        } else {
+            for token in &tokens {
+                let token = self.check_token_exceptions(token)?;
+                if !atoms.contains(&token) {
+                    atoms.push(token);
+                }
             }
         }
         self.perform_update_steps(cx, atoms);
@@ -260,12 +273,21 @@ impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
                 return Ok(());
             },
         };
-        for token in &tokens {
-            let token = self.check_token_exceptions(token)?;
-            atoms
-                .iter()
-                .position(|atom| *atom == token)
-                .map(|index| atoms.remove(index));
+        if tokens.len() >= 128 && atoms.len() >= 256 {
+            let mut removed = FxHashSet::default();
+            removed.reserve(tokens.len());
+            for token in &tokens {
+                removed.insert(self.check_token_exceptions(token)?);
+            }
+            atoms.retain(|atom| !removed.contains(atom));
+        } else {
+            for token in &tokens {
+                let token = self.check_token_exceptions(token)?;
+                atoms
+                    .iter()
+                    .position(|atom| *atom == token)
+                    .map(|index| atoms.remove(index));
+            }
         }
         self.perform_update_steps(cx, atoms);
         Ok(())
