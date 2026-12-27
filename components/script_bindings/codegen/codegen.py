@@ -4959,6 +4959,7 @@ class CGMemberJITInfo(CGThing):
                     __bindgen_anon_1: JSJitInfo__bindgen_ty_1 {
                         ${opKind}: ${opValue},
                         string_argument: ${stringArgument},
+                        text_encoder_into: ${textEncoderInto},
                         max_arguments: ${maxArguments},
                         ..Default::default()
                     },
@@ -4985,6 +4986,8 @@ class CGMemberJITInfo(CGThing):
                 """,
                 opValue=f"Some({CGDictionary.makeMemberName(opName)}::<D>)",
                 stringArgument=stringArgument,
+                textEncoderInto=toStringBool(opType == "Method" and self.descriptor.name == "TextEncoder"
+                                             and self.member.identifier.name == "encodeInto"),
                 maxArguments=maxArguments,
                 name=self.descriptor.name,
                 depth=str(self.descriptor.interface.inheritanceDepth()),

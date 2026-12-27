@@ -1870,6 +1870,7 @@ pub mod jsapi {
     pub struct JSJitInfo__bindgen_ty_1 {
         /// Argument index and whether WebIDL consumes a ByteString.
         pub string_argument: Option<(u8, bool)>,
+        pub text_encoder_into: bool,
         pub max_arguments: Option<u8>,
         pub method: Option<
             for<'a> unsafe extern "C" fn(
@@ -1917,6 +1918,7 @@ pub mod jsapi {
         fn default() -> Self {
             JSJitInfo__bindgen_ty_1 {
                 string_argument: None,
+                text_encoder_into: false,
                 max_arguments: None,
                 method: None,
                 getter: None,

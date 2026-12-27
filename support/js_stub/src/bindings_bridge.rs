@@ -667,6 +667,26 @@ fn invoke_native(
     let mut setter_value = None;
     for i in 0..argc {
         let value = args.get(i as i32);
+        if i == 0 && argc == 2
+            && binding.is_some_and(|info| info.text_encoder_into)
+            && let Ok(s) = v8::Local::<v8::String>::try_from(value)
+            && let Ok(view) = v8::Local::<v8::Uint8Array>::try_from(args.get(1))
+            && view.byte_length() < s.length()
+            && view.get_backing_store().is_some_and(|store| !store.is_resizable_by_user_javascript())
+        {
+            // Bound the copy only. Object coercion can change the view, and
+            // WebIDL must still validate the destination before any write.
+            // Every UTF-16 unit needs at least one byte. If the cut splits a
+            // pair, neither the pair nor U+FFFD can fit in the last byte.
+            let mut units = vec![0; view.byte_length()];
+            if !units.is_empty() {
+                s.write_v2(scope, 0, &mut units, v8::WriteFlags::empty());
+            }
+            vp[2] = jsapi::JSVal::from_string(ptr::null());
+            let text = v8_glue::CallbackString::Utf16(units);
+            setter_value = Some((0, v8_glue::StringArgument::Dom(text)));
+            continue;
+        }
         if let Some((index, is_bytes)) = string_argument
             && usize::from(index) == i
             && let Ok(s) = v8::Local::<v8::String>::try_from(value)
