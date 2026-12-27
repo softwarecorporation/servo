@@ -252,6 +252,11 @@ impl Contents {
 
     pub(crate) fn for_element(info: &NodeAndStyleInfo<'_>, context: &LayoutContext) -> Self {
         let replaced = match info.node.type_id() {
+            Some(LayoutNodeType::Element(LayoutElementType::HTMLInputElement))
+                if info.node.image_data().is_some() =>
+            {
+                ReplacedContents::for_element(info, context)
+            },
             Some(LayoutNodeType::Element(
                 LayoutElementType::HTMLInputElement |
                     LayoutElementType::HTMLSelectElement |

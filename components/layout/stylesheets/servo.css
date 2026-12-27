@@ -3,7 +3,7 @@ input[type="hidden"] {
 }
 
 /* Textual inputs */
-input:not([type="file"]),
+input:not([type="file"], [type="image" i]),
 textarea {
   background: white;
   border: solid grey 1px;
@@ -18,7 +18,7 @@ textarea {
     padding: 2px;
 }
 
-input {
+input:where(:not([type="image" i])) {
     padding: 1px 2px;
 }
 

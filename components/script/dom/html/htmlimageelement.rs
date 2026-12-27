@@ -71,7 +71,6 @@ use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{BindContext, MoveContext, Node, NodeDamage, NodeTraits, UnbindContext};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::promise::Promise;
-use crate::dom::svg::svgimageelement::SVGImageElement;
 use crate::dom::window::Window;
 use crate::fetch::{RequestWithGlobalScope, create_a_potential_cors_request};
 use crate::microtask::{Microtask, MicrotaskRunnable};
@@ -151,7 +150,7 @@ enum LazyImageLoad {
 #[dom_struct]
 pub(crate) struct HTMLImageElement {
     htmlelement: HTMLElement,
-    svg_owner: MutNullableDom<SVGImageElement>,
+    loader_owner: MutNullableDom<Element>,
     image_request: Cell<ImageRequestPhase>,
     current_request: DomRefCell<ImageRequest>,
     pending_request: DomRefCell<ImageRequest>,
@@ -557,7 +556,7 @@ impl HTMLImageElement {
 
         // A parent can capture even non-bubbling events. Only a standalone
         // image without handlers can skip creating the event wrappers entirely.
-        if self.svg_owner.get().is_none() &&
+        if self.loader_owner.get().is_none() &&
             !self.upcast::<Node>().has_parent() && !self.upcast::<EventTarget>().has_handlers()
         {
             return;
@@ -986,10 +985,10 @@ impl HTMLImageElement {
         let was_cache_hit = self.cache_hit_pending.replace(false);
         self.cancel_lazy_load(&self.owner_document());
 
-        // An SVG loader updates only for a new effective href or owner document.
+        // An internal loader follows its owner's source and document.
         // Retire the old request before an inert document can skip selection or
         // a cache hit can fulfill promises belonging to the previous source.
-        if self.svg_owner.get().is_some() {
+        if self.loader_owner.get().is_some() {
             self.pending_source_error.set(false);
             self.abort_request(State::Broken, ImageRequestPhase::Current, cx);
             self.abort_request(State::Unavailable, ImageRequestPhase::Pending, cx);
@@ -1457,7 +1456,7 @@ impl HTMLImageElement {
     ) -> HTMLImageElement {
         HTMLImageElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
-            svg_owner: Default::default(),
+            loader_owner: Default::default(),
             image_request: Cell::new(ImageRequestPhase::Current),
             lazy_load: DomRefCell::new(None),
             current_request: DomRefCell::new(ImageRequest {
@@ -1513,7 +1512,7 @@ impl HTMLImageElement {
         image_element
     }
 
-    pub(crate) fn new_for_svg(cx: &mut JSContext, owner: &SVGImageElement) -> DomRoot<Self> {
+    pub(crate) fn new_for_owner(cx: &mut JSContext, owner: &Element) -> DomRoot<Self> {
         let image = Self::new(
             cx,
             local_name!("img"),
@@ -1522,8 +1521,15 @@ impl HTMLImageElement {
             None,
             ElementCreator::ScriptCreated,
         );
-        image.svg_owner.set(Some(owner));
+        image.loader_owner.set(Some(owner));
         image
+    }
+
+    pub(crate) fn detach_loader(&self, cx: &mut JSContext) {
+        self.loader_owner.set(None);
+        self.generation.set(self.generation.get() + 1);
+        self.abort_request(State::Unavailable, ImageRequestPhase::Current, cx);
+        self.abort_request(State::Unavailable, ImageRequestPhase::Pending, cx);
     }
 
     pub(crate) fn area_at(&self, point: Point2D<f32>) -> Option<DomRoot<HTMLAreaElement>> {
@@ -1646,7 +1652,7 @@ impl MicrotaskRunnable for ImageElementMicrotask {
                 generation,
                 ref promise,
             } => {
-                if elem.svg_owner.get().is_some() && generation != elem.generation_id() {
+                if elem.loader_owner.get().is_some() && generation != elem.generation_id() {
                     promise.reject_error(cx, Error::Encoding(None));
                     return;
                 }
@@ -2131,8 +2137,11 @@ impl VirtualMethods for HTMLImageElement {
     fn handle_event(&self, cx: &mut js::context::JSContext, event: &Event) {
         let name = event.type_();
         if (name == atom!("load") || name == atom!("error")) &&
-            let Some(owner) = self.svg_owner.get()
+            let Some(owner) = self.loader_owner.get()
         {
+            if owner.is::<crate::dom::input_element::HTMLInputElement>() {
+                owner.upcast::<Node>().dirty(NodeDamage::Other);
+            }
             owner.upcast::<EventTarget>().fire_event(cx, name);
         }
     }

@@ -14,7 +14,7 @@ use js::context::JSContext;
 use js::jsapi::JSObject;
 use js::rust::{HandleObject, MutableHandleObject};
 use keyboard_types::{Key, Modifiers, NamedKey};
-use layout_api::{ScriptSelection, SharedSelection};
+use layout_api::{BoxAreaType, ScriptSelection, SharedSelection};
 use num_traits::ToPrimitive;
 use script_bindings::cell::{DomRefCell, Ref};
 use script_bindings::domstring::parse_floating_point_number;
@@ -34,6 +34,7 @@ use crate::dom::activation::Activatable;
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
 use crate::dom::bindings::codegen::Bindings::FileListBinding::FileListMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLFormElementBinding::SelectionMode;
+use crate::dom::bindings::codegen::Bindings::HTMLImageElementBinding::HTMLImageElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLInputElementBinding::HTMLInputElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
 use crate::dom::bindings::error::{Error, ErrorResult};
@@ -59,6 +60,7 @@ use crate::dom::html::htmlfieldsetelement::HTMLFieldSetElement;
 use crate::dom::html::htmlformelement::{
     FormControl, FormDatum, FormDatumValue, FormSubmitterElement, HTMLFormElement, SubmittedFrom,
 };
+use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::input_element::input_type::{InputActivationType, InputType, SpecificInputType};
 use crate::dom::input_element::temporal_editor::{TemporalEditor, TemporalKind, TemporalReaction};
 use crate::dom::iterators::ShadowIncluding;
@@ -331,6 +333,19 @@ impl HTMLInputElement {
     #[inline]
     pub(crate) fn input_type(&self) -> Ref<'_, InputType> {
         self.input_type.borrow()
+    }
+
+    fn replace_input_type(&self, cx: &mut JSContext, new_type: InputType) {
+        let loader = self.image_loader();
+        self.temporal_editor.borrow_mut().take();
+        *self.input_type.borrow_mut() = new_type;
+        self.is_textual_or_password
+            .set(self.input_type().is_textual_or_password());
+        if let Some(loader) = loader {
+            loader.detach_loader(cx);
+            self.upcast::<Node>().dirty(NodeDamage::Other);
+        }
+        self.upcast::<Element>().update_control_read_write_state();
     }
 
     /// <https://w3c.github.io/webdriver/#dfn-non-typeable-form-control>
@@ -1041,12 +1056,39 @@ impl HTMLInputElement {
 }
 
 impl HTMLInputElement {
+    fn image_loader(&self) -> Option<DomRoot<HTMLImageElement>> {
+        match &*self.input_type() {
+            InputType::Image(image) => image.loader.get(),
+            _ => None,
+        }
+    }
+
+    fn update_image_source(&self, cx: &mut JSContext) {
+        let element = self.upcast::<Element>();
+        let kind = self.input_type();
+        let InputType::Image(image) = &*kind else {
+            return;
+        };
+        if let Some(src) = element.get_attribute_string_value(&local_name!("src")) {
+            let loader = image.loader.or_init(|| HTMLImageElement::new_for_owner(cx, element));
+            drop(kind);
+            loader.upcast::<Element>().set_string_attribute(cx, &local_name!("src"), src.into());
+        } else if let Some(loader) = image.loader.take() {
+            drop(kind);
+            loader.detach_loader(cx);
+        }
+        self.upcast::<Node>().dirty(NodeDamage::Other);
+    }
+
     fn image_dimension(&self, name: &LocalName) -> u32 {
         if !matches!(*self.input_type(), InputType::Image(_)) {
             return 0;
         }
         let node = self.upcast::<Node>();
-        if node.is_connected() && let Some(rect) = node.content_box() {
+        // IDL dimensions measure the CSS content box before transforms.
+        if node.is_connected() &&
+            let Some(rect) = self.owner_window().box_area_query(node, BoxAreaType::Content, true)
+        {
             return if name == &local_name!("width") {
                 rect.size.width.to_px() as u32
             } else {
@@ -1054,12 +1096,33 @@ impl HTMLInputElement {
             };
         }
         self.upcast::<Element>()
-            .with_attribute(&ns!(), name, |attr| parse_unsigned_integer(attr.value().chars()).unwrap_or(0))
-            .unwrap_or(0)
+            .with_attribute(&ns!(), name, |attr| parse_unsigned_integer(attr.value().chars()).ok())
+            .flatten()
+            .unwrap_or_else(|| {
+                self.image_loader().map_or(0, |image| {
+                    if name == &local_name!("width") {
+                        image.NaturalWidth()
+                    } else {
+                        image.NaturalHeight()
+                    }
+                })
+            })
     }
 }
 
 impl<'dom> LayoutDom<'dom, HTMLInputElement> {
+    #[expect(unsafe_code)]
+    pub(crate) fn image_loader(self) -> Option<LayoutDom<'dom, HTMLImageElement>> {
+        // SAFETY: Script cannot change the input type or its loader during layout.
+        let kind = unsafe { self.unsafe_get().input_type.borrow_for_layout() };
+        let InputType::Image(image) = kind else {
+            return None;
+        };
+        let loader: LayoutDom<'dom, HTMLImageElement> = unsafe { image.loader.get_inner_as_layout()? };
+        // A broken resource uses the input's existing alt text widget.
+        (!loader.showing_broken_image_icon()).then_some(loader)
+    }
+
     /// Textual input, specifically text entry and domain specific input has
     /// a default preferred size.
     ///
@@ -1785,7 +1848,28 @@ impl HTMLInputElement {
             },
 
             // Step 5.2: If the field element is an input element whose type attribute is in the Image Button state:
-            InputType::Image(_) => return (vec![], true), // Unimplemented
+            InputType::Image(ref image) => {
+                if !is_submitter {
+                    return (vec![], true);
+                }
+                let mut prefix = name;
+                if !prefix.is_empty() {
+                    prefix.push_str(".");
+                }
+                let entries = [("x", image.selected_x.get()), ("y", image.selected_y.get())]
+                    .into_iter()
+                    .map(|(axis, coordinate)| {
+                        let mut name = prefix.clone();
+                        name.push_str(axis);
+                        FormDatum {
+                            ty: ty.clone(),
+                            name,
+                            value: FormDatumValue::String(DOMString::from(coordinate.to_string())),
+                        }
+                    })
+                    .collect();
+                return (entries, true);
+            },
 
             // Step 5.4: If either the field element does not have a name attribute specified, or its name attribute's value is the empty string, then continue.
             _ => {
@@ -2262,12 +2346,7 @@ impl VirtualMethods for HTMLInputElement {
                         let (old_value_mode, old_idl_value) = (self.value_mode(), self.Value());
                         let previously_selectable = self.selection_api_applies();
 
-                        self.temporal_editor.borrow_mut().take();
-                        *self.input_type.borrow_mut() = new_type;
-                        self.is_textual_or_password
-                            .set(self.input_type().is_textual_or_password());
-
-                        self.upcast::<Element>().update_control_read_write_state();
+                        self.replace_input_type(cx, new_type);
 
                         let new_value_mode = self.value_mode();
                         match (&old_value_mode, old_idl_value.is_empty(), &new_value_mode) {
@@ -2340,12 +2419,7 @@ impl VirtualMethods for HTMLInputElement {
                         if matches!(*self.input_type(), InputType::Text(_)) {
                             return;
                         }
-                        self.temporal_editor.borrow_mut().take();
-                        *self.input_type.borrow_mut() = InputType::new_text();
-                        self.is_textual_or_password
-                            .set(self.input_type().is_textual_or_password());
-
-                        self.upcast::<Element>().update_control_read_write_state();
+                        self.replace_input_type(cx, InputType::new_text());
                     },
                 }
 
@@ -2431,6 +2505,9 @@ impl VirtualMethods for HTMLInputElement {
             },
         }
 
+        if matches!(*attr.local_name(), local_name!("src") | local_name!("type")) {
+            self.update_image_source(cx);
+        }
         if *attr.local_name() == local_name!("name") {
             self.uncheck_radio_peers();
         }
@@ -2466,6 +2543,13 @@ impl VirtualMethods for HTMLInputElement {
                 .super_type()
                 .unwrap()
                 .parse_plain_attribute(name, value),
+        }
+    }
+
+    fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {
+        self.super_type().unwrap().adopting_steps(cx, old_doc);
+        if let Some(loader) = self.image_loader() {
+            Node::adopt(cx, loader.upcast(), &self.owner_document());
         }
     }
 

@@ -277,24 +277,25 @@ impl<'dom> LayoutDom<'dom, Node> {
             .map(|textarea| textarea.selection_for_layout())
     }
 
-    pub(crate) fn image_url(self) -> Option<ServoUrl> {
+    fn layout_image(self) -> Option<LayoutDom<'dom, HTMLImageElement>> {
         self.downcast::<HTMLImageElement>()
-            .expect("not an image!")
-            .image_url()
+            .or_else(|| self.downcast::<HTMLInputElement>()?.image_loader())
+    }
+
+    pub(crate) fn image_url(self) -> Option<ServoUrl> {
+        self.layout_image()?.image_url()
     }
 
     pub(crate) fn image_data(self) -> Option<(Option<Image>, Option<ImageMetadata>)> {
-        self.downcast::<HTMLImageElement>().map(|e| e.image_data())
+        self.layout_image().map(|image| image.image_data())
     }
 
     pub(crate) fn image_density(self) -> Option<f64> {
-        self.downcast::<HTMLImageElement>()
-            .expect("not an image!")
-            .image_density()
+        self.layout_image()?.image_density()
     }
 
     pub(crate) fn showing_broken_image_icon(self) -> bool {
-        self.downcast::<HTMLImageElement>()
+        self.layout_image()
             .map(|image_element| image_element.showing_broken_image_icon())
             .unwrap_or_default()
     }

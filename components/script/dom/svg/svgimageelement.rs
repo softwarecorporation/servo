@@ -65,7 +65,7 @@ impl SVGImageElement {
     /// <https://svgwg.org/svg2-draft/linking.html#processingURL>
     fn image_loader(&self, cx: &mut JSContext) -> DomRoot<HTMLImageElement> {
         // Keep the same request across decode calls and source changes, even while detached.
-        let loader = self.loader.or_init(|| HTMLImageElement::new_for_svg(cx, self));
+        let loader = self.loader.or_init(|| HTMLImageElement::new_for_owner(cx, self.upcast()));
         let href = SVGAnimatedString::href_value(self.upcast());
         let element = loader.upcast::<Element>();
         if element.get_attribute_string_value(&local_name!("src")) != href {

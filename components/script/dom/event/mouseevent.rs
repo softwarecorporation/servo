@@ -20,6 +20,7 @@ use style_traits::CSSPixel;
 use crate::dom::bindings::codegen::Bindings::EventBinding::Event_Binding::EventMethods;
 use crate::dom::bindings::codegen::Bindings::MouseEventBinding;
 use crate::dom::bindings::codegen::Bindings::MouseEventBinding::MouseEventMethods;
+use crate::dom::bindings::codegen::Bindings::PointerEventBinding::PointerEventMethods;
 use crate::dom::bindings::codegen::Bindings::UIEventBinding::UIEventMethods;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
@@ -319,6 +320,21 @@ impl MouseEvent {
 
     pub(crate) fn point_in_viewport(&self) -> Option<Point2D<f32, CSSPixel>> {
         Some(self.client_point.get().to_f32())
+    }
+
+    pub(crate) fn image_submit_coordinates(&self, input: &Node) -> (i32, i32) {
+        if let Some(point) = self.point_in_target.get() {
+            return (point.x.round() as i32, point.y.round() as i32);
+        }
+        if self.downcast::<PointerEvent>().is_some_and(|event| {
+            event.PointerId() == PointerId::NonPointerDevice as i32
+        }) {
+            return (0, 0);
+        }
+        // Activation runs after dispatch, when OffsetX/Y would return page coordinates.
+        let origin = self.offset_origin(input);
+        let client = self.client_point.get();
+        (client.x.saturating_sub(origin.x), client.y.saturating_sub(origin.y))
     }
 
     fn offset_origin(&self, node: &Node) -> Point2D<i32, CSSPixel> {
