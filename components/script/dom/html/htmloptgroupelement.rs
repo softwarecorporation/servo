@@ -19,6 +19,7 @@ use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmloptionelement::HTMLOptionElement;
 use crate::dom::html::htmlselectelement::HTMLSelectElement;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{BindContext, Node, UnbindContext};
 use crate::dom::validation::Validatable;
@@ -118,22 +119,12 @@ impl VirtualMethods for HTMLOptGroupElement {
             let el = self.upcast::<Element>();
             el.set_disabled_state(disabled_state);
             el.set_enabled_state(!disabled_state);
-            let options = el
+            for option in el
                 .upcast::<Node>()
-                .children()
-                .filter(|child| child.is::<HTMLOptionElement>())
-                .map(|child| DomRoot::from_ref(child.downcast::<HTMLOptionElement>().unwrap()));
-            if disabled_state {
-                for option in options {
-                    let el = option.upcast::<Element>();
-                    el.set_disabled_state(true);
-                    el.set_enabled_state(false);
-                }
-            } else {
-                for option in options {
-                    let el = option.upcast::<Element>();
-                    el.check_disabled_attribute();
-                }
+                .traverse_preorder(ShadowIncluding::No)
+                .filter_map(DomRoot::downcast::<HTMLOptionElement>)
+            {
+                option.upcast::<Element>().check_parent_disabled_state_for_option();
             }
         }
     }

@@ -1,0 +1,31 @@
+<!doctype html>
+<html class="reftest-wait">
+<meta charset="utf-8">
+<title>Reference: selects displaying Charlie, Bravo, Fallback and Default</title>
+<style>
+  html { background: #eee; }
+  html.reftest-wait { background: red; }
+  select { display: block; width: 12em; }
+</style>
+<select>
+  <option>Alpha</option>
+  <option value="c" selected>Charlie</option>
+</select>
+<select>
+  <option>Alpha</option>
+  <option selected>Bravo</option>
+</select>
+<select>
+  <option>Fallback</option>
+</select>
+<form>
+  <select>
+    <option>Alpha</option>
+    <option selected>Default</option>
+  </select>
+</form>
+<script>
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    document.documentElement.classList.remove('reftest-wait');
+  }));
+</script>

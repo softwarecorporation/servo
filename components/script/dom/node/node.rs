@@ -61,6 +61,7 @@ use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterData
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLCollectionBinding::HTMLCollectionMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
+use crate::dom::bindings::codegen::Bindings::HTMLOptionElementBinding::HTMLOptionElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLSlotElementBinding::HTMLSlotElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{
     GetRootNodeOptions, NodeConstants, NodeMethods,
@@ -98,6 +99,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlcollection::HTMLCollection;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmllinkelement::HTMLLinkElement;
+use crate::dom::html::htmloptionelement::HTMLOptionElement;
 use crate::dom::html::htmlslotelement::{HTMLSlotElement, Slottable};
 use crate::dom::iterators::{
     ShadowIncluding, UnrootedFollowingNodeIterator, UnrootedPrecedingNodeIterator,
@@ -953,7 +955,15 @@ impl Node {
         // its descendants version, and the document's version. Normally, this will just be
         // the document's version, but we do have to deal with the case where the node has moved
         // document, so may have a higher version count than its owning document.
-        let doc: DomRoot<Node> = DomRoot::upcast(self.owner_doc());
+        // Internal widget changes (e.g. a select's displayed label) belong to
+        // the UA tree. They must not invalidate XPath iterators in the page.
+        let doc: DomRoot<Node> = if self.is_in_ua_widget() &&
+            let Some(root) = self.containing_shadow_root()
+        {
+            DomRoot::upcast(root)
+        } else {
+            DomRoot::upcast(self.owner_doc())
+        };
         let version = cmp::max(
             self.inclusive_descendants_version(),
             doc.inclusive_descendants_version(),
@@ -1637,6 +1647,10 @@ impl Node {
         // offsets, even on a same-parent move. The slot walk covers exactly
         // the inclusive descendants whose boundaries move to old_parent.
         let mut has_slot_descendant = false;
+        // moveBefore skips unbind and only the moved root gets oldParent in
+        // moving_steps. Remember the external owner while the root is detached.
+        let mut old_select = None;
+        let mut moved_selection = false;
         for descendant in node.traverse_preorder_non_rooting(cx.no_gc(), ShadowIncluding::No) {
             if !descendant.ranges_is_empty() {
                 descendant
@@ -1644,6 +1658,13 @@ impl Node {
                     .drain_to_parent(&old_parent, context.index(), &descendant);
             }
             has_slot_descendant |= descendant.is::<HTMLSlotElement>();
+            if !moved_selection &&
+                let Some(option) = descendant.downcast::<HTMLOptionElement>() &&
+                let Some(select) = option.previous_select(&old_parent)
+            {
+                old_select = Some(select);
+                moved_selection = option.Selected();
+            }
         }
         // Step 16. If node has an inclusive descendant that is a slot:
         if has_slot_descendant {
@@ -1682,6 +1703,9 @@ impl Node {
         // Step 19. If child is null, then append node to newParent’s children.
         // Step 20. Otherwise, insert node into newParent’s children before child’s index.
         new_parent.add_child(cx, node, child);
+        if let Some(select) = old_select {
+            select.option_removed(cx, moved_selection);
+        }
 
         // Step 21. If newParent is a shadow host and node is a slottable, then assign a slot for node.
         if new_parent

@@ -5923,17 +5923,24 @@ impl Element {
     }
 
     pub(crate) fn check_parent_disabled_state_for_option(&self) {
-        if self.disabled_state() {
-            return;
+        // Recompute from the attribute, not the previous group's inherited state.
+        let mut disabled = self.has_attribute(&local_name!("disabled"));
+        if !disabled {
+            for ancestor in self.upcast::<Node>().ancestors().filter_map(DomRoot::downcast::<Element>) {
+                if ancestor.is::<HTMLOptGroupElement>() {
+                    disabled = ancestor.disabled_state();
+                    break;
+                }
+                if ancestor.is_html_element() && matches!(
+                    ancestor.local_name(),
+                    &local_name!("select") | &local_name!("hr") | &local_name!("datalist") | &local_name!("option")
+                ) {
+                    break;
+                }
+            }
         }
-        let node = self.upcast::<Node>();
-        if let Some(ref parent) = node.GetParentNode() &&
-            parent.is::<HTMLOptGroupElement>() &&
-            parent.downcast::<Element>().unwrap().disabled_state()
-        {
-            self.set_disabled_state(true);
-            self.set_enabled_state(false);
-        }
+        self.set_disabled_state(disabled);
+        self.set_enabled_state(!disabled);
     }
 
     pub(crate) fn check_disabled_attribute(&self) {
