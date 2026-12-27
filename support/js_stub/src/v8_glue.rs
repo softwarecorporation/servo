@@ -1874,38 +1874,47 @@ fn property_id(scope: &v8::PinScope, key: v8::Local<v8::Value>) -> Option<jsapi:
 
 /// Calls the binding's `get` trap. Returns `None` when the binding refused,
 /// after throwing its reason.
-fn native_get(
-    scope: &v8::PinScope,
+fn native_get<'s>(
+    scope: &v8::PinScope<'s, '_>,
     handle: *mut jsapi::JSObject,
-    handler: *const DomProxyHandler,
+    traps: &crate::glue::ProxyTraps,
     target: v8::Local<v8::Object>,
     receiver: v8::Local<v8::Value>,
     id: jsapi::jsid,
-) -> Option<jsapi::JSVal> {
-    // SAFETY: the handler was made by `create_proxy_handler`.
-    let get = (unsafe { &*handler }).traps.get?;
+) -> Option<v8::Local<'s, v8::Value>> {
+    let get = traps.get?;
     // A normal read already has the receiver's handle. Reflect.get and
     // inherited reads can supply a different receiver, including another proxy.
     let receiver = match v8::Local::<v8::Proxy>::try_from(receiver) {
         Ok(proxy) if proxy.get_target(scope) == target => jsapi::JSVal::from_object(handle),
         _ => crate::bindings_bridge::v8_to_jsval(scope, receiver),
     };
-    let mut value = jsapi::JSVal::undefined();
-    // SAFETY: each handle points at a value that lives for the call.
-    let ok = unsafe {
-        get(
-            crate::bindings_bridge::dummy_cx(),
-            jsapi::Handle::from_raw(&handle as *const *mut jsapi::JSObject),
-            jsapi::Handle::from_raw(&receiver as *const jsapi::JSVal),
-            jsapi::Handle::from_raw(&id as *const jsapi::jsid),
-            jsapi::MutableHandle::from_raw(&mut value as *mut jsapi::JSVal),
-        )
+    let read = |value: &mut jsapi::JSVal| {
+        // SAFETY: each handle points at a value that lives for the call.
+        let ok = unsafe {
+            get(
+                crate::bindings_bridge::dummy_cx(),
+                jsapi::Handle::from_raw(&handle as *const *mut jsapi::JSObject),
+                jsapi::Handle::from_raw(&receiver as *const jsapi::JSVal),
+                jsapi::Handle::from_raw(&id as *const jsapi::jsid),
+                jsapi::MutableHandle::from_raw(&raw mut *value),
+            )
+        };
+        if !ok {
+            crate::bindings_bridge::throw_pending(scope);
+            return None;
+        }
+        Some(*value)
     };
-    if !ok {
-        crate::bindings_bridge::throw_pending(scope);
-        return None;
+    let mut value = jsapi::JSVal::undefined();
+    // DOMStringMap writes the named result directly to vp. Consume transient
+    // text before restoring the surrounding return slot, including on reentry.
+    if is_dataset(traps) {
+        return with_return_slot(&raw mut value, || {
+            crate::bindings_bridge::callback_value(scope, read(&mut value)?)
+        });
     }
-    Some(value)
+    crate::bindings_bridge::jsval_to_v8(scope, read(&mut value)?)
 }
 
 // A proxy in the prototype chain owns the lookup. Hand off to its get or
@@ -1947,14 +1956,12 @@ fn proxy_get(
             if let Some(value) = native_get(
                 scope,
                 handle,
-                handler,
+                traps,
                 target,
                 receiver,
                 jsapi::jsid::from_int(index as i32),
             ) {
-                if let Some(value) = crate::bindings_bridge::jsval_to_v8(scope, value) {
-                    rv.set(value);
-                }
+                rv.set(value);
             }
             return;
         }
@@ -1993,10 +2000,8 @@ fn proxy_get(
         }
         // Anything else, such as a style by its name, comes from the binding.
         if let Some(id) = binding_id(scope, key, traps) {
-            if let Some(value) = native_get(scope, handle, handler, target, receiver, id) {
-                if let Some(value) = crate::bindings_bridge::jsval_to_v8(scope, value) {
-                    rv.set(value);
-                }
+            if let Some(value) = native_get(scope, handle, traps, target, receiver, id) {
+                rv.set(value);
             }
         }
     });
