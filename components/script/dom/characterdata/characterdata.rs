@@ -638,16 +638,12 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
 
     /// <https://dom.spec.whatwg.org/#dom-nondocumenttypechildnode-previouselementsibling>
     fn GetPreviousElementSibling(&self) -> Option<DomRoot<Element>> {
-        self.upcast::<Node>()
-            .preceding_siblings()
-            .find_map(DomRoot::downcast)
+        self.upcast::<Node>().previous_element_sibling()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-nondocumenttypechildnode-nextelementsibling>
     fn GetNextElementSibling(&self) -> Option<DomRoot<Element>> {
-        self.upcast::<Node>()
-            .following_siblings()
-            .find_map(DomRoot::downcast)
+        self.upcast::<Node>().next_element_sibling()
     }
 }
 

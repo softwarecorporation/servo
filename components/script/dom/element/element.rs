@@ -4339,16 +4339,12 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://dom.spec.whatwg.org/#dom-nondocumenttypechildnode-previouselementsibling>
     fn GetPreviousElementSibling(&self) -> Option<DomRoot<Element>> {
-        self.upcast::<Node>()
-            .preceding_siblings()
-            .find_map(DomRoot::downcast)
+        self.upcast::<Node>().previous_element_sibling()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-nondocumenttypechildnode-nextelementsibling>
     fn GetNextElementSibling(&self) -> Option<DomRoot<Element>> {
-        self.upcast::<Node>()
-            .following_siblings()
-            .find_map(DomRoot::downcast)
+        self.upcast::<Node>().next_element_sibling()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-children>
@@ -4358,14 +4354,12 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-firstelementchild>
     fn GetFirstElementChild(&self) -> Option<DomRoot<Element>> {
-        self.upcast::<Node>().child_elements().next()
+        self.upcast::<Node>().first_element_child()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-lastelementchild>
     fn GetLastElementChild(&self) -> Option<DomRoot<Element>> {
-        self.upcast::<Node>()
-            .rev_children()
-            .find_map(DomRoot::downcast::<Element>)
+        self.upcast::<Node>().last_element_child()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-childelementcount>

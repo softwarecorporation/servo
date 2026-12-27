@@ -1160,6 +1160,36 @@ impl Node {
             .any(|ancestor| &*ancestor == self)
     }
 
+    // The receiver keeps the tree alive. No script or mutation during this walk.
+    fn scan_element(
+        mut link: &MutNullableDom<Node>,
+        step: impl Fn(&Node) -> &MutNullableDom<Node>,
+    ) -> Option<DomRoot<Element>> {
+        while let Some(node) = link.if_is_some(|node| node) {
+            if let Some(element) = node.downcast::<Element>() {
+                return Some(DomRoot::from_ref(element));
+            }
+            link = step(node);
+        }
+        None
+    }
+
+    pub(crate) fn next_element_sibling(&self) -> Option<DomRoot<Element>> {
+        Self::scan_element(&self.next_sibling, Self::next_sibling)
+    }
+
+    pub(crate) fn previous_element_sibling(&self) -> Option<DomRoot<Element>> {
+        Self::scan_element(&self.prev_sibling, Self::prev_sibling)
+    }
+
+    pub(crate) fn first_element_child(&self) -> Option<DomRoot<Element>> {
+        Self::scan_element(&self.first_child, Self::next_sibling)
+    }
+
+    pub(crate) fn last_element_child(&self) -> Option<DomRoot<Element>> {
+        Self::scan_element(&self.last_child, Self::prev_sibling)
+    }
+
     pub(crate) fn following_siblings(&self) -> impl Iterator<Item = DomRoot<Node>> + use<> {
         SimpleNodeIterator::new(self.GetNextSibling(), |n| n.GetNextSibling())
     }

@@ -193,14 +193,12 @@ impl DocumentFragmentMethods<crate::DomTypeHolder> for DocumentFragment {
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-firstelementchild>
     fn GetFirstElementChild(&self) -> Option<DomRoot<Element>> {
-        self.upcast::<Node>().child_elements().next()
+        self.upcast::<Node>().first_element_child()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-lastelementchild>
     fn GetLastElementChild(&self) -> Option<DomRoot<Element>> {
-        self.upcast::<Node>()
-            .rev_children()
-            .find_map(DomRoot::downcast::<Element>)
+        self.upcast::<Node>().last_element_child()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-childelementcount>
