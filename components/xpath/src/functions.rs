@@ -116,6 +116,27 @@ fn lang_matches(context_lang: Option<&str>, target_lang: &str) -> bool {
 fn translate(input: &str, from: &str, to: &str) -> String {
     let mut result = String::with_capacity(input.len());
 
+    if input.len() >= 16
+        && (8..=128).contains(&from.len())
+        && to.len() <= 128
+        && from.is_ascii()
+        && to.is_ascii()
+    {
+        let mut map: [Option<u8>; 128] = std::array::from_fn(|i| Some(i as u8));
+        // Write backwards so the first occurrence wins, even for deletions.
+        for (i, byte) in from.bytes().enumerate().rev() {
+            map[byte as usize] = to.as_bytes().get(i).copied();
+        }
+        for c in input.chars() {
+            if !c.is_ascii() {
+                result.push(c);
+            } else if let Some(byte) = map[c as usize] {
+                result.push(char::from(byte));
+            }
+        }
+        return result;
+    }
+
     for character in input.chars() {
         let Some(replacement_index) = from.chars().position(|to_replace| to_replace == character)
         else {
@@ -414,6 +435,7 @@ mod tests {
         assert_eq!(translate("abcd", "abc", ""), "d");
         assert_eq!(translate("abcd", "abc", "cba"), "cbad");
         assert_eq!(translate("abc", "", "abc"), "abc");
+        assert_eq!(translate("ABCD😀éZABCD😀éZ", "ABCDAEFZ", "abcdX"), "abcd😀éabcd😀é");
     }
 
     #[test]
