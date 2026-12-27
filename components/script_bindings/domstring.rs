@@ -317,7 +317,9 @@ impl DOMString {
         cx: &mut JSContext,
         value: HandleValue,
     ) -> Result<DOMString, DOMStringErrorType> {
-        if let Some(string) = v8_glue::take_setter_string(value) {
+        if let Some(string) = v8_glue::take_setter_string(value)
+            .map_err(|_| DOMStringErrorType::JSConversionError)?
+        {
             return Ok(Self::from_callback_string(string));
         }
         let handle = NonNull::new(unsafe { js::rust::ToString(cx, value) })

@@ -140,7 +140,7 @@ impl FromJSValConvertible for USVString {
         value: HandleValue,
         _: (),
     ) -> Result<ConversionResult<USVString>, ()> {
-        if let Some(string) = js::v8_glue::take_setter_string(value) {
+        if let Some(string) = js::v8_glue::take_setter_string(value)? {
             return Ok(ConversionResult::Success(Self::from_callback_string(string)));
         }
         let Some(jsstr) = ptr::NonNull::new(unsafe { ToString(cx, value) }) else {

@@ -263,7 +263,7 @@ mod tests {
         let mut inner = [JSVal::undefined(); 3];
         let take = |value: &JSVal| {
             // SAFETY: The argument remains live until the lookup returns.
-            take_setter_string(unsafe { HandleValue::from_raw(&raw const *value) })
+            take_setter_string(unsafe { HandleValue::from_raw(&raw const *value) }).unwrap()
         };
         with_return_slot(outer.as_mut_ptr(), || {
             set_setter_string(1, StringArgument::Dom(CallbackString::Utf8("é\0".into())));

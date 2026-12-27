@@ -270,7 +270,8 @@ pub enum CallbackString {
 
 pub(crate) enum StringArgument {
     Dom(CallbackString),
-    Variadic(std::vec::IntoIter<(usize, CallbackString)>),
+    Deferred(v8::Global<v8::Value>),
+    Variadic(std::vec::IntoIter<(usize, StringArgument)>),
     Bytes(Option<Vec<u8>>),
 }
 
@@ -318,9 +319,22 @@ pub(crate) fn set_setter_string(index: u8, value: StringArgument) {
     RETURN_SLOT.with_borrow_mut(|slot| slot.argument = Some((index, value)));
 }
 
-pub fn take_setter_string(value: jsapi::HandleValue) -> Option<CallbackString> {
-    match take_argument(value)? {
-        StringArgument::Dom(text) => Some(text),
+pub fn take_setter_string(value: jsapi::HandleValue) -> Result<Option<CallbackString>, ()> {
+    // Release the slot borrow before ToString can reenter this binding.
+    let Some(argument) = take_argument(value) else { return Ok(None) };
+    match argument {
+        StringArgument::Dom(text) => Ok(Some(text)),
+        StringArgument::Deferred(root) => with_scope(|hs| {
+            v8::tc_scope!(scope, hs);
+            let local = v8::Local::new(scope, &root);
+            let Some(s) = local.to_string(scope) else {
+                if let Some(error) = scope.exception() {
+                    set_pending_exception(crate::bindings_bridge::v8_to_jsval(scope, error));
+                }
+                return Err(());
+            };
+            Ok(Some(crate::bindings_bridge::owned_string(scope, s)))
+        }),
         _ => unreachable!("expected DOMString argument"),
     }
 }
@@ -342,7 +356,7 @@ fn take_argument(value: jsapi::HandleValue) -> Option<StringArgument> {
             if base.wrapping_add(2 + index).cast_const() != value.ptr {
                 return None;
             }
-            return strings.next().map(|(_, text)| StringArgument::Dom(text));
+            return strings.next().map(|(_, argument)| argument);
         }
         let offset = 2 + usize::from(slot.argument.as_ref()?.0);
         if slot.ptr.is_null() || slot.ptr.wrapping_add(offset).cast_const() != value.ptr {

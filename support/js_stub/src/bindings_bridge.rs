@@ -675,13 +675,15 @@ fn invoke_native(
             vp[2 + i] = jsapi::JSVal::from_bool(value.boolean_value(scope));
             continue;
         }
-        if binding.is_some_and(|info| info.variadic_strings)
-            && let Ok(s) = v8::Local::<v8::String>::try_from(value)
-        {
+        if binding.is_some_and(|info| info.variadic_strings) {
             vp[2 + i] = jsapi::JSVal::from_string(ptr::null());
-            let text = owned_string(scope, s);
+            let text = match v8::Local::<v8::String>::try_from(value) {
+                Ok(s) => v8_glue::StringArgument::Dom(owned_string(scope, s)),
+                // WebIDL checks the receiver before running any user coercions.
+                Err(_) => v8_glue::StringArgument::Deferred(v8::Global::new(scope, value)),
+            };
             if argc == 1 {
-                setter_value = Some((0, v8_glue::StringArgument::Dom(text)));
+                setter_value = Some((0, text));
             } else {
                 strings.push((i, text));
             }
