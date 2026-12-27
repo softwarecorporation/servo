@@ -163,7 +163,10 @@ pub struct Node {
 
     /// The DOM node type is immutable, even when the element upgrades or
     /// changes documents. Zero means we have not queried the binding yet.
-    cached_node_type: Cell<u16>,
+    cached_node_type: Cell<u8>,
+
+    /// Nondecreasing among siblings. Equal groups still need a link walk.
+    order_group: Cell<u8>,
 
     /// The maximum version of any inclusive descendant of this node.
     inclusive_descendants_version: Cell<u64>,
@@ -314,6 +317,7 @@ impl Node {
         match before {
             Some(before) => {
                 assert!(before.parent_node.get().as_deref() == Some(self));
+                new_child.order_group.set(before.order_group.get());
                 let prev_sibling = before.GetPreviousSibling();
                 match prev_sibling {
                     None => {
@@ -330,6 +334,7 @@ impl Node {
             },
             None => {
                 let last_child = self.GetLastChild();
+                new_child.order_group.set(last_child.as_ref().map_or(0, |n| n.order_group.get()));
                 match last_child {
                     None => self.first_child.set(Some(new_child)),
                     Some(ref last_child) => {
@@ -2632,6 +2637,7 @@ impl Node {
             children_count: Cell::new(0u32),
             flags: Cell::new(flags),
             cached_node_type: Cell::new(0),
+            order_group: Cell::new(0),
             inclusive_descendants_version: Cell::new(0),
             layout_data: Default::default(),
         }
@@ -3993,10 +3999,23 @@ impl Node {
         if second.next_sibling == None || second.prev_sibling == Some(first) {
             return NodeConstants::DOCUMENT_POSITION_FOLLOWING;
         }
-        // Walk backwards together until one cursor reaches the other node or
-        // the start of the list. Neither walk runs script or changes the tree.
+        match first.order_group.get().cmp(&second.order_group.get()) {
+            Ordering::Less => return NodeConstants::DOCUMENT_POSITION_FOLLOWING,
+            Ordering::Greater => return NodeConstants::DOCUMENT_POSITION_PRECEDING,
+            Ordering::Equal => {},
+        }
+        let parent = first
+            .parent_node
+            .if_is_some(|n| n)
+            .expect("siblings have a parent");
+        let width = parent.children_count().div_ceil(256);
+        // Do not relabel for nearby pairs or short prefixes. Make the work
+        // before a relabel proportional to the size of the list it touches.
         let (mut a, mut b) = (first, second);
-        while let Some(prev_a) = a.prev_sibling.if_is_some(|node| node) {
+        for _ in 0..(8 * width).max(64) {
+            let Some(prev_a) = a.prev_sibling.if_is_some(|node| node) else {
+                return NodeConstants::DOCUMENT_POSITION_FOLLOWING;
+            };
             let Some(prev_b) = b.prev_sibling.if_is_some(|node| node) else {
                 return NodeConstants::DOCUMENT_POSITION_PRECEDING;
             };
@@ -4004,11 +4023,24 @@ impl Node {
                 return NodeConstants::DOCUMENT_POSITION_PRECEDING;
             }
             if prev_b == first {
-                break;
+                return NodeConstants::DOCUMENT_POSITION_FOLLOWING;
             }
             (a, b) = (prev_a, prev_b);
         }
-        NodeConstants::DOCUMENT_POSITION_FOLLOWING
+        // The gap exceeds a group width, so the new labels must differ.
+        let mut next = parent.first_child.if_is_some(|n| n);
+        let mut index = 0;
+        while let Some(child) = next {
+            child.order_group.set((index / width) as u8);
+            next = child.next_sibling.if_is_some(|n| n);
+            index += 1;
+        }
+        debug_assert_ne!(first.order_group.get(), second.order_group.get());
+        if first.order_group.get() < second.order_group.get() {
+            NodeConstants::DOCUMENT_POSITION_FOLLOWING
+        } else {
+            NodeConstants::DOCUMENT_POSITION_PRECEDING
+        }
     }
 
     /// Compares `other` with `self` in [tree order](https://dom.spec.whatwg.org/#concept-tree-order).
@@ -4092,7 +4124,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
     fn NodeType(&self) -> u16 {
         let cached = self.cached_node_type.get();
         if cached != 0 {
-            return cached;
+            return u16::from(cached);
         }
         let node_type = match self.type_id() {
             NodeTypeId::Attr => NodeConstants::ATTRIBUTE_NODE,
@@ -4111,7 +4143,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
             NodeTypeId::DocumentFragment(_) => NodeConstants::DOCUMENT_FRAGMENT_NODE,
             NodeTypeId::Element(_) => NodeConstants::ELEMENT_NODE,
         };
-        self.cached_node_type.set(node_type);
+        self.cached_node_type.set(node_type as u8);
         node_type
     }
 
