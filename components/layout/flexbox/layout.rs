@@ -292,7 +292,8 @@ impl FlexLineItem<'_> {
         if style.clone_position() == Position::Relative {
             fragment.base.translate_rect(
                 relative_adjustement(style, containing_block)
-                    .to_physical_size(containing_block.style.writing_mode),
+                    .to_physical_vector(container_writing_mode)
+                    .into(),
             );
         }
 
@@ -914,8 +915,9 @@ impl FlexContainer {
                     all_baselines.last = line_all_baselines.last;
                 }
 
-                let physical_line_position =
-                    flow_relative_line_position.to_physical_size(self.style.writing_mode);
+                let physical_line_position = flow_relative_line_position
+                    .to_physical_vector(self.style.writing_mode)
+                    .into();
                 for (fragment, _) in &mut final_line_layout.item_fragments {
                     fragment.base.translate_rect(physical_line_position);
                 }

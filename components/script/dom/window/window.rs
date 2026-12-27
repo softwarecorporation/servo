@@ -2548,7 +2548,8 @@ impl Window {
                 let area = self.scrolling_area_query(Some(element.upcast())).size;
                 let size = element.client_rect().size;
                 let extent = (area - size).to_f32().cast_unit();
-                end = element.scroll_overflow_direction().clamp(end, extent);
+                let (direction, _) = element.scroll_directions();
+                end = direction.clamp(end, extent);
             }
             document.start_smooth_scroll(target, start, end, batch);
             return;

@@ -1025,7 +1025,7 @@ impl ComputedValuesExt for ComputedValues {
 
     // <https://drafts.csswg.org/cssom-view/#overflow-directions>
     fn overflow_direction(&self) -> OverflowDirection {
-        OverflowDirection::from_writing_mode(self.writing_mode)
+        OverflowDirection::from_style(self)
     }
 
     /// The default bidirectional embedding level for the writing mode of this style.

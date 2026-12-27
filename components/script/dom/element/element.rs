@@ -715,11 +715,17 @@ impl Element {
         }
     }
 
-    /// Called after the scroll area query has flushed layout.
-    pub(crate) fn scroll_overflow_direction(&self) -> OverflowDirection {
-        self.style_data.borrow().as_ref()
-            .and_then(|data| data.element_data.borrow().styles.primary.as_ref().map(|style| style.writing_mode))
-            .map_or(OverflowDirection::RIGHT_DOWN, OverflowDirection::from_writing_mode)
+    /// Read the overflow axes and inline direction after the scroll area query flushed layout.
+    pub(crate) fn scroll_directions(&self) -> (OverflowDirection, bool) {
+        self.style_data
+            .borrow()
+            .as_ref()
+            .and_then(|data| {
+                data.element_data.borrow().styles.primary.as_ref().map(|style| {
+                    (OverflowDirection::from_style(style), !style.writing_mode.is_bidi_ltr())
+                })
+            })
+            .unwrap_or((OverflowDirection::RIGHT_DOWN, false))
     }
 
     // https://drafts.csswg.org/cssom-view/#css-layout-box
@@ -1177,12 +1183,11 @@ impl Element {
             // behavior, `block` as the block flow position, `inline` as the inline base direction
             // position and `scrolling box` as the scrolling box.
             let rect = projected.unwrap_or_else(&get_target_rect);
-            let direction = scrolling_box.node().downcast::<Element>()
-                .map_or(OverflowDirection::RIGHT_DOWN, Element::scroll_overflow_direction);
-            // The geometry helper uses physical left and right edges. In a
-            // horizontal RTL scrollport inline-start is the right edge.
+            let (direction, inline_is_rtl) = scrolling_box.node().downcast::<Element>()
+                .map_or((OverflowDirection::RIGHT_DOWN, false), Element::scroll_directions);
+            // Reversing a flex axis moves the scroll origin but does not reverse inline-start.
             let mut physical_inline = inline;
-            if !direction.rightward {
+            if inline_is_rtl {
                 physical_inline.position = match inline.position {
                     ScrollLogicalPosition::Start => ScrollLogicalPosition::End,
                     ScrollLogicalPosition::End => ScrollLogicalPosition::Start,

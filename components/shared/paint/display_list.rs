@@ -17,8 +17,12 @@ use servo_base::Epoch;
 use servo_base::id::ScrollTreeNodeId;
 use servo_base::print_tree::PrintTree;
 use servo_geometry::FastLayoutTransform;
-use style::logical_geometry::{PhysicalSide, WritingMode};
+use style::computed_values::flex_direction::T as FlexDirection;
+use style::computed_values::flex_wrap::T as FlexWrap;
+use style::logical_geometry::PhysicalSide;
+use style::properties::ComputedValues;
 use style::values::specified::Overflow;
+use style::values::specified::box_::DisplayInside;
 use webrender_api::units::{LayoutPixel, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D};
 use webrender_api::{
     ColorF, ExternalScrollId, PipelineId, PropertyBindingKey, ReferenceFrameKind, ScrollLocation,
@@ -184,9 +188,25 @@ pub struct OverflowDirection {
 impl OverflowDirection {
     pub const RIGHT_DOWN: Self = Self { rightward: true, downward: true };
 
-    pub fn from_writing_mode(mode: WritingMode) -> Self {
-        // TODO: Also consider reversed flex containers.
-        let ends = [mode.inline_end_physical_side(), mode.block_end_physical_side()];
+    pub fn from_style(style: &ComputedValues) -> Self {
+        let mode = style.writing_mode;
+        let mut ends = [mode.inline_end_physical_side(), mode.block_end_physical_side()];
+        if style.get_box().display.inside() == DisplayInside::Flex {
+            // Reversing flex-direction flips the main axis; wrap-reverse flips the cross axis.
+            let wrap_reverse = style.get_position().flex_wrap == FlexWrap::WrapReverse;
+            let (reverse_inline, reverse_block) = match style.clone_flex_direction() {
+                FlexDirection::Row => (false, wrap_reverse),
+                FlexDirection::RowReverse => (true, wrap_reverse),
+                FlexDirection::Column => (wrap_reverse, false),
+                FlexDirection::ColumnReverse => (wrap_reverse, true),
+            };
+            if reverse_inline {
+                ends[0] = mode.inline_start_physical_side();
+            }
+            if reverse_block {
+                ends[1] = mode.block_start_physical_side();
+            }
+        }
         Self {
             rightward: ends.contains(&PhysicalSide::Right),
             downward: ends.contains(&PhysicalSide::Bottom),
