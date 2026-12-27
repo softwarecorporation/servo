@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Pointer contact dimensions are finite doubles</title>
+<link rel="help" href="https://w3c.github.io/pointerevents/#pointerevent-interface">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+for (const key of ['width', 'height']) {
+  test(() => {
+    assert_equals(new PointerEvent('pointermove')[key], 1);
+    for (const value of [0.125, -0, 1e100, 1e-100]) {
+      assert_equals(new PointerEvent('pointermove', {[key]: value})[key], value);
+    }
+    for (const value of [Infinity, -Infinity, NaN]) {
+      assert_throws_js(TypeError, () => new PointerEvent('pointermove', {[key]: value}));
+    }
+  }, `PointerEvent.${key} preserves precision and rejects non-finite inputs`);
+}
+</script>

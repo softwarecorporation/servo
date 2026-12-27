@@ -38,8 +38,8 @@ pub(crate) enum PointerId {
 pub(crate) struct PointerEvent {
     mouseevent: MouseEvent,
     pointer_id: Cell<i32>,
-    width: Cell<i32>,
-    height: Cell<i32>,
+    width: Cell<Finite<f64>>,
+    height: Cell<Finite<f64>>,
     pressure: Cell<f32>,
     tangential_pressure: Cell<f32>,
     tilt_x: Cell<i32>,
@@ -58,8 +58,8 @@ impl PointerEvent {
         PointerEvent {
             mouseevent: MouseEvent::new_inherited(),
             pointer_id: Cell::new(0),
-            width: Cell::new(0),
-            height: Cell::new(0),
+            width: Cell::default(),
+            height: Cell::default(),
             pressure: Cell::new(0.),
             tangential_pressure: Cell::new(0.),
             tilt_x: Cell::new(0),
@@ -141,8 +141,8 @@ impl PointerEvent {
             related_target,
             point_in_target,
             pointer_id,
-            width,
-            height,
+            Finite::wrap(f64::from(width)),
+            Finite::wrap(f64::from(height)),
             pressure,
             tangential_pressure,
             tilt_x,
@@ -176,8 +176,8 @@ impl PointerEvent {
         related_target: Option<&EventTarget>,
         point_in_target: Option<Point2D<f32, CSSPixel>>,
         pointer_id: i32,
-        width: i32,
-        height: i32,
+        width: Finite<f64>,
+        height: Finite<f64>,
         pressure: f32,
         tangential_pressure: f32,
         tilt_x: i32,
@@ -284,12 +284,12 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-pointerevent-width>
-    fn Width(&self) -> i32 {
+    fn Width(&self) -> Finite<f64> {
         self.width.get()
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-pointerevent-height>
-    fn Height(&self) -> i32 {
+    fn Height(&self) -> Finite<f64> {
         self.height.get()
     }
 
