@@ -526,13 +526,8 @@ impl DOMMatrixReadOnlyMethods<crate::DomTypeHolder> for DOMMatrixReadOnly {
         global: &GlobalScope,
         array: CustomAutoRooterGuard<Float32Array>,
     ) -> Fallible<DomRoot<DOMMatrixReadOnly>> {
-        let vec: Vec<f64> = array.to_vec().iter().map(|&x| x as f64).collect();
-        DOMMatrixReadOnly::Constructor(
-            cx,
-            global,
-            None,
-            Some(StringOrUnrestrictedDoubleSequence::UnrestrictedDoubleSequence(vec)),
-        )
+        entries_to_matrix(array.as_slice())
+            .map(|(is2D, matrix)| Self::new(global, is2D, matrix, cx))
     }
 
     /// <https://drafts.fxtf.org/geometry-1/#dom-dommatrixreadonly-fromfloat64array>
@@ -541,13 +536,8 @@ impl DOMMatrixReadOnlyMethods<crate::DomTypeHolder> for DOMMatrixReadOnly {
         global: &GlobalScope,
         array: CustomAutoRooterGuard<Float64Array>,
     ) -> Fallible<DomRoot<DOMMatrixReadOnly>> {
-        let vec: Vec<f64> = array.to_vec();
-        DOMMatrixReadOnly::Constructor(
-            cx,
-            global,
-            None,
-            Some(StringOrUnrestrictedDoubleSequence::UnrestrictedDoubleSequence(vec)),
-        )
+        entries_to_matrix(array.as_slice())
+            .map(|(is2D, matrix)| Self::new(global, is2D, matrix, cx))
     }
 
     /// <https://drafts.fxtf.org/geometry-1/#dom-dommatrixreadonly-m11>
@@ -1069,11 +1059,13 @@ impl Serializable for DOMMatrixReadOnly {
 }
 
 // https://drafts.fxtf.org/geometry-1/#dom-dommatrixreadonly-dommatrixreadonly-numbersequence
-pub(crate) fn entries_to_matrix(entries: &[f64]) -> Fallible<(bool, Transform3D<f64>)> {
-    if let Ok(array) = entries.try_into() {
-        Ok((true, Transform2D::from_array(array).to_3d()))
-    } else if let Ok(array) = entries.try_into() {
-        Ok((false, Transform3D::from_array(array)))
+pub(crate) fn entries_to_matrix<T: Copy + Into<f64>>(
+    entries: &[T],
+) -> Fallible<(bool, Transform3D<f64>)> {
+    if let Ok(array) = <[T; 6]>::try_from(entries) {
+        Ok((true, Transform2D::from_array(array.map(Into::into)).to_3d()))
+    } else if let Ok(array) = <[T; 16]>::try_from(entries) {
+        Ok((false, Transform3D::from_array(array.map(Into::into))))
     } else {
         let err_msg = cformat!("Expected 6 or 16 entries, but found {}.", entries.len());
         Err(error::Error::Type(err_msg))
