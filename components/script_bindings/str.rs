@@ -4,14 +4,13 @@
 
 //! The `ByteString` struct.
 use std::borrow::ToOwned;
-use std::default::Default;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::str::FromStr;
-use std::{fmt, ops, slice, str};
+use std::{fmt, ops, str};
 
 use js::context::JSContext;
-use js::gc::{HandleObject, HandleValue};
+use js::gc::HandleValue;
 use js::rust::wrappers2::ToJSON;
 
 pub use crate::domstring::DOMString;
@@ -159,51 +158,8 @@ pub fn serialize_jsval_to_json_utf8(
     cx: &mut JSContext,
     data: HandleValue,
 ) -> Result<DOMString, Error> {
-    #[repr(C)]
-    struct ToJSONCallbackData {
-        string: Option<String>,
-    }
-
-    let mut out_str = ToJSONCallbackData { string: None };
-
-    #[expect(unsafe_code)]
-    unsafe extern "C" fn write_callback(
-        string: *const u16,
-        len: u32,
-        data: *mut std::ffi::c_void,
-    ) -> bool {
-        let data = data as *mut ToJSONCallbackData;
-        let string_chars = unsafe { slice::from_raw_parts(string, len as usize) };
-        unsafe { &mut *data }
-            .string
-            .get_or_insert_with(Default::default)
-            .push_str(&String::from_utf16_lossy(string_chars));
-        true
-    }
-
-    // 1. Let result be ? Call(%JSON.stringify%, undefined, « value »).
-    unsafe {
-        let stringify_result = ToJSON(
-            cx,
-            data,
-            HandleObject::null(),
-            HandleValue::null(),
-            Some(write_callback),
-            &mut out_str as *mut ToJSONCallbackData as *mut _,
-        );
-        // Note: ToJSON returns false when a JS error is thrown, so we need to return
-        // JSFailed to propagate the raised exception
-        if !stringify_result {
-            return Err(Error::JSFailed);
-        }
-    }
-
-    // 2. If result is undefined, then throw a TypeError.
-    // Note: ToJSON will not call the callback if the data cannot be serialized.
-    // 3. Assert: result is a string.
-    // 4. Return result.
-    out_str
-        .string
+    ToJSON(cx, data)
+        .map_err(|()| Error::JSFailed)?
         .map(Into::into)
         .ok_or_else(|| Error::Type(c"unable to serialize JSON".to_owned()))
 }

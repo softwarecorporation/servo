@@ -4,9 +4,8 @@
 
 use super::{set_pending_exception, with_scope};
 use crate::bindings_bridge::{jsval_to_v8, v8_to_jsval};
-use crate::jsapi::{HandleObject, HandleValue, SetJsapiValOut};
+use crate::jsapi::{HandleValue, SetJsapiValOut};
 use rusty_v8 as v8;
-use std::ffi::c_void;
 
 /// # Safety
 /// `chars` must point to `len` readable UTF-16 code units when `len` is nonzero.
@@ -38,35 +37,24 @@ pub unsafe fn parse<C: ?Sized>(
     })
 }
 
-/// Serialize with the default replacer and spacing used by Servo's JSON bytes algorithm.
-///
-/// # Safety
-/// `data` must be valid for `write`, which must consume the UTF-16 slice synchronously.
-pub unsafe fn to_json<C: ?Sized>(
+/// Return None for an undefined result and Err for a pending JS exception.
+pub fn to_json<C: ?Sized>(
     _cx: &C,
     value: HandleValue,
-    _replacer: HandleObject,
-    _space: HandleValue,
-    write: Option<unsafe extern "C" fn(*const u16, u32, *mut c_void) -> bool>,
-    data: *mut c_void,
-) -> bool {
+) -> Result<Option<String>, ()> {
     with_scope(|hs| {
         v8::tc_scope!(scope, hs);
         let text = jsval_to_v8(scope, value.get()).and_then(|v| v8::json::stringify(scope, v));
         let Some(text) = text else {
             if let Some(error) = scope.exception() {
                 set_pending_exception(v8_to_jsval(scope, error));
-                return false;
+                return Err(());
             }
-            return true;
+            return Ok(None);
         };
-        let mut units = vec![0; text.length()];
-        text.write_v2(scope, 0, &mut units, v8::WriteFlags::empty());
+        let text = text.to_rust_string_lossy(scope);
         // V8's C++ API converts a top-level undefined result to the bare word
-        // undefined. Servo expects no callback in that case, not the JSON string "undefined".
-        if units.iter().copied().eq("undefined".encode_utf16()) {
-            return true;
-        }
-        write.is_some_and(|write| unsafe { write(units.as_ptr(), units.len() as u32, data) })
+        // undefined, distinct from the JSON string "undefined".
+        Ok((text != "undefined").then_some(text))
     })
 }

@@ -4649,15 +4649,11 @@ pub mod rust {
             crate::v8_glue::id_to_value(id.into(), vp)
         }
         #[cfg(not(feature = "v8"))]
-        pub unsafe fn ToJSON<C: ?Sized, V, O, T, W, D>(
+        pub fn ToJSON<C: ?Sized, V>(
             _cx: &C,
             _val: V,
-            _obj: O,
-            _replacer: T,
-            _callback: W,
-            _data: D,
-        ) -> bool {
-            false
+        ) -> Result<Option<std::string::String>, ()> {
+            Err(())
         }
         pub unsafe fn JS_GetOwnPropertyDescriptorById<C: ?Sized, O, I, D>(
             _cx: &C,
