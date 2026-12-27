@@ -278,23 +278,18 @@ impl CharacterData {
             let from_end = count < offset;
             let mut remaining = offset.min(count) as usize;
             let mut byte = if from_end { text.len() } else { 0 };
-            if text.len() == (offset + count) as usize {
-                byte = offset as usize;
-                remaining = 0;
-            } else {
-                let mut chars = text.chars();
-                while remaining != 0 {
-                    let c = if from_end { chars.next_back() } else { chars.next() }.unwrap();
-                    if c.len_utf16() > remaining {
-                        if from_end {
-                            byte -= c.len_utf8();
-                        }
-                        break;
+            let mut chars = text.chars();
+            while remaining != 0 {
+                let c = if from_end { chars.next_back() } else { chars.next() }.unwrap();
+                if c.len_utf16() > remaining {
+                    if from_end {
+                        byte -= c.len_utf8();
                     }
-                    remaining -= c.len_utf16();
-                    let rest = chars.as_str().len();
-                    byte = if from_end { rest } else { text.len() - rest };
+                    break;
                 }
+                remaining -= c.len_utf16();
+                let rest = chars.as_str().len();
+                byte = if from_end { rest } else { text.len() - rest };
             }
             *other.data.borrow_mut() = if offset == 0 {
                 TextData::Utf8(std::mem::take(text))

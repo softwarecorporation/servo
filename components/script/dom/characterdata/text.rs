@@ -84,7 +84,11 @@ impl TextMethods<crate::DomTypeHolder> for Text {
         let node = self.upcast::<Node>();
         // Only a parentless split can combine steps 4–5 and 8. Insertion
         // can run script and invalidate a previously resolved byte offset.
-        if !node.has_parent() && cdata.unpaired_units().is_none() {
+        // ASCII already has direct byte offsets in SubstringData and ReplaceData.
+        if !node.has_parent() &&
+            cdata.data().len() != length as usize &&
+            cdata.unpaired_units().is_none()
+        {
             return Ok(cdata.split_detached_utf8(cx, offset, count));
         }
         // Step 4.
