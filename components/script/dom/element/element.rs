@@ -5720,6 +5720,8 @@ impl Element {
                 validatable
                     .validity_state(cx)
                     .perform_validation_and_update(cx, ValidationFlags::all());
+                // The refresh just combined candidacy and constraint flags for :invalid.
+                return self.state().contains(ElementState::INVALID);
             }
             return validatable.is_instance_validatable() && !validatable.satisfies_constraints(cx);
         }
