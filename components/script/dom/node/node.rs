@@ -4712,10 +4712,18 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                 return false;
             }
 
-            // Step 6.
-            this.children()
-                .zip(node.children())
-                .all(|(child, other_child)| is_equal_node(&child, &other_child))
+            // Step 6. Both arguments keep their trees alive. Equality runs no
+            // script and cannot change the links, so borrow each pair in place.
+            let mut left = this.first_child.if_is_some(|n| n);
+            let mut right = node.first_child.if_is_some(|n| n);
+            while let (Some(a), Some(b)) = (left, right) {
+                if !is_equal_node(a, b) {
+                    return false;
+                }
+                left = a.next_sibling.if_is_some(|n| n);
+                right = b.next_sibling.if_is_some(|n| n);
+            }
+            left.is_none() && right.is_none()
         }
         match maybe_node {
             // Step 1.
