@@ -14,6 +14,7 @@ use std::sync::{Arc as StdArc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use app_units::Au;
+use atomic_refcell::AtomicRefCell;
 use bitflags::bitflags;
 use chrono::{DateTime, Local};
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
@@ -475,6 +476,10 @@ pub(crate) struct Document {
     stylesheets: DomRefCell<DocumentStylesheetSet<ServoStylesheetInDocument>>,
     stylesheet_list: MutNullableDom<StyleSheetList>,
     preferred_stylesheet_set: DomRefCell<Option<DOMString>>,
+    /// HTTP fallback until a Content-Language pragma sets the document language.
+    /// <https://html.spec.whatwg.org/multipage/#language>
+    #[no_trace]
+    default_language: AtomicRefCell<Option<Atom>>,
     ready_state: Cell<DocumentReadyState>,
     /// Whether the DOMContentLoaded event has already been dispatched.
     /// TODO(43149): Remove when document replacement is implemented
@@ -1911,6 +1916,23 @@ impl Document {
         // > The current high resolution time given document's relevant global object
         // has not exceeded an implementation-defined timeout value.
         // TODO
+    }
+
+    pub(crate) fn default_language(&self) -> Option<Atom> {
+        self.default_language.borrow().clone()
+    }
+
+    pub(crate) fn set_default_language(&self, language: &str) {
+        if self.default_language.borrow().as_deref() == Some(language) {
+            return;
+        }
+        *self.default_language.borrow_mut() = Some(Atom::from(language));
+        if let Some(root) = self.GetDocumentElement() {
+            self.note_node_with_dirty_descendants(root.upcast());
+            self.ensure_pending_restyle(&root)
+                .hint
+                .insert(RestyleHint::restyle_subtree());
+        }
     }
 
     pub(crate) fn invalidate_stylesheets(&self) {
@@ -3980,6 +4002,10 @@ pub(crate) enum DocumentSource {
 }
 
 impl<'dom> LayoutDom<'dom, Document> {
+    pub(crate) fn default_language(self) -> Option<Atom> {
+        self.unsafe_get().default_language()
+    }
+
     pub(crate) fn link_color(self, active: bool) -> Option<AbsoluteColor> {
         let (link, alink) = self.unsafe_get().body_link_colors.get();
         if active { alink.or(link) } else { link }
@@ -4200,6 +4226,7 @@ impl Document {
             stylesheets: DomRefCell::new(DocumentStylesheetSet::new()),
             stylesheet_list: MutNullableDom::new(None),
             preferred_stylesheet_set: DomRefCell::new(None),
+            default_language: AtomicRefCell::new(None),
             ready_state: Cell::new(ready_state),
             domcontentloaded_dispatched: Cell::new(domcontentloaded_dispatched),
             current_script: Default::default(),

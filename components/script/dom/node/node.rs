@@ -2280,9 +2280,8 @@ impl Node {
                     el.get_attribute_string_value_with_namespace(&ns!(xml), &local_name!("lang"))
                         .or_else(|| el.get_attribute_string_value(&local_name!("lang")))
                 })
-                // TODO: Check meta tags for a pragma-set default language
-                // TODO: Check HTTP Content-Language header
             })
+            .or_else(|| self.owner_doc().default_language().map(|lang| lang.to_string()))
     }
 
     /// <https://dom.spec.whatwg.org/#assign-slotables-for-a-tree>

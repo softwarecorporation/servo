@@ -1876,9 +1876,11 @@ impl<'dom> LayoutDom<'dom, Element> {
                 None => continue,
             }
         }
-        // TODO: Check meta tags for a pragma-set default language
-        // TODO: Check HTTP Content-Language header
-        AtomString::default()
+        self.upcast::<Node>()
+            .owner_doc_for_layout()
+            .default_language()
+            .map(AtomString)
+            .unwrap_or_default()
     }
 
     #[inline]

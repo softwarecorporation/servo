@@ -61,6 +61,17 @@ impl HTMLMetaElement {
 
     fn process_attributes(&self, cx: &mut JSContext) {
         let element = self.upcast::<Element>();
+        // https://html.spec.whatwg.org/multipage/#attr-meta-http-equiv-content-language
+        // Process on insertion even when the element also has a name.
+        if self.HttpEquiv().str().eq_ignore_ascii_case("content-language") &&
+            self.upcast::<Node>().is_in_a_document_tree() &&
+            let Some(content) = element.get_attribute_string_value(&local_name!("content")) &&
+            !content.contains(',') &&
+            let Some(language) = content.split_ascii_whitespace().next()
+        {
+            self.owner_document().set_default_language(language);
+        }
+
         if let Some(ref name) = element.get_name() {
             let name = name.to_ascii_lowercase();
             let name = name.trim_matches(HTML_SPACE_CHARACTERS);

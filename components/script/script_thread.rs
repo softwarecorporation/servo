@@ -47,7 +47,7 @@ use embedder_traits::{
 use encoding_rs::Encoding;
 use fonts::{FontContext, SystemFontServiceProxy};
 use headers::{HeaderMapExt, ReferrerPolicy as ReferrerPolicyHeader};
-use http::header::REFRESH;
+use http::header::{CONTENT_LANGUAGE, REFRESH};
 use hyper_serde::Serde;
 use ipc_channel::router::ROUTER;
 use js::glue::GetWindowProxyClass;
@@ -3687,6 +3687,24 @@ impl ScriptThread {
             .and_then(|h| h.typed_get::<ReferrerPolicyHeader>())
             .into();
         document.set_referrer_policy(referrer_policy);
+
+        // https://html.spec.whatwg.org/multipage/#language
+        // Count list members across all field lines. A later pragma takes precedence.
+        if let Some(headers) = metadata.headers.as_deref() {
+            let mut languages = headers
+                .get_all(CONTENT_LANGUAGE)
+                .iter()
+                .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+                .map(<[u8]>::trim_ascii)
+                .filter(|tag| !tag.is_empty());
+            if let Some(tag) = languages.next() &&
+                languages.next().is_none() &&
+                tag.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-') &&
+                let Ok(language) = std::str::from_utf8(tag)
+            {
+                document.set_default_language(language);
+            }
+        }
 
         let refresh_header = metadata.headers.as_deref().and_then(|h| h.get(REFRESH));
         if let Some(refresh_val) = refresh_header {

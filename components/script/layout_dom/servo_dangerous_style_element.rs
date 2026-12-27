@@ -629,11 +629,6 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         // a string containing commas (separating each language tag in
         // a list) but the pseudo-class instead should be parsing and
         // storing separate <ident> or <string>s for each language tag.
-        //
-        // FIXME(heycam): Look at `element`'s document's Content-Language
-        // HTTP header for language tags to match `value` against.  To
-        // do this, we should make `get_lang_for_layout` return an Option,
-        // so we can decide when to fall back to the Content-Language check.
         let element_lang = match override_lang {
             Some(Some(lang)) => lang,
             Some(None) => AtomString::default(),
