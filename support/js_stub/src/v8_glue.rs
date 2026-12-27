@@ -270,6 +270,7 @@ pub enum CallbackString {
 
 pub(crate) enum StringArgument {
     Dom(CallbackString),
+    Variadic(std::vec::IntoIter<(usize, CallbackString)>),
     Bytes(Option<Vec<u8>>),
 }
 
@@ -320,19 +321,29 @@ pub(crate) fn set_setter_string(index: u8, value: StringArgument) {
 pub fn take_setter_string(value: jsapi::HandleValue) -> Option<CallbackString> {
     match take_argument(value)? {
         StringArgument::Dom(text) => Some(text),
-        StringArgument::Bytes(_) => unreachable!("expected DOMString argument"),
+        _ => unreachable!("expected DOMString argument"),
     }
 }
 
 pub fn take_byte_string(value: jsapi::HandleValue) -> Option<Option<Vec<u8>>> {
     match take_argument(value)? {
         StringArgument::Bytes(bytes) => Some(bytes),
-        StringArgument::Dom(_) => unreachable!("expected ByteString argument"),
+        _ => unreachable!("expected ByteString argument"),
     }
 }
 
 fn take_argument(value: jsapi::HandleValue) -> Option<StringArgument> {
     RETURN_SLOT.with_borrow_mut(|slot| {
+        // The generated variadic loop converts slots in order. Non-strings
+        // still run normal coercion, which may enter another native call.
+        let base = slot.ptr;
+        if let Some((_, StringArgument::Variadic(strings))) = slot.argument.as_mut() {
+            let index = strings.as_slice().first()?.0;
+            if base.wrapping_add(2 + index).cast_const() != value.ptr {
+                return None;
+            }
+            return strings.next().map(|(_, text)| StringArgument::Dom(text));
+        }
         let offset = 2 + usize::from(slot.argument.as_ref()?.0);
         if slot.ptr.is_null() || slot.ptr.wrapping_add(offset).cast_const() != value.ptr {
             return None;

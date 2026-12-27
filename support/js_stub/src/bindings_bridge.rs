@@ -665,8 +665,28 @@ fn invoke_native(
     // Only generated conversions that consume this exact slot as an owned
     // string can bypass interning. Other JSVals can escape the call.
     let mut setter_value = None;
+    let mut strings = Vec::new();
     for i in 0..argc {
         let value = args.get(i as i32);
+        // Preserve undefined for WebIDL omission and default handling.
+        if binding.and_then(|info| info.optional_boolean).map(usize::from) == Some(i)
+            && !value.is_undefined()
+        {
+            vp[2 + i] = jsapi::JSVal::from_bool(value.boolean_value(scope));
+            continue;
+        }
+        if binding.is_some_and(|info| info.variadic_strings)
+            && let Ok(s) = v8::Local::<v8::String>::try_from(value)
+        {
+            vp[2 + i] = jsapi::JSVal::from_string(ptr::null());
+            let text = owned_string(scope, s);
+            if argc == 1 {
+                setter_value = Some((0, v8_glue::StringArgument::Dom(text)));
+            } else {
+                strings.push((i, text));
+            }
+            continue;
+        }
         if i == 0 && argc == 2
             && binding.is_some_and(|info| info.text_encoder_into)
             && let Ok(s) = v8::Local::<v8::String>::try_from(value)
@@ -705,7 +725,21 @@ fn invoke_native(
             setter_value = Some((index, argument));
             continue;
         }
+        // Primitive string ToNumber cannot run user code. Leave objects,
+        // BigInts and range checks to the ordered WebIDL conversions.
+        if i < 8 && binding.is_some_and(|info| info.numeric_arguments & (1 << i) != 0)
+            && value.is_string()
+        {
+            let Some(number) = value.number_value(scope) else {
+                return;
+            };
+            vp[2 + i] = crate::jsval::DoubleValue(number);
+            continue;
+        }
         vp[2 + i] = v8_to_jsval(scope, value);
+    }
+    if !strings.is_empty() {
+        setter_value = Some((0, v8_glue::StringArgument::Variadic(strings.into_iter())));
     }
     let op = if constructing {
         vp[2 + argc] = v8_to_jsval(scope, args.new_target());

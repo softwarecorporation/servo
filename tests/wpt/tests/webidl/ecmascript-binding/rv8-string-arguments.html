@@ -71,4 +71,39 @@ test(() => {
     assert_equals(headers.get('outer'), 'ÿ'.repeat(80));
   }
 }, 'ByteString conversion rejects wide values in argument order and preserves Latin-1');
+
+test(() => {
+  const element = document.createElement('div');
+  const nested = document.createElement('div');
+  const order = [];
+  const token = name => ({toString() {
+    order.push(name);
+    nested.classList.add('nested', name);
+    return name;
+  }});
+  element.classList.add('keep', 'a', 'b', 'c', 'é', '\ud800', '\ufffd', 'last');
+  assert_equals(element.className, 'keep a b c é \ud800 \ufffd last');
+  element.classList.remove('absent', token('a'), 'b', token('c'),
+                           ...Array(260).fill('absent'), 'é', '\ud800', 'last');
+  assert_array_equals(order, ['a', 'c']);
+  assert_equals(nested.className, 'nested a c');
+  assert_equals(element.className, 'keep \ufffd');
+}, 'Variadic strings survive nested calls, large argument lists and lone surrogates');
+
+test(() => {
+  const element = document.createElement('div');
+  element.className = 'keep first last';
+  const error = new Error('stop');
+  const throwing = {toString() {
+    element.classList.add('nested', 'change');
+    throw error;
+  }};
+  let called = false;
+  const later = {toString() { called = true; return 'last'; }};
+  assert_throws_exactly(error, () => element.classList.remove('first', throwing, 'last', later));
+  assert_false(called);
+  assert_equals(element.className, 'keep first last nested change');
+  element.classList.remove('first', 'last');
+  assert_equals(element.className, 'keep nested change');
+}, 'A throwing conversion stops remove without undoing nested mutations or converting later arguments');
 </script>

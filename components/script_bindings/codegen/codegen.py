@@ -4941,8 +4941,23 @@ class CGMemberJITInfo(CGThing):
             # A string must reach its conversion in the original slot.
             # Interface unions only test objects first. Overloads, defaults and
             # nullable branches could inspect the placeholder instead.
+            variadicStrings = False
+            optionalBoolean = "None"
+            numericArguments = 0
             if opType == "Method" and len(self.member.signatures()) == 1:
                 parameters = self.member.signatures()[0][1]
+                variadicStrings = (len(parameters) == 1 and parameters[0].variadic
+                                   and parameters[0].type.isDOMString()
+                                   and not parameters[0].type.nullable())
+                if parameters:
+                    last = parameters[-1]
+                    if (last.optional and not last.variadic and not last.type.nullable()
+                            and last.type.isBoolean()):
+                        optionalBoolean = f"Some({len(parameters) - 1})"
+                for i, arg in enumerate(parameters[:8]):
+                    if (not arg.optional and not arg.variadic and not arg.type.nullable()
+                            and arg.type.isNumeric()):
+                        numericArguments |= 1 << i
                 if parameters and not parameters[-1].optional and not parameters[-1].variadic:
                     t = parameters[-1].type
                     if (not t.nullable() and
@@ -4959,6 +4974,9 @@ class CGMemberJITInfo(CGThing):
                     __bindgen_anon_1: JSJitInfo__bindgen_ty_1 {
                         ${opKind}: ${opValue},
                         string_argument: ${stringArgument},
+                        variadic_strings: ${variadicStrings},
+                        optional_boolean: ${optionalBoolean},
+                        numeric_arguments: ${numericArguments},
                         text_encoder_into: ${textEncoderInto},
                         max_arguments: ${maxArguments},
                         ..Default::default()
@@ -4986,6 +5004,9 @@ class CGMemberJITInfo(CGThing):
                 """,
                 opValue=f"Some({CGDictionary.makeMemberName(opName)}::<D>)",
                 stringArgument=stringArgument,
+                variadicStrings=toStringBool(variadicStrings),
+                optionalBoolean=optionalBoolean,
+                numericArguments=str(numericArguments),
                 textEncoderInto=toStringBool(opType == "Method" and self.descriptor.name == "TextEncoder"
                                              and self.member.identifier.name == "encodeInto"),
                 maxArguments=maxArguments,

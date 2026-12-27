@@ -1,7 +1,11 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>WebIDL boolean conversion of BigInts and Symbols</title>
+<title>WebIDL primitive conversion, argument order and defaults</title>
 <link rel="help" href="https://webidl.spec.whatwg.org/#es-boolean">
+<link rel="help" href="https://webidl.spec.whatwg.org/#es-integer-types">
+<link rel="help" href="https://webidl.spec.whatwg.org/#es-double">
+<link rel="help" href="https://webidl.spec.whatwg.org/#es-unrestricted-double">
+<link rel="help" href="https://webidl.spec.whatwg.org/#es-float">
 <script src="/resources/testharness.js"></script>
 <script src="/resources/testharnessreport.js"></script>
 <script>
@@ -21,4 +25,77 @@ for (const [value, expected] of [[0n, false], [1n << 100n, true], [-1n, true], [
     assert_false(called);
   }, `Boolean setter, dictionary and overload for ${String(value)}`);
 }
+
+test(() => {
+  const list = document.createElement('div').classList;
+  assert_true(list.toggle('x'));
+  assert_false(list.toggle('x', undefined));
+  assert_true(list.toggle('x', undefined));
+  assert_false(list.toggle('x', 0n));
+  assert_false(list.toggle('x', null));
+  assert_true(list.toggle('x', 1n << 100n));
+}, 'Omitted and undefined force invert membership; supplied values use ToBoolean');
+
+test(() => {
+  const el = document.createElement('div');
+  el.appendChild(document.createElement('i'));
+  assert_false(el.cloneNode().hasChildNodes());
+  assert_false(el.cloneNode(undefined).hasChildNodes());
+  assert_true(el.cloneNode(new Boolean(false)).hasChildNodes());
+  const force = { [Symbol.toPrimitive]: assert_unreached, valueOf: assert_unreached };
+  assert_true(el.toggleAttribute('x', force));
+  assert_true(el.toggleAttribute('x', force));
+}, 'Optional boolean defaults apply to undefined, and objects are truthy without conversion hooks');
+
+test(() => {
+  const text = document.createTextNode('abcdef');
+  const offset = { valueOf() {
+    assert_equals(text.substringData('0x3', '1'), 'd');
+    return '4294967297';
+  }};
+  assert_equals(text.substringData(offset, '2.9'), 'bc');
+}, 'Reentry preserves the outer count and unsigned long wrapping');
+
+test(() => {
+  const text = document.createTextNode('abcdef');
+  const marker = {};
+  let calls = 0;
+  const count = { valueOf() { ++calls; return 2; } };
+  assert_throws_exactly(marker, () => text.substringData({ valueOf() { throw marker; } }, count));
+  assert_throws_js(TypeError, () => text.substringData(1n, count));
+  assert_equals(calls, 0);
+}, 'A thrown offset or BigInt skips count coercion');
+
+test(() => {
+  const ctx = document.createElement('canvas').getContext('2d');
+  const image = ctx.getImageData('0', '0', '2.9', '0x3');
+  assert_equals(image.width, 2);
+  assert_equals(image.height, 3);
+  let calls = 0;
+  const y = { valueOf() { ++calls; return 0; } };
+  assert_throws_js(TypeError, () => ctx.getImageData('2147483648', y, '1', '1'));
+  assert_equals(calls, 0);
+}, '[EnforceRange] truncates fractions and rejects signed overflow before the next coercion');
+
+test(() => {
+  const ctx = document.createElement('canvas').getContext('2d');
+  const marker = {};
+  const y = { valueOf() { throw marker; } };
+  assert_throws_js(TypeError, () => ctx.createLinearGradient('Infinity', y, 1, 1));
+  assert_throws_exactly(marker, () => ctx.translate('Infinity', y));
+  ctx.translate({ valueOf() {
+    ctx.translate('1.25', '-2.5');
+    return '0.5';
+  }}, '3.25');
+  ctx.translate('NaN', '4');
+  assert_equals(ctx.getTransform().e, 1.75);
+  assert_equals(ctx.getTransform().f, 0.75);
+}, 'Restricted doubles reject infinity in order; unrestricted doubles allow reentry and propagate throws');
+
+test(() => {
+  const gain = new OfflineAudioContext(1, 128, 44100).createGain().gain;
+  assert_equals(gain.setValueAtTime('0.125', '1e39'), gain);
+  const time = { valueOf() { assert_unreached('Time must not be coerced after float overflow'); } };
+  assert_throws_js(TypeError, () => gain.setValueAtTime('1e39', time));
+}, 'The same finite string fits a double but overflows a restricted float before time coercion');
 </script>
