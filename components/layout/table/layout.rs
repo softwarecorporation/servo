@@ -26,6 +26,7 @@ use style::values::computed::{
     Percentage,
 };
 use style::values::generics::box_::BaselineShiftKeyword;
+use style::values::specified::align::AlignFlags;
 
 use super::{
     ArcRefCell, CollapsedBorder, CollapsedBorderLine, SpecificTableGridInfo, Table, TableCaption,
@@ -60,7 +61,9 @@ use crate::{
 enum CellContentAlignment {
     Top,
     Bottom,
+    UnsafeBottom,
     Middle,
+    UnsafeMiddle,
     Baseline,
 }
 
@@ -2859,6 +2862,27 @@ impl TableLayoutStyle<'_> {
 
 impl TableSlotCell {
     fn content_alignment(&self) -> CellContentAlignment {
+        // Only `normal` defers to `vertical-align`. Distributed values use their
+        // fallback alignment, and overflow alignment defaults to safe on blocks.
+        // https://drafts.csswg.org/css-align/#distribution-blocks
+        let alignment = self.context.base.style.get_position().align_content.primary();
+        let is_safe = alignment.flags() != AlignFlags::UNSAFE;
+        match alignment.value() {
+            AlignFlags::NORMAL => {},
+            AlignFlags::CENTER if !is_safe => return CellContentAlignment::UnsafeMiddle,
+            AlignFlags::CENTER | AlignFlags::SPACE_AROUND | AlignFlags::SPACE_EVENLY => {
+                return CellContentAlignment::Middle;
+            },
+            AlignFlags::END | AlignFlags::FLEX_END if !is_safe => {
+                return CellContentAlignment::UnsafeBottom;
+            },
+            AlignFlags::END | AlignFlags::FLEX_END => return CellContentAlignment::Bottom,
+            AlignFlags::BASELINE | AlignFlags::LAST_BASELINE => {
+                return CellContentAlignment::Baseline;
+            },
+            _ => return CellContentAlignment::Top,
+        }
+
         // The spec still assumes that `vertical-align` is a longhand, so it's not very clear
         // if this logic is completely correct, but it seems to match Firefox.
         // <https://github.com/w3c/csswg-drafts/issues/13458>
@@ -2889,11 +2913,13 @@ impl TableSlotCell {
 
         let cell_content_rect = cell_rect.deflate(&(layout.padding + layout.border));
         let content_block_size = layout.layout.content_block_size;
-        let free_space = || Au::zero().max(cell_content_rect.size.block - content_block_size);
+        let free_space = cell_content_rect.size.block - content_block_size;
         let vertical_align_offset = match self.content_alignment() {
             CellContentAlignment::Top => Au::zero(),
-            CellContentAlignment::Bottom => free_space(),
-            CellContentAlignment::Middle => free_space().scale_by(0.5),
+            CellContentAlignment::Bottom => free_space.max(Au::zero()),
+            CellContentAlignment::UnsafeBottom => free_space,
+            CellContentAlignment::Middle => free_space.max(Au::zero()).scale_by(0.5),
+            CellContentAlignment::UnsafeMiddle => free_space / 2,
             CellContentAlignment::Baseline => {
                 cell_baseline -
                     (layout.padding.block_start + layout.border.block_start) -
