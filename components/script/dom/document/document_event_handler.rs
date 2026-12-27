@@ -519,29 +519,17 @@ impl DocumentEventHandler {
             FireMouseEventType::Enter | FireMouseEventType::Leave
         ));
 
-        let common_ancestor = match related_target.as_ref() {
-            Some(related_target) => event_target
-                .common_ancestor_in_flat_tree(related_target)
-                .unwrap_or_else(|| DomRoot::from_ref(&*event_target)),
-            None => DomRoot::from_ref(&*event_target),
-        };
-
-        // We need to create a target chain in case the event target shares
-        // its boundaries with its ancestors.
-        let mut targets = vec![];
-        let mut current = Some(event_target);
-        while let Some(node) = current {
-            if node == common_ancestor {
-                break;
-            }
-            current = node.parent_in_flat_tree();
-            targets.push(node);
-        }
-
-        // The order for dispatching mouseenter/pointerenter events starts from the topmost
-        // common ancestor of the event target and the related target.
+        // Snapshot the path before listeners can change it. Entering or leaving
+        // the viewport crosses every element boundary, with no shared ancestor.
+        let common_ancestor = related_target
+            .as_ref()
+            .and_then(|other| event_target.common_ancestor_in_flat_tree(other));
+        let mut targets: Vec<_> = event_target
+            .inclusive_ancestors_in_flat_tree()
+            .take_while(|node| Some(node) != common_ancestor.as_ref() && node.is::<Element>())
+            .collect();
         if event_type == FireMouseEventType::Enter {
-            targets = targets.into_iter().rev().collect();
+            targets.reverse();
         }
 
         let pointer_event_name = match event_type {
