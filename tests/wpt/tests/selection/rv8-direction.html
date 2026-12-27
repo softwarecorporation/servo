@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Direction of a document selection</title>
+<link rel="help" href="https://w3c.github.io/selection-api/#dom-selection-direction">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<p>abc<span>def</span></p>
+<script>
+const selection = getSelection();
+const first = document.querySelector('p').firstChild;
+const last = document.querySelector('span').firstChild;
+
+test(() => {
+  const descriptor = Object.getOwnPropertyDescriptor(Selection.prototype, 'direction');
+  assert_equals(typeof descriptor.get, 'function');
+  assert_equals(descriptor.set, undefined);
+  assert_equals(selection.direction, 'none');
+}, 'An empty selection exposes a read-only direction');
+
+test(() => {
+  selection.collapse(first, 1);
+  assert_equals(selection.direction, 'none');
+}, 'A caret has no direction');
+
+test(() => {
+  selection.setBaseAndExtent(first, 2, last, 1);
+  assert_equals(selection.direction, 'forward');
+  selection.getRangeAt(0).collapse(false);
+  assert_equals(selection.direction, 'none');
+}, 'Collapsing the live forward range clears its direction');
+
+test(() => {
+  selection.setBaseAndExtent(last, 1, first, 2);
+  assert_equals(selection.direction, 'backward');
+  selection.removeAllRanges();
+  assert_equals(selection.direction, 'none');
+}, 'Removing a backward selection clears its direction');
+</script>

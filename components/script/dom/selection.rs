@@ -237,6 +237,18 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
         }
     }
 
+    /// <https://w3c.github.io/selection-api/#dom-selection-direction>
+    fn Direction(&self) -> DOMString {
+        if self.IsCollapsed() {
+            return DOMString::from("none");
+        }
+        match self.direction.get() {
+            Direction::Directionless => DOMString::from("none"),
+            Direction::Forwards => DOMString::from("forward"),
+            Direction::Backwards => DOMString::from("backward"),
+        }
+    }
+
     /// <https://w3c.github.io/selection-api/#dom-selection-getrangeat>
     fn GetRangeAt(&self, index: u32) -> Fallible<DomRoot<Range>> {
         if index != 0 {

@@ -12,6 +12,7 @@ readonly attribute Node? anchorNode;
   readonly attribute boolean isCollapsed;
   readonly attribute unsigned long rangeCount;
   readonly attribute DOMString type;
+  readonly attribute DOMString direction;
   [Throws] Range getRangeAt(unsigned long index);
   undefined addRange(Range range);
   [Throws] undefined removeRange(Range range);
