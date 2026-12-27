@@ -9,7 +9,9 @@ use rusty_v8 as v8;
 
 use super::{set_pending_exception, with_scope};
 use crate::bindings_bridge::{jsval_to_v8, v8_to_jsval};
-use crate::jsapi::{JSObject, JSVal};
+use crate::context::JSContext;
+use crate::conversions::ToJSValConvertible;
+use crate::jsapi::{HandleValueArray, JSObject, JSVal, MutableHandleValue};
 
 fn result_object<'s>(
     scope: &v8::PinScope<'s, '_>,
@@ -23,13 +25,54 @@ fn result_object<'s>(
     object
 }
 
+fn write(cx: &mut JSContext, item: &dyn ToJSValConvertible, out: &mut JSVal) {
+    // SAFETY: out is live and exclusively borrowed for this conversion.
+    item.safe_to_jsval(cx, unsafe { MutableHandleValue::from_raw(&raw mut *out) });
+}
+
+/// Page callbacks consume their arguments synchronously. Only native callbacks
+/// still require a JSVal array. WebIDL forEach discards the callback result.
+pub fn for_each(
+    cx: &mut JSContext,
+    this: JSVal,
+    fun: JSVal,
+    args: [&dyn ToJSValConvertible; 3],
+) -> bool {
+    let obj = fun.to_object();
+    if super::FUNCTION_NATIVES.with_borrow(|map| map.contains_key(&(obj as usize))) {
+        let mut values = [JSVal::undefined(); 3];
+        for (out, item) in values.iter_mut().zip(args) {
+            write(cx, item, out);
+        }
+        let args = HandleValueArray {
+            length_: values.len(),
+            elements_: values.as_ptr(),
+        };
+        return super::call_function(std::ptr::null_mut(), this, fun, args, std::ptr::null_mut());
+    }
+    super::call_page_function(
+        this,
+        obj,
+        &args,
+        |scope, &item| super::local_result(scope, |out| write(cx, item, out)),
+        std::ptr::null_mut(),
+    )
+}
+
 /// Only for synchronous WebIDL next() returns. The result owns the pair;
 /// neither needs an identity handle after V8 takes the callback return.
-pub fn webidl_result(done: bool, key: Option<JSVal>, value: JSVal) -> *mut JSObject {
+pub fn webidl_result(
+    cx: &mut JSContext,
+    done: bool,
+    key: Option<&dyn ToJSValConvertible>,
+    value: &dyn ToJSValConvertible,
+) -> *mut JSObject {
     with_scope(|scope| {
-        let mut value = jsval_to_v8(scope, value).expect("rooted iterator value");
+        let mut value =
+            super::local_result(scope, |out| write(cx, value, out)).expect("rooted iterator value");
         if let Some(key) = key {
-            let key = jsval_to_v8(scope, key).expect("rooted iterator key");
+            let key =
+                super::local_result(scope, |out| write(cx, key, out)).expect("rooted iterator key");
             value = v8::Array::new_with_elements(scope, &[key, value]).into();
         }
         // Preserve the field order of the previous WebIDL dictionaries.

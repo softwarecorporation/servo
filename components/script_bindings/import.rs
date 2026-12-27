@@ -75,10 +75,10 @@ pub(crate) mod module {
     };
     pub(crate) use js::panic::wrap_panic;
     pub(crate) use js::rust::wrappers2::{
-        Call, GetRealmFunctionPrototype, JS_CopyOwnPropertiesAndPrivateFields,
-        JS_DefineProperty, JS_ForwardGetPropertyTo, JS_GetProperty,
-        JS_GetPropertyDescriptorById, JS_HasPropertyById, JS_NewObjectWithoutMetadata,
-        JS_NewPlainObject, JS_SetImmutablePrototype, JS_SetProperty, JS_SetPrototype,
+        GetRealmFunctionPrototype, JS_CopyOwnPropertiesAndPrivateFields, JS_DefineProperty,
+        JS_ForwardGetPropertyTo, JS_GetProperty, JS_GetPropertyDescriptorById, JS_HasPropertyById,
+        JS_NewObjectWithoutMetadata, JS_NewPlainObject, JS_SetImmutablePrototype, JS_SetProperty,
+        JS_SetPrototype,
     };
     pub(crate) use js::rust::{CustomAutoRooterGuard, GCMethods, Handle, MutableHandle};
     pub(crate) use js::{

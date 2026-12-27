@@ -1532,6 +1532,18 @@ pub fn sequence_to_jsval(values: Vec<jsapi::JSVal>) -> jsapi::JSVal {
     })
 }
 
+// Resolve strings and temporary object roots before restoring the parent slot.
+fn local_result<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    write: impl FnOnce(&mut jsapi::JSVal),
+) -> Option<v8::Local<'s, v8::Value>> {
+    let mut value = jsapi::JSVal::default();
+    with_return_slot(&raw mut value, || {
+        in_caller_scope(scope, || write(&mut value));
+        crate::bindings_bridge::callback_value(scope, value)
+    })
+}
+
 pub(crate) fn set_sequence<T>(
     mut rval: jsapi::MutableHandleValue,
     items: &[T],
@@ -1552,13 +1564,7 @@ pub(crate) fn set_sequence<T>(
     rval.set(with_scope(|scope| {
         let mut elements = Vec::with_capacity(items.len());
         for item in items {
-            let mut value = jsapi::JSVal::default();
-            let local = with_return_slot(&raw mut value, || {
-                in_caller_scope(scope, || write(item, &mut value));
-                // Resolve strings and nested object roots before restoring the parent.
-                crate::bindings_bridge::callback_value(scope, value)
-            });
-            let Some(local) = local else {
+            let Some(local) = local_result(scope, |value| write(item, value)) else {
                 return jsapi::JSVal::undefined();
             };
             elements.push(local);
@@ -2685,10 +2691,11 @@ pub(crate) unsafe fn construct(
 }
 
 /// Calls a function that a page's script defined, with `this` and `args`.
-fn call_page_function(
+fn call_page_function<T>(
     this: jsapi::JSVal,
     function: *mut jsapi::JSObject,
-    args: jsapi::HandleValueArray,
+    values: &[T],
+    mut convert: impl for<'s> FnMut(&mut v8::PinScope<'s, '_>, &T) -> Option<v8::Local<'s, v8::Value>>,
     rval: *mut jsapi::JSVal,
 ) -> bool {
     // Servo entered the callback object's realm. V8 enters the function's realm
@@ -2703,12 +2710,6 @@ fn call_page_function(
         let Some(receiver) = crate::bindings_bridge::jsval_to_v8(cs, this) else {
             return false;
         };
-        let values = if args.elements_.is_null() {
-            &[][..]
-        } else {
-            // SAFETY: HandleValueArray keeps its elements live through conversion.
-            unsafe { std::slice::from_raw_parts(args.elements_, args.length_) }
-        };
         let mut inline = [receiver; 3];
         let mut heap;
         let argv = if values.len() <= inline.len() {
@@ -2717,8 +2718,8 @@ fn call_page_function(
             heap = vec![receiver; values.len()];
             &mut heap[..]
         };
-        for (out, &value) in argv.iter_mut().zip(values) {
-            let Some(value) = crate::bindings_bridge::jsval_to_v8(cs, value) else {
+        for (out, value) in argv.iter_mut().zip(values) {
+            let Some(value) = convert(cs, value) else {
                 return false;
             };
             *out = value;
@@ -2756,7 +2757,19 @@ pub fn call_function(
     }
     let native = FUNCTION_NATIVES.with(|m| m.borrow().get(&(obj as usize)).copied());
     let Some(native) = native else {
-        return call_page_function(this, obj, args, rval);
+        let values = if args.elements_.is_null() {
+            &[][..]
+        } else {
+            // SAFETY: HandleValueArray keeps its elements live through conversion.
+            unsafe { std::slice::from_raw_parts(args.elements_, args.length_) }
+        };
+        return call_page_function(
+            this,
+            obj,
+            values,
+            |cs, &v| crate::bindings_bridge::jsval_to_v8(cs, v),
+            rval,
+        );
     };
 
     let argc = args.length_.min(u32::MAX as usize) as u32;

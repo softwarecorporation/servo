@@ -9131,13 +9131,7 @@ class CGIterableMethodGenerator(CGGeneric):
                   return false;
                 }
                 rooted!(&in(cx) let arg0 = ObjectValue(arg0));
-                rooted!(&in(cx) let mut call_arg1 = UndefinedValue());
-                rooted!(&in(cx) let mut call_arg2 = UndefinedValue());
-                rooted!(&in(cx) let mut call_args = vec![]);
-                call_args.push(UndefinedValue());
-                call_args.push(UndefinedValue());
-                call_args.push(ObjectValue(*_obj));
-                rooted!(&in(cx) let mut ignoredReturnVal = UndefinedValue());
+                let owner = ObjectValue(*_obj);
 
                 // This has to be a while loop since get_iterable_length() may change during
                 // the callback, and we need to avoid iterator invalidation.
@@ -9148,13 +9142,9 @@ class CGIterableMethodGenerator(CGGeneric):
                 // https://heycam.github.io/webidl/#es-forEach
                 let mut i = 0;
                 while i < (*this).get_iterable_length() {
-                  (*this).get_value_at_index(i).to_jsval(cx.raw_cx(), call_arg1.handle_mut());
-                  (*this).get_key_at_index(i).to_jsval(cx.raw_cx(), call_arg2.handle_mut());
-                  call_args.set_index(0, call_arg1.handle().get());
-                  call_args.set_index(1, call_arg2.handle().get());
-                  let call_args_handle = HandleValueArray::from(&call_args);
-                  if !Call(cx, arg1, arg0.handle(), &call_args_handle,
-                           ignoredReturnVal.handle_mut()) {
+                  if !js::v8_glue::iterator::for_each(cx, *arg1, arg0.get(), [
+                      &(*this).get_value_at_index(i), &(*this).get_key_at_index(i), &owner,
+                  ]) {
                     return false;
                   }
 

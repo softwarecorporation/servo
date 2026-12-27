@@ -109,34 +109,23 @@ impl<D: DomTypes, T: DomObjectIteratorWrap<D> + JSTraceable + Iterable + DomGlob
     #[expect(non_snake_case)]
     pub fn Next(&self, cx: &mut JSContext, mut return_value: MutableHandleObject) -> Fallible<()> {
         let index = self.index.get();
-        rooted!(&in(cx) let mut value = UndefinedValue());
         let result = if index >= self.iterable.get_iterable_length() {
-            webidl_result(true, None, value.get())
+            webidl_result(cx, true, None, &UndefinedValue())
         } else {
             self.index.set(index + 1);
             match self.type_ {
                 IteratorType::Keys => {
-                    self.iterable
-                        .get_key_at_index(index)
-                        .safe_to_jsval(cx, value.handle_mut());
-                    webidl_result(false, None, value.get())
+                    webidl_result(cx, false, None, &self.iterable.get_key_at_index(index))
                 },
                 IteratorType::Values => {
-                    self.iterable
-                        .get_value_at_index(index)
-                        .safe_to_jsval(cx, value.handle_mut());
-                    webidl_result(false, None, value.get())
+                    webidl_result(cx, false, None, &self.iterable.get_value_at_index(index))
                 },
-                IteratorType::Entries => {
-                    rooted!(&in(cx) let mut key = UndefinedValue());
-                    self.iterable
-                        .get_key_at_index(index)
-                        .safe_to_jsval(cx, key.handle_mut());
-                    self.iterable
-                        .get_value_at_index(index)
-                        .safe_to_jsval(cx, value.handle_mut());
-                    webidl_result(false, Some(key.get()), value.get())
-                },
+                IteratorType::Entries => webidl_result(
+                    cx,
+                    false,
+                    Some(&self.iterable.get_key_at_index(index)),
+                    &self.iterable.get_value_at_index(index),
+                ),
             }
         };
         return_value.set(result);
