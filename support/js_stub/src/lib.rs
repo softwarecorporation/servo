@@ -1870,6 +1870,7 @@ pub mod jsapi {
     pub struct JSJitInfo__bindgen_ty_1 {
         /// Argument index and whether WebIDL consumes a ByteString.
         pub string_argument: Option<(u8, bool)>,
+        pub byte_string_pair: bool,
         pub variadic_strings: bool,
         pub optional_boolean: Option<u8>,
         /// Bit i marks a required, non-nullable number in a single signature.
@@ -1922,6 +1923,7 @@ pub mod jsapi {
         fn default() -> Self {
             JSJitInfo__bindgen_ty_1 {
                 string_argument: None,
+                byte_string_pair: false,
                 variadic_strings: false,
                 optional_boolean: None,
                 numeric_arguments: 0,

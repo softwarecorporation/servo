@@ -710,7 +710,8 @@ fn invoke_native(
             continue;
         }
         if let Some((index, is_bytes)) = string_argument
-            && usize::from(index) == i
+            && (usize::from(index) == i ||
+                (i == 0 && binding.is_some_and(|info| info.byte_string_pair)))
             && let Ok(s) = v8::Local::<v8::String>::try_from(value)
         {
             vp[2 + i] = jsapi::JSVal::from_string(ptr::null());
@@ -724,7 +725,13 @@ fn invoke_native(
             } else {
                 v8_glue::StringArgument::Dom(owned_string(scope, s))
             };
-            setter_value = Some((index, argument));
+            // Queue both primitives in WebIDL order. Mixed pairs still use one slot.
+            if let Some((first, text)) = setter_value.take() {
+                strings.push((usize::from(first), text));
+                strings.push((i, argument));
+            } else {
+                setter_value = Some((i as u8, argument));
+            }
             continue;
         }
         // Primitive string ToNumber cannot run user code. Leave objects,

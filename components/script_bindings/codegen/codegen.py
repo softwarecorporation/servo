@@ -4951,10 +4951,14 @@ class CGMemberJITInfo(CGThing):
             # Interface unions only test objects first. Overloads, defaults and
             # nullable branches could inspect the placeholder instead.
             variadicStrings = False
+            byteStringPair = False
             optionalBoolean = "None"
             numericArguments = 0
             if opType == "Method" and len(self.member.signatures()) == 1:
                 parameters = self.member.signatures()[0][1]
+                byteStringPair = len(parameters) == 2 and all(
+                    not arg.optional and not arg.variadic and not arg.type.nullable()
+                    and arg.type.isByteString() for arg in parameters)
                 variadicStrings = (len(parameters) == 1 and parameters[0].variadic
                                    and parameters[0].type.isDOMString()
                                    and not parameters[0].type.nullable())
@@ -4987,6 +4991,7 @@ class CGMemberJITInfo(CGThing):
                     __bindgen_anon_1: JSJitInfo__bindgen_ty_1 {
                         ${opKind}: ${opValue},
                         string_argument: ${stringArgument},
+                        byte_string_pair: ${byteStringPair},
                         variadic_strings: ${variadicStrings},
                         optional_boolean: ${optionalBoolean},
                         numeric_arguments: ${numericArguments},
@@ -5017,6 +5022,7 @@ class CGMemberJITInfo(CGThing):
                 """,
                 opValue=f"Some({CGDictionary.makeMemberName(opName)}::<D>)",
                 stringArgument=stringArgument,
+                byteStringPair=toStringBool(byteStringPair),
                 variadicStrings=toStringBool(variadicStrings),
                 optionalBoolean=optionalBoolean,
                 numericArguments=str(numericArguments),
