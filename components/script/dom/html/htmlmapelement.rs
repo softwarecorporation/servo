@@ -52,11 +52,10 @@ impl HTMLMapElement {
         )
     }
 
-    pub(crate) fn get_area_elements(&self) -> Vec<DomRoot<HTMLAreaElement>> {
+    pub(crate) fn get_area_elements(&self) -> impl Iterator<Item = DomRoot<HTMLAreaElement>> {
         self.upcast::<Node>()
             .traverse_preorder(ShadowIncluding::No)
             .filter_map(DomRoot::downcast::<HTMLAreaElement>)
-            .collect()
     }
 }
 

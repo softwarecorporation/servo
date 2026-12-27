@@ -1528,7 +1528,8 @@ impl HTMLImageElement {
 
     pub(crate) fn area_at(&self, point: Point2D<f32>) -> Option<DomRoot<HTMLAreaElement>> {
         let mut fallback = None;
-        for element in self.areas()? {
+        let map = self.image_map()?;
+        for element in map.get_area_elements() {
             match element.get_shape_from_coords() {
                 Some(Area::Default) => {
                     fallback.get_or_insert(element);
@@ -1540,7 +1541,7 @@ impl HTMLImageElement {
         fallback
     }
 
-    fn areas(&self) -> Option<Vec<DomRoot<HTMLAreaElement>>> {
+    fn image_map(&self) -> Option<DomRoot<HTMLMapElement>> {
         let elem = self.upcast::<Element>();
         let value = elem.get_attribute_string_value(&local_name!("usemap"))?;
 
@@ -1554,8 +1555,7 @@ impl HTMLImageElement {
             return None;
         }
 
-        let useMapElements = self
-            .owner_document()
+        self.owner_document()
             .upcast::<Node>()
             .traverse_preorder(ShadowIncluding::No)
             .filter_map(DomRoot::downcast::<HTMLMapElement>)
@@ -1563,9 +1563,7 @@ impl HTMLImageElement {
                 n.upcast::<Element>()
                     .get_name()
                     .is_some_and(|n| *n == *last)
-            });
-
-        useMapElements.map(|mapElem| mapElem.get_area_elements())
+            })
     }
 
     pub(crate) fn same_origin(&self, origin: &MutableOrigin) -> bool {
