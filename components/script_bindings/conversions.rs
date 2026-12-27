@@ -156,7 +156,11 @@ impl FromJSValConvertible for USVString {
 // http://heycam.github.io/webidl/#es-ByteString
 impl ToJSValConvertible for ByteString {
     unsafe fn to_jsval(&self, _cx: *mut JSContext, mut rval: MutableHandleValue) {
-        rval.set(js::v8_glue::byte_string(self));
+        if js::v8_glue::is_return_slot(rval) {
+            js::v8_glue::set_string(rval, encoding_rs::mem::decode_latin1(self));
+        } else {
+            rval.set(js::v8_glue::byte_string(self));
+        }
     }
 }
 

@@ -368,12 +368,16 @@ fn take_argument(value: jsapi::HandleValue) -> Option<StringArgument> {
 
 /// Generated bindings write their final result directly to the callback's slot.
 /// Only that slot can use handle zero: other JSVals may outlive this call.
+pub fn is_return_slot(rval: jsapi::MutableHandleValue) -> bool {
+    !rval.ptr.is_null() && RETURN_SLOT.with_borrow(|slot| slot.ptr == rval.ptr)
+}
+
 pub fn set_string<'a>(
     mut rval: jsapi::MutableHandleValue,
     text: impl Into<std::borrow::Cow<'a, str>>,
 ) {
     let text = text.into();
-    if !rval.ptr.is_null() && RETURN_SLOT.with_borrow(|slot| slot.ptr == rval.ptr) {
+    if is_return_slot(rval) {
         RETURN_SLOT.with_borrow_mut(|slot| slot.result = Some(CallbackString::Utf8(text.into_owned())));
         rval.set(jsapi::JSVal::from_string(ptr::null()));
     } else {
@@ -386,7 +390,7 @@ pub fn set_utf16_string<'a>(
     units: impl Into<std::borrow::Cow<'a, [u16]>>,
 ) {
     let units = units.into();
-    if !rval.ptr.is_null() && RETURN_SLOT.with_borrow(|slot| slot.ptr == rval.ptr) {
+    if is_return_slot(rval) {
         RETURN_SLOT.with_borrow_mut(|slot| slot.result = Some(CallbackString::Utf16(units.into_owned())));
         rval.set(jsapi::JSVal::from_string(ptr::null()));
     } else {
