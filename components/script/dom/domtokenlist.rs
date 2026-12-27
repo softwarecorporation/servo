@@ -177,13 +177,9 @@ impl DOMTokenList {
             None => Err(Error::Type(
                 c"This attribute has no supported tokens".to_owned(),
             )),
-            Some(supported_tokens) => {
-                let token = Atom::from(token).to_ascii_lowercase();
-                if supported_tokens.contains(&token) {
-                    return Ok(true);
-                }
-                Ok(false)
-            },
+            Some(supported_tokens) => Ok(supported_tokens
+                .iter()
+                .any(|supported| token.eq_ignore_ascii_case(supported))),
         }
     }
 }
