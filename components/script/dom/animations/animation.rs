@@ -482,6 +482,10 @@ impl Animation {
             };
             let current = self.local_time();
             let changing_rate = self.pending_rate.get().is_some();
+            // PlayState uses the pending direction but still samples the old
+            // rate and start together. Applying the new rate first can make
+            // that old start look finished and leave playback held forever.
+            let already_finished = play && self.PlayState() == AnimationPlayState::Finished;
             self.apply_pending_rate();
             let align = self.is_progress() && current.is_none();
             if align {
@@ -492,7 +496,6 @@ impl Animation {
                 if !align && (changing_rate || self.start.get().is_none()) {
                     // Preserve an explicit seek past the boundary, but let the
                     // normal finish step clamp a boundary crossed since rAF.
-                    let already_finished = self.PlayState() == AnimationPlayState::Finished;
                     self.resume_at(self.pending_frame_time.get().unwrap_or(now), current);
                     if already_finished {
                         self.hold.set(Some(current));
