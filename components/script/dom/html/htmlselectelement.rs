@@ -310,9 +310,10 @@ impl HTMLSelectElement {
     }
 
     pub(crate) fn option_removed(&self, cx: &mut JSContext, was_selected: bool) {
+        let selection_changed = self.ask_for_reset(cx.no_gc());
         self.validity_state(cx)
             .perform_validation_and_update(cx, ValidationFlags::all());
-        if self.ask_for_reset(cx.no_gc()) || was_selected {
+        if selection_changed || was_selected {
             self.update_shadow_tree(cx);
         }
     }

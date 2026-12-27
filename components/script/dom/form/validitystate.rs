@@ -108,8 +108,9 @@ impl ValidityState {
         self.custom_error_message.borrow()
     }
 
-    // https://html.spec.whatwg.org/multipage/#custom-validity-error-message
-    pub(crate) fn set_custom_error_message(&self, cx: &mut JSContext, error: DOMString) {
+    // https://html.spec.whatwg.org/multipage/#dom-cva-setcustomvalidity
+    pub(crate) fn set_custom_error_message(&self, cx: &mut JSContext, mut error: DOMString) {
+        error.normalize_newlines();
         *self.custom_error_message.borrow_mut() = error;
         self.perform_validation_and_update(cx, ValidationFlags::CUSTOM_ERROR);
     }
