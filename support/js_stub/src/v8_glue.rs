@@ -4050,8 +4050,13 @@ pub(crate) fn with_scope<R>(f: impl FnOnce(&mut v8::PinScope) -> R) -> R {
             let context = unsafe { (*caller).get_current_context() };
             v8::callback_scope!(unsafe callback, context);
             v8::scope!(hs, callback);
-            let context = current_context(hs);
-            let cs = &mut v8::ContextScope::new(hs, context);
+            let target = current_context(hs);
+            // Re-entering a binding's own context masks the running promise
+            // job's entry context when the receiver belongs to another frame.
+            if target == context {
+                return f(hs);
+            }
+            let cs = &mut v8::ContextScope::new(hs, target);
             return f(cs);
         }
     }
