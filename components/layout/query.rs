@@ -45,9 +45,10 @@ use style::values::computed::{Float, Size};
 use style::values::generics::font::LineHeight;
 use style::values::generics::position::AspectRatio;
 use style::values::specified::GenericGridTemplateComponent;
-use style::values::specified::box_::DisplayInside;
+use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style::values::specified::text::TextTransformCase;
 use style_traits::{CSSPixel, ParsingMode, ToCss};
+use web_atoms::{local_name, ns};
 
 use crate::cell::RefOrAtomicRef;
 use crate::display_list::{StackingContextTree, au_rect_to_length_rect};
@@ -1471,9 +1472,7 @@ pub fn get_the_text_steps(
 
     // Step 3: For each child node node of element:
     let mut state = Default::default();
-    for child in node.dom_children() {
-        rendered_text_collection_steps(child, &mut state, &mut results, excluded);
-    }
+    collect_rendered_children(node, &mut state, &mut results, excluded);
 
     let mut output = String::new();
     for item in results {
@@ -1541,6 +1540,32 @@ impl Default for RenderedTextCollectionState {
             within_table: false,
             within_table_content: false,
         }
+    }
+}
+
+fn collect_rendered_children(
+    node: ServoLayoutNode<'_>,
+    state: &mut RenderedTextCollectionState,
+    items: &mut Vec<InnerOrOuterTextItem>,
+    excluded: Option<&FxHashSet<OpaqueNode>>,
+) {
+    // Direct text inherits the details element's style even when its content slot
+    // is closed. Only the first direct HTML summary is in the visible slot.
+    if node.as_html_element().is_some_and(|element| {
+        element.local_name() == &local_name!("details") &&
+            element.attribute(&ns!(), &local_name!("open")).is_none()
+    }) {
+        if let Some(summary) = node.dom_children().find(|child| {
+            child
+                .as_html_element()
+                .is_some_and(|element| element.local_name() == &local_name!("summary"))
+        }) {
+            rendered_text_collection_steps(summary, state, items, excluded);
+        }
+        return;
+    }
+    for child in node.dom_children() {
+        rendered_text_collection_steps(child, state, items, excluded);
     }
 }
 
@@ -1773,9 +1798,7 @@ fn rendered_text_collection_steps(
                 // If the element is not visible, then we'll immediately render all children,
                 // skipping all other processing.
                 // We can't just stop here since a child can override a parents visibility.
-                for child in node.dom_children() {
-                    rendered_text_collection_steps(child, state, items, excluded);
-                }
+                collect_rendered_children(node, state, items, excluded);
                 return;
             }
 
@@ -1828,6 +1851,9 @@ fn rendered_text_collection_steps(
                 // Step 9: If node's used value of 'display' is block-level or 'table-caption',
                 // then append 1 (a required line break count) at the beginning and end of items.
                 Display::Block => {
+                    surrounding_line_breaks = 1;
+                },
+                _ if display.is_list_item() && display.outside() == DisplayOutside::Block => {
                     surrounding_line_breaks = 1;
                 },
                 Display::TableCaption => {
@@ -1893,11 +1919,7 @@ fn rendered_text_collection_steps(
                     state.may_start_with_whitespace = false;
                 },
                 _ => {
-                    // Now we can finally iterate over all children, appending whatever
-                    // they produce to items.
-                    for child in node.dom_children() {
-                        rendered_text_collection_steps(child, state, items, excluded);
-                    }
+                    collect_rendered_children(node, state, items, excluded);
                 },
             }
 
