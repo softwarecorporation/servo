@@ -4972,8 +4972,9 @@ class CGMemberJITInfo(CGThing):
                             # tests undefined before converting this same slot.
                             stringArgument = f"Some(({len(parameters) - 1}, false))"
                 for i, arg in enumerate(parameters[:8]):
-                    if (not arg.optional and not arg.variadic and not arg.type.nullable()
-                            and arg.type.isNumeric()):
+                    # The bridge converts only primitive strings, preserving
+                    # undefined for optional arguments and their defaults.
+                    if not arg.variadic and not arg.type.nullable() and arg.type.isNumeric():
                         numericArguments |= 1 << i
                 if parameters and not parameters[-1].optional and not parameters[-1].variadic:
                     t = parameters[-1].type

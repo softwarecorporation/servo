@@ -1886,7 +1886,7 @@ pub mod jsapi {
         pub byte_string_pair: bool,
         pub variadic_strings: bool,
         pub optional_boolean: Option<u8>,
-        /// Bit i marks a required, non-nullable number in a single signature.
+        /// Bit i marks a non-variadic, non-nullable number in a single signature.
         pub numeric_arguments: u8,
         pub text_encoder_into: bool,
         pub max_arguments: Option<u8>,
