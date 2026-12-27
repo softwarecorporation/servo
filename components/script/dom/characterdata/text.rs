@@ -101,7 +101,18 @@ impl TextMethods<crate::DomTypeHolder> for Text {
             }
             // Steps 7.4-5.
             if !parent.ranges_is_empty() {
-                parent.ranges().increment_at(parent, node.index() + 1);
+                // Insertion can run script. Only use the count if the source
+                // still has exactly one following sibling in this parent.
+                let split_index = if parent.is_parent_of(node)
+                    && node
+                        .GetNextSibling()
+                        .is_some_and(|next| next.GetNextSibling().is_none())
+                {
+                    parent.children_count() - 1
+                } else {
+                    node.index() + 1
+                };
+                parent.ranges().increment_at(parent, split_index);
             }
         }
         // Step 8.
