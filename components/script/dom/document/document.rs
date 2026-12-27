@@ -447,6 +447,7 @@ pub(crate) struct Document {
     label_candidates: DomRefCell<Option<Vec<Dom<HTMLLabelElement>>>>,
     /// None means unsearched; Some(None) caches the absence of an HTML title.
     first_html_title_element: DomRefCell<Option<Option<Dom<HTMLTitleElement>>>>,
+    html_title_update_pending: Cell<bool>,
     tag_map: DomRefCell<HashMapTracedValues<LocalName, Dom<HTMLCollection>, FxBuildHasher>>,
     tagns_map: DomRefCell<HashMapTracedValues<QualName, Dom<HTMLCollection>, FxBuildHasher>>,
     classes_map: DomRefCell<HashMapTracedValues<Vec<Atom>, Dom<HTMLCollection>>>,
@@ -1444,11 +1445,42 @@ impl Document {
             )
     }
 
+    pub(crate) fn html_title_changed(&self, edited: Option<&HTMLTitleElement>) {
+        if !self.is_fully_active() || self.html_title_update_pending.get() {
+            return;
+        }
+        // Only text edits preserve tree order. A cold cache is not evidence of inactivity.
+        if let Some(edited) = edited &&
+            let Some(Some(first)) = &*self.first_html_title_element.borrow() &&
+            first != &edited
+        {
+            return;
+        }
+        // A replacement can remove several titles before linking the new subtree.
+        // Resolve the original document's live title, not the removed node's owner.
+        if edited.is_none() && self.script_and_layout_blockers.get() != 0 {
+            self.html_title_update_pending.set(true);
+            let document = DomRoot::from_ref(self);
+            self.add_delayed_task(task!(UpdateHtmlTitle: |document: DomRoot<Document>| {
+                document.html_title_update_pending.set(false);
+                document.html_title_changed(None);
+            }));
+            return;
+        }
+        self.title_changed();
+    }
+
     /// Handles any updates when the document's title has changed.
     pub(crate) fn title_changed(&self) {
         if self.browsing_context().is_some() {
-            self.send_title_to_embedder();
-            let title = String::from(self.Title());
+            let title = self.title().map(String::from);
+            if self.window.is_top_level() {
+                self.send_to_embedder(EmbedderMsg::ChangePageTitle(
+                    self.webview_id(),
+                    title.clone(),
+                ));
+            }
+            let title = title.unwrap_or_default();
             self.window
                 .send_to_constellation(ScriptToConstellationMessage::TitleChanged(
                     self.window.pipeline_id(),
@@ -4145,6 +4177,7 @@ impl Document {
             name_map: TreeOrderedIndexMap::name(),
             label_candidates: Default::default(),
             first_html_title_element: Default::default(),
+            html_title_update_pending: Cell::new(false),
             // https://dom.spec.whatwg.org/#concept-document-encoding
             encoding: Cell::new(encoding),
             is_html_document: is_html_document == IsHTMLDocument::HTMLDocument,

@@ -101,6 +101,7 @@ use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmllinkelement::HTMLLinkElement;
 use crate::dom::html::htmloptionelement::HTMLOptionElement;
 use crate::dom::html::htmlslotelement::{HTMLSlotElement, Slottable};
+use crate::dom::html::htmltitleelement::HTMLTitleElement;
 use crate::dom::iterators::{
     ShadowIncluding, UnrootedFollowingNodeIterator, UnrootedPrecedingNodeIterator,
 };
@@ -1781,6 +1782,19 @@ impl Node {
             next: child,
         });
         MutationObserver::queue_a_mutation_record(new_parent, MutationKind::ChildList, mutation);
+
+        // Atomic moves skip children_changed on both parents. Read the final order once
+        // even when moving a text node within a single title.
+        if node.is::<Text>() {
+            if let Some(title) = old_parent.downcast::<HTMLTitleElement>() {
+                title.notify_title_changed();
+            }
+            if &*old_parent != new_parent &&
+                let Some(title) = new_parent.downcast::<HTMLTitleElement>()
+            {
+                title.notify_title_changed();
+            }
+        }
 
         Ok(())
     }
