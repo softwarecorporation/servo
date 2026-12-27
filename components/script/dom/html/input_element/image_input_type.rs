@@ -3,12 +3,14 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 use std::cell::Cell;
 
+use html5ever::local_name;
 use js::context::JSContext;
-use script_bindings::codegen::GenericBindings::HTMLInputElementBinding::HTMLInputElementMethods;
 use script_bindings::domstring::DOMString;
 
+use super::submit_input_type::DEFAULT_SUBMIT_VALUE;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::MutNullableDom;
+use crate::dom::element::Element;
 use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
@@ -33,7 +35,18 @@ pub(crate) struct ImageInputActivation;
 
 impl SpecificInputType for ImageInputType {
     fn value_for_shadow_dom(&self, input: &HTMLInputElement) -> DOMString {
-        input.Alt()
+        let element = input.upcast::<Element>();
+        // An explicit empty alt suppresses the fallback, unlike a missing alt.
+        if let Some(alt) = element.get_nullable_string_attribute(&local_name!("alt")) {
+            return alt;
+        }
+        let value = element.get_nullable_string_attribute(&local_name!("value"));
+        if value.as_ref().is_none_or(|text| text.is_empty()) &&
+            let Some(title) = element.get_nullable_string_attribute(&local_name!("title"))
+        {
+            return title;
+        }
+        value.unwrap_or_else(|| DEFAULT_SUBMIT_VALUE.into())
     }
 
     fn update_shadow_tree(&self, cx: &mut JSContext, input: &HTMLInputElement) {
