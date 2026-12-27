@@ -1303,6 +1303,8 @@ impl HTMLFormElement {
         encoding: Option<&'static Encoding>,
     ) -> Vec<FormDatum> {
         let mut data_set = Vec::new();
+        let mut previous_parent: Option<DomRoot<Node>> = None;
+        let mut inside_datalist = false;
         for child in self.controls.borrow().iter() {
             // Step 5.1: The field element is disabled.
             if child.disabled_state() {
@@ -1311,7 +1313,16 @@ impl HTMLFormElement {
             let child = child.upcast::<Node>();
 
             // Step 5.1: The field element has a datalist element ancestor.
-            if child.ancestors().any(|a| a.is::<HTMLDataListElement>()) {
+            // Siblings share this answer until entry construction dispatches formdata.
+            let parent = child.GetParentNode();
+            if parent.as_deref() != previous_parent.as_deref() {
+                inside_datalist = parent.as_ref().is_some_and(|node| {
+                    node.inclusive_ancestors(ShadowIncluding::No)
+                        .any(|a| a.is::<HTMLDataListElement>())
+                });
+                previous_parent = parent;
+            }
+            if inside_datalist {
                 continue;
             }
             if let NodeTypeId::Element(ElementTypeId::HTMLElement(element)) = child.type_id() {
