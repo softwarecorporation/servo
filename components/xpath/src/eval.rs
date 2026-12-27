@@ -47,18 +47,16 @@ impl Expression {
 
                 let value = match binary_operator {
                     BinaryOperator::Equal => (left_value == right_value).into(),
-                    BinaryOperator::NotEqual => (left_value != right_value).into(),
-                    BinaryOperator::LessThan => {
-                        (left_value.convert_to_number() < right_value.convert_to_number()).into()
+                    BinaryOperator::NotEqual => {
+                        left_value.compare_equality(&right_value, false).into()
                     },
-                    BinaryOperator::GreaterThan => {
-                        (left_value.convert_to_number() > right_value.convert_to_number()).into()
-                    },
+                    BinaryOperator::LessThan => left_value.less_than(&right_value, false).into(),
+                    BinaryOperator::GreaterThan => right_value.less_than(&left_value, false).into(),
                     BinaryOperator::LessThanOrEqual => {
-                        (left_value.convert_to_number() <= right_value.convert_to_number()).into()
+                        left_value.less_than(&right_value, true).into()
                     },
                     BinaryOperator::GreaterThanOrEqual => {
-                        (left_value.convert_to_number() >= right_value.convert_to_number()).into()
+                        right_value.less_than(&left_value, true).into()
                     },
                     BinaryOperator::Add => {
                         (left_value.convert_to_number() + right_value.convert_to_number()).into()
