@@ -31,7 +31,7 @@ use js::rust::wrappers2::{
     JS_DefineProperties, JS_DefinePropertyById, JS_DeletePropertyById,
     JS_GetOwnPropertyDescriptorById, JS_IdToValue, JS_IsExceptionPending,
     JS_NewObjectWithGivenProto, JS_ValueToSource, RUST_INTERNED_STRING_TO_JSID, RUST_JSID_IS_VOID,
-    SetDataPropertyDescriptor, SetPropertyIgnoringNamedGetter, int_to_jsid,
+    SetDataPropertyDescriptor, SetPropertyIgnoringNamedGetter,
 };
 use js::rust::{
     Handle, HandleId, HandleObject, HandleValue, MutableHandle, MutableHandleObject,
@@ -822,6 +822,14 @@ impl<'cx> DerefMut for Realm<'cx> {
     }
 }
 
+/// SAFETY: the proxy hook must have exclusive access to the output vector.
+unsafe fn append_index_keys(props: RawMutableHandleIdVector, length: u32) {
+    // Integer IDs are immediate values. Extend once with the known number of keys.
+    if let Some(ids) = unsafe { props.as_mut() } {
+        ids.extend((0..length).map(|i| jsid::from_int(i as i32)));
+    }
+}
+
 #[expect(non_snake_case)]
 /// SAFETY: cx must point to a valid, non-null JS context.
 pub(crate) unsafe fn JSProxyHandlerOwnPropertyKeys<T>(
@@ -861,11 +869,7 @@ where
 
         if let Some(length_fn) = config.indexed_getter_and_length {
             let length = (length_fn)(&*unwrapped_proxy, &mut cx);
-            rooted!(&in(cx) let mut rooted_jsid: jsid);
-            for i in 0..length {
-                int_to_jsid(i as i32, rooted_jsid.handle_mut());
-                AppendToIdVector(props, rooted_jsid.handle());
-            }
+            append_index_keys(props, length);
         }
 
         if let Some(properties) = config.supported_named_properties {
@@ -942,11 +946,7 @@ where
         };
         if let Some(length_fn) = config.indexed_getter_and_length {
             let length = (length_fn)(&*unwrapped_proxy, &mut cx);
-            rooted!(&in(cx) let mut rooted_jsid: jsid);
-            for i in 0..length {
-                int_to_jsid(i as i32, rooted_jsid.handle_mut());
-                AppendToIdVector(props, rooted_jsid.handle());
-            }
+            append_index_keys(props, length);
         }
 
         rooted!(&in(cx) let mut expando = ptr::null_mut::<JSObject>());
