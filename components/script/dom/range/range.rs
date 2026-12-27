@@ -1101,8 +1101,17 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         // Step 4. Let nodesToRemove be a list of all the nodes that are contained in this,
         // in tree order, omitting any node whose parent is also contained in this.
         rooted_vec!(let mut contained_children);
-        for child in self.contained_subtrees(|_| true) {
-            contained_children.push(Dom::from_ref(&*child));
+        if start_node == end_node {
+            // Both offsets count siblings. The length supplies the stop without a second lookup.
+            let first = start_node.child_at(start_offset);
+            let siblings = iter::successors(first, |child| child.GetNextSibling());
+            for child in siblings.take((end_offset - start_offset) as usize) {
+                contained_children.push(Dom::from_ref(&*child));
+            }
+        } else {
+            for child in self.contained_subtrees(|_| true) {
+                contained_children.push(Dom::from_ref(&*child));
+            }
         }
 
         // Step 5. Let newNode and newOffset be null.
@@ -1131,8 +1140,9 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         };
 
         // Step 8. Set this’s start and end to (newNode, newOffset).
-        self.SetStart(&new_node, new_offset).unwrap();
-        self.SetEnd(&new_node, new_offset).unwrap();
+        // The collapse point is valid by construction. Don't compare it with the old end.
+        self.set_start(&new_node, new_offset);
+        self.set_end(&new_node, new_offset);
 
         // Step 9. If originalStartNode is a CharacterData node,
         // then replace data of originalStartNode with originalStartOffset,
@@ -1148,8 +1158,10 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         }
 
         // Step 10. For each node of nodesToRemove, in tree order: remove node.
+        // Only the first same-container removal is guaranteed to precede any tree mutation.
+        let mut first_index = (start_node == end_node).then_some(start_offset);
         for child in &*contained_children {
-            child.remove_self(cx);
+            child.remove_self_with_index(cx, first_index.take());
         }
 
         // Step 11. If originalEndNode is a CharacterData node,

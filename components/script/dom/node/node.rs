@@ -2084,8 +2084,12 @@ impl Node {
     }
 
     pub(crate) fn remove_self(&self, cx: &mut JSContext) {
+        self.remove_self_with_index(cx, None);
+    }
+
+    pub(crate) fn remove_self_with_index(&self, cx: &mut JSContext, index: Option<u32>) {
         if let Some(ref parent) = self.GetParentNode() {
-            Node::remove(cx, self, parent, None, SuppressObserver::Unsuppressed);
+            Node::remove(cx, self, parent, index, SuppressObserver::Unsuppressed);
         }
     }
 
