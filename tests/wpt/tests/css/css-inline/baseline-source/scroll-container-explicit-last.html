@@ -1,0 +1,37 @@
+<!doctype html>
+<title>Explicit last baselines in a scroll container follow its lines within the border box</title>
+<link rel="help" href="https://drafts.csswg.org/css-align-3/#baseline-export">
+<link rel="help" href="https://drafts.csswg.org/css-inline-3/#baseline-source">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  #line { font: 0/0 serif; }
+  #box, #marker, i { display: inline-block; }
+  #box {
+    width: 100px;
+    height: 70px;
+    border: 3px solid;
+    padding: 5px 0 7px;
+    margin-bottom: 13px;
+  }
+</style>
+<div id="line"><div id="box"><div id="first"><i style="height:12px"></i></div><div><i style="height:18px"></i></div></div><span id="marker"></span></div>
+<script>
+const box = document.getElementById('box');
+const marker = document.getElementById('marker');
+const first = document.getElementById('first');
+for (const overflow of ['auto', 'hidden']) {
+  for (const [margin, baseline] of [[-100, 0], [0, 38], [100, 88]]) {
+    test(() => {
+      box.style.overflow = overflow;
+      first.style.marginTop = `${margin}px`;
+      const offset = () => marker.getBoundingClientRect().top - box.getBoundingClientRect().top;
+      box.style.baselineSource = 'last';
+      // The second line ends at 3 + 5 + 12 + 18, clamped to the 88px border box.
+      assert_equals(offset(), baseline, 'explicit last baseline');
+      box.style.baselineSource = 'auto';
+      assert_equals(offset(), 101, 'auto uses the bottom margin edge');
+    }, `overflow: ${overflow}, first line margin: ${margin}px`);
+  }
+}
+</script>
