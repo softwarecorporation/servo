@@ -27,7 +27,7 @@ use js::rust::wrappers2::{JS_ClearPendingException, JS_ParseJSON};
 use js::rust::{HandleObject, MutableHandleValue};
 use js::typedarray::{ArrayBufferU8, HeapArrayBuffer};
 use net_traits::blob_url_store::UrlWithBlobClaim;
-use net_traits::fetch::headers::extract_mime_type_as_dataurl_mime;
+use net_traits::fetch::headers::{extract_mime_type_as_dataurl_mime, get_value_from_header_list};
 use net_traits::http_status::HttpStatus;
 use net_traits::request::{CredentialsMode, Referrer, RequestBuilder, RequestId, RequestMode};
 use net_traits::{
@@ -65,7 +65,7 @@ use crate::dom::document::{Document, DocumentSource, HasBrowsingContext, IsHTMLD
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::headers::is_forbidden_request_header;
+use crate::dom::headers::{is_forbidden_request_header, is_forbidden_response_header};
 use crate::dom::node::Node;
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::progressevent::ProgressEvent;
@@ -459,9 +459,10 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
 
         // Step 4: If name is not a header name or value is not a header value, then throw a
         // "SyntaxError" DOMException.
-        if !is_token(&name) || !is_field_value(value) {
+        if !is_token(&name) {
             return Err(Error::Syntax(None));
         }
+        let field = HeaderValue::from_bytes(value).map_err(|_| Error::Syntax(None))?;
 
         let name_str = name.as_str().ok_or(Error::Syntax(None))?;
 
@@ -484,15 +485,12 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
                 let mut buf = raw.to_vec();
                 buf.extend_from_slice(b", ");
                 buf.extend_from_slice(value);
-                buf
+                HeaderValue::from_bytes(&buf).map_err(|_| Error::Syntax(None))?
             },
-            None => value.into(),
+            None => field,
         };
 
-        headers.insert(
-            HeaderName::from_str(name_str).unwrap(),
-            HeaderValue::from_bytes(&value).unwrap(),
-        );
+        headers.insert(HeaderName::from_str(name_str).unwrap(), value);
         Ok(())
     }
 
@@ -850,49 +848,34 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
 
     /// <https://xhr.spec.whatwg.org/#the-getresponseheader()-method>
     fn GetResponseHeader(&self, name: ByteString) -> Option<ByteString> {
-        let headers = self.filter_response_headers();
-        let headers = headers.get_all(HeaderName::from_str(&name.as_str()?.to_lowercase()).ok()?);
-        let mut first = true;
-        let s = headers.iter().fold(Vec::new(), |mut vec, value| {
-            if !first {
-                vec.extend(", ".as_bytes());
-            }
-            if let Ok(v) = str::from_utf8(value.as_bytes()).map(|s| s.trim().as_bytes()) {
-                vec.extend(v);
-                first = false;
-            }
-            vec
-        });
-
-        // There was no header with that name so we never got to change that value
-        if first {
-            None
-        } else {
-            Some(ByteString::new(s))
+        let name = name.as_str()?;
+        if is_forbidden_response_header(name) {
+            return None;
         }
+        get_value_from_header_list(name, &self.response_headers.borrow()).map(ByteString::new)
     }
 
     /// <https://xhr.spec.whatwg.org/#the-getallresponseheaders()-method>
     fn GetAllResponseHeaders(&self) -> ByteString {
-        let headers = self.filter_response_headers();
-        let keys = headers.keys();
-        let v = keys.fold(Vec::new(), |mut vec, k| {
-            let values = headers.get_all(k);
-            vec.extend(k.as_str().as_bytes());
-            vec.extend(": ".as_bytes());
-            let mut first = true;
-            for value in values {
-                if !first {
-                    vec.extend(", ".as_bytes());
-                    first = false;
+        let headers = self.response_headers.borrow();
+        let mut names: Vec<_> = headers.keys()
+            .filter(|name| !is_forbidden_response_header(name.as_str()))
+            .collect();
+        // XHR sorts by uppercase names but serializes lowercase names.
+        names.sort_by_cached_key(|name| name.as_str().to_ascii_uppercase());
+        let mut result = Vec::new();
+        for name in names {
+            result.extend_from_slice(name.as_str().as_bytes());
+            result.extend_from_slice(b": ");
+            for (index, value) in headers.get_all(name).iter().enumerate() {
+                if index != 0 {
+                    result.extend_from_slice(b", ");
                 }
-                vec.extend(value.as_bytes());
+                result.extend_from_slice(value.as_bytes());
             }
-            vec.extend("\r\n".as_bytes());
-            vec
-        });
-
-        ByteString::new(v)
+            result.extend_from_slice(b"\r\n");
+        }
+        ByteString::new(result)
     }
 
     /// <https://xhr.spec.whatwg.org/#the-overridemimetype()-method>
@@ -1581,15 +1564,6 @@ impl XMLHttpRequest {
         )
     }
 
-    fn filter_response_headers(&self) -> HeaderMap {
-        // https://fetch.spec.whatwg.org/#concept-response-header-list
-        let mut headers = self.response_headers.borrow().clone();
-        headers.remove(header::SET_COOKIE);
-        headers.remove(HeaderName::from_static("set-cookie2"));
-        // XXXManishearth additional CORS filtering goes here
-        headers
-    }
-
     fn discard_subsequent_responses(&self) {
         self.response_status.set(Err(()));
     }
@@ -1723,63 +1697,4 @@ fn serialize_document(doc: &Document) -> Fallible<DOMString> {
         Ok(_) => Ok(DOMString::from(String::from_utf8(writer).unwrap())),
         Err(_) => Err(Error::InvalidState(None)),
     }
-}
-
-/// Returns whether `bs` is a `field-value`, as defined by
-/// [RFC 2616](http://tools.ietf.org/html/rfc2616#page-32).
-pub(crate) fn is_field_value(slice: &[u8]) -> bool {
-    // Classifications of characters necessary for the [CRLF] (SP|HT) rule
-    #[derive(PartialEq)]
-    #[expect(clippy::upper_case_acronyms)]
-    enum PreviousCharacter {
-        Other,
-        CR,
-        LF,
-        SPHT, // SP or HT
-    }
-    let mut prev = PreviousCharacter::Other; // The previous character
-    slice.iter().all(|&x| {
-        // http://tools.ietf.org/html/rfc2616#section-2.2
-        match x {
-            13 if (prev == PreviousCharacter::Other || prev == PreviousCharacter::SPHT) => {
-                // CR
-                prev = PreviousCharacter::CR;
-                true
-            },
-            10 if prev == PreviousCharacter::CR => {
-                // LF
-                prev = PreviousCharacter::LF;
-                true
-            },
-            10 => false,
-            32 => {
-                // SP
-                if prev == PreviousCharacter::LF || prev == PreviousCharacter::SPHT {
-                    prev = PreviousCharacter::SPHT;
-                    true
-                } else if prev == PreviousCharacter::Other {
-                    // Counts as an Other here, since it's not preceded by a CRLF
-                    // SP is not a CTL, so it can be used anywhere
-                    // though if used immediately after a CR the CR is invalid
-                    // We don't change prev since it's already Other
-                    true
-                } else {
-                    false
-                }
-            },
-            9 if prev == PreviousCharacter::LF || prev == PreviousCharacter::SPHT => {
-                // HT
-                prev = PreviousCharacter::SPHT;
-                true
-            },
-            9 => false,
-            0..=31 | 127 => false, // CTLs
-            x if x > 127 => false, // non ASCII
-            _ if prev == PreviousCharacter::Other || prev == PreviousCharacter::SPHT => {
-                prev = PreviousCharacter::Other;
-                true
-            },
-            _ => false, // Previous character was a CR/LF but not part of the [CRLF] (SP|HT) rule
-        }
-    })
 }

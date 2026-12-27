@@ -480,10 +480,8 @@ pub(crate) fn is_forbidden_request_header(name: &str, value: &[u8]) -> bool {
 }
 
 /// <https://fetch.spec.whatwg.org/#forbidden-response-header-name>
-fn is_forbidden_response_header(name: &str) -> bool {
-    // A forbidden response-header name is a header name that is a byte-case-insensitive match for one of
-    let name = name.to_ascii_lowercase();
-    matches!(name.as_str(), "set-cookie" | "set-cookie2")
+pub(crate) fn is_forbidden_response_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("set-cookie") || name.eq_ignore_ascii_case("set-cookie2")
 }
 
 fn validate_name(name: ByteString) -> Fallible<String> {
