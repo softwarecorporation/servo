@@ -2777,7 +2777,7 @@ pub fn call_function(
     // vp[1] is `this`.
     let mut vp = Vec::with_capacity(argc as usize + 2);
     vp.push(jsapi::JSVal::from_object(obj));
-    vp.push(jsapi::JSVal::from_object(obj));
+    vp.push(this);
     if !args.elements_.is_null() {
         for i in 0..argc as usize {
             // SAFETY: HandleValueArray promises `elements_` points to `length_` values.
@@ -4784,6 +4784,33 @@ mod tests {
         assert_eq!(accessible_object(proxy, false), page);
         set_window_origin(page, None);
         assert!(accessible_object(object, true).is_null());
+    }
+
+    #[test]
+    fn native_callback_receives_the_supplied_this_value() {
+        unsafe extern "C" fn receiver(
+            _: *mut jsapi::JSContext,
+            argc: u32,
+            vp: *mut jsapi::JSVal,
+        ) -> bool {
+            // SAFETY: call_function supplies the native callback frame.
+            let args = unsafe { jsapi::CallArgs::from_vp(vp, argc) };
+            args.rval().set(args.thisv().get());
+            true
+        }
+
+        create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let fun = js_new_function(ptr::null_mut(), Some(receiver), 0, 0, None);
+        let this = jsapi::JSVal::from_object(js_new_object());
+        let mut result = jsapi::JSVal::undefined();
+        assert!(call_function(
+            ptr::null_mut(),
+            this,
+            jsapi::JSVal::from_object(get_function_object(fun)),
+            jsapi::HandleValueArray::empty(),
+            &raw mut result,
+        ));
+        assert_eq!(result, this);
     }
 
     #[test]
