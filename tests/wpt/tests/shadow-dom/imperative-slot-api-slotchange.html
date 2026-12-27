@@ -391,4 +391,27 @@ promise_test(async t => {
   await mutationObserversRun();
   assert_array_equals(slotChangedOrder, ["s1", "s2.5", "s3"]);
 }, 'Signal a slot change should be done in tree order.');
+
+promise_test(async () => {
+  const host = document.createElement('div');
+  const root = host.attachShadow({mode: 'open', slotAssignment: 'manual'});
+  const child = host.appendChild(document.createElement('span'));
+  const wrapper = document.createElement('div');
+  const slot = wrapper.appendChild(document.createElement('slot'));
+  slot.assign(child);
+  root.appendChild(wrapper);
+  assert_equals(child.assignedSlot, slot);
+  await Promise.resolve();
+  const changes = [];
+  root.addEventListener('slotchange', event => changes.push(event.target));
+  wrapper.appendChild(document.createElement('span'));
+  assert_array_equals(slot.assignedNodes(), [child]);
+  await Promise.resolve();
+  assert_array_equals(changes, []);
+  slot.assign();
+  assert_equals(child.assignedSlot, null);
+  await Promise.resolve();
+  assert_array_equals(changes, [slot]);
+}, 'A nested manual slot activates on insertion and ignores unrelated siblings');
+
 </script>

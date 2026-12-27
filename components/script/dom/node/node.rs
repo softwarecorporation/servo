@@ -2961,12 +2961,9 @@ impl Node {
                 slot_element.signal_a_slot_change();
             }
 
-            // Step 7.6. Named assignment can only change here if the inserted
-            // subtree introduced a slot. Step 7.4 already handled host children.
-            if parent_in_shadow_tree &&
-                let Some(root) = kid.containing_shadow_root() &&
-                (inserted_slot || root.SlotAssignment() == SlotAssignmentMode::Manual)
-            {
+            // Step 7.6. Step 7.4 handled host children in both modes. Only a
+            // new slot in this shadow tree can change the remaining assignments.
+            if inserted_slot && let Some(root) = kid.containing_shadow_root() {
                 root.upcast::<Node>()
                     .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
             }
