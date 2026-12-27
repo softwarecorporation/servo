@@ -19,7 +19,11 @@ use crate::dom::execcommand::contenteditable::node::{
     NodeOrString, is_allowed_child, node_matches_local_name, split_the_parent, wrap_node_list,
 };
 use crate::dom::html::htmlbrelement::HTMLBRElement;
+use crate::dom::html::htmlheadelement::HTMLHeadElement;
 use crate::dom::html::htmlhrelement::HTMLHRElement;
+use crate::dom::html::htmlscriptelement::HTMLScriptElement;
+use crate::dom::html::htmlstyleelement::HTMLStyleElement;
+use crate::dom::html::htmltitleelement::HTMLTitleElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::selection::Selection;
 use crate::dom::text::Text;
@@ -72,6 +76,25 @@ pub(crate) fn execute_insert_paragraph_command(
     }
     // Step 7. Call collapse(node, offset) on the context object's selection.
     selection.collapse_current_range(&node, offset);
+    // Don't wrap head children in paragraphs. In body content, keep the normal block split.
+    // At the end, keep a second line feed after the caret to expose the empty line.
+    if (node.is::<HTMLTitleElement>() ||
+        node.is::<HTMLStyleElement>() ||
+        node.is::<HTMLScriptElement>()) &&
+        node.GetParentNode().is_some_and(|parent| parent.is::<HTMLHeadElement>())
+    {
+        let breaks = if offset == node.children_count() {
+            "\n\n"
+        } else {
+            "\n"
+        };
+        let text = document.CreateTextNode(cx, breaks.into());
+        if active_range.InsertNode(cx, text.upcast()).is_err() {
+            return false;
+        }
+        selection.collapse_current_range(text.upcast(), 1);
+        return true;
+    }
     // Step 8. Let container equal node.
     let mut container = node.clone();
     // Step 9. While container is not a single-line container,

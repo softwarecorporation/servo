@@ -1630,6 +1630,9 @@ impl DocumentEventHandler {
         match key {
             Key::Named(NamedKey::Backspace) => Some((CommandName::Delete, None)),
             Key::Named(NamedKey::Delete) => Some((CommandName::ForwardDelete, None)),
+            Key::Named(NamedKey::Enter) if !modifiers.contains(Modifiers::SHIFT) => {
+                Some((CommandName::InsertParagraph, None))
+            },
             Key::Character(text) if !text.is_empty() && !text.chars().any(char::is_control) => {
                 Some((CommandName::InsertText, Some(text.as_str())))
             },
