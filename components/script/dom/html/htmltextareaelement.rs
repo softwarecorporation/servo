@@ -925,21 +925,20 @@ impl Validatable for HTMLTextAreaElement {
         let mut failed_flags = ValidationFlags::empty();
 
         let textinput = self.textinput.borrow();
-        let Utf16CodeUnitLength(value_len) = textinput.len_utf16();
-        let last_edit_by_user = !textinput.was_last_change_by_set_content();
-        let value_dirty = self.value_dirty.get();
+        let empty = textinput.is_empty();
 
         // https://html.spec.whatwg.org/multipage/#suffering-from-being-missing
         // https://html.spec.whatwg.org/multipage/#the-textarea-element%3Asuffering-from-being-missing
         if validate_flags.contains(ValidationFlags::VALUE_MISSING) &&
             self.Required() &&
             self.is_mutable() &&
-            value_len == 0
+            empty
         {
             failed_flags.insert(ValidationFlags::VALUE_MISSING);
         }
 
-        if value_dirty && last_edit_by_user && value_len > 0 {
+        if self.value_dirty.get() && !textinput.was_last_change_by_set_content() && !empty {
+            let Utf16CodeUnitLength(value_len) = textinput.len_utf16();
             // https://html.spec.whatwg.org/multipage/#suffering-from-being-too-long
             // https://html.spec.whatwg.org/multipage/#limiting-user-input-length%3A-the-maxlength-attribute%3Asuffering-from-being-too-long
             if validate_flags.contains(ValidationFlags::TOO_LONG) {
