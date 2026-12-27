@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Constraint validation follows current DOM datalist ancestors</title>
+<link rel=help href="https://html.spec.whatwg.org/multipage/form-elements.html#the-datalist-element">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+customElements.define('test-control', class extends HTMLElement {
+  static get formAssociated() { return true; }
+  constructor() { super(); this.internals = this.attachInternals(); }
+});
+const make = name => document.createElement(name);
+for (const name of ['input', 'button', 'textarea', 'select', 'test-control']) {
+  test(t => {
+    const control = make(name);
+    if (name === 'button') control.type = 'submit';
+    const api = name === 'test-control' ? control.internals : control;
+    const root = make('div'), list = make('datalist'), wrapper = make('div');
+    const host = make('div'), shadow = host.attachShadow({mode: 'open'});
+    document.body.append(root);
+    t.add_cleanup(() => root.remove());
+    root.append(list, wrapper);
+    wrapper.append(control);
+    assert_true(api.willValidate, 'outside');
+    list.append(wrapper);
+    assert_false(api.willValidate, 'moved wrapper into datalist');
+    list.remove();
+    assert_false(api.willValidate, 'detached datalist still an ancestor');
+    wrapper.remove();
+    assert_true(api.willValidate, 'detached wrapper lost datalist');
+    root.append(list);
+    list.append(host);
+    shadow.append(wrapper);
+    assert_true(api.willValidate, 'host ancestor does not cross shadow root');
+    const inner = make('datalist');
+    shadow.append(inner);
+    inner.append(wrapper);
+    assert_false(api.willValidate, 'datalist within same shadow tree');
+    root.append(host);
+    const slot = make('slot');
+    inner.append(slot);
+    host.append(wrapper);
+    assert_equals(wrapper.assignedSlot, slot);
+    assert_true(api.willValidate, 'slot ancestor is not a DOM ancestor');
+  }, name + ': datalist ancestry after moves, removal and slotting');
+}
+</script>

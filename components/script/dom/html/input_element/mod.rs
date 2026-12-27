@@ -2762,6 +2762,15 @@ impl Validatable for HTMLInputElement {
         _cx: &mut JSContext,
         validate_flags: ValidationFlags,
     ) -> ValidationFlags {
+        // Nonempty text can only fail a pattern or a user-edit length limit.
+        if matches!(*self.input_type(), InputType::Text(_)) {
+            let text = self.textinput.borrow();
+            if text.was_last_change_by_set_content() && !text.is_empty() &&
+                !self.upcast::<Element>().has_attribute(&local_name!("pattern"))
+            {
+                return ValidationFlags::empty();
+            }
+        }
         let mut failed_flags = ValidationFlags::empty();
         let value = self.Value();
 
