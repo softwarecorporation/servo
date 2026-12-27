@@ -4362,7 +4362,8 @@ class CGPerSignatureCall(CGThing):
                                                           idlNode.maplikeOrSetlikeOrIterable,
                                                           idlNode.identifier.name))
         else:
-            hasCEReactions = idlNode.getExtendedAttribute("CEReactions") or False
+            # Match Servo #50893: attribute reads do not open a reaction queue.
+            hasCEReactions = not getter and bool(idlNode.getExtendedAttribute("CEReactions"))
             is_event_listener = isinstance(idlNode, IDLAttribute) and isEventHandlerCallback(idlNode)
             is_implicit_cx_attribute = is_event_listener or descriptor.implicitCxSetters and idlNode.isAttr() and nativeMethodName.startswith('Set')
             cgThings.append(CGCallGenerator(
