@@ -143,6 +143,10 @@ impl TextDecoderMethods<crate::DomTypeHolder> for TextDecoder {
         //      queue with this and output.
         self.decoder
             .decode(input.as_ref(), !options.stream)
+            .inspect_err(|_| {
+                // A fatal error ends the stream even when stream was true.
+                self.do_not_flush.set(false);
+            })
             .map(USVString)
     }
 }
