@@ -277,6 +277,7 @@ pub(crate) enum StringArgument {
 
 struct ReturnSlot {
     ptr: *mut jsapi::JSVal,
+    double: f64,
     rooted_object: bool,
     argument: Option<(u8, StringArgument)>,
     result: Option<CallbackString>,
@@ -284,7 +285,7 @@ struct ReturnSlot {
 
 impl ReturnSlot {
     const fn new(ptr: *mut jsapi::JSVal) -> Self {
-        Self { ptr, rooted_object: false, argument: None, result: None }
+        Self { ptr, double: 0.0, rooted_object: false, argument: None, result: None }
     }
 }
 
@@ -396,6 +397,20 @@ pub fn set_utf16_string<'a>(
     } else {
         rval.set(jsapi::JSVal::from_string(intern_utf16(&units).as_ptr()));
     }
+}
+
+pub(crate) fn set_return_double(rval: jsapi::MutableHandleValue, number: f64) -> bool {
+    RETURN_SLOT.with_borrow_mut(|slot| {
+        if rval.ptr.is_null() || rval.ptr != slot.ptr {
+            return false;
+        }
+        slot.double = number;
+        true
+    })
+}
+
+pub(crate) fn return_double() -> f64 {
+    RETURN_SLOT.with_borrow(|slot| slot.double)
 }
 
 pub(crate) fn take_return_string() -> Option<CallbackString> {

@@ -849,9 +849,20 @@ pub mod jsapi {
         // Only tiny positive doubles can overlap the reserved high bytes.
         const BOXED_DOUBLE: u64 = 0x0a00_0000_0000_0000;
 
+        // No double pool can reach this index. Only the active output slot
+        // may use it, until finish_native or callback_value reads the number.
+        #[cfg(feature = "v8")]
+        pub(crate) const RETURN_DOUBLE: Self = Self {
+            asBits_: Self::BOXED_DOUBLE | Self::PAYLOAD_MASK,
+        };
+
+        pub(crate) fn needs_double_box(number: f64) -> bool {
+            number.to_bits() & Self::TAG_MASK <= Self::BOXED_DOUBLE
+        }
+
         pub(crate) fn from_double(number: f64) -> Self {
             let bits = number.to_bits();
-            if bits & Self::TAG_MASK > Self::BOXED_DOUBLE {
+            if !Self::needs_double_box(number) {
                 return Self { asBits_: bits };
             }
             let index = crate::jsval::box_double(bits);
@@ -945,6 +956,8 @@ pub mod jsapi {
             match self.asBits_ & Self::TAG_MASK {
                 Self::INT32 => self.to_int32() as f64,
                 Self::UINT32 => (self.asBits_ & u32::MAX as u64) as u32 as f64,
+                #[cfg(feature = "v8")]
+                Self::BOXED_DOUBLE if *self == Self::RETURN_DOUBLE => crate::v8_glue::return_double(),
                 Self::BOXED_DOUBLE => crate::jsval::unbox_double((self.asBits_ & Self::PAYLOAD_MASK) as usize),
                 tag if tag > Self::BOXED_DOUBLE => f64::from_bits(self.asBits_),
                 _ => 0.0,
@@ -7078,10 +7091,21 @@ pub mod conversions {
                 })*
             };
         }
+        impl ToJSValConvertible for f64 {
+            unsafe fn to_jsval(&self, _: *mut jsapi::JSContext, mut rval: jsapi::MutableHandleValue) {
+                if self.to_bits() != 0 && jsapi::JSVal::needs_double_box(*self)
+                    && v8_glue::set_return_double(rval, *self)
+                {
+                    rval.set(jsapi::JSVal::RETURN_DOUBLE);
+                } else {
+                    rval.set(crate::jsval::NumberValue(*self));
+                }
+            }
+        }
+
         to_jsval_with!(
             bool => |value: bool| jsapi::JSVal::from_bool(value),
             f32 => |value: f32| crate::jsval::NumberValue(value as f64),
-            f64 => |value: f64| crate::jsval::NumberValue(value),
             i8 => |value: i8| jsapi::JSVal::from_int32(value as i32),
             i16 => |value: i16| jsapi::JSVal::from_int32(value as i32),
             i32 => |value: i32| jsapi::JSVal::from_int32(value),
@@ -7469,6 +7493,56 @@ pub mod jsval {
 
     pub(crate) fn unbox_double(index: usize) -> f64 {
         BOXED_DOUBLES.with_borrow(|pool| f64::from_bits(pool[index]))
+    }
+
+    #[cfg(feature = "v8")]
+    #[test]
+    fn native_double_results_do_not_intern_return_values() {
+        use crate::{bindings_bridge, conversions::ToJSValConvertible, jsapi, v8_glue};
+        use std::ptr;
+
+        const VALUES: [f64; 10] = [
+            f64::from_bits(1), f64::from_bits(0x0aff_ffff_ffff_ffff), f64::MIN_POSITIVE,
+            -0.0, 0.0, -2.5, 42.0, f64::NEG_INFINITY, f64::INFINITY, f64::NAN,
+        ];
+        unsafe extern "C" fn numbers(cx: *mut jsapi::JSContext, argc: u32, vp: *mut JSVal) -> bool {
+            unsafe {
+                let out = jsapi::MutableHandle::from_raw(vp);
+                if argc == 0 {
+                    VALUES.to_jsval(cx, out);
+                } else {
+                    VALUES[(*vp.add(2)).to_int32() as usize].to_jsval(cx, out);
+                }
+            }
+            true
+        }
+        let global = v8_glue::create_dom_global(ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        let function = v8_glue::with_scope(|scope| {
+            bindings_bridge::create_function(scope, "numbers", numbers, None, 0, false).unwrap()
+        });
+        assert!(v8_glue::set_property(global, "numbers", JSVal::from_object(function)));
+        let before = BOXED_DOUBLES.with_borrow(|pool| pool.len());
+        let result = v8_glue::evaluate_to_string(r#"(() => {
+            const a = numbers(), b = numbers();
+            const expected = [Number.MIN_VALUE, (2 - Number.EPSILON) * 2**-848, 2**-1022,
+                              -0, 0, -2.5, 42, -Infinity, Infinity, NaN];
+            return Array.isArray(a) && a !== b && a.length === expected.length &&
+                expected.every((x, i) => Object.is(x, a[i]) && Object.is(x, numbers(i)));
+        })()"#);
+        assert_eq!(result.as_deref(), Some("true"));
+        assert_eq!(BOXED_DOUBLES.with_borrow(|pool| pool.len()), before);
+
+        let mut outer = JSVal::undefined();
+        let mut saved = JSVal::undefined();
+        v8_glue::with_return_slot(&raw mut outer, || unsafe {
+            VALUES[0].to_jsval(ptr::null_mut(), jsapi::MutableHandle::from_raw(&raw mut saved));
+            VALUES[1].to_jsval(ptr::null_mut(), jsapi::MutableHandle::from_raw(&raw mut outer));
+            let nested = v8_glue::evaluate_to_string("numbers()[0] === Number.MIN_VALUE");
+            assert_eq!(nested.as_deref(), Some("true"));
+            assert_eq!(outer.to_number(), VALUES[1]);
+        });
+        assert_eq!(saved.to_number(), VALUES[0]);
+        assert_eq!(BOXED_DOUBLES.with_borrow(|pool| pool.len()), before + 1);
     }
 
     pub fn DoubleValue(d: f64) -> JSVal {
