@@ -4,6 +4,7 @@
 <link rel="help" href="https://webidl.spec.whatwg.org/#es-USVString">
 <link rel="help" href="https://webidl.spec.whatwg.org/#es-sequence">
 <link rel="help" href="https://webidl.spec.whatwg.org/#es-ByteString">
+<link rel="help" href="https://webidl.spec.whatwg.org/#es-enumeration">
 <script src="/resources/testharness.js"></script>
 <script src="/resources/testharnessreport.js"></script>
 <script>
@@ -106,4 +107,27 @@ test(() => {
   element.classList.remove('first', 'last');
   assert_equals(element.className, 'keep nested change');
 }, 'A throwing conversion stops remove without undoing nested mutations or converting later arguments');
+
+test(() => {
+  const field = document.createElement('textarea');
+  field.value = 'abcdef';
+  const nested = document.createElement('input');
+  nested.value = '1234';
+  const start = {valueOf() {
+    nested.setRangeText('XY', 0, 3, 'end');
+    return 1;
+  }};
+  field.setRangeText('Q', start, 4, 'select');
+  assert_equals(nested.value, 'XY4');
+  assert_equals(nested.selectionStart, 2);
+  assert_equals(field.value, 'aQef');
+  assert_equals(field.selectionStart, 1);
+  assert_equals(field.selectionEnd, 2);
+
+  const error = new Error('stop');
+  const throwing = {valueOf() { throw error; }};
+  assert_throws_exactly(error, () => field.setRangeText('Z', throwing, 1, 'bad'));
+  assert_throws_js(TypeError, () => field.setRangeText('Z', 0, 1, 'bad'));
+  assert_equals(field.value, 'aQef');
+}, 'A trailing optional enum survives nested calls and is validated after earlier arguments');
 </script>

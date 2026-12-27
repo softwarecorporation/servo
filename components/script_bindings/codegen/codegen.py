@@ -4939,6 +4939,14 @@ class CGMemberJITInfo(CGThing):
             elif opType == "Method" and not any(
                     arg.variadic for _, params in self.member.signatures() for arg in params):
                 maxArguments = f"Some({self.member.maxArgCount})"
+                # Only the full-arity call can supply this slot. A primitive
+                # string cannot select the undefined default or another overload.
+                count = self.member.maxArgCount
+                full = self.member.signaturesForArgCount(count)
+                if count and len(full) == 1:
+                    last = full[0][1][-1]
+                    if last.optional and last.type.isEnum() and not last.type.nullable():
+                        stringArgument = f"Some(({count - 1}, false))"
             # A string must reach its conversion in the original slot.
             # Interface unions only test objects first. Overloads, defaults and
             # nullable branches could inspect the placeholder instead.
