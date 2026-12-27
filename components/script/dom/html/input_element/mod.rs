@@ -2021,6 +2021,7 @@ impl HTMLInputElement {
             ));
         }
 
+        self.update_placeholder_shown_state();
         self.value_changed(cx);
     }
 
@@ -2055,14 +2056,22 @@ impl HTMLInputElement {
     }
 
     fn update_placeholder_shown_state(&self) {
-        if !self.input_type().is_textual_or_password() {
-            self.upcast::<Element>().set_placeholder_shown_state(false);
-        } else {
-            let has_placeholder = !self.placeholder.borrow().is_empty();
-            let has_value = !self.textinput.borrow().is_empty();
-            self.upcast::<Element>()
-                .set_placeholder_shown_state(has_placeholder && !has_value);
-        }
+        let element = self.upcast::<Element>();
+        let supports_placeholder = matches!(
+            *self.input_type(),
+            InputType::Text(_) |
+                InputType::Search(_) |
+                InputType::Url(_) |
+                InputType::Tel(_) |
+                InputType::Email(_) |
+                InputType::Password(_) |
+                InputType::Number(_)
+        );
+        element.set_placeholder_shown_state(
+            supports_placeholder &&
+                self.textinput.borrow().is_empty() &&
+                element.has_attribute(&local_name!("placeholder")),
+        );
     }
 
     pub(crate) fn select_files_for_webdriver(

@@ -9,6 +9,7 @@
 
 use std::cell::Ref;
 
+use html5ever::local_name;
 use js::context::JSContext;
 use script_bindings::cell::DomRefCell;
 use servo_base::text::Utf16CodeUnitLength;
@@ -270,6 +271,14 @@ impl<'a, E: TextControlElement> TextControlSelection<'a, E> {
             let mut textinput = self.textinput.borrow_mut();
             textinput.set_selection_range_utf16(start, end, SelectionDirection::None);
             textinput.replace_selection(&replacement);
+        }
+
+        // All controls that support setRangeText also support placeholders.
+        let is_empty = self.textinput.borrow().is_empty();
+        if is_empty != (content_length.0 == 0) {
+            let element = self.element.upcast::<Element>();
+            let shown = is_empty && element.has_attribute(&local_name!("placeholder"));
+            element.set_placeholder_shown_state(shown);
         }
 
         // Step 11: Let *new length* be the length of the value of the first argument.

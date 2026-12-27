@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>:placeholder-shown after range replacements and form resets</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/semantics-other.html#selector-placeholder-shown">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setrangetext">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  form > span { color: red; }
+  form > :placeholder-shown + span { color: green; }
+</style>
+<body>
+<script>
+for (const tag of ['input', 'textarea']) {
+  function check(name, initial, edit, expected, placeholder = 'hint') {
+    test(t => {
+      const form = document.body.appendChild(document.createElement('form'));
+      t.add_cleanup(() => form.remove());
+      const field = form.appendChild(document.createElement(tag));
+      const sibling = form.appendChild(document.createElement('span'));
+      if (placeholder !== null) field.placeholder = placeholder;
+      field.defaultValue = expected;
+      field.value = initial;
+      function verify(value) {
+        assert_equals(field.value, value, 'value');
+        const shown = value === '' && placeholder !== null;
+        assert_equals(field.matches(':placeholder-shown'), shown, 'selector');
+        assert_equals(getComputedStyle(sibling).color,
+                      shown ? 'rgb(0, 128, 0)' : 'rgb(255, 0, 0)', 'sibling style');
+      }
+      verify(initial);
+      edit(field, form);
+      verify(expected);
+    }, `${tag}: ${name}`);
+  }
+  check('reset to empty', 'x', (_, form) => form.reset(), '');
+  check('reset to nonempty', '', (_, form) => form.reset(), 'seed');
+  check('insert at caret', '', e => e.setRangeText('x'), 'x');
+  check('erase selection', 'x', e => { e.select(); e.setRangeText(''); }, '');
+  check('insert at explicit range', '', e => e.setRangeText('x', 0, 0), 'x');
+  check('erase explicit range', 'x', e => e.setRangeText('', 0, 1), '');
+  check('erase with empty placeholder', 'x', e => e.setRangeText('', 0, 99), '', '');
+  check('erase without placeholder', 'x', e => e.setRangeText('', 0, 99), '', null);
+  check('replace without emptying', 'xy', e => e.setRangeText('z', 0, 1), 'zy');
+  check('empty replacement on empty value', '', e => e.setRangeText('', 0, 0), '');
+}
+</script>

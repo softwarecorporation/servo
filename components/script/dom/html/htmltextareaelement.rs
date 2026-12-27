@@ -213,10 +213,11 @@ impl HTMLTextAreaElement {
         self.validity_state(cx)
             .perform_validation_and_update(cx, ValidationFlags::all());
 
-        let placeholder_shown =
-            self.textinput.borrow().is_empty() && !self.placeholder.borrow().is_empty();
-        self.upcast::<Element>()
-            .set_placeholder_shown_state(placeholder_shown);
+        let element = self.upcast::<Element>();
+        element.set_placeholder_shown_state(
+            self.textinput.borrow().is_empty() &&
+                element.has_attribute(&local_name!("placeholder")),
+        );
 
         self.text_input_widget.borrow().update_shadow_tree(cx, self);
         self.text_input_widget
