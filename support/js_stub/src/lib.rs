@@ -7317,7 +7317,7 @@ pub mod conversions {
     }
     impl<T: ToJSValConvertible> ToJSValConvertible for [T] {
         unsafe fn to_jsval(&self, cx: *mut jsapi::JSContext, rval: jsapi::MutableHandleValue) {
-            crate::v8_glue::set_sequence(rval, self, |item, slot| {
+            crate::v8_glue::set_sequence(rval, self.iter(), |item, slot| {
                 // SAFETY: forward the caller's context and the exclusive member slot.
                 unsafe { item.to_jsval(cx, jsapi::MutableHandle::from_raw(&raw mut *slot)) }
             });

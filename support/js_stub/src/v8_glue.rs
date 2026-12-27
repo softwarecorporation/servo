@@ -1544,14 +1544,14 @@ fn local_result<'s>(
     })
 }
 
-pub(crate) fn set_sequence<T>(
+/// Accept owned binding results as well as borrowed sequence members.
+pub fn set_sequence<T>(
     mut rval: jsapi::MutableHandleValue,
-    items: &[T],
-    write: impl Fn(&T, &mut jsapi::JSVal),
+    items: impl ExactSizeIterator<Item = T>,
+    write: impl Fn(T, &mut jsapi::JSVal),
 ) {
     if !isolate_ready() || rval.ptr.is_null() || RETURN_SLOT.with_borrow(|s| s.ptr != rval.ptr) {
         let values = items
-            .iter()
             .map(|item| {
                 let mut value = jsapi::JSVal::default();
                 write(item, &mut value);
