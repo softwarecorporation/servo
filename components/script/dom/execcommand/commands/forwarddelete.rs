@@ -63,6 +63,10 @@ pub(crate) fn execute_forward_delete_command(
         if !child.same_editing_host(&host) {
             return true;
         }
+        // Delete the inert child as a unit instead of entering its text.
+        if child.is_inert() {
+            break;
+        }
         if child.is_invisible(cx.no_gc()) {
             child.remove_self(cx);
             continue;
@@ -108,6 +112,10 @@ pub(crate) fn execute_forward_delete_command(
             };
             if !child.same_editing_host(&host) {
                 return true;
+            }
+            if child.is_inert() {
+                limit += 1;
+                break;
             }
             if child.is_invisible(cx.no_gc()) {
                 child.remove_self(cx);

@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Editing commands at inert selection boundaries</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/interaction.html#inert">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div contenteditable></div>
+<script>
+const host = document.querySelector('div');
+
+function select(backward, inertSide) {
+  host.innerHTML = '<span>abc</span><span>def</span>';
+  const left = host.firstChild;
+  const right = host.lastChild;
+  if (inertSide === 'anchor') (backward ? right : left).inert = true;
+  if (inertSide === 'focus') (backward ? left : right).inert = true;
+  host.focus();
+  if (backward) {
+    getSelection().setBaseAndExtent(right.firstChild, 2, left.firstChild, 1);
+  } else {
+    getSelection().setBaseAndExtent(left.firstChild, 1, right.firstChild, 2);
+  }
+}
+
+for (const [command, forward, backward] of [
+  ['delete', 'bcdef', 'abcdf'],
+  ['forwardDelete', 'acdef', 'abcde'],
+  ['insertText', 'aQbcdef', 'abcdeQf'],
+]) {
+  for (const reverse of [false, true]) {
+    const direction = reverse ? 'backward' : 'forward';
+    test(() => {
+      select(reverse, 'anchor');
+      document.execCommand(command, false, 'Q');
+      assert_equals(host.textContent, 'abcdef');
+    }, `${command}: inert anchor prevents a ${direction} selection edit`);
+
+    test(() => {
+      select(reverse, 'focus');
+      document.execCommand(command, false, 'Q');
+      assert_equals(host.textContent, reverse ? backward : forward);
+    }, `${command}: inert focus leaves the ${direction} selection's anchor caret`);
+  }
+}
+
+test(() => {
+  select(false, 'focus');
+  getSelection().collapse(host.firstChild.firstChild, 3);
+  document.execCommand('forwardDelete');
+  assert_equals(host.textContent, 'abc');
+  assert_equals(host.querySelector('[inert]'), null);
+}, 'Forward delete immediately before an inert span removes the whole span');
+
+test(() => {
+  select(false);
+  document.execCommand('insertText', false, 'Q');
+  assert_equals(host.textContent, 'aQf');
+}, 'An ordinary selection is replaced, not collapsed to the anchor');
+</script>

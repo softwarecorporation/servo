@@ -8,6 +8,7 @@ use script_bindings::inheritance::Castable;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::RangeBinding::RangeMethods;
+use crate::dom::bindings::codegen::Bindings::SelectionBinding::SelectionMethods;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
@@ -94,6 +95,10 @@ impl Document {
         }
         // > The other commands defined here are enabled if the active range is not null,
         let range = selection.active_range()?;
+        // A script can create a selection that a user could not start.
+        if self.may_have_inert_subtrees() && selection.GetAnchorNode()?.is_inert() {
+            return None;
+        }
         // > its start node is either editable or an editing host,
         let start_container_editing_host = range.start_container().editing_host_of()?;
         // > the editing host of its start node is not an EditContext editing host,

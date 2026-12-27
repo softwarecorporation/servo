@@ -14,6 +14,7 @@ use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyl
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLFontElementBinding::HTMLFontElementMethods;
+use crate::dom::bindings::codegen::Bindings::SelectionBinding::SelectionMethods;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::css::cssstyledeclaration::CSSStyleDeclaration;
 use crate::dom::document::Document;
@@ -676,6 +677,22 @@ impl CommandName {
         selection: &Selection,
         value: DOMString,
     ) -> bool {
+        if matches!(self, Self::Delete | Self::ForwardDelete | Self::InsertText) &&
+            document.may_have_inert_subtrees()
+        {
+            // An inert anchor cannot initiate an edit. An inert focus leaves
+            // only the anchor caret, regardless of the range's direction.
+            let Some(anchor) = selection.GetAnchorNode() else {
+                return false;
+            };
+            if anchor.is_inert() {
+                return false;
+            }
+            if !selection.IsCollapsed() && selection.GetFocusNode().is_some_and(|node| node.is_inert()) {
+                selection.collapse_current_range(&anchor, selection.AnchorOffset());
+            }
+        }
+
         // https://w3c.github.io/editing/docs/execCommand/#preserves-overrides
         // > If a command preserves overrides, then before taking its action,
         // > the user agent must record current overrides.

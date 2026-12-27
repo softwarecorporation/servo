@@ -152,6 +152,10 @@ pub(crate) fn execute_delete_command(
                 if !child.same_editing_host(&host) {
                     return true;
                 }
+                // Treat inert content as one unit, never backspace into its text.
+                if child.is_inert() {
+                    break;
+                }
                 // Step 4.4. Otherwise, if node has a child with index offset − 1 and that child is an editable a,
                 // remove that child from node, preserving its descendants. Then return true.
                 if child.is_editable() && child.is::<HTMLAnchorElement>() {
@@ -181,7 +185,7 @@ pub(crate) fn execute_delete_command(
             node.children_unrooted(cx.no_gc())
                 .nth(offset as usize - 1)
                 .is_some_and(|child| {
-                    child.is::<HTMLBRElement>() ||
+                    child.is_inert() || child.is::<HTMLBRElement>() ||
                         (node.is_block_node() &&
                             (child.is::<HTMLHRElement>() || child.is::<HTMLImageElement>()))
                 }))
