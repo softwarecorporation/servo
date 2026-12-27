@@ -20,6 +20,7 @@ use servo_constellation_traits::{
     RemoteFocusOperation, ScriptToConstellationMessage, SequentialFocusDirection,
 };
 
+use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::focusevent::FocusEventType;
 use crate::dom::node::focus::FocusNavigationScopeOwner;
@@ -133,6 +134,14 @@ impl FocusableArea {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, MallocSizeOf)]
+enum AnchorPosition {
+    #[default]
+    AtNode,
+    BeforeChildren,
+    AfterSubtree,
+}
+
 /// The [`DocumentFocusHandler`] is a structure responsible for handling and storing data related to
 /// focus for the `Document`. It exists to decrease the size of the `Document`.
 /// structure.
@@ -154,6 +163,8 @@ pub(crate) struct DocumentFocusHandler {
     has_focus: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#sequential-focus-navigation-starting-point>
     sequential_focus_navigation_starting_point: MutNullableDom<Node>,
+    #[no_trace]
+    anchor_position: Cell<AnchorPosition>,
 }
 
 impl DocumentFocusHandler {
@@ -164,6 +175,7 @@ impl DocumentFocusHandler {
             focus_sequence: Cell::new(FocusSequenceNumber::default()),
             has_focus: Cell::new(has_focus),
             sequential_focus_navigation_starting_point: Default::default(),
+            anchor_position: Cell::default(),
         }
     }
 
@@ -213,6 +225,7 @@ impl DocumentFocusHandler {
             recursively_set_focus_status(previously_focused_element, false);
         }
         if let Some(newly_focused_element) = new_focusable_area.element() {
+            self.set_sequential_focus_navigation_starting_point(newly_focused_element.upcast());
             recursively_set_focus_status(newly_focused_element, true);
         }
 
@@ -577,8 +590,45 @@ impl DocumentFocusHandler {
     }
 
     pub(crate) fn set_sequential_focus_navigation_starting_point(&self, node: &Node) {
+        self.anchor_position.set(AnchorPosition::AtNode);
         self.sequential_focus_navigation_starting_point
             .set(Some(node));
+    }
+
+    pub(crate) fn adjust_anchor_before_removal(&self, node: &Node, moving: bool) {
+        if !node.is_connected() {
+            return;
+        }
+        let Some(anchor) = self.sequential_focus_navigation_starting_point.get() else {
+            return;
+        };
+        // A state-preserving move carries a live target, but not a gap after it.
+        if moving {
+            if self.anchor_position.get() != AnchorPosition::AfterSubtree || &*anchor != node {
+                return;
+            }
+        } else if !node.is_shadow_including_inclusive_ancestor_of(&anchor) {
+            return;
+        }
+
+        // Keep the gap in focus scope order, before slot assignment is updated.
+        let (previous, parent) = if let Some(slot) = node.assigned_slot() {
+            let assigned = slot.assigned_nodes();
+            let previous = assigned
+                .windows(2)
+                .find(|pair| pair[1].node() == node)
+                .map(|pair| DomRoot::from_ref(pair[0].node()));
+            (previous, Some(DomRoot::from_ref(slot.upcast::<Node>())))
+        } else {
+            (node.GetPreviousSibling(), node.GetParentNode())
+        };
+        self.anchor_position.set(if previous.is_some() {
+            AnchorPosition::AfterSubtree
+        } else {
+            AnchorPosition::BeforeChildren
+        });
+        self.sequential_focus_navigation_starting_point
+            .set(previous.or(parent).as_deref());
     }
 
     fn sequential_focus_navigation_starting_point(&self) -> Option<DomRoot<Node>> {
@@ -623,6 +673,7 @@ impl DocumentFocusHandler {
         // > 2. If there is a sequential focus navigation starting point defined and it is inside
         // > starting point, then let starting point be the sequential focus navigation starting point
         // > instead.
+        let mut position = AnchorPosition::AtNode;
         if let Some(sequential_focus_navigation_starting_point) =
             self.sequential_focus_navigation_starting_point() &&
             starting_point.as_ref().is_none_or(|starting_point| {
@@ -630,6 +681,7 @@ impl DocumentFocusHandler {
             })
         {
             starting_point = Some(sequential_focus_navigation_starting_point);
+            position = self.anchor_position.get();
         }
 
         // > 3. Let direction be "forward" if the user requested the next control, and "backward" if
@@ -640,6 +692,7 @@ impl DocumentFocusHandler {
             cx,
             starting_point,
             direction,
+            position,
             false, /* allow_focusing_viewport */
         );
     }
@@ -651,6 +704,7 @@ impl DocumentFocusHandler {
         cx: &mut JSContext,
         starting_point: Option<DomRoot<Node>>,
         direction: SequentialFocusDirection,
+        position: AnchorPosition,
         allow_focusing_viewport: bool,
     ) {
         // > 4. Loop: Let selection mechanism be "sequential" if starting point is a navigable or if
@@ -664,6 +718,7 @@ impl DocumentFocusHandler {
         });
         let selection_mechanism = starting_point
             .as_ref()
+            .filter(|_| position == AnchorPosition::AtNode)
             .and_then(|node| node.downcast::<Element>())
             .filter(|element| element.is_sequentially_focusable())
             .map(|element| {
@@ -672,7 +727,7 @@ impl DocumentFocusHandler {
                 )
             })
             .unwrap_or_else(|| {
-                if starting_point_is_navigable {
+                if position == AnchorPosition::AtNode && starting_point_is_navigable {
                     SequentialFocusNavigationMechanism::FirstOrLast
                 } else {
                     SequentialFocusNavigationMechanism::Dom
@@ -690,7 +745,7 @@ impl DocumentFocusHandler {
             selection_mechanism,
             starting_point,
         )
-        .search();
+        .search(position);
 
         // > 6. If candidate is not null, then run the focusing steps for candidate and return.
         if let Some(candidate) = candidate {
@@ -817,6 +872,7 @@ impl DocumentFocusHandler {
             cx,
             starting_point,
             direction,
+            AnchorPosition::AtNode,
             true, /* allow focusing viewport */
         );
     }
@@ -919,9 +975,18 @@ impl SequentialFocusNavigationSearch {
         }
     }
 
-    pub(crate) fn search(mut self) -> Option<DomRoot<Element>> {
+    fn search(mut self, position: AnchorPosition) -> Option<DomRoot<Element>> {
+        // Resolve the previous subtree's end at Tab time, since it may have gained children.
+        if position == AnchorPosition::AfterSubtree {
+            while let Some(node) = self.starting_point.as_ref() &&
+                node.as_focus_navigation_scope_owner().is_none() &&
+                let Some(child) = node.GetLastChild()
+            {
+                self.starting_point = Some(child);
+            }
+        }
         for node in self.focus_navigation_scope_owner.iterator() {
-            if self.process_node(&node) == Continue::No {
+            if self.process_node(&node, position) == Continue::No {
                 break;
             }
         }
@@ -978,17 +1043,24 @@ impl SequentialFocusNavigationSearch {
             passed_starting_point: false,
             search_context: SequentialFocusNavigationSearchContext::Containing,
         }
-        .search()
+        .search(AnchorPosition::AtNode)
     }
 
-    fn process_node(&mut self, node: &Node) -> Continue {
-        if Some(node) == self.starting_point.as_deref() {
-            self.passed_starting_point = true;
-        } else if self.process_node_as_sequentially_focusable_node(node) == Continue::No {
+    fn process_node(&mut self, node: &Node, position: AnchorPosition) -> Continue {
+        let at_start = Some(node) == self.starting_point.as_deref();
+        if (!at_start || position != AnchorPosition::AtNode) &&
+            self.process_node_as_sequentially_focusable_node(node) == Continue::No
+        {
             return Continue::No;
         }
-
-        self.process_node_as_focus_scope_owner(node)
+        if at_start && position != AnchorPosition::AfterSubtree {
+            self.passed_starting_point = true;
+        }
+        let result = self.process_node_as_focus_scope_owner(node);
+        if at_start {
+            self.passed_starting_point = true;
+        }
+        result
     }
 
     /// If this node is sequentially focusable, consider whether or not to accept it
@@ -1062,7 +1134,7 @@ impl SequentialFocusNavigationSearch {
             passed_starting_point: self.passed_starting_point,
             search_context: SequentialFocusNavigationSearchContext::Nested,
         }
-        .search();
+        .search(AnchorPosition::AtNode);
 
         let Some(element) = element else {
             return Continue::Yes;

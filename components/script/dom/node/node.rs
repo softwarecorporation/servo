@@ -1612,6 +1612,7 @@ impl Node {
         let cached_index = Node::live_range_pre_remove_steps(node, &old_parent, None);
 
         // Step 10.
+        node.owner_doc().focus_handler().adjust_anchor_before_removal(node, true);
         node.notify_iterators_before_removal(cx);
 
         // Step 11. Let oldPreviousSibling be node’s previous sibling.
@@ -3256,6 +3257,7 @@ impl Node {
         suppress_observers: SuppressObserver,
     ) {
         // Step 4.
+        node.owner_doc().focus_handler().adjust_anchor_before_removal(node, false);
         node.notify_iterators_before_removal(cx);
 
         // Step 5.
