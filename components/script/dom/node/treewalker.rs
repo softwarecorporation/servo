@@ -205,7 +205,7 @@ impl TreeWalkerMethods<crate::DomTypeHolder> for TreeWalker {
                 sibling_op = node.GetPreviousSibling()
             }
             // "3. If node is root or node's parent is null, return null."
-            if self.is_root_node(&node) || node.GetParentNode().is_none() {
+            if self.is_root_node(&node) {
                 return Ok(None);
             }
             // "4. Set node to its parent."
