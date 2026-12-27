@@ -132,9 +132,9 @@ impl PointerEvent {
             cancelable,
             view,
             detail,
-            screen_point,
-            client_point,
-            page_point,
+            screen_point.to_f64(),
+            client_point.to_f64(),
+            page_point.to_f64(),
             modifiers,
             button,
             buttons,
@@ -157,6 +157,11 @@ impl PointerEvent {
         )
     }
 
+    // https://www.w3.org/TR/pointerevents4/#event-coordinates
+    pub(crate) fn fractional_coordinates(event_type: &str) -> bool {
+        !matches!(event_type, "click" | "auxclick" | "contextmenu")
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn new_with_proto(
         cx: &mut JSContext,
@@ -167,9 +172,9 @@ impl PointerEvent {
         cancelable: EventCancelable,
         view: Option<&Window>,
         detail: i32,
-        screen_point: Point2D<i32, CSSPixel>,
-        client_point: Point2D<i32, CSSPixel>,
-        page_point: Point2D<i32, CSSPixel>,
+        screen_point: Point2D<f64, CSSPixel>,
+        client_point: Point2D<f64, CSSPixel>,
+        page_point: Point2D<f64, CSSPixel>,
         modifiers: Modifiers,
         button: i16,
         buttons: u16,
@@ -235,23 +240,24 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
     ) -> DomRoot<PointerEvent> {
         let bubbles = EventBubbles::from(init.parent.parent.parent.parent.bubbles);
         let cancelable = EventCancelable::from(init.parent.parent.parent.parent.cancelable);
-        let scroll_offset = window.scroll_offset();
-        let page_point = Point2D::new(
-            scroll_offset.x as i32 + init.parent.clientX,
-            scroll_offset.y as i32 + init.parent.clientY,
+        let event_type: Atom = event_type.into();
+        let [screen, client, page] = MouseEvent::coordinates_from_dict(
+            window,
+            &init.parent,
+            Self::fractional_coordinates(&event_type),
         );
         let event = PointerEvent::new_with_proto(
             cx,
             window,
             proto,
-            event_type.into(),
+            event_type,
             bubbles,
             cancelable,
             init.parent.parent.parent.view.as_deref(),
             init.parent.parent.parent.detail,
-            Point2D::new(init.parent.screenX, init.parent.screenY),
-            Point2D::new(init.parent.clientX, init.parent.clientY),
-            page_point,
+            screen,
+            client,
+            page,
             init.parent.parent.modifiers(),
             init.parent.button,
             init.parent.buttons,

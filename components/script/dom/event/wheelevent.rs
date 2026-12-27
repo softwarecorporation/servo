@@ -183,9 +183,9 @@ impl WheelEvent {
             cancelable,
             view,
             detail,
-            screen_point,
-            client_point,
-            page_point,
+            screen_point.to_f64(),
+            client_point.to_f64(),
+            page_point.to_f64(),
             modifiers,
             button,
             buttons,
@@ -208,40 +208,14 @@ impl WheelEventMethods<crate::DomTypeHolder> for WheelEvent {
         event_type: DOMString,
         init: &WheelEventBinding::WheelEventInit,
     ) -> Fallible<DomRoot<WheelEvent>> {
-        let bubbles = EventBubbles::from(init.parent.parent.parent.parent.bubbles);
-        let cancelable = EventCancelable::from(init.parent.parent.parent.parent.cancelable);
-        let scroll_offset = window.scroll_offset();
-
-        let page_point = Point2D::<i32, CSSPixel>::new(
-            scroll_offset.x as i32 + init.parent.clientX,
-            scroll_offset.y as i32 + init.parent.clientY,
-        );
-
-        let event = WheelEvent::new_with_proto(
-            cx,
-            window,
-            proto,
-            event_type.into(),
-            bubbles,
-            cancelable,
-            init.parent.parent.parent.view.as_deref(),
-            init.parent.parent.parent.detail,
-            Point2D::new(init.parent.screenX, init.parent.screenY),
-            Point2D::new(init.parent.clientX, init.parent.clientY),
-            Point2D::new(page_point.x, page_point.y),
-            init.parent.parent.modifiers(),
-            init.parent.button,
-            init.parent.buttons,
-            init.parent.relatedTarget.as_deref(),
-            None,
-            init.deltaX,
-            init.deltaY,
-            init.deltaZ,
-            init.deltaMode,
-        );
+        let event = WheelEvent::new_unintialized(cx, window, proto);
         event
-            .upcast::<Event>()
-            .set_composed(init.parent.parent.parent.parent.composed);
+            .mouseevent
+            .init_from_dict(window, event_type, &init.parent);
+        event.delta_x.set(init.deltaX);
+        event.delta_y.set(init.deltaY);
+        event.delta_z.set(init.deltaZ);
+        event.delta_mode.set(init.deltaMode);
         Ok(event)
     }
 
@@ -288,10 +262,10 @@ impl WheelEventMethods<crate::DomTypeHolder> for WheelEvent {
             cancelable_arg,
             view_arg,
             detail_arg,
-            self.mouseevent.ScreenX(),
-            self.mouseevent.ScreenY(),
-            self.mouseevent.ClientX(),
-            self.mouseevent.ClientY(),
+            *self.mouseevent.ScreenX() as i32,
+            *self.mouseevent.ScreenY() as i32,
+            *self.mouseevent.ClientX() as i32,
+            *self.mouseevent.ClientY() as i32,
             self.mouseevent.CtrlKey(),
             self.mouseevent.AltKey(),
             self.mouseevent.ShiftKey(),
