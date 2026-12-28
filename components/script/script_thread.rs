@@ -159,7 +159,6 @@ use crate::script_runtime::{
 };
 use crate::script_window_proxies::ScriptWindowProxies;
 use crate::task_queue::TaskQueue;
-use crate::webdriver_handlers::jsval_to_webdriver;
 use crate::{devtools, webdriver_handlers};
 
 thread_local!(static SCRIPT_THREAD_ROOT: Cell<Option<*const ScriptThread>> = const { Cell::new(None) });
@@ -4496,31 +4495,11 @@ impl ScriptThread {
         let cx = &mut realm.current_realm();
 
         rooted!(&in(cx) let mut return_value = UndefinedValue());
-        let evaluated = if host_world {
-            global_scope.evaluate_js_in_host_world(
-                cx,
-                &script,
-                Some(return_value.handle_mut()),
-            )
-        } else {
-            global_scope.evaluate_js_on_global(
-                cx,
-                script.into(),
-                "",
-                None, // No known `introductionType` for JS code from embedder
-                Some(return_value.handle_mut()),
-            )
-        };
-        if let Err(err) = evaluated {
-            _ = self.senders.pipeline_to_constellation_sender.send((
-                webview_id,
-                pipeline_id,
-                ScriptToConstellationMessage::FinishJavaScriptEvaluation(evaluation_id, Err(err)),
-            ));
-            return;
-        };
-
-        let result = jsval_to_webdriver(cx, global_scope, return_value.handle());
+        let result = global_scope
+            .evaluate_js_for_embedder(cx, &script, host_world, return_value.handle_mut())
+            .and_then(|reply| {
+                webdriver_handlers::script_reply_to_webdriver(cx, global_scope, reply)
+            });
         let _ = self.senders.pipeline_to_constellation_sender.send((
             webview_id,
             pipeline_id,

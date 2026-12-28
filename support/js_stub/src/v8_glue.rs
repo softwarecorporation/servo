@@ -1154,6 +1154,24 @@ pub fn leave_realm(previous: Option<usize>) {
 /// so the page cannot see what it stores. Every other name is found on the
 /// page. Returns `None` when the script failed, with its exception pending.
 pub fn evaluate_in_host_world(page: *mut jsapi::JSObject, script: &str) -> Option<jsapi::JSVal> {
+    run_in_host_world(page, script, crate::bindings_bridge::v8_to_jsval)
+}
+
+pub fn evaluate_in_host_world_for_embedder<'a>(
+    page: *mut jsapi::JSObject,
+    script: &str,
+    rval: jsapi::MutableHandleValue<'a>,
+) -> Option<ScriptReply<'a>> {
+    run_in_host_world(page, script, |scope, value| {
+        ScriptReply::capture(scope, value, rval)
+    })
+}
+
+fn run_in_host_world<T>(
+    page: *mut jsapi::JSObject,
+    script: &str,
+    finish: impl FnOnce(&v8::PinScope, v8::Local<v8::Value>) -> T,
+) -> Option<T> {
     if !REALMS.with(|realms| realms.borrow().contains_key(&(page as usize))) {
         return None;
     }
@@ -1181,7 +1199,7 @@ pub fn evaluate_in_host_world(page: *mut jsapi::JSObject, script: &str) -> Optio
             }
             return None;
         };
-        Some(crate::bindings_bridge::v8_to_jsval(scope, value))
+        Some(finish(scope, value))
     })
 }
 
@@ -3654,6 +3672,28 @@ pub struct BoundScript {
     realm: usize,
 }
 
+/// A top-level embedder reply needs an owned string, not a permanent JSString
+/// handle. Everything else stays in the caller's root across script cleanup.
+pub enum ScriptReply<'a> {
+    String(String),
+    Value(jsapi::HandleValue<'a>),
+}
+
+impl<'a> ScriptReply<'a> {
+    fn capture(
+        scope: &v8::PinScope,
+        value: v8::Local<v8::Value>,
+        mut rval: jsapi::MutableHandleValue<'a>,
+    ) -> Self {
+        if let Ok(text) = v8::Local::<v8::String>::try_from(value) {
+            Self::String(text.to_rust_string_lossy(scope))
+        } else {
+            rval.set(crate::bindings_bridge::v8_to_jsval(scope, value));
+            Self::Value(rval.into_handle())
+        }
+    }
+}
+
 pub fn store_source_text(source: &str) -> *const std::ffi::c_void {
     let id = next_handle();
     SOURCE_TEXTS.with(|m| {
@@ -3721,9 +3761,23 @@ impl BoundScript {
     }
 
     pub fn run(&self) -> Option<jsapi::JSVal> {
+        self.run_with(crate::bindings_bridge::v8_to_jsval)
+    }
+
+    pub fn run_for_embedder<'a>(
+        &self,
+        rval: jsapi::MutableHandleValue<'a>,
+    ) -> Option<ScriptReply<'a>> {
+        self.run_with(|scope, value| ScriptReply::capture(scope, value, rval))
+    }
+
+    fn run_with<T>(
+        &self,
+        finish: impl FnOnce(&v8::PinScope, v8::Local<v8::Value>) -> T,
+    ) -> Option<T> {
         let _realm = (CURRENT_REALM.with(|current| *current.borrow()) != Some(self.realm))
             .then(|| crate::realms::AutoRealm::new((), self.realm as *mut jsapi::JSObject));
-        run_script(|scope| Some(v8::Local::new(scope, &self.script)))
+        run_script(|scope| Some(v8::Local::new(scope, &self.script)), finish)
     }
 }
 
@@ -3909,15 +3963,19 @@ pub fn evaluate_script(script: &str) -> bool {
 }
 
 pub fn evaluate_script_value(script: &str) -> Option<jsapi::JSVal> {
-    run_script(|scope| {
-        let source = v8::String::new(scope, script)?;
-        v8::Script::compile(scope, source, None)
-    })
+    run_script(
+        |scope| {
+            let source = v8::String::new(scope, script)?;
+            v8::Script::compile(scope, source, None)
+        },
+        crate::bindings_bridge::v8_to_jsval,
+    )
 }
 
-fn run_script(
+fn run_script<T>(
     prepare: impl for<'s> FnOnce(&v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Script>>,
-) -> Option<jsapi::JSVal> {
+    finish: impl FnOnce(&v8::PinScope, v8::Local<v8::Value>) -> T,
+) -> Option<T> {
     with_scope(|hs| {
         v8::tc_scope!(scope, hs);
         let run = prepare(scope).and_then(|script| script.run(scope));
@@ -3929,7 +3987,7 @@ fn run_script(
             }
             return None;
         };
-        Some(crate::bindings_bridge::v8_to_jsval(scope, value))
+        Some(finish(scope, value))
     })
 }
 
