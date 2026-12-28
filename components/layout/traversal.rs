@@ -443,15 +443,15 @@ impl<'a> ElementDamageSet<'a> {
                     LayoutDamage::RecomputeInlineContentSizes
             },
             BoxDamageAction::InvalidateFragmentTreeAboveLayoutRoot => {
-                // Damage propagation works exactly the same at the point the layout root is collected
-                // and above it. Layout caches are invalidated and damage is adjusted, maybe limited
-                // inline content size recalculation.
+                // The ancestor keeps its fragments, but the replacement below can
+                // grow or shrink their scrolling area without resizing the ancestor.
                 let mut damage_for_parent = LayoutDamage::RecalculateOverflow |
                     LayoutDamage::DescendantCollectedAsLayoutRoot;
 
                 let mut inline_size_depends_on_content = false;
                 self.node.with_layout_box_base_including_pseudos(|base| {
                     inline_size_depends_on_content |= base.invalidate_caches(&self);
+                    base.clear_scrollable_overflow_all_on_fragments();
                     base.mark_fragments_as_descendants_changed();
                 });
                 self.adjust_inline_content_size_damage(
