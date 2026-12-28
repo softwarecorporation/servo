@@ -33,6 +33,19 @@ pub(crate) struct PerformanceMark {
 }
 
 impl PerformanceMark {
+    // All reserved names are ASCII. Borrow the original units once: converting a
+    // wide name to a Rust str would replace lone surrogates in the stored mark.
+    pub(super) fn timing_attribute(name: &DOMString) -> Option<&'static str> {
+        let mut attributes = PERFORMANCE_TIMING_ATTRIBUTES.iter().copied();
+        if let Some(units) = name.wide_units() {
+            return attributes.find(|attr| {
+                units.len() == attr.len() && units.iter().copied().eq(attr.encode_utf16())
+            });
+        }
+        let bytes = name.encoded_bytes();
+        attributes.find(|attr| bytes.bytes() == attr.as_bytes())
+    }
+
     fn new_inherited(
         name: DOMString,
         start_time: CrossProcessInstant,
@@ -87,7 +100,7 @@ impl PerformanceMarkMethods<crate::DomTypeHolder> for PerformanceMark {
         // The PerformanceMark constructor must run the following steps:
         // Step 1. If the current global object is a Window object and markName uses the same name
         // as a read only attribute in the PerformanceTiming interface, throw a SyntaxError.
-        if global.is::<Window>() && PERFORMANCE_TIMING_ATTRIBUTES.contains(&&*mark_name.str()) {
+        if global.is::<Window>() && Self::timing_attribute(&mark_name).is_some() {
             return Err(Error::Syntax(Some(
                 "Read-only attribute cannot be used as a mark name".to_owned(),
             )));

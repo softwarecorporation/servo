@@ -102,9 +102,14 @@ impl PerformanceEntry {
         self.entry_type
     }
 
-    /// <https://www.w3.org/TR/performance-timeline/#dom-performanceentry-entrytype>
-    pub(crate) fn name(&self) -> &DOMString {
-        &self.name
+    /// A lookup must not convert a buffered name to lossy UTF-8, even on a miss.
+    pub(super) fn has_name(&self, name: &DOMString) -> bool {
+        match (self.name.wide_units(), name.wide_units()) {
+            (Some(a), Some(b)) => *a == *b,
+            (Some(a), None) => a.iter().copied().eq(name.str().encode_utf16()),
+            (None, Some(b)) => self.name.str().encode_utf16().eq(b.iter().copied()),
+            (None, None) => self.name == *name,
+        }
     }
 
     /// <https://www.w3.org/TR/performance-timeline/#dom-performanceentry-starttime>
