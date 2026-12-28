@@ -2,12 +2,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::{OnceCell, RefCell, RefMut};
+use std::cell::{Cell, OnceCell, RefCell, RefMut};
 use std::default::Default;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use content_security_policy::CspList;
 use devtools_traits::{DevtoolScriptControlMsg, WorkerId};
@@ -38,7 +38,7 @@ use servo_base::id::{PipelineId, PipelineNamespace};
 use servo_canvas_traits::webgl::WebGLChan;
 use servo_constellation_traits::WorkerGlobalScopeInit;
 use servo_url::{MutableOrigin, ServoUrl};
-use timers::TimerScheduler;
+use timers::{TimerEventRequest, TimerScheduler};
 use uuid::Uuid;
 
 use crate::dom::bindings::codegen::Bindings::ImageBitmapBinding::{
@@ -91,9 +91,12 @@ use crate::microtask::{Microtask, MicrotaskQueue, UserMicrotask};
 use crate::network_listener::{FetchResponseListener, ResourceTimingListener, submit_timing};
 use crate::realms::enter_auto_realm;
 use crate::script_module::ScriptFetchOptions;
-use crate::script_runtime::{CanGc, IntroductionType, Runtime, get_reports};
+use crate::script_runtime::{
+    CanGc, IntroductionType, Runtime, ScriptThreadEventCategory, get_reports,
+};
 use crate::task::TaskCanceller;
 use crate::task_manager::TaskManager;
+use crate::task_source::TaskSourceName;
 use crate::timers::{IsInterval, OneshotTimers, TimerCallback};
 
 pub(crate) fn prepare_workerscope_init(
@@ -438,6 +441,47 @@ impl WorkerGlobalScope {
     pub(crate) fn timers(&self) -> &OneshotTimers {
         self.timers
             .get_or_init(|| OneshotTimers::new(self.upcast()))
+    }
+
+    /// Register once, before running worker script, and unregister before clearing its runtime.
+    #[must_use]
+    pub(crate) fn register_v8_tasks(sender: ScriptEventLoopSender) -> impl Drop {
+        // A dedicated worker's sender contains a Trusted<Worker>, which is Send but not Sync.
+        let sender = Mutex::new(sender);
+        js::foreground::register(move |task| {
+            let sender = sender.lock().unwrap().clone();
+            let _ = sender.send(Self::v8_message(task));
+        })
+    }
+
+    fn v8_message(task: js::foreground::Task) -> CommonScriptMsg {
+        let run = task!(v8_worker_foreground: move || {
+            let delay = task.deadline.saturating_duration_since(Instant::now());
+            if delay.is_zero() {
+                task.run();
+                return;
+            }
+
+            // The outer worker loop entered this realm. Its scheduler holds a mutable
+            // borrow during dispatch, so requeue the task instead of running V8 there.
+            let global = GlobalScope::current().expect("worker task runs in its realm");
+            let sender = global.event_loop_sender().expect("worker task has a sender");
+            let pending = Cell::new(Some(task));
+            let _ = global.schedule_timer(TimerEventRequest {
+                duration: delay,
+                callback: Box::new(move || {
+                    if let Some(task) = pending.take() {
+                        let _ = sender.send(Self::v8_message(task));
+                    }
+                }),
+            });
+        });
+        CommonScriptMsg::Task(
+            ScriptThreadEventCategory::ScriptEvent,
+            Box::new(run),
+            None,
+            TaskSourceName::DOMManipulation,
+        )
     }
 
     pub(crate) fn enqueue_microtask(&self, job: Microtask) {

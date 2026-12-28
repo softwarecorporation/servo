@@ -523,6 +523,8 @@ impl DedicatedWorkerGlobalScope {
                 // Step 12. Obtain script by switching on options["type"]:
                 {
                     let _ar = AutoWorkerReset::new(&global, worker.clone());
+                    let _foreground =
+                        WorkerGlobalScope::register_v8_tasks(event_loop_sender.clone());
                     match worker_type {
                         WorkerType::Classic => {
                             fetch_a_classic_worker_script(
