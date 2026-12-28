@@ -1067,11 +1067,49 @@ impl ScriptThread {
     /// messages on its port.
     pub(crate) fn start(&self, cx: &mut js::context::JSContext) {
         debug!("Starting script thread.");
+        let sender = self.senders.self_sender.clone();
+        let _foreground = js::foreground::register(move |task| Self::post_v8_task(&sender, task));
         while self.handle_msgs(cx) {
             // Go on...
             debug!("Running script thread.");
         }
         debug!("Stopped script thread.");
+    }
+
+    fn post_v8_task(
+        sender: &crossbeam_channel::Sender<MainThreadScriptMsg>,
+        task: js::foreground::Task,
+    ) {
+        // V8 tasks belong to an isolate, not to any one document. Always use the
+        // outer task queue, including when V8 posts from this thread itself.
+        let run = task!(v8_foreground: move || {
+            let delay = task.deadline.saturating_duration_since(Instant::now());
+            if delay.is_zero() {
+                task.run();
+                return;
+            }
+
+            // Only the script thread can arm its scheduler. The one-shot callback
+            // runs under a scheduler borrow, so just requeue the task there.
+            with_script_thread(|thread| {
+                let sender = thread.senders.self_sender.clone();
+                let pending = Cell::new(Some(task));
+                thread.schedule_timer(TimerEventRequest {
+                    duration: delay,
+                    callback: Box::new(move || {
+                        if let Some(task) = pending.take() {
+                            Self::post_v8_task(&sender, task);
+                        }
+                    }),
+                });
+            });
+        });
+        let _ = sender.send(MainThreadScriptMsg::Common(CommonScriptMsg::Task(
+            ScriptThreadEventCategory::ScriptEvent,
+            Box::new(run),
+            None,
+            crate::task_source::TaskSourceName::DOMManipulation,
+        )));
     }
 
     fn eligible_for_rendering(doc: &DomRoot<Document>) -> bool {
