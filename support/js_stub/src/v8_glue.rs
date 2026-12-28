@@ -60,12 +60,14 @@ pub mod promises;
 
 // ── Thread-local handle stores ─────────────────────────────────────────────
 
+const INLINE_SLOT_COUNT: usize = 2;
+
 struct ObjectRecord {
     object: v8::Global<v8::Object>,
     realm: *mut jsapi::JSObject,
     prototype: *mut jsapi::JSObject,
     // DOM wrappers use slot zero for the native object and one for weak references.
-    slots: [jsapi::JSVal; 2],
+    slots: [jsapi::JSVal; INLINE_SLOT_COUNT],
 }
 
 thread_local! {
@@ -3575,7 +3577,11 @@ pub fn get_reserved_slot(obj: *mut jsapi::JSObject, slot: u32) -> jsapi::JSVal {
             _ => {},
         }
     }
-    if let Some(value) = OBJECT_MAP.with_borrow(|map| map.get(&key)?.slots.get(slot as usize).copied()) {
+    // Every DOM wrapper reads the global's prototype table from an out-of-line slot.
+    let index = slot as usize;
+    if index < INLINE_SLOT_COUNT
+        && let Some(value) = OBJECT_MAP.with_borrow(|map| Some(map.get(&key)?.slots[index]))
+    {
         if slot == 0 {
             RECEIVER_SLOTS.set([Some((receiver, value)), RECEIVER_SLOTS.get()[0]]);
         }
