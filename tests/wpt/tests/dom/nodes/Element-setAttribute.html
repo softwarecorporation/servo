@@ -35,4 +35,21 @@ test(() => {
   assert_equals(el.getAttributeNS("", "FOO"), null);
 
 }, "setAttribute should lowercase before setting");
+
+test(() => {
+  const el = document.createElement("div");
+  const observer = new MutationObserver(() => {});
+  observer.observe(el, { attributes: true, attributeOldValue: true });
+  el.setAttribute("data-long-name", "first");
+  el.setAttribute("DATA-LONG-NAME", "second");
+  el.setAttributeNS("urn:test", "p:other-name", "third");
+  el.removeAttribute("data-long-name");
+
+  const records = observer.takeRecords();
+  observer.disconnect();
+  assert_array_equals(records.map(r => r.attributeName),
+                      ["data-long-name", "data-long-name", "other-name", "data-long-name"]);
+  assert_array_equals(records.map(r => r.attributeNamespace), [null, null, "urn:test", null]);
+  assert_array_equals(records.map(r => r.oldValue), [null, "first", null, "second"]);
+}, "Queued attribute records retain local names and namespaces after replacement and removal");
 </script>

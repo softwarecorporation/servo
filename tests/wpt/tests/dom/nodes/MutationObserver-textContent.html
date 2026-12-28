@@ -11,6 +11,10 @@ async function test() {
   let el = document.createElement("div");
   let m = new MutationObserver((records) => testElement1.step(()=> {
     assert_equals(records.length, 1, "Should have one record");
+    assert_array_equals(records[0].addedNodes, [el.firstChild]);
+    assert_array_equals(records[0].removedNodes, []);
+    assert_equals(records[0].previousSibling, null);
+    assert_equals(records[0].nextSibling, null);
     assert_equals(records[0].addedNodes[0].nodeType, Node.TEXT_NODE, "Should have gotten a text node as a child.");
     assert_equals(records[0].addedNodes[0].data, "foo");
     m.disconnect();

@@ -2328,8 +2328,9 @@ impl Element {
     ) {
         // Step 1. Queue a mutation record of "attributes" for element with attribute’s local name,
         // attribute’s namespace, oldValue, « », « », null, and null.
-        let name = attr.local_name().clone();
-        let namespace = attr.namespace().clone();
+        // Only an interested observer or a custom element needs owned names.
+        let name = attr.local_name();
+        let namespace = attr.namespace();
         let mutation = LazyCell::new(|| Mutation::Attribute {
             name: name.clone(),
             namespace: namespace.clone(),
@@ -2346,22 +2347,27 @@ impl Element {
         if self.is_custom() {
             let new_units = new_value.and_then(|_| attr.as_attr()?.original_units());
             let reaction = CallbackReaction::AttributeChanged(
-                attr.local_name().clone(),
+                name.clone(),
                 old_value.map(|value| (value, old_units.as_deref())),
                 new_value.map(|value| (value, new_units.as_deref())),
-                attr.namespace().clone(),
+                namespace.clone(),
             );
             ScriptThread::enqueue_callback_reaction(cx, self, reaction, None);
         }
 
         // Step 3. Run the attribute change steps with element, attribute’s local name, oldValue, newValue, and attribute’s namespace.
-        if is_relevant_attribute(attr.namespace(), attr.local_name()) {
+        if is_relevant_attribute(namespace, name) {
             // The old ID is no longer available from the element after replacement or removal.
-            if name == local_name!("form") && namespace == ns!() &&
-                let Some(old) = old_value && !old.is_empty() && self.is_connected() &&
-                let Some(control) = self.as_maybe_form_control() && control.is_listed()
+            if *name == local_name!("form")
+                && *namespace == ns!()
+                && let Some(old) = old_value
+                && !old.is_empty()
+                && self.is_connected()
+                && let Some(control) = self.as_maybe_form_control()
+                && control.is_listed()
             {
-                self.owner_document().unregister_form_id_listener(DOMString::from(&**old), control);
+                self.owner_document()
+                    .unregister_form_id_listener(DOMString::from(&**old), control);
             }
             let attribute_mutation = if has_new_value {
                 AttributeMutation::Set(old_value, reason)

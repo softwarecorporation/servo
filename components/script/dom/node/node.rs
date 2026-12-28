@@ -3081,7 +3081,11 @@ impl Node {
         // Step 7. For each node in nodes, in tree order:
         for kid in new_nodes {
             // Step 7.1. Adopt node into parent’s node document.
-            Node::adopt(cx, kid, &parent.owner_document());
+            // Insertion already blocks script and layout. Adoption only has work
+            // if the node needs removal or its document changes.
+            if kid.parent_node != None || kid.owner_doc != parent.owner_doc {
+                Node::adopt(cx, kid, &parent.owner_document());
+            }
 
             // Step 7.2. If child is null, then append node to parent’s children.
             // Step 7.3. Otherwise, insert node into parent’s children before child’s index.
@@ -3166,6 +3170,11 @@ impl Node {
                 next: child,
             });
             MutationObserver::queue_a_mutation_record(parent, MutationKind::ChildList, mutation);
+        }
+
+        if static_node_list.is_empty() {
+            parent_document.unblock_document_pair(&from_document, cx);
+            return Some((parent_document, from_document));
         }
 
         // replace_all holds an outer blocker until children_changed has marked the
@@ -3835,7 +3844,14 @@ impl Node {
         };
 
         // Step 3. Replace all with node within parent.
-        Self::replace_all(cx, node.as_deref(), self);
+        match node.as_deref() {
+            // Inserting the first child already reports ReplaceAll. A disconnected
+            // parent has no post-connection steps to defer with an outer blocker.
+            Some(text) if self.children_count() == 0 && !self.is_connected() => {
+                Self::insert(cx, text, self, None, SuppressObserver::Unsuppressed);
+            },
+            node => Self::replace_all(cx, node, self),
+        }
     }
 
     pub(crate) fn namespace_to_string(namespace: Namespace) -> Option<DOMString> {
