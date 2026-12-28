@@ -38,4 +38,81 @@ async function runTest(sync) {
 for (let sync of [true, false]) {
   promise_test(() => runTest(sync), `cssRules tests (sync: ${sync})`);
 }
+
+promise_test(async t => {
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync("a { color: red }");
+  const rules = sheet.cssRules;
+  const oldRule = rules[0];
+  const replacement = sheet.replace("b { color: green }");
+
+  assert_equals(rules[0], oldRule, "The original rule stays visible while replacing");
+  assert_equals(oldRule.parentStyleSheet, sheet);
+  assert_throws_dom("NotAllowedError", () => sheet.insertRule("i {}"));
+  assert_throws_dom("NotAllowedError", () => sheet.deleteRule(0));
+  assert_throws_dom("NotAllowedError", () => sheet.replaceSync("em {}"));
+  await promise_rejects_dom(t, "NotAllowedError", sheet.replace("strong {}"));
+
+  assert_equals(await replacement, sheet);
+  assert_equals(sheet.cssRules, rules, "The original rule list is still live");
+  assert_equals(rules.length, 1);
+  assert_not_equals(rules[0], oldRule);
+  assert_equals(oldRule.parentStyleSheet, null, "The replaced rule is detached");
+  assert_equals(rules[0].selectorText, "b");
+  sheet.insertRule("span {}", 1);
+  assert_equals(rules[1].selectorText, "span", "The sheet is writable after resolution");
+}, "replace() rejects concurrent writes and updates the live rule list on resolution");
+
+promise_test(async () => {
+  const first = new CSSStyleSheet();
+  const second = new CSSStyleSheet();
+  const resolved = [];
+  const longer = "p { color: green }".repeat(1024) + "main {}";
+
+  // Promise.all returns values in input order, so record each reaction separately.
+  await Promise.all([
+    first.replace(longer).then(sheet => resolved.push(sheet)),
+    second.replace("aside {}").then(sheet => resolved.push(sheet)),
+  ]);
+
+  assert_array_equals(resolved, [first, second]);
+  assert_equals(first.cssRules[1024].selectorText, "main");
+  assert_equals(second.cssRules[0].selectorText, "aside");
+}, "replace() on different sheets resolves in call order even when the first sheet is larger");
+
+// Run independently so a stalled replacement cannot prevent the other cases from starting.
+for (const when of ["live", "before removal", "after removal"]) {
+  async_test(t => {
+    const frame = document.createElement("iframe");
+    t.add_cleanup(() => frame.remove());
+    frame.onload = t.step_func(() => {
+      const sheet = new frame.contentWindow.CSSStyleSheet();
+      sheet.replaceSync("a {}");
+      const rules = sheet.cssRules;
+      assert_equals(rules[0].selectorText, "a", "Initial rule");
+
+      if (when === "after removal") frame.remove();
+      const pending = sheet.replace("b {}");
+      if (when === "before removal") frame.remove();
+
+      // Attach parent callbacks directly rather than awaiting a discarded realm's promise.
+      const rejected = t.step_func(error => { throw error; });
+      pending.then(t.step_func(value => {
+        assert_equals(value, sheet);
+        assert_equals(rules.length, 1);
+        assert_equals(rules[0].selectorText, "b");
+        sheet.insertRule("i {}", 1);
+        assert_equals(rules[1].selectorText, "i", "Writable after resolution");
+        sheet.replace("c {}").then(t.step_func_done(second => {
+          assert_equals(second, sheet);
+          assert_equals(sheet.cssRules, rules);
+          assert_equals(rules.length, 1);
+          assert_equals(rules[0].selectorText, "c");
+        }), rejected);
+      }), rejected);
+    });
+    frame.src = "/common/blank.html";
+    document.body.append(frame);
+  }, `replace() on an iframe sheet (${when}) applies rules and permits a second replacement`);
+}
 </script>

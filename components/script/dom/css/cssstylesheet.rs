@@ -3,19 +3,25 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, Ref};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
+use crossbeam_channel::{Receiver, TryRecvError, bounded};
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::realm::CurrentRealm;
 use js::rust::HandleObject;
+use parking_lot::Mutex;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::StyleSheetBinding::StyleSheetMethods;
 use script_bindings::inheritance::Castable;
 use script_bindings::reflector::{reflect_dom_object, reflect_dom_object_with_proto_and_cx};
 use script_bindings::root::Dom;
 use servo_arc::Arc;
+use servo_config::pref;
 use servo_url::ServoUrl;
+use style::context::QuirksMode;
+use style::global_style_data::STYLE_THREAD_POOL;
 use style::media_queries::MediaList as StyleMediaList;
 use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::stylesheets::{
@@ -44,9 +50,21 @@ use crate::dom::element::Element;
 use crate::dom::medialist::MediaList;
 use crate::dom::node::NodeTraits;
 use crate::dom::types::Promise;
-use crate::dom::window::Window;
+use crate::dom::window::{CSSErrorReporter, Window};
+use crate::messaging::CommonScriptMsg;
 use crate::script_runtime::CanGc;
+use crate::task::TaskBox;
+use crate::task_source::TaskSourceName;
 use crate::test::TrustedPromise;
+
+type PendingReplacement = Receiver<Box<dyn TaskBox>>;
+
+thread_local! {
+    // Replacements on different sheets can finish parsing out of order. Reserve
+    // their DOM task order on Script, without making any worker wait for a parse.
+    static REPLACEMENTS: Arc<Mutex<VecDeque<PendingReplacement>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
+}
 
 #[dom_struct]
 pub(crate) struct CSSStyleSheet {
@@ -370,33 +388,58 @@ impl CSSStyleSheet {
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-replacesync> Steps 2+
     fn do_replace_sync(&self, cx: &mut JSContext, text: USVString) {
-        // Step 2. Let rules be the result of running parse a stylesheet’s contents from text.
         let global = self.global();
         let window = global.as_window();
 
         self.will_modify(cx);
-
-        let _span = profile_traits::trace_span!("ParseStylesheet").entered();
-        let sheet = self.style_stylesheet();
-        let url_data = sheet.contents(&self.style_shared_lock.read()).url_data.clone();
-        let new_contents = StylesheetContents::from_str(
+        let contents = Self::parse_replacement(
             &text,
+            self.replacement_url_data(),
+            &self.style_shared_lock,
+            window.css_error_reporter(),
+            window.Document().quirks_mode(),
+        );
+        self.install_replacement(contents);
+    }
+
+    fn replacement_url_data(&self) -> UrlExtraData {
+        self.style_stylesheet()
+            .contents(&self.style_shared_lock.read())
+            .url_data
+            .clone()
+    }
+
+    /// Steps 2–3 of replaceSync and 4.1–4.2 of replace. Parse new rules without
+    /// borrowing the live sheet or taking a guard on the document's shared lock.
+    fn parse_replacement(
+        text: &str,
+        url_data: UrlExtraData,
+        shared_lock: &SharedRwLock,
+        reporter: &CSSErrorReporter,
+        quirks_mode: QuirksMode,
+    ) -> Arc<StylesheetContents> {
+        let _span = profile_traits::trace_span!("ParseStylesheet").entered();
+        StylesheetContents::from_str(
+            text,
             url_data,
             Origin::Author,
-            &self.style_shared_lock,
+            shared_lock,
             None,
-            Some(window.css_error_reporter()),
-            window.Document().quirks_mode(),
-            AllowImportRules::No, // Step 3.If rules contains one or more @import rules, remove those rules from rules.
+            Some(reporter),
+            quirks_mode,
+            AllowImportRules::No,
             /* sanitization_data = */ None,
-        );
+        )
+    }
 
+    /// Step 4 of replaceSync and 4.3 of replace. Only Script publishes the rules.
+    fn install_replacement(&self, new_contents: Arc<StylesheetContents>) {
+        let sheet = self.style_stylesheet();
         {
             let mut write_guard = self.style_shared_lock.write();
             *sheet.contents.write_with(&mut write_guard) = new_contents;
         }
 
-        // Step 4. Set sheet’s CSS rules to rules.
         if let Some(list) = self.rule_list.get() {
             let guard = self.style_shared_lock.read();
             let rules = &sheet.contents(&guard).rules;
@@ -557,22 +600,61 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
         // Step 4. In parallel, do these steps:
         let trusted_sheet = Trusted::new(self);
         let trusted_promise = TrustedPromise::new(promise.clone());
+        let resolve = move |cx: &mut JSContext, sheet: DomRoot<Self>| {
+            // Steps 4.4–4.5. Resolving can invoke a then getter that replaces the sheet again.
+            sheet.disallow_modification.set(false);
+            trusted_promise.root().resolve_native(cx, &sheet);
+        };
 
-        self.global()
-            .task_manager()
-            .dom_manipulation_task_source()
-            .queue(task!(cssstylesheet_replace: move |cx| {
+        let global = self.global();
+        let window = global.as_window();
+        // A constructed sheet can outlive its frame. Its completion belongs to
+        // the script thread, not the frame's cancellable document task queue.
+        let sender = window.event_loop_sender();
+        let queue = move |task| {
+            let source = TaskSourceName::DOMManipulation;
+            let _ = sender.send(CommonScriptMsg::Task(source.into(), task, None, source));
+        };
+        if pref!(dom_parallel_css_parsing_enabled)
+            && let Some(pool) = STYLE_THREAD_POOL.pool().as_ref()
+        {
+            let url_data = self.replacement_url_data();
+            let shared_lock = self.style_shared_lock.clone();
+            let reporter = window.css_error_reporter().clone();
+            let quirks_mode = window.Document().quirks_mode();
+            let replacements = REPLACEMENTS.with(Arc::clone);
+            let (ready, slot) = bounded(1);
+            replacements.lock().push_back(slot);
+
+            pool.spawn(move || {
+                let contents =
+                    Self::parse_replacement(&text, url_data, &shared_lock, &reporter, quirks_mode);
+                let task = task!(cssstylesheet_replace: move |cx| {
+                    let sheet = trusted_sheet.root();
+                    sheet.will_modify(cx);
+                    sheet.install_replacement(contents);
+                    resolve(cx, sheet);
+                });
+                let _ = ready.send(Box::new(task));
+
+                // Drain only the ready prefix, in the order replace() was called.
+                let mut replacements = replacements.lock();
+                while let Some(slot) = replacements.front() {
+                    match slot.try_recv() {
+                        Ok(task) => queue(task),
+                        Err(TryRecvError::Disconnected) => {},
+                        Err(TryRecvError::Empty) => break,
+                    }
+                    replacements.pop_front();
+                }
+            });
+        } else {
+            queue(Box::new(task!(cssstylesheet_replace: move |cx| {
                 let sheet = trusted_sheet.root();
-
-                // Step 4.1..4.3
                 sheet.do_replace_sync(cx, text);
-
-                // Step 4.4. Unset sheet’s disallow modification flag.
-                sheet.disallow_modification.set(false);
-
-                // Step 4.5. Resolve promise with sheet.
-                trusted_promise.root().resolve_native(cx, &sheet);
-            }));
+                resolve(cx, sheet);
+            })));
+        }
 
         Ok(promise)
     }
