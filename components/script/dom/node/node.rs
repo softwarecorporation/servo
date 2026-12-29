@@ -504,11 +504,12 @@ impl Node {
                 element.unregister_current_id_and_name_attribute(cx);
             }
 
-            // Make sure that we don't accidentally initialize the rare data for this node
-            // by setting it to None
-            if node.containing_shadow_root().is_some() {
-                // Reset the containing shadowRoot after we unbind the node, since some elements
-                // require the containing shadowRoot for cleanup logic (e.g. <style>).
+            if let Some(shadow_root) = node.containing_shadow_root() {
+                // moveBefore skips unbind_from_tree. Remove the old index entry
+                // before bind_to_tree registers the slot at its new position.
+                if let Some(slot) = node.downcast::<HTMLSlotElement>() {
+                    shadow_root.unregister_slot(slot.Name(), slot);
+                }
                 node.set_containing_shadow_root(None);
             }
 
@@ -1765,7 +1766,7 @@ impl Node {
                 .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
 
             // Step 16.2. Run assign slottables for a tree with node.
-            node.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+            node.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Force);
         }
 
         // Keep the old parent's subtree observers until the next notification.
