@@ -498,11 +498,14 @@ impl IndependentFormattingContext {
         preferred_aspect_ratio: Option<AspectRatio>,
         lazy_block_size: &LazySize,
     ) -> (IndependentFormattingContextLayoutResult, bool) {
+        // Layout may resolve an intrinsic size. Only a size known on entry is an input.
+        let resolved_block_size = lazy_block_size.resolved();
         if let Some(cached_layout_result) = self
             .base
             .cached_independent_formatting_context_layout_if_applicable(
                 positioning_context,
                 containing_block_for_children,
+                resolved_block_size,
             )
         {
             return (cached_layout_result, true);
@@ -524,6 +527,7 @@ impl IndependentFormattingContext {
         );
         self.base.cache_independent_formatting_context_layout(
             containing_block_for_children,
+            resolved_block_size,
             &child_positioning_context,
             &result,
         );

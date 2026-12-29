@@ -239,6 +239,7 @@ impl LayoutBoxBase {
         &self,
         positioning_context: &mut PositioningContext,
         containing_block_for_children: &ContainingBlock<'_>,
+        resolved_block_size: Option<Au>,
     ) -> Option<IndependentFormattingContextLayoutResult> {
         if self.cached_layout_result_dirty.load(Ordering::Relaxed) {
             return None;
@@ -250,6 +251,9 @@ impl LayoutBoxBase {
         };
 
         let cache = &**cache;
+        if cache.resolved_block_size != resolved_block_size {
+            return None;
+        }
         if cache.containing_block_for_children_size.inline !=
             containing_block_for_children.size.inline
         {
@@ -269,6 +273,7 @@ impl LayoutBoxBase {
     pub(crate) fn cache_independent_formatting_context_layout(
         &self,
         containing_block_for_children: &ContainingBlock<'_>,
+        resolved_block_size: Option<Au>,
         child_positioning_context: &PositioningContext,
         result: &IndependentFormattingContextLayoutResult,
     ) {
@@ -287,6 +292,7 @@ impl LayoutBoxBase {
                 result: result.clone(),
                 positioning_context: child_positioning_context.clone(),
                 containing_block_for_children_size: containing_block_for_children.size.clone(),
+                resolved_block_size,
                 intrinsic_block_size,
             }),
         ));
@@ -443,6 +449,10 @@ pub(crate) struct IndependentFormattingContextLayoutResultAndInputs {
     /// The [`ContainingBlockSize`] to use for this box's contents, but not
     /// for the box itself.
     pub containing_block_for_children_size: ContainingBlockSize,
+
+    /// A flex sibling can change this box's size without changing the
+    /// indefinite block constraint passed on to its children.
+    resolved_block_size: Option<Au>,
 
     /// A [`PositioningContext`] holding absolutely-positioned descendants
     /// collected during the layout of this box.

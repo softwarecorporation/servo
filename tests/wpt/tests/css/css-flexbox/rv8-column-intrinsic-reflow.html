@@ -41,4 +41,26 @@ test(() => {
   document.getElementById('child').style.height = '';
   check(100);
 }, 'A nested column uses its intrinsic height again after growing, resizing and hiding content');
+
+for (const height of ['auto', '300px']) {
+  test(t => {
+    const column = document.createElement('div');
+    column.style.cssText = `display:flex; flex-direction:column; width:160px; min-height:300px; height:${height}`;
+    column.innerHTML = `
+      <div style="display:flex; flex-direction:column; flex:1 1 auto; min-height:10px; justify-content:flex-end">
+        <div style="flex:none; height:20px"></div>
+      </div>
+      <div style="flex:none"></div>`;
+    document.body.appendChild(column);
+    t.add_cleanup(() => column.remove());
+    const [item, sibling] = column.children;
+    const pin = item.firstElementChild;
+    for (const size of [60, 120, 30, 60]) {
+      sibling.style.height = `${size}px`;
+      const boundary = sibling.getBoundingClientRect().top;
+      assert_equals(item.getBoundingClientRect().height, 300 - size, `item beside ${size}px sibling`);
+      assert_equals(pin.getBoundingClientRect().bottom, boundary, `end alignment beside ${size}px sibling`);
+    }
+  }, `A flex item repositions its child when its sibling resizes (height: ${height})`);
+}
 </script>
