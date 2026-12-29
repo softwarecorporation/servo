@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use super::{lookup_object, set_pending_exception, with_scope};
+use super::{object_local, set_pending_exception, with_scope};
 use crate::jsapi;
 use rusty_v8 as v8;
 use std::ffi::CStr;
@@ -12,13 +12,12 @@ pub fn define_unscopables(prototype: *mut jsapi::JSObject, names: &[&CStr]) -> b
     if names.is_empty() {
         return true;
     }
-    let Some(prototype) = lookup_object(prototype) else {
-        return false;
-    };
     with_scope(|hs| {
         v8::tc_scope!(scope, hs);
         let result = (|| {
-            let prototype = v8::Local::new(scope, prototype);
+            let Some(prototype) = object_local(scope, prototype) else {
+                return false;
+            };
             let unscopables = v8::Object::new(scope);
             let null = v8::null(scope);
             if unscopables.set_prototype(scope, null.into()) != Some(true) {

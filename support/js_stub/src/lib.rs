@@ -5569,8 +5569,8 @@ pub mod rust {
     fn is_array_object(obj: *mut super::jsapi::JSObject) -> bool {
         // Page-created arrays have V8 handles but no entry in the shim's array table.
         crate::v8_glue::is_array_object(obj)
-            || crate::v8_glue::lookup_object(obj).is_some_and(|object| {
-                crate::v8_glue::with_scope(|scope| crate::v8::Local::new(scope, object).is_array())
+            || crate::v8_glue::isolate_ready() && crate::v8_glue::with_scope(|scope| {
+                crate::v8_glue::object_local(scope, obj).is_some_and(|object| object.is_array())
             })
     }
 
@@ -7276,8 +7276,11 @@ pub mod conversions {
                         .is_none_or(|primitive| primitive.boolean_value(scope))
                 });
             }
-            if value.is_object() && let Some(object) = v8_glue::lookup_object(value.to_object()) {
-                return v8_glue::with_scope(|scope| rusty_v8::Local::new(scope, object).boolean_value(scope));
+            if value.is_object() && v8_glue::isolate_ready() {
+                return v8_glue::with_scope(|scope| {
+                    v8_glue::object_local(scope, value.to_object())
+                        .is_none_or(|object| object.boolean_value(scope))
+                });
             }
             true
         }

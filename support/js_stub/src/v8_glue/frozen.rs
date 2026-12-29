@@ -2,18 +2,17 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use super::{lookup_object, set_pending_exception, with_scope};
+use super::{object_local, set_pending_exception, with_scope};
 use crate::jsapi;
 use rusty_v8 as v8;
 
 /// Freezes an object without consulting the page's `Object.freeze` property.
 pub fn freeze_object(object: *mut jsapi::JSObject) -> bool {
-    let Some(object) = lookup_object(object) else {
-        return false;
-    };
     with_scope(|hs| {
         v8::tc_scope!(scope, hs);
-        let object = v8::Local::new(scope, object);
+        let Some(object) = object_local(scope, object) else {
+            return false;
+        };
         let result = object.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
         if let Some(error) = scope.exception() {
             set_pending_exception(crate::bindings_bridge::v8_to_jsval(scope, error));

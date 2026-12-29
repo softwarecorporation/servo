@@ -189,16 +189,15 @@ pub(crate) fn set_property_through_accessor(
         let value = jsval_to_v8(hs, value)?;
         let receiver = jsval_to_v8(hs, receiver)?;
         let expando = v8_glue::get_proxy_private(obj);
-        let start = if expando.is_object() {
-            v8_glue::lookup_object(expando.to_object())?
+        let mut current = if expando.is_object() {
+            v8_glue::object_local(hs, expando.to_object())?
         } else {
             let prototype = v8_glue::get_prototype(obj);
             if prototype.is_null() {
                 return None;
             }
-            v8_glue::lookup_object(prototype)?
+            v8_glue::object_local(hs, prototype)?
         };
-        let mut current = v8::Local::new(hs, start);
         let setter_key: v8::Local<v8::Value> = v8::String::new(hs, "set")?.into();
         loop {
             if let Some(descriptor) = current.get_own_property_descriptor(hs, key)
@@ -234,7 +233,7 @@ pub(crate) fn get_property(
         return None;
     }
     v8_glue::with_scope(|hs| {
-        let target = v8::Local::new(hs, v8_glue::lookup_object(obj)?);
+        let target = v8_glue::object_local(hs, obj)?;
         let key = v8_glue::property_key(hs, id)?;
         if target.has(hs, key) != Some(true) {
             return None;
