@@ -1608,7 +1608,7 @@ impl Node {
 
         // Step 2. If node is a host-including inclusive ancestor of newParent, then throw a
         // "HierarchyRequestError" DOMException.
-        if node.is_inclusive_ancestor_of(new_parent) {
+        if node.is_host_including_inclusive_ancestor(new_parent) {
             return Err(Error::HierarchyRequest(None));
         }
 
@@ -4418,7 +4418,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
 
         // Step 2. If node is a host-including inclusive ancestor of parent,
         // then throw a "HierarchyRequestError" DOMException.
-        if node.is_inclusive_ancestor_of(self) {
+        if node.is_host_including_inclusive_ancestor(self) {
             return Err(Error::HierarchyRequest(None));
         }
 
