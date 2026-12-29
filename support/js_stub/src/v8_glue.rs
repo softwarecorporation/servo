@@ -5197,8 +5197,21 @@ mod tests {
     #[test]
     fn binding_descriptor_and_native_callee_agree_in_each_realm() {
         // Leaving vp[0] alone returns the actual callee to the script.
-        unsafe extern "C" fn identity(_: *mut jsapi::JSContext, _: u32, _: *mut jsapi::JSVal) -> bool {
-            true
+        unsafe extern "C" fn identity(cx: *mut jsapi::JSContext, argc: u32, vp: *mut jsapi::JSVal) -> bool {
+            let args = unsafe { jsapi::CallArgs::from_vp(vp, argc) };
+            let global = function_global(args.callee().get().to_object());
+            if global != current_global_object() {
+                return false;
+            }
+            if argc != 0 {
+                let other = args.get(0).get();
+                let mut result = jsapi::JSVal::undefined();
+                if !call_function(cx, jsapi::JSVal::undefined(), other,
+                    jsapi::HandleValueArray::empty(), &raw mut result) || result != other {
+                    return false;
+                }
+            }
+            global == current_global_object()
         }
         let method = jsapi::JSFunctionSpec {
             name: jsapi::JSPropertySpec_Name { string_: c"identity".as_ptr() },
@@ -5218,12 +5231,19 @@ mod tests {
             assert!(get_property_descriptor_by_jsid(holder, id, &mut desc, &mut missing));
             assert!(!missing);
             assert_ne!(desc.value().to_object(), previous);
-            previous = desc.value().to_object();
             assert!(set_property(global, "saved", desc.value()));
             assert!(set_property(global, "holder", jsapi::JSVal::from_object(holder)));
             assert_eq!(evaluate_to_string("saved === holder.identity && saved.length === 1 &&
                 holder.identity() === saved && delete holder.identity && saved() === saved")
                 .as_deref(), Some("true"));
+            if !previous.is_null() {
+                assert!(set_property(global, "other", jsapi::JSVal::from_object(previous)));
+                collect_garbage();
+                assert_eq!(evaluate_to_string("saved(other) === saved && other() === other &&
+                    other(saved) === other && saved() === saved").as_deref(), Some("true"));
+                assert_eq!(current_global_object(), global);
+            }
+            previous = desc.value().to_object();
             assert!(get_property_descriptor_by_jsid(holder, id, &mut desc, &mut missing));
             assert!(missing);
         }
