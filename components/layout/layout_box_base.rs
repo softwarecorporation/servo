@@ -117,6 +117,40 @@ impl LayoutBoxBase {
         result
     }
 
+    /// A flex item uses an indefinite block constraint for its intrinsic measurement.
+    /// Reusing just the measured size avoids replacing the final layout and its fragments.
+    pub(crate) fn intrinsic_block_size(
+        &self,
+        inline_size: Au,
+        containing_block: &ContainingBlock,
+        measure: impl FnOnce() -> Au,
+    ) -> Au {
+        if !self.cached_layout_result_dirty.load(Ordering::Relaxed) &&
+            let Some(LayoutResultAndInputs::IndependentFormattingContext(layout)) =
+                &*self.cached_layout_result.borrow() &&
+            let Some(size) = &layout.intrinsic_block_size &&
+            size.inline_size == inline_size &&
+            size.containing_block_size == containing_block.size &&
+            size.writing_mode == containing_block.style.writing_mode
+        {
+            return size.block_size;
+        }
+
+        // Measuring lays out the item, which can itself replace the layout cache.
+        let block_size = measure();
+        if let Some(LayoutResultAndInputs::IndependentFormattingContext(layout)) =
+            &mut *self.cached_layout_result.borrow_mut()
+        {
+            layout.intrinsic_block_size = Some(Box::new(IntrinsicBlockSize {
+                inline_size,
+                containing_block_size: containing_block.size.clone(),
+                writing_mode: containing_block.style.writing_mode,
+                block_size,
+            }));
+        }
+        block_size
+    }
+
     pub(crate) fn fragments(&self) -> AtomicRef<'_, Vec<Fragment>> {
         self.fragments.borrow()
     }
@@ -238,16 +272,24 @@ impl LayoutBoxBase {
         child_positioning_context: &PositioningContext,
         result: &IndependentFormattingContextLayoutResult,
     ) {
-        self.cached_layout_result_dirty
-            .store(false, Ordering::Relaxed);
-        *self.cached_layout_result.borrow_mut() =
-            Some(LayoutResultAndInputs::IndependentFormattingContext(
-                Box::new(IndependentFormattingContextLayoutResultAndInputs {
-                    result: result.clone(),
-                    positioning_context: child_positioning_context.clone(),
-                    containing_block_for_children_size: containing_block_for_children.size.clone(),
-                }),
-            ));
+        let mut cache = self.cached_layout_result.borrow_mut();
+        let dirty = self
+            .cached_layout_result_dirty
+            .swap(false, Ordering::Relaxed);
+        let intrinsic_block_size = match &mut *cache {
+            Some(LayoutResultAndInputs::IndependentFormattingContext(previous)) if !dirty => {
+                previous.intrinsic_block_size.take()
+            },
+            _ => None,
+        };
+        *cache = Some(LayoutResultAndInputs::IndependentFormattingContext(
+            Box::new(IndependentFormattingContextLayoutResultAndInputs {
+                result: result.clone(),
+                positioning_context: child_positioning_context.clone(),
+                containing_block_for_children_size: containing_block_for_children.size.clone(),
+                intrinsic_block_size,
+            }),
+        ));
     }
 
     pub(crate) fn cached_same_formatting_context_block_if_applicable(
@@ -405,6 +447,16 @@ pub(crate) struct IndependentFormattingContextLayoutResultAndInputs {
     /// A [`PositioningContext`] holding absolutely-positioned descendants
     /// collected during the layout of this box.
     pub positioning_context: PositioningContext,
+
+    intrinsic_block_size: Option<Box<IntrinsicBlockSize>>,
+}
+
+#[derive(MallocSizeOf)]
+struct IntrinsicBlockSize {
+    inline_size: Au,
+    containing_block_size: ContainingBlockSize,
+    writing_mode: WritingMode,
+    block_size: Au,
 }
 
 #[derive(Clone, MallocSizeOf)]
