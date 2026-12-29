@@ -73,6 +73,29 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable + NodeTraits> Hyperli
 {
     /// <https://html.spec.whatwg.org/multipage/#dom-hyperlink-hash>
     fn get_hash(&self) -> USVString {
+        // A fragment-only link need not retain a copy of the whole document URL.
+        // Leave escaping, whitespace and the special blob URL cache to the parser.
+        if self.get_url().borrow().is_none() &&
+            let Some(hash) = self
+                .upcast::<Element>()
+                .with_attribute(&ns!(), &local_name!("href"), |attr| {
+                    let value = attr.value();
+                    let href: &str = &value;
+                    let fragment = href.strip_prefix('#')?;
+                    let unchanged = fragment.bytes().all(|b| {
+                        b.is_ascii_graphic() && !matches!(b, b'"' | b'<' | b'>' | b'`')
+                    });
+                    (!fragment.is_empty() && unchanged).then(|| USVString(href.to_owned()))
+                })
+                .flatten()
+        {
+            let base = self.owner_document().base_url();
+            // The URL parser stores the fragment offset in a u32.
+            if base.scheme() != "blob" && u32::try_from(base[..Position::AfterQuery].len()).is_ok() {
+                return hash;
+            }
+        }
+
         // Step 1. Reinitialize url.
         self.reinitialize_url();
 

@@ -1,7 +1,8 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>Connected hyperlinks resolve their origin against the current base URL</title>
+<title>Connected hyperlinks resolve their origin and fragment against the document base</title>
 <link rel="help" href="https://html.spec.whatwg.org/multipage/links.html#dom-hyperlink-origin">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/links.html#dom-hyperlink-hash">
 <script src="/resources/testharness.js"></script>
 <script src="/resources/testharnessreport.js"></script>
 <base href="https://example.test/">
@@ -21,5 +22,24 @@ for (const link of document.querySelectorAll('a, area')) {
     link.port = '80';
     assert_equals(link.origin, 'http://[2001:db8::1]');
   }, `${link.localName}.origin follows base changes and omits user information`);
+
+  test(() => {
+    base.href = 'https://example.test/one?old#before';
+    link.href = '#part/1#%23';
+    assert_equals(link.hash, '#part/1#%23');
+    base.href = 'https://other.test/two';
+    assert_equals(link.href, 'https://other.test/two#part/1#%23');
+    link.setAttribute('href', '#a b`λ ');
+    assert_equals(link.hash, '#a%20b%60%CE%BB');
+    link.href = '#';
+    assert_equals(link.hash, '');
+
+    base.href = 'blob:https://example.test/id';
+    link.href = '#first';
+    assert_equals(link.hash, '#first');
+    base.href = 'https://other.test/three';
+    link.hash = 'next';
+    assert_equals(link.getAttribute('href'), 'blob:https://example.test/id#next');
+  }, `${link.localName}.hash parses escapes and retains an opaque blob URL across base changes`);
 }
 </script>
