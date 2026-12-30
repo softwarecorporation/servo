@@ -20,9 +20,10 @@ use crate::dom::css::cssstyleproperties::CSSStyleProperties;
 use crate::dom::document::Document;
 use crate::dom::document::focus::FocusableArea;
 use crate::dom::domstringmap::DOMStringMap;
-use crate::dom::element::Element;
+use crate::dom::element::attributes::storage::AttrRef;
+use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeTraits};
+use crate::dom::node::{ChildrenMutation, Node, NodeTraits};
 use crate::dom::scrolling_box::{ScrollAxisState, ScrollRequirement};
 use crate::dom::svg::svganimatedstring::SVGAnimatedString;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
@@ -81,6 +82,25 @@ impl SVGElement {
 impl VirtualMethods for SVGElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.as_element() as &dyn VirtualMethods)
+    }
+
+    fn attribute_mutated(
+        &self,
+        cx: &mut JSContext,
+        attr: AttrRef<'_>,
+        mutation: AttributeMutation,
+    ) {
+        self.super_type()
+            .unwrap()
+            .attribute_mutated(cx, attr, mutation);
+        SVGSVGElement::invalidate_ancestor_images(self.upcast());
+    }
+
+    fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
+        self.super_type().unwrap().children_changed(cx, mutation);
+        if !matches!(mutation, ChildrenMutation::UnchangedText) {
+            SVGSVGElement::invalidate_ancestor_images(self.upcast());
+        }
     }
 }
 
