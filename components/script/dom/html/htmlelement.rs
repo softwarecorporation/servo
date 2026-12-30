@@ -505,8 +505,7 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
 
         // 2. Run the focusing steps for this.
         if !self.upcast::<Node>().run_the_focusing_steps(cx, None) {
-            // The specification seems to imply we should scroll into view even if this element
-            // is not a focusable area. No browser does this, so we return early in that case.
+            // Don't scroll a non-focusable target or undo a user's scroll on repeated focus.
             // See https://github.com/whatwg/html/issues/12231.
             return;
         }

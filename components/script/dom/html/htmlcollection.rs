@@ -43,6 +43,11 @@ pub(crate) trait CollectionSource: JSTraceable {
         no_gc: &'b NoGC,
         root: &'b Node,
     ) -> Box<dyn Iterator<Item = UnrootedDom<'b, Element>> + 'b>;
+
+    /// Return the adjacent member in source order, or None to fall back to iter().
+    fn adjacent(&self, _current: &Node, _forward: bool) -> Option<DomRoot<Element>> {
+        None
+    }
 }
 
 /// How a collection enumerates its elements.
@@ -602,7 +607,15 @@ impl HTMLCollectionMethods<crate::DomTypeHolder> for HTMLCollection {
             return self.set_cached_cursor(index, found.map(|node| node.as_rooted()));
         }
 
-        // Cache miss or source-based collection: iterate from the beginning.
+        if let (Some((slot, position)), CollectionKind::Source(source)) = (nearest, &self.kind) &&
+            distance == 1 &&
+            let Some(current) = self.cursor_elements[slot].get_unrooted(cx.no_gc()) &&
+            let Some(next) = source.adjacent(current.upcast(), position < index)
+        {
+            return self.set_cached_cursor(index, Some(next));
+        }
+
+        // Cache miss: iterate from the beginning.
         self.set_cached_cursor(
             index,
             self.elements_iter(cx.no_gc())

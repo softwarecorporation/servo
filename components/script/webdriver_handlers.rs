@@ -24,6 +24,7 @@ use js::rust::wrappers2::{
     JS_GetPropertyById, JS_HasOwnProperty, JS_IsExceptionPending, JS_TypeOfValue,
 };
 use js::rust::{HandleObject, HandleValue, IdVector, ToString};
+use js::v8_glue::ScriptReply;
 use net_traits::CookieSource::{HTTP, NonHTTP};
 use net_traits::CoreResourceMsg::{DeleteCookie, DeleteCookies, GetCookiesForUrl, SetCookieForUrl};
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
@@ -375,7 +376,19 @@ pub(crate) fn jsval_to_webdriver(
     global_scope: &GlobalScope,
     val: HandleValue,
 ) -> WebDriverJSResult {
+    script_reply_to_webdriver(cx, global_scope, ScriptReply::Value(val))
+}
+
+pub(crate) fn script_reply_to_webdriver(
+    cx: &mut CurrentRealm,
+    global_scope: &GlobalScope,
+    reply: ScriptReply,
+) -> WebDriverJSResult {
     run_a_script::<DomTypeHolder, _, _>(cx, global_scope, |cx| {
+        let val = match reply {
+            ScriptReply::String(text) => return Ok(JSValue::String(text)),
+            ScriptReply::Value(val) => val,
+        };
         let mut seen = HashSet::new();
         let result = jsval_to_webdriver_inner(cx, global_scope, val, &mut seen);
 

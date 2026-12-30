@@ -2596,7 +2596,6 @@ impl FlexItemBox {
         intrinsic_sizing_mode: IntrinsicSizingMode,
     ) -> Au {
         let content_block_size = || {
-            let mut positioning_context = PositioningContext::default();
             let style = self.independent_formatting_context.style();
 
             // We are computing the intrinsic block size, so the tentative block size that we use
@@ -2632,16 +2631,21 @@ impl FlexItemBox {
                 },
                 style,
             };
-            self.independent_formatting_context
-                .layout(
-                    flex_context.layout_context,
-                    &mut positioning_context,
-                    &item_as_containing_block,
-                    flex_context.containing_block,
-                    preferred_aspect_ratio,
-                    &LazySize::intrinsic(),
-                )
-                .content_block_size
+            let context = &self.independent_formatting_context;
+            context
+                .base
+                .intrinsic_block_size(inline_size, flex_context.containing_block, || {
+                    context
+                        .layout(
+                            flex_context.layout_context,
+                            &mut PositioningContext::default(),
+                            &item_as_containing_block,
+                            flex_context.containing_block,
+                            preferred_aspect_ratio,
+                            &LazySize::intrinsic(),
+                        )
+                        .content_block_size
+                })
         };
         match intrinsic_sizing_mode {
             IntrinsicSizingMode::Contribution => {

@@ -504,11 +504,12 @@ impl Node {
                 element.unregister_current_id_and_name_attribute(cx);
             }
 
-            // Make sure that we don't accidentally initialize the rare data for this node
-            // by setting it to None
-            if node.containing_shadow_root().is_some() {
-                // Reset the containing shadowRoot after we unbind the node, since some elements
-                // require the containing shadowRoot for cleanup logic (e.g. <style>).
+            if let Some(shadow_root) = node.containing_shadow_root() {
+                // moveBefore skips unbind_from_tree. Remove the old index entry
+                // before bind_to_tree registers the slot at its new position.
+                if let Some(slot) = node.downcast::<HTMLSlotElement>() {
+                    shadow_root.unregister_slot(slot.Name(), slot);
+                }
                 node.set_containing_shadow_root(None);
             }
 
@@ -1607,7 +1608,7 @@ impl Node {
 
         // Step 2. If node is a host-including inclusive ancestor of newParent, then throw a
         // "HierarchyRequestError" DOMException.
-        if node.is_inclusive_ancestor_of(new_parent) {
+        if node.is_host_including_inclusive_ancestor(new_parent) {
             return Err(Error::HierarchyRequest(None));
         }
 
@@ -1765,7 +1766,7 @@ impl Node {
                 .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
 
             // Step 16.2. Run assign slottables for a tree with node.
-            node.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+            node.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Force);
         }
 
         // Keep the old parent's subtree observers until the next notification.
@@ -3081,7 +3082,11 @@ impl Node {
         // Step 7. For each node in nodes, in tree order:
         for kid in new_nodes {
             // Step 7.1. Adopt node into parent’s node document.
-            Node::adopt(cx, kid, &parent.owner_document());
+            // Insertion already blocks script and layout. Adoption only has work
+            // if the node needs removal or its document changes.
+            if kid.parent_node != None || kid.owner_doc != parent.owner_doc {
+                Node::adopt(cx, kid, &parent.owner_document());
+            }
 
             // Step 7.2. If child is null, then append node to parent’s children.
             // Step 7.3. Otherwise, insert node into parent’s children before child’s index.
@@ -3166,6 +3171,11 @@ impl Node {
                 next: child,
             });
             MutationObserver::queue_a_mutation_record(parent, MutationKind::ChildList, mutation);
+        }
+
+        if static_node_list.is_empty() {
+            parent_document.unblock_document_pair(&from_document, cx);
+            return Some((parent_document, from_document));
         }
 
         // replace_all holds an outer blocker until children_changed has marked the
@@ -3835,7 +3845,14 @@ impl Node {
         };
 
         // Step 3. Replace all with node within parent.
-        Self::replace_all(cx, node.as_deref(), self);
+        match node.as_deref() {
+            // Inserting the first child already reports ReplaceAll. A disconnected
+            // parent has no post-connection steps to defer with an outer blocker.
+            Some(text) if self.children_count() == 0 && !self.is_connected() => {
+                Self::insert(cx, text, self, None, SuppressObserver::Unsuppressed);
+            },
+            node => Self::replace_all(cx, node, self),
+        }
     }
 
     pub(crate) fn namespace_to_string(namespace: Namespace) -> Option<DOMString> {
@@ -4401,7 +4418,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
 
         // Step 2. If node is a host-including inclusive ancestor of parent,
         // then throw a "HierarchyRequestError" DOMException.
-        if node.is_inclusive_ancestor_of(self) {
+        if node.is_host_including_inclusive_ancestor(self) {
             return Err(Error::HierarchyRequest(None));
         }
 

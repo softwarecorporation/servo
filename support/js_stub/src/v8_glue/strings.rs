@@ -193,6 +193,35 @@ mod tests {
     use crate::v8_glue::{create_dom_global, evaluate_script_value, with_scope};
 
     #[test]
+    fn embedder_replies_skip_both_string_tables() {
+        use crate::v8_glue::{BoundScript, ScriptReply, evaluate_in_host_world_for_embedder};
+
+        let page = create_dom_global(ptr::null_mut(), ptr::null(), ptr::null_mut());
+        evaluate_script_value("globalThis.window = globalThis").unwrap();
+        crate::rooted!(&in(()) let mut slot = crate::jsapi::JSVal::undefined());
+        let counts = || STRINGS.with_borrow(|s| (s.latin.len(), s.wide.len()));
+        let before = counts();
+        for (source, unit) in [
+            (r"'é\0ÿ'.repeat(4096)", "é\0ÿ"),
+            (r"'雪😀\ud800'.repeat(4096)", "雪😀�"),
+        ] {
+            let script = BoundScript::compile(source, "", 1, false).unwrap();
+            for host in [false, true] {
+                let reply = if host {
+                    evaluate_in_host_world_for_embedder(page, source, slot.handle_mut())
+                } else {
+                    script.run_for_embedder(slot.handle_mut())
+                };
+                let Some(ScriptReply::String(text)) = reply else {
+                    panic!("expected an owned string");
+                };
+                assert_eq!(text, unit.repeat(4096));
+            }
+        }
+        assert_eq!(counts(), before);
+    }
+
+    #[test]
     fn returned_sequence_members_use_only_temporary_roots() {
         use crate::conversions::ToJSValConvertible;
         use crate::jsapi::{JSVal, MutableHandle};

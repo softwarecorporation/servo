@@ -1,0 +1,49 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Indexed row edits follow table.rows order, even for detached tables</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/tables.html#dom-table-deleterow">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+test(() => {
+  const table = document.createElement('table');
+  const footer = table.createTFoot().insertRow();
+  const body = table.createTBody().insertRow();
+  const direct = table.appendChild(document.createElement('tr'));
+  const head = table.appendChild(document.createElement('thead'));
+  const header = head.insertRow();
+  const rows = table.rows;
+  assert_array_equals(Array.from(rows), [header, body, direct, footer]);
+  table.deleteRow(0);
+  assert_equals(header.parentNode, null);
+  const inserted = table.insertRow(1);
+  assert_equals(inserted.parentNode, table);
+  assert_array_equals(Array.from(rows), [body, inserted, direct, footer]);
+  table.deleteRow(2);
+  assert_equals(direct.parentNode, null);
+  assert_throws_dom('IndexSizeError', () => table.deleteRow(rows.length));
+  assert_array_equals(Array.from(rows), [body, inserted, footer]);
+}, 'insertRow and deleteRow use logical row order and update a retained collection');
+
+test(() => {
+  const table = document.createElement('table');
+  const first = table.appendChild(document.createElement('tr'));
+  const body = table.createTBody();
+  const second = body.insertRow();
+  const third = body.insertRow();
+  body.insertBefore(document.createTextNode(' '), third);
+  const last = table.appendChild(document.createElement('tr'));
+  const rows = table.rows;
+  assert_equals(rows[0], first);
+  assert_equals(rows[1], second);
+  assert_equals(rows[2], third);
+  assert_equals(rows[3], last);
+  assert_equals(rows.item(2), third);
+  assert_equals(rows.item(1), second);
+  table.insertBefore(last, body);
+  assert_equals(rows[2], second);
+  body.remove();
+  assert_equals(rows.item(1), last);
+  assert_equals(rows.item(2), null);
+}, 'Forward and reverse table.rows reads respect intervening sections and live moves');
+</script>

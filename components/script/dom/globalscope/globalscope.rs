@@ -35,6 +35,7 @@ use js::rust::{
     CustomAutoRooter, CustomAutoRooterGuard, HandleValue, MutableHandleValue, ParentRuntime,
     Runtime, get_object_class,
 };
+use js::v8_glue::{BoundScript, ScriptReply};
 use js::{JSCLASS_IS_DOMJSCLASS, JSCLASS_IS_GLOBAL};
 use net_traits::blob_url_store::BlobBuf;
 use net_traits::filemanager_thread::{
@@ -2803,47 +2804,60 @@ impl GlobalScope {
         _introduction_type: Option<&'static CStr>,
         rval: Option<MutableHandleValue>,
     ) -> Result<(), JavaScriptEvaluationError> {
+        self.run_script_on_global(cx, &code, filename, |script| {
+            let value = script.run()?;
+            if let Some(mut rval) = rval {
+                rval.set(value);
+            }
+            Some(())
+        })
+    }
+
+    fn run_script_on_global<T>(
+        &self,
+        cx: &mut CurrentRealm,
+        code: &str,
+        filename: &str,
+        run: impl FnOnce(&BoundScript) -> Option<T>,
+    ) -> Result<T, JavaScriptEvaluationError> {
         assert!(self.can_run_script());
 
         run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
-            let Some(script) = js::v8_glue::BoundScript::compile(&code, filename, 1, false) else {
+            let Some(script) = BoundScript::compile(code, filename, 1, false) else {
                 debug!("error compiling Dom string");
                 report_pending_exception(cx);
                 return Err(JavaScriptEvaluationError::CompilationFailure);
             };
 
-            let Some(value) = script.run() else {
+            let Some(value) = run(&script) else {
                 let error_info = take_and_report_pending_exception_for_api(cx);
                 return Err(JavaScriptEvaluationError::EvaluationFailure(error_info));
             };
-            if let Some(mut rval) = rval {
-                rval.set(value);
-            }
 
             maybe_resume_unwind();
-            Ok(())
+            Ok(value)
         })
     }
 
-    /// Evaluates JS code in the world of the host of this page. The code uses
-    /// the objects of the page, and the variables it stores are invisible to the
-    /// page's own scripts.
-    pub(crate) fn evaluate_js_in_host_world(
+    /// Host-world code uses the page's objects but keeps its variables private.
+    pub(crate) fn evaluate_js_for_embedder<'a>(
         &self,
         cx: &mut CurrentRealm,
         code: &str,
-        mut rval: Option<MutableHandleValue>,
-    ) -> Result<(), JavaScriptEvaluationError> {
+        host_world: bool,
+        rval: MutableHandleValue<'a>,
+    ) -> Result<ScriptReply<'a>, JavaScriptEvaluationError> {
+        if !host_world {
+            return self.run_script_on_global(cx, code, "", |script| script.run_for_embedder(rval));
+        }
         let evaluated = run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
             let global = self.reflector().get_jsobject().get();
-            let Some(value) = js::realm::evaluate_in_host_world(global, code) else {
+            let Some(value) = js::v8_glue::evaluate_in_host_world_for_embedder(global, code, rval)
+            else {
                 let error_info = take_and_report_pending_exception_for_api(cx);
                 return Err(JavaScriptEvaluationError::EvaluationFailure(error_info));
             };
-            if let Some(rval) = rval.as_mut() {
-                rval.set(value);
-            }
-            Ok(())
+            Ok(value)
         });
         maybe_resume_unwind();
         evaluated

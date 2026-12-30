@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::{RefCell, RefMut};
+use std::cell::{OnceCell, Ref, RefCell, RefMut};
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::default::Default;
 use std::mem;
@@ -377,22 +377,25 @@ type EventListenerMap = HashMapTracedValues<EventType, EventListeners, FxBuildHa
 #[dom_struct]
 pub struct EventTarget {
     reflector_: Reflector,
-    handlers: DomRefCell<Option<Box<EventListenerMap>>>,
+    // Keep the borrow counter with the map, off nodes that have no listeners.
+    handlers: OnceCell<Box<DomRefCell<EventListenerMap>>>,
 }
 
 impl EventTarget {
     pub(crate) fn new_inherited() -> EventTarget {
         EventTarget {
             reflector_: Reflector::new(),
-            handlers: DomRefCell::new(None),
+            handlers: OnceCell::new(),
         }
     }
 
+    fn handlers(&self) -> Option<Ref<'_, EventListenerMap>> {
+        self.handlers.get().map(|map| map.borrow())
+    }
+
     /// Mutably borrow the listener map, allocating it if this target has none yet.
-    fn ensure_handlers(&self) -> RefMut<'_, Box<EventListenerMap>> {
-        RefMut::map(self.handlers.borrow_mut(), |handlers| {
-            handlers.get_or_insert_with(Box::default)
-        })
+    fn ensure_handlers(&self) -> RefMut<'_, EventListenerMap> {
+        self.handlers.get_or_init(Box::default).borrow_mut()
     }
 
     fn new(
@@ -435,20 +438,14 @@ impl EventTarget {
     /// Determine if there are any listeners for a given event type.
     /// See <https://github.com/whatwg/dom/issues/453>.
     pub(crate) fn has_listeners_for(&self, type_: &Atom) -> bool {
-        match self
-            .handlers
-            .borrow()
+        self.handlers()
             .as_ref()
             .and_then(|handlers| handlers.get(&EventType::from(type_.clone())))
-        {
-            Some(listeners) => listeners.has_listeners(),
-            None => false,
-        }
+            .is_some_and(EventListeners::has_listeners)
     }
 
     pub(crate) fn get_listeners_for(&self, type_: &EventType) -> EventListeners {
-        self.handlers
-            .borrow()
+        self.handlers()
             .as_ref()
             .and_then(|handlers| handlers.get(type_))
             .map_or(EventListeners(vec![]), |listeners| listeners.clone())
@@ -457,10 +454,10 @@ impl EventTarget {
     pub(crate) fn remove_all_listeners(&self) {
         // Take the whole map out first, so the listener-removed notifications
         // below run without holding a borrow on `handlers`.
-        let Some(handlers) = self.handlers.borrow_mut().take() else {
+        let Some(handlers) = self.handlers.get() else {
             return;
         };
-
+        let handlers = handlers.take();
         for (ty, entries) in handlers.iter() {
             entries
                 .iter()
@@ -507,17 +504,18 @@ impl EventTarget {
 
     /// <https://html.spec.whatwg.org/multipage/#event-handler-attributes:event-handlers-11>
     fn set_inline_event_listener(&self, ty: Atom, listener: Option<InlineEventListener>) {
-        let mut handlers = self.handlers.borrow_mut();
+        let mut handlers;
         let entries = if listener.is_some() {
+            handlers = self.ensure_handlers();
             handlers
-                .get_or_insert_with(Box::default)
                 .entry(ty.clone().into())
                 .or_insert_with(|| EventListeners(vec![]))
         } else {
-            let Some(entries) = handlers
-                .as_mut()
-                .and_then(|map| map.get_mut(&EventType::from(ty.clone())))
-            else {
+            let Some(map) = self.handlers.get() else {
+                return;
+            };
+            handlers = map.borrow_mut();
+            let Some(entries) = handlers.get_mut(&EventType::from(ty.clone())) else {
                 return;
             };
             entries
@@ -555,10 +553,8 @@ impl EventTarget {
     }
 
     pub(crate) fn remove_listener(&self, ty: &EventType, entry: &Rc<RefCell<EventListenerEntry>>) {
-        let mut handlers = self.handlers.borrow_mut();
-
-        if let Some(handlers) = handlers.as_mut() &&
-            let Some(entries) = handlers.get_mut(ty) &&
+        if let Some(map) = self.handlers.get() &&
+            let Some(entries) = map.borrow_mut().get_mut(ty) &&
             let Some(position) = entries.iter().position(|e| Rc::ptr_eq(e, entry))
         {
             entries.remove(position).borrow_mut().removed = true;
@@ -584,9 +580,7 @@ impl EventTarget {
         ty: &Atom,
     ) -> Option<CommonEventHandler> {
         let entry = self
-            .handlers
-            .borrow()
-            .as_ref()?
+            .handlers()?
             .get(&EventType::from(ty.clone()))?
             .iter()
             .find(|entry| matches!(entry.borrow().listener, EventListenerType::Inline(_)))?
@@ -771,9 +765,7 @@ impl EventTarget {
     }
 
     pub(crate) fn has_handlers(&self) -> bool {
-        self.handlers
-            .borrow()
-            .as_ref()
+        self.handlers()
             .is_some_and(|handlers| handlers.iter().any(|(_, entries)| entries.has_listeners()))
     }
 
@@ -916,9 +908,8 @@ impl EventTarget {
             return;
         };
         let name = EventType::from(ty);
-        let mut handlers = self.handlers.borrow_mut();
-        if let Some(handlers) = handlers.as_mut() &&
-            let Some(entries) = handlers.get_mut(&name)
+        if let Some(map) = self.handlers.get() &&
+            let Some(entries) = map.borrow_mut().get_mut(&name)
         {
             let phase = if options.capture {
                 ListenerPhase::Capturing
@@ -1030,8 +1021,7 @@ impl EventTarget {
     }
 
     pub(crate) fn summarize_event_listeners_for_devtools(&self) -> Vec<EventListenerInfo> {
-        let handlers = self.handlers.borrow();
-        let Some(handlers) = handlers.as_ref() else {
+        let Some(handlers) = self.handlers() else {
             return Vec::new();
         };
         let mut listener_infos = Vec::with_capacity(handlers.0.len());

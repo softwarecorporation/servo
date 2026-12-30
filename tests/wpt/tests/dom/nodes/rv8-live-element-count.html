@@ -82,6 +82,26 @@ test(t => {
   assert_equals(document.getElementById(connected.id), connected);
 }, 'Detached moves preserve document lookups and clear the old shadow index');
 
+for (const method of ['moveBefore', 'replaceChild']) {
+  test(() => {
+    const parent = document.createElement('section');
+    const host = parent.appendChild(document.createElement('div'));
+    const sibling = parent.appendChild(document.createElement('span'));
+    const outer = host.attachShadow({mode: 'closed'});
+    const inner = outer.appendChild(document.createElement('div')).attachShadow({mode: 'open'});
+    // A foreign reference distinguishes the two validation steps without
+    // risking a cycle if the host ancestry check regresses.
+    const reference = document.createElement('i');
+    for (const target of [outer, inner]) {
+      assert_throws_dom('HierarchyRequestError', () => target[method](host, reference));
+      assert_throws_dom('NotFoundError', () => target[method](sibling, reference));
+    }
+    assert_array_equals([...parent.children], [host, sibling]);
+    assert_equals(outer.childElementCount, 1);
+    assert_equals(inner.childElementCount, 0);
+  }, `${method} checks shadow hosts before the reference child and leaves both trees unchanged`);
+}
+
 for (const [kind, make] of [
   ['Element', () => document.createElement('div')],
   ['Document', () => document.implementation.createDocument(null, '')],

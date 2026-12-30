@@ -14,7 +14,6 @@ use style::color::AbsoluteColor;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::str::HTML_SPACE_CHARACTERS;
 
-use crate::dom::bindings::codegen::Bindings::HTMLCollectionBinding::HTMLCollectionMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLTableElementBinding::HTMLTableElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
@@ -75,13 +74,33 @@ impl CollectionSource for TableRows {
         no_gc: &'a NoGC,
         root: &'a Node,
     ) -> Box<dyn Iterator<Item = UnrootedDom<'a, Element>> + 'a> {
+        Box::new(Self::rows(no_gc, root))
+    }
+
+    fn adjacent(&self, current: &Node, forward: bool) -> Option<DomRoot<Element>> {
+        // Sibling rows stay adjacent in table order. Never skip a section:
+        // its rows may intervene between two direct children of the table.
+        let sibling = if forward {
+            current.next_element_sibling()
+        } else {
+            current.previous_element_sibling()
+        };
+        sibling.filter(|element| element.is::<HTMLTableRowElement>())
+    }
+}
+
+impl TableRows {
+    fn rows<'a>(
+        no_gc: &'a NoGC,
+        root: &'a Node,
+    ) -> impl Iterator<Item = UnrootedDom<'a, Element>> + 'a {
         // Direct rows are interleaved with body sections, between all heads and feet.
         let groups = [
             local_name!("thead"),
             local_name!("tbody"),
             local_name!("tfoot"),
         ];
-        Box::new(groups.into_iter().flat_map(move |group| {
+        groups.into_iter().flat_map(move |group| {
             root.child_elements_unrooted(no_gc).flat_map(move |child| {
                 let section = child.is::<HTMLTableSectionElement>() && child.local_name() == &group;
                 let rows = section.then(|| child.upcast::<Node>().child_elements_unrooted(no_gc));
@@ -92,7 +111,7 @@ impl CollectionSource for TableRows {
                         .filter(|row| row.is::<HTMLTableRowElement>()),
                 )
             })
-        }))
+        })
     }
 }
 
@@ -402,9 +421,7 @@ impl HTMLTableElementMethods<crate::DomTypeHolder> for HTMLTableElement {
             -1 => (self.last_row(), true),
             _ => {
                 // The previous row supplies the append parent at exactly length.
-                let mut rows = TableRows
-                    .iter(cx.no_gc(), node)
-                    .map(UnrootedDom::upcast::<Node>);
+                let mut rows = TableRows::rows(cx.no_gc(), node).map(UnrootedDom::upcast::<Node>);
                 let previous = if index == 0 {
                     None
                 } else {
@@ -468,10 +485,10 @@ impl HTMLTableElementMethods<crate::DomTypeHolder> for HTMLTableElement {
                 }
             },
             _ => {
-                let row = self
-                    .Rows(cx)
-                    .Item(cx, index as u32)
-                    .ok_or(Error::IndexSize(None))?;
+                let row = TableRows::rows(cx.no_gc(), self.upcast())
+                    .nth(index as usize)
+                    .ok_or(Error::IndexSize(None))?
+                    .as_rooted();
                 row.upcast::<Node>().remove_self(cx);
             },
         }
@@ -591,7 +608,7 @@ impl VirtualMethods for HTMLTableElement {
                 if was_nonzero != is_nonzero && self.upcast::<Element>().is_styled() {
                     let document = self.owner_document();
                     let no_gc = cx.no_gc();
-                    for row in TableRows.iter(no_gc, self.upcast()) {
+                    for row in TableRows::rows(no_gc, self.upcast()) {
                         for cell in row.upcast::<Node>().child_elements_unrooted(no_gc) {
                             if cell.is::<HTMLTableCellElement>() && cell.is_styled() {
                                 document

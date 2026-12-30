@@ -159,7 +159,6 @@ use crate::script_runtime::{
 };
 use crate::script_window_proxies::ScriptWindowProxies;
 use crate::task_queue::TaskQueue;
-use crate::webdriver_handlers::jsval_to_webdriver;
 use crate::{devtools, webdriver_handlers};
 
 thread_local!(static SCRIPT_THREAD_ROOT: Cell<Option<*const ScriptThread>> = const { Cell::new(None) });
@@ -1067,11 +1066,49 @@ impl ScriptThread {
     /// messages on its port.
     pub(crate) fn start(&self, cx: &mut js::context::JSContext) {
         debug!("Starting script thread.");
+        let sender = self.senders.self_sender.clone();
+        let _foreground = js::foreground::register(move |task| Self::post_v8_task(&sender, task));
         while self.handle_msgs(cx) {
             // Go on...
             debug!("Running script thread.");
         }
         debug!("Stopped script thread.");
+    }
+
+    fn post_v8_task(
+        sender: &crossbeam_channel::Sender<MainThreadScriptMsg>,
+        task: js::foreground::Task,
+    ) {
+        // V8 tasks belong to an isolate, not to any one document. Always use the
+        // outer task queue, including when V8 posts from this thread itself.
+        let run = task!(v8_foreground: move || {
+            let delay = task.deadline.saturating_duration_since(Instant::now());
+            if delay.is_zero() {
+                task.run();
+                return;
+            }
+
+            // Only the script thread can arm its scheduler. The one-shot callback
+            // runs under a scheduler borrow, so just requeue the task there.
+            with_script_thread(|thread| {
+                let sender = thread.senders.self_sender.clone();
+                let pending = Cell::new(Some(task));
+                thread.schedule_timer(TimerEventRequest {
+                    duration: delay,
+                    callback: Box::new(move || {
+                        if let Some(task) = pending.take() {
+                            Self::post_v8_task(&sender, task);
+                        }
+                    }),
+                });
+            });
+        });
+        let _ = sender.send(MainThreadScriptMsg::Common(CommonScriptMsg::Task(
+            ScriptThreadEventCategory::ScriptEvent,
+            Box::new(run),
+            None,
+            crate::task_source::TaskSourceName::DOMManipulation,
+        )));
     }
 
     fn eligible_for_rendering(doc: &DomRoot<Document>) -> bool {
@@ -4458,31 +4495,11 @@ impl ScriptThread {
         let cx = &mut realm.current_realm();
 
         rooted!(&in(cx) let mut return_value = UndefinedValue());
-        let evaluated = if host_world {
-            global_scope.evaluate_js_in_host_world(
-                cx,
-                &script,
-                Some(return_value.handle_mut()),
-            )
-        } else {
-            global_scope.evaluate_js_on_global(
-                cx,
-                script.into(),
-                "",
-                None, // No known `introductionType` for JS code from embedder
-                Some(return_value.handle_mut()),
-            )
-        };
-        if let Err(err) = evaluated {
-            _ = self.senders.pipeline_to_constellation_sender.send((
-                webview_id,
-                pipeline_id,
-                ScriptToConstellationMessage::FinishJavaScriptEvaluation(evaluation_id, Err(err)),
-            ));
-            return;
-        };
-
-        let result = jsval_to_webdriver(cx, global_scope, return_value.handle());
+        let result = global_scope
+            .evaluate_js_for_embedder(cx, &script, host_world, return_value.handle_mut())
+            .and_then(|reply| {
+                webdriver_handlers::script_reply_to_webdriver(cx, global_scope, reply)
+            });
         let _ = self.senders.pipeline_to_constellation_sender.send((
             webview_id,
             pipeline_id,

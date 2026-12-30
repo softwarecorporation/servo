@@ -35,6 +35,101 @@ thread_local! {
 /// Servo does not create isolated agent clusters or transport shared stores yet.
 pub const CROSS_ORIGIN_ISOLATED: bool = false;
 
+/// V8 can finish work such as WebAssembly compilation on a background thread
+/// while the owning event loop is asleep. Post a turn there, never run it here.
+#[cfg(feature = "v8")]
+pub mod foreground {
+    use super::{V8_ISOLATE, v8};
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::sync::{Arc, LazyLock, Mutex};
+    use std::thread::{self, ThreadId};
+    use std::time::{Duration, Instant};
+
+    type Post = Arc<dyn Fn(v8::Task, Instant) + Send + Sync>;
+    static ROUTES: LazyLock<Mutex<HashMap<usize, Post>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub struct Task {
+        pub deadline: Instant,
+        owner: ThreadId,
+        task: v8::Task,
+    }
+
+    impl Task {
+        pub fn run(self) {
+            assert_eq!(self.owner, thread::current().id());
+            // The event loop performs the checkpoint after this task returns.
+            let _defer = super::v8_glue::promises::defer_until_script_cleanup()
+                .expect("V8 foreground tasks require an empty JS stack");
+            self.task.run();
+        }
+    }
+
+    /// Register the current thread's isolate only for the lifetime of its event loop.
+    #[must_use]
+    pub fn register(post: impl Fn(Task) + Send + Sync + 'static) -> impl Drop {
+        struct Registration(*mut c_void);
+        impl Drop for Registration {
+            fn drop(&mut self) {
+                let _route = ROUTES.lock().unwrap().remove(&self.0.addr());
+            }
+        }
+
+        let ptr: *mut c_void = V8_ISOLATE.with_borrow(|isolate| {
+            let isolate = isolate.as_ref().expect("script thread has a V8 isolate");
+            // SAFETY: rusty_v8's UnsafeRawIsolatePtr is transparent over a pointer.
+            // Only compare its address with PlatformImpl's opaque key, never dereference it.
+            unsafe { std::mem::transmute(isolate.as_raw_isolate_ptr()) }
+        });
+        let owner = thread::current().id();
+        let route: Post = Arc::new(move |task, deadline| {
+            post(Task {
+                deadline,
+                owner,
+                task,
+            })
+        });
+        let previous = ROUTES.lock().unwrap().insert(ptr.addr(), route);
+        assert!(previous.is_none(), "one foreground queue per isolate");
+        Registration(ptr)
+    }
+
+    pub(super) struct Platform;
+
+    impl v8::PlatformImpl for Platform {
+        fn post_task(&self, isolate: *mut c_void, task: v8::Task) {
+            self.post_delayed_task(isolate, task, 0.0);
+        }
+
+        fn post_non_nestable_task(&self, isolate: *mut c_void, task: v8::Task) {
+            self.post_task(isolate, task);
+        }
+
+        fn post_delayed_task(&self, isolate: *mut c_void, task: v8::Task, delay: f64) {
+            let Ok(delay) = Duration::try_from_secs_f64(delay) else {
+                return;
+            };
+            let Some(deadline) = Instant::now().checked_add(delay) else {
+                return;
+            };
+            // Release the lock before posting or destroying a task. A late post
+            // after shutdown has no event loop and must never run on the caller.
+            let route = ROUTES.lock().unwrap().get(&isolate.addr()).cloned();
+            if let Some(post) = route {
+                post(task, deadline);
+            }
+        }
+
+        fn post_non_nestable_delayed_task(&self, isolate: *mut c_void, task: v8::Task, delay: f64) {
+            self.post_delayed_task(isolate, task, delay);
+        }
+
+        // Idle tasks are disabled; the trait default would run them inline.
+        fn post_idle_task(&self, _: *mut c_void, _: v8::IdleTask) {}
+    }
+}
+
 #[cfg(feature = "v8")]
 pub fn ensure_v8() {
     V8_INIT.call_once(|| {
@@ -42,7 +137,12 @@ pub fn ensure_v8() {
             // V8 requires an embedder opt-in for each context under this flag.
             v8::V8::set_flags_from_string("--enable-sharedarraybuffer-per-context");
         }
-        let platform = v8::new_default_platform(0, false).make_shared();
+        // Unlike V8's default platform, rusty_v8's custom platform counts the
+        // foreground CPU in its automatic worker count.
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |cpus| (cpus.get() - 1).clamp(1, 16) as u32);
+        let platform =
+            v8::new_custom_platform(workers, false, false, foreground::Platform).make_shared();
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
     });
@@ -5469,8 +5569,8 @@ pub mod rust {
     fn is_array_object(obj: *mut super::jsapi::JSObject) -> bool {
         // Page-created arrays have V8 handles but no entry in the shim's array table.
         crate::v8_glue::is_array_object(obj)
-            || crate::v8_glue::lookup_object(obj).is_some_and(|object| {
-                crate::v8_glue::with_scope(|scope| crate::v8::Local::new(scope, object).is_array())
+            || crate::v8_glue::isolate_ready() && crate::v8_glue::with_scope(|scope| {
+                crate::v8_glue::object_local(scope, obj).is_some_and(|object| object.is_array())
             })
     }
 
@@ -7176,8 +7276,11 @@ pub mod conversions {
                         .is_none_or(|primitive| primitive.boolean_value(scope))
                 });
             }
-            if value.is_object() && let Some(object) = v8_glue::lookup_object(value.to_object()) {
-                return v8_glue::with_scope(|scope| rusty_v8::Local::new(scope, object).boolean_value(scope));
+            if value.is_object() && v8_glue::isolate_ready() {
+                return v8_glue::with_scope(|scope| {
+                    v8_glue::object_local(scope, value.to_object())
+                        .is_none_or(|object| object.boolean_value(scope))
+                });
             }
             true
         }

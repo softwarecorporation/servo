@@ -1,0 +1,66 @@
+<!doctype html>
+<title>Column flex items use their current content height when distributing free space</title>
+<link rel="help" href="https://drafts.csswg.org/css-flexbox/#algo-main-item">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  #column, #item, #inner { display: flex; flex-direction: column }
+  #column { height: 300px; width: 160px }
+  #item { flex: 1 1 auto; position: relative }
+  #sibling { flex: 1 1 0 }
+  #padding { padding-bottom: 50% }
+  #child { height: 20px }
+  #anchor { position: absolute; bottom: 0; width: 3px; height: 7px }
+</style>
+<div id="column">
+  <div id="item">
+    <div id="inner"><div id="child"></div><div id="padding"></div></div>
+    <div id="anchor"></div>
+  </div>
+  <div id="sibling"></div>
+</div>
+<script>
+test(() => {
+  function check(contentHeight) {
+    const itemHeight = contentHeight + (300 - contentHeight) / 2;
+    const rect = id => document.getElementById(id).getBoundingClientRect();
+    assert_equals(rect('inner').height, contentHeight, 'content height');
+    assert_equals(rect('item').height, itemHeight, 'flexed height');
+    assert_equals(rect('sibling').height, 300 - itemHeight, 'remaining space');
+    assert_equals(rect('anchor').bottom, rect('sibling').top, 'positioned child');
+  }
+  check(100);
+  document.getElementById('child').style.height = '44px';
+  check(124);
+  document.getElementById('column').style.width = '120px';
+  check(104);
+  document.getElementById('padding').style.display = 'none';
+  check(44);
+  document.getElementById('padding').style.display = '';
+  document.getElementById('column').style.width = '';
+  document.getElementById('child').style.height = '';
+  check(100);
+}, 'A nested column uses its intrinsic height again after growing, resizing and hiding content');
+
+for (const height of ['auto', '300px']) {
+  test(t => {
+    const column = document.createElement('div');
+    column.style.cssText = `display:flex; flex-direction:column; width:160px; min-height:300px; height:${height}`;
+    column.innerHTML = `
+      <div style="display:flex; flex-direction:column; flex:1 1 auto; min-height:10px; justify-content:flex-end">
+        <div style="flex:none; height:20px"></div>
+      </div>
+      <div style="flex:none"></div>`;
+    document.body.appendChild(column);
+    t.add_cleanup(() => column.remove());
+    const [item, sibling] = column.children;
+    const pin = item.firstElementChild;
+    for (const size of [60, 120, 30, 60]) {
+      sibling.style.height = `${size}px`;
+      const boundary = sibling.getBoundingClientRect().top;
+      assert_equals(item.getBoundingClientRect().height, 300 - size, `item beside ${size}px sibling`);
+      assert_equals(pin.getBoundingClientRect().bottom, boundary, `end alignment beside ${size}px sibling`);
+    }
+  }, `A flex item repositions its child when its sibling resizes (height: ${height})`);
+}
+</script>

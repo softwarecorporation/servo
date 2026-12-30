@@ -24,12 +24,14 @@ type Native = jsapi::NativeCallback;
 type BindingKey = (String, usize, *const jsapi::JSJitInfo, i32);
 type BindingTemplates = indexmap::IndexMap<BindingKey, (Native, v8::Global<v8::FunctionTemplate>)>;
 struct BindingCallees {
+    context: v8::Weak<v8::Context>,
     global: Option<*mut jsapi::JSObject>,
     handles: RefCell<Vec<Option<(Native, *mut jsapi::JSObject, *const jsapi::JSJitInfo)>>>,
 }
 
 thread_local! {
     static BINDINGS: RefCell<BindingTemplates> = RefCell::new(BindingTemplates::new());
+    static LAST_CALLEES: RefCell<std::rc::Weak<BindingCallees>> = const { RefCell::new(std::rc::Weak::new()) };
     static ACTIVE_BINDING: std::cell::Cell<(*mut jsapi::JSObject, *const jsapi::JSJitInfo)> =
         const { std::cell::Cell::new((ptr::null_mut(), ptr::null())) };
     static CALLS: RefCell<Vec<(Native, *mut jsapi::JSObject, Option<Native>)>> = const { RefCell::new(Vec::new()) };
@@ -154,19 +156,22 @@ pub(crate) fn v8_to_jsval<'a, 'b>(
             let (index, _) = values.insert_full(v8::Global::new(scope, value));
             jsapi::JSVal::from_native_primitive(index)
         })
-    } else if let Ok(string) = v8::Local::<v8::String>::try_from(value) {
-        jsapi::JSVal::from_string(v8_glue::store_string(scope, string))
-    } else if value.is_object() {
-        match v8::Local::<v8::Object>::try_from(value) {
-            Ok(obj) => match handle_for_object(scope, obj) {
-                Some(handle) => jsapi::JSVal::from_object(handle),
-                None => jsapi::JSVal::undefined(),
-            },
-            Err(_) => jsapi::JSVal::undefined(),
-        }
     } else {
-        jsapi::JSVal::undefined()
+        string_or_object(scope, value).unwrap_or_else(jsapi::JSVal::undefined)
     }
+}
+
+// Neither checked cast coerces a value. A miss leaves it untouched for WebIDL.
+fn string_or_object(scope: &v8::PinScope, value: v8::Local<v8::Value>) -> Option<jsapi::JSVal> {
+    if let Ok(string) = v8::Local::<v8::String>::try_from(value) {
+        let handle = v8_glue::store_string(scope, string);
+        return Some(jsapi::JSVal::from_string(handle));
+    }
+    let obj = v8::Local::<v8::Object>::try_from(value).ok()?;
+    Some(match handle_for_object(scope, obj) {
+        Some(handle) => jsapi::JSVal::from_object(handle),
+        None => jsapi::JSVal::undefined(),
+    })
 }
 
 /// Sets `id` on `obj` as page script sets a property that the object holds
@@ -189,16 +194,15 @@ pub(crate) fn set_property_through_accessor(
         let value = jsval_to_v8(hs, value)?;
         let receiver = jsval_to_v8(hs, receiver)?;
         let expando = v8_glue::get_proxy_private(obj);
-        let start = if expando.is_object() {
-            v8_glue::lookup_object(expando.to_object())?
+        let mut current = if expando.is_object() {
+            v8_glue::object_local(hs, expando.to_object())?
         } else {
             let prototype = v8_glue::get_prototype(obj);
             if prototype.is_null() {
                 return None;
             }
-            v8_glue::lookup_object(prototype)?
+            v8_glue::object_local(hs, prototype)?
         };
-        let mut current = v8::Local::new(hs, start);
         let setter_key: v8::Local<v8::Value> = v8::String::new(hs, "set")?.into();
         loop {
             if let Some(descriptor) = current.get_own_property_descriptor(hs, key)
@@ -234,7 +238,7 @@ pub(crate) fn get_property(
         return None;
     }
     v8_glue::with_scope(|hs| {
-        let target = v8::Local::new(hs, v8_glue::lookup_object(obj)?);
+        let target = v8_glue::object_local(hs, obj)?;
         let key = v8_glue::property_key(hs, id)?;
         if target.has(hs, key) != Some(true) {
             return None;
@@ -370,12 +374,20 @@ fn binding_callback(
     };
     let index = index as usize;
     let context = scope.get_current_context();
-    let callees = context.get_slot::<BindingCallees>().unwrap_or_else(|| {
-        let callees = std::rc::Rc::new(BindingCallees {
-            global: v8_glue::object_handle(context.global(scope)),
-            handles: RefCell::default(),
+    // A saved method can run in a different realm from its caller. The V8
+    // context owns the table; neither weak reference keeps a page alive.
+    let hit = LAST_CALLEES.with_borrow(std::rc::Weak::upgrade);
+    let callees = hit.filter(|c| c.context == context).unwrap_or_else(|| {
+        let callees = context.get_slot::<BindingCallees>().unwrap_or_else(|| {
+            let callees = std::rc::Rc::new(BindingCallees {
+                context: v8::Weak::new(scope, context),
+                global: v8_glue::object_handle(context.global(scope)),
+                handles: RefCell::default(),
+            });
+            context.set_slot(callees.clone());
+            callees
         });
-        context.set_slot(callees.clone());
+        LAST_CALLEES.set(std::rc::Rc::downgrade(&callees));
         callees
     });
     let _realm = callees.global
@@ -642,7 +654,8 @@ fn invoke_native(
     construct: Option<Native>,
     binding: Option<&jsapi::JSJitInfo__bindgen_ty_1>,
 ) {
-    let constructing = args.is_construct_call();
+    // V8 rejects `new` on every template without a construct callback.
+    let constructing = construct.is_some() && args.is_construct_call();
     let receiver = if constructing {
         // WebIDL constructors create their own reflector using newTarget. Do not
         // permanently register V8's unused provisional receiver in the DOM map.
@@ -657,7 +670,50 @@ fn invoke_native(
     // Converting an ignored extra argument can permanently root its object.
     let argc = binding.and_then(|info| info.max_arguments)
         .map_or(argc, |max| argc.min(usize::from(max)));
+    let callee = jsapi::JSVal::from_object(callee);
     let string_argument = binding.and_then(|info| info.string_argument);
+    if !constructing
+        && let Some(info) = binding
+        && info.max_arguments.is_some()
+        && !info.variadic_strings
+        && !info.byte_string_pair
+        && !info.text_encoder_into
+        && info.optional_boolean.is_none()
+        && info.numeric_arguments == 0
+    {
+        if argc == 0 {
+            return dispatch_native(scope, rv, op, &mut [callee, receiver], false, None);
+        }
+        if argc == 1 && string_argument.is_none() {
+            let value = args.get(0);
+            let arg = if let Ok(number) = v8::Local::<v8::Number>::try_from(value) {
+                Some(crate::jsval::DoubleValue(number.value()))
+            } else {
+                string_or_object(scope, value)
+            };
+            if let Some(arg) = arg {
+                return dispatch_native(scope, rv, op, &mut [callee, receiver, arg], false, None);
+            }
+        }
+        // Check the last slot before interning or rooting the first. Objects
+        // must still reach the binding for receiver checks and ordered coercion.
+        if let Some((index @ 0..=1, false)) = string_argument
+            && argc == usize::from(index) + 1
+            && let Ok(s) = v8::Local::<v8::String>::try_from(args.get(i32::from(index)))
+        {
+            let slot = jsapi::JSVal::from_string(ptr::null());
+            let first = if index == 0 {
+                Some(slot)
+            } else {
+                string_or_object(scope, args.get(0))
+            };
+            if let Some(first) = first {
+                let mut vp = [callee, receiver, first, slot];
+                let owned = Some((index, v8_glue::StringArgument::Dom(owned_string(scope, s))));
+                return dispatch_native(scope, rv, op, &mut vp[..2 + argc], false, owned);
+            }
+        }
+    }
     let len = 2 + argc + usize::from(constructing);
     // Callee, receiver and up to six arguments (e.g. canvas setTransform).
     let mut inline = [jsapi::JSVal::undefined(); 8];
@@ -668,7 +724,7 @@ fn invoke_native(
         overflow = vec![jsapi::JSVal::undefined(); len];
         overflow.as_mut_slice()
     };
-    vp[0] = jsapi::JSVal::from_object(callee);
+    vp[0] = callee;
     vp[1] = receiver;
     // Only generated conversions that consume this exact slot as an owned
     // string can bypass interning. Other JSVals can escape the call.
@@ -943,4 +999,108 @@ pub(crate) fn define_methods(
 pub(crate) fn function_jitinfo(handle: *mut jsapi::JSObject) -> *const jsapi::JSJitInfo {
     let (callee, info) = ACTIVE_BINDING.get();
     if handle == callee { info } else { ptr::null() }
+}
+
+#[test]
+fn capped_argument_preserves_numbers_and_the_enclosing_constructor() {
+    use std::sync::LazyLock;
+
+    static INFO: LazyLock<jsapi::JSJitInfo> = LazyLock::new(|| jsapi::JSJitInfo {
+        __bindgen_anon_1: jsapi::JSJitInfo__bindgen_ty_1 {
+            max_arguments: Some(1),
+            ..Default::default()
+        },
+        __bindgen_anon_2: jsapi::JSJitInfo__bindgen_ty_2 { protoID: 34 },
+        __bindgen_anon_3: jsapi::JSJitInfo__bindgen_ty_3 { depth: 1 },
+        _bitfield_align_1: [],
+        _bitfield_1: jsapi::__BindgenBitfieldUnit::new([0; 4]),
+    });
+
+    unsafe extern "C" fn echo(_: *mut jsapi::JSContext, argc: u32, vp: *mut jsapi::JSVal) -> bool {
+        if argc != 1 {
+            return false;
+        }
+        // SAFETY: dispatch_native owns the frame through the nested conversion.
+        let args = unsafe { jsapi::CallArgs::from_vp(vp, argc) };
+        let value = args.get(0).get();
+        if args.is_constructing() {
+            if !args.thisv().get().is_undefined() || v8_glue::to_number(value) != Ok(-2.5) {
+                return false;
+            }
+            // SAFETY: the same frame is still live. Re-read its constructor flag after re-entry.
+            let resumed = unsafe { jsapi::CallArgs::from_vp(vp, argc) };
+            if !resumed.is_constructing() || resumed.get(0).get() != value {
+                return false;
+            }
+            resumed.rval().set(resumed.new_target().get());
+        } else {
+            if args.thisv().get().to_object() != v8_glue::current_global_object() {
+                return false;
+            }
+            args.rval().set(value);
+        }
+        true
+    }
+
+    let global = v8_glue::create_dom_global(ptr::null_mut(), ptr::null(), ptr::null_mut());
+    let method = jsapi::JSFunctionSpec {
+        name: jsapi::JSPropertySpec_Name {
+            string_: c"echoOne".as_ptr(),
+        },
+        call: jsapi::JSNativeWrapper {
+            op: Some(echo),
+            info: &*INFO,
+        },
+        nargs: 1,
+        flags: jsapi::JSPROP_ENUMERATE as u16,
+        selfHostedName: ptr::null(),
+    };
+    define_methods(global, &[method]).unwrap();
+    let ctor = v8_glue::with_scope(|s| create_function(s, "Outer", echo, Some(echo), 1, false));
+    assert!(v8_glue::set_property(
+        global,
+        "Outer",
+        jsapi::JSVal::from_object(ctor.unwrap())
+    ));
+    let check = v8_glue::evaluate_to_string(
+        r#"(() => {
+            const g = globalThis, marker = Error('coercion'), Other = function() {};
+            let hints = '';
+            g.seen = { [Symbol.toPrimitive]() { throw marker; } };
+            g.ignored = { [Symbol.toPrimitive]() { throw Error('extra'); } };
+            const values = [-0, 0, NaN, 19, -2.5, 2**32 + 1, Number.MIN_VALUE, Infinity, -Infinity,
+                            '17', 'x\0\ud800', Object(-0), g.seen, null, undefined, false, 1n, Symbol()];
+            for (const [i, value] of values.entries()) {
+                if (!Object.is(g.echoOne(value), value) ||
+                    !Object.is(g.echoOne(value, g.ignored), value)) return 'identity ' + i;
+            }
+            const token = { [Symbol.toPrimitive](hint) {
+                hints += hint;
+                if (!Object.is(g.echoOne(-0, g.ignored), -0) || !Number.isNaN(g.echoOne(NaN)))
+                    throw Error('nested number');
+                return g.echoOne(-2.5);
+            } };
+            if (Reflect.construct(g.Outer, [token], Other) !== Other || hints !== 'number')
+                return 'new.target or coercion';
+            try { new g.Outer(g.seen); return 'missing throw'; }
+            catch (e) { if (e !== marker) return 'exception identity'; }
+            return Object.is(g.echoOne(-0), -0) ? 'ok' : 'after throw';
+        })()"#,
+    );
+    assert_eq!(check.as_deref(), Some("ok"));
+
+    // Checking argc alone misses a bridge that registers the extra object and then truncates.
+    v8_glue::with_scope(|scope| {
+        let window = scope.get_current_context().global(scope);
+        for (name, registered) in [("seen", true), ("ignored", false)] {
+            let key = v8::String::new(scope, name).unwrap();
+            let value = window.get(scope, key.into()).unwrap();
+            let object = v8::Local::<v8::Object>::try_from(value).unwrap();
+            assert_eq!(
+                v8_glue::object_handle(object).is_some(),
+                registered,
+                "{name}"
+            );
+        }
+    });
 }

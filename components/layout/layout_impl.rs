@@ -1431,24 +1431,37 @@ impl LayoutThread {
         };
 
         let mut box_tree = self.box_tree.borrow_mut();
-        let mut layout_roots = Vec::new();
-        let damage = {
+        let (damage, all_roots_laid_out) = {
             let box_tree = &mut *box_tree;
-            let mut compute_damage_and_build_box_tree = || {
-                compute_damage_and_rebuild_box_tree(
+            let mut rebuild_and_try_layout_roots = || {
+                let mut layout_roots = Vec::new();
+                let damage = compute_damage_and_rebuild_box_tree(
                     box_tree,
                     &layout_context,
                     dirty_root.layout_node(),
                     root_node,
                     damage_from_environment,
                     &mut layout_roots,
-                )
+                );
+                if damage.contains(LayoutDamage::Relayout)
+                    || !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot)
+                {
+                    return (damage, false);
+                }
+
+                // Keep parallel work inside each root on Stylo's pool without a
+                // second handoff from a script thread outside the pool.
+                debug_assert!(!layout_roots.is_empty());
+                let all_roots_laid_out = layout_roots
+                    .into_iter()
+                    .all(|layout_root| layout_root.try_layout(&layout_context));
+                (damage, all_roots_laid_out)
             };
 
             if let Some(pool) = rayon_pool {
-                pool.install(compute_damage_and_build_box_tree)
+                pool.install(rebuild_and_try_layout_roots)
             } else {
-                compute_damage_and_build_box_tree()
+                rebuild_and_try_layout_roots()
             }
         };
 
@@ -1475,11 +1488,7 @@ impl LayoutThread {
                 return (ReflowPhasesRun::empty(), IFrameSizes::default());
             }
 
-            debug_assert!(!layout_roots.is_empty());
-            if layout_roots
-                .into_iter()
-                .all(|layout_root| layout_root.try_layout(&layout_context))
-            {
+            if all_roots_laid_out {
                 return (
                     ReflowPhasesRun::RanLayout,
                     std::mem::take(&mut *layout_context.iframe_sizes.lock()),

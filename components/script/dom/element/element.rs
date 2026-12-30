@@ -4,7 +4,6 @@
 
 //! Element nodes.
 
-use std::borrow::Cow;
 use std::cell::{Cell, LazyCell};
 use std::default::Default;
 use std::rc::Rc;
@@ -200,7 +199,6 @@ pub struct Element {
     node: Node,
     #[no_trace]
     local_name: LocalName,
-    tag_name: TagName,
     #[no_trace]
     namespace: Namespace,
     #[no_trace]
@@ -337,7 +335,6 @@ impl Element {
         Element {
             node: Node::new_inherited(document),
             local_name,
-            tag_name: TagName::new(),
             namespace,
             prefix: DomRefCell::new(prefix),
             attrs: Default::default(),
@@ -2035,11 +2032,7 @@ impl Element {
     }
 
     pub(crate) fn set_prefix(&self, prefix: Option<Prefix>) {
-        let mut current = self.prefix.borrow_mut();
-        if *current != prefix {
-            *current = prefix;
-            self.tag_name.clear();
-        }
+        *self.prefix.borrow_mut() = prefix;
     }
 
     pub(crate) fn set_custom_element_registry(&self, registry: Option<&CustomElementRegistry>) {
@@ -2328,8 +2321,9 @@ impl Element {
     ) {
         // Step 1. Queue a mutation record of "attributes" for element with attribute’s local name,
         // attribute’s namespace, oldValue, « », « », null, and null.
-        let name = attr.local_name().clone();
-        let namespace = attr.namespace().clone();
+        // Only an interested observer or a custom element needs owned names.
+        let name = attr.local_name();
+        let namespace = attr.namespace();
         let mutation = LazyCell::new(|| Mutation::Attribute {
             name: name.clone(),
             namespace: namespace.clone(),
@@ -2346,22 +2340,27 @@ impl Element {
         if self.is_custom() {
             let new_units = new_value.and_then(|_| attr.as_attr()?.original_units());
             let reaction = CallbackReaction::AttributeChanged(
-                attr.local_name().clone(),
+                name.clone(),
                 old_value.map(|value| (value, old_units.as_deref())),
                 new_value.map(|value| (value, new_units.as_deref())),
-                attr.namespace().clone(),
+                namespace.clone(),
             );
             ScriptThread::enqueue_callback_reaction(cx, self, reaction, None);
         }
 
         // Step 3. Run the attribute change steps with element, attribute’s local name, oldValue, newValue, and attribute’s namespace.
-        if is_relevant_attribute(attr.namespace(), attr.local_name()) {
+        if is_relevant_attribute(namespace, name) {
             // The old ID is no longer available from the element after replacement or removal.
-            if name == local_name!("form") && namespace == ns!() &&
-                let Some(old) = old_value && !old.is_empty() && self.is_connected() &&
-                let Some(control) = self.as_maybe_form_control() && control.is_listed()
+            if *name == local_name!("form")
+                && *namespace == ns!()
+                && let Some(old) = old_value
+                && !old.is_empty()
+                && self.is_connected()
+                && let Some(control) = self.as_maybe_form_control()
+                && control.is_listed()
             {
-                self.owner_document().unregister_form_id_listener(DOMString::from(&**old), control);
+                self.owner_document()
+                    .unregister_form_id_listener(DOMString::from(&**old), control);
             }
             let attribute_mutation = if has_new_value {
                 AttributeMutation::Set(old_value, reason)
@@ -3437,18 +3436,14 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://dom.spec.whatwg.org/#dom-element-tagname>
     fn TagName(&self) -> DOMString {
-        let name = self.tag_name.or_init(|| {
-            let qualified_name = match *self.prefix.borrow() {
-                Some(ref prefix) => Cow::Owned(format!("{}:{}", &**prefix, &*self.local_name)),
-                None => Cow::Borrowed(&*self.local_name),
-            };
-            if self.html_element_in_html_document() {
-                LocalName::from(qualified_name.to_ascii_uppercase())
-            } else {
-                LocalName::from(qualified_name)
-            }
-        });
-        DOMString::from(&*name)
+        let mut name = match *self.prefix.borrow() {
+            Some(ref prefix) => [&**prefix, ":", &*self.local_name].concat(),
+            None => String::from(&*self.local_name),
+        };
+        if self.html_element_in_html_document() {
+            name.make_ascii_uppercase();
+        }
+        DOMString::from(name)
     }
 
     // https://dom.spec.whatwg.org/#dom-element-id
@@ -5583,9 +5578,6 @@ impl VirtualMethods for Element {
         if let Some(data) = self.rare_data_mut().as_mut() {
             data.tag_collections.clear();
         }
-        if self.owner_document().is_html_document() != old_doc.is_html_document() {
-            self.tag_name.clear();
-        }
     }
 
     fn post_connection_steps(&self, cx: &mut JSContext) {
@@ -6054,45 +6046,6 @@ impl AttributeMutation<'_> {
             AttributeMutation::Set(..) => Some(attr.value()),
             AttributeMutation::Removed => None,
         }
-    }
-}
-
-/// A holder for an element's "tag name", which will be lazily
-/// resolved and cached. Should be reset when the document
-/// owner changes.
-#[derive(JSTraceable, MallocSizeOf)]
-struct TagName {
-    #[no_trace]
-    ptr: DomRefCell<Option<LocalName>>,
-}
-
-impl TagName {
-    fn new() -> TagName {
-        TagName {
-            ptr: DomRefCell::new(None),
-        }
-    }
-
-    /// Retrieve a copy of the current inner value. If it is `None`, it is
-    /// initialized with the result of `cb` first.
-    fn or_init<F>(&self, cb: F) -> LocalName
-    where
-        F: FnOnce() -> LocalName,
-    {
-        match &mut *self.ptr.borrow_mut() {
-            &mut Some(ref name) => name.clone(),
-            ptr => {
-                let name = cb();
-                *ptr = Some(name.clone());
-                name
-            },
-        }
-    }
-
-    /// Clear the cached tag name, so that it will be re-calculated the
-    /// next time that `or_init()` is called.
-    fn clear(&self) {
-        *self.ptr.borrow_mut() = None;
     }
 }
 

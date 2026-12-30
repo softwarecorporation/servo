@@ -10,6 +10,7 @@ use rusty_v8 as v8;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 mod indexed;
@@ -42,13 +43,6 @@ fn last_proxy_handler_extra() -> &'static Mutex<Option<usize>> {
     EXTRA.get_or_init(|| Mutex::new(None))
 }
 
-// Only engine-allocated handles and V8 identity hashes use Fx hashing. Page strings still
-// use randomized hashing.
-fn object_classes() -> &'static Mutex<FxHashMap<usize, usize>> {
-    static CLASSES: OnceLock<Mutex<FxHashMap<usize, usize>>> = OnceLock::new();
-    CLASSES.get_or_init(Default::default)
-}
-
 mod buffers;
 pub use buffers::*;
 pub mod frozen;
@@ -60,12 +54,121 @@ pub mod promises;
 
 // ── Thread-local handle stores ─────────────────────────────────────────────
 
+const INLINE_SLOT_COUNT: usize = 2;
+
 struct ObjectRecord {
-    object: v8::Global<v8::Object>,
+    // Native-only nodes need a stable identity and slots, but no JS heap object
+    // until a binding actually returns the node to script.
+    object: Option<v8::Global<v8::Object>>,
     realm: *mut jsapi::JSObject,
     prototype: *mut jsapi::JSObject,
     // DOM wrappers use slot zero for the native object and one for weak references.
-    slots: [jsapi::JSVal; 2],
+    slots: [jsapi::JSVal; INLINE_SLOT_COUNT],
+}
+
+// Only the identities and their static classes outlive a script thread. Layout
+// can read a class on another thread, but V8 roots stay on their owning thread.
+type ClassSlot = AtomicPtr<jsapi::JSClass>;
+const SLOTS: usize = 4096 / size_of::<ClassSlot>();
+
+#[repr(C, align(4096))]
+struct Identities([ClassSlot; SLOTS]);
+
+fn class_pages() -> &'static Mutex<FxHashMap<usize, &'static Identities>> {
+    static PAGES: OnceLock<Mutex<FxHashMap<usize, &'static Identities>>> = OnceLock::new();
+    PAGES.get_or_init(Default::default)
+}
+
+impl Identities {
+    fn new() -> &'static Self {
+        let page = Box::leak(Box::new(Self([const {
+            AtomicPtr::new(ptr::from_ref(&jsapi::ProxyClass).cast_mut())
+        }; SLOTS])));
+        class_pages().lock().unwrap().insert(page.key(), page);
+        page
+    }
+
+    fn key(&self) -> usize {
+        self.0.as_ptr().addr() / size_of::<Self>()
+    }
+
+    fn index(address: usize) -> Option<usize> {
+        address.is_multiple_of(size_of::<ClassSlot>())
+            .then_some(address % size_of::<Self>() / size_of::<ClassSlot>())
+    }
+
+    // A handle can also be a stack result or an unknown pointer. Resolve the
+    // containing page first and never dereference the supplied address.
+    fn slot(obj: *mut jsapi::JSObject) -> Option<&'static ClassSlot> {
+        thread_local! {
+            static RECENT: std::cell::Cell<[Option<&'static Identities>; 2]> =
+                const { std::cell::Cell::new([None; 2]) };
+        }
+        let address = ptr::NonNull::new(obj)?.addr().get();
+        let index = Self::index(address)?;
+        let key = address / size_of::<Self>();
+        let [last, previous] = RECENT.get();
+        let page = if let Some(page) = last.filter(|p| p.key() == key) {
+            page
+        } else if let Some(page) = previous.filter(|p| p.key() == key) {
+            page
+        } else {
+            let page = *class_pages().lock().ok()?.get(&key)?;
+            RECENT.set([Some(page), last]);
+            page
+        };
+        page.0.get(index)
+    }
+}
+
+fn register_class(obj: *mut jsapi::JSObject, class: *const jsapi::JSClass) {
+    Identities::slot(obj)
+        .expect("class registration requires a permanent handle")
+        .store(class.cast_mut(), Ordering::Release);
+}
+
+#[derive(Default)]
+struct ObjectRecords {
+    unused: &'static [ClassSlot],
+    pages: FxHashMap<usize, Vec<ObjectRecord>>,
+    // Native calls use their stack return slot as a temporary identity.
+    temporary: FxHashMap<usize, ObjectRecord>,
+}
+
+impl ObjectRecords {
+    fn push(&mut self, record: ObjectRecord, class: *const jsapi::JSClass) -> *mut jsapi::JSObject {
+        if self.unused.is_empty() {
+            let page = Identities::new();
+            self.unused = &page.0;
+            self.pages.insert(page.key(), Vec::with_capacity(SLOTS));
+        }
+        let (slot, rest) = self.unused.split_first().unwrap();
+        self.unused = rest;
+        let handle = ptr::from_ref(slot);
+        let key = handle.addr() / size_of::<Identities>();
+        let page = self.pages.get_mut(&key).unwrap();
+        page.push(record);
+        if !class.is_null() {
+            slot.store(class.cast_mut(), Ordering::Release);
+        }
+        handle.cast_mut().cast()
+    }
+
+    fn get(&self, key: &usize) -> Option<&ObjectRecord> {
+        if let Some(page) = self.pages.get(&(key / size_of::<Identities>())) {
+            page.get(Identities::index(*key)?)
+        } else {
+            self.temporary.get(key)
+        }
+    }
+
+    fn get_mut(&mut self, key: &usize) -> Option<&mut ObjectRecord> {
+        if let Some(page) = self.pages.get_mut(&(key / size_of::<Identities>())) {
+            page.get_mut(Identities::index(*key)?)
+        } else {
+            self.temporary.get_mut(key)
+        }
+    }
 }
 
 thread_local! {
@@ -78,11 +181,11 @@ thread_local! {
     pub(crate) static CURRENT_GLOBAL_PTR: RefCell<*mut jsapi::JSObject> =
         const { RefCell::new(ptr::null_mut()) };
 
-    /// Keep realm and prototype metadata alive exactly as long as the V8 root.
-    static OBJECT_MAP: RefCell<FxHashMap<usize, ObjectRecord>> = RefCell::default();
+    /// Native metadata is available even before the first JavaScript access.
+    static OBJECT_MAP: RefCell<ObjectRecords> = RefCell::default();
 
-    /// (V8 identity hash, collision index) → canonical handle. Only permanent
-    /// OBJECT_MAP entries are registered, so a missing index ends the probe.
+    /// (V8 identity hash, collision index) → canonical handle. Only permanent,
+    /// rooted objects are registered, so a missing index ends the probe.
     static HANDLE_BY_V8_OBJECT: RefCell<FxHashMap<(i32, u32), *mut jsapi::JSObject>> = RefCell::default();
 
     /// Each realm, by the handle of its global.
@@ -169,11 +272,6 @@ fn next_handle() -> usize {
     })
 }
 
-fn allocate_object_handle() -> *mut jsapi::JSObject {
-    // V8's aligned internal fields require at least two-byte alignment.
-    Box::into_raw(Box::new(0_u16)).cast()
-}
-
 fn allocate_function_handle() -> *mut jsapi::JSFunction {
     let raw = Box::into_raw(Box::new(0_u8)) as *mut jsapi::JSFunction;
     FUNCTION_HANDLES.with(|handles| {
@@ -183,13 +281,19 @@ fn allocate_function_handle() -> *mut jsapi::JSFunction {
 }
 
 /// V8 hashes survive GC but aren't unique. Compare the actual rooted object.
+fn matches_object(handle: *mut jsapi::JSObject, obj: v8::Local<v8::Object>) -> bool {
+    OBJECT_MAP.with_borrow(|map| {
+        map.get(&(handle as usize)).unwrap().object.as_ref().is_some_and(|root| root == &obj)
+    })
+}
+
 pub(crate) fn object_handle(obj: v8::Local<v8::Object>) -> Option<*mut jsapi::JSObject> {
     let hash = obj.get_identity_hash().get();
     HANDLE_BY_V8_OBJECT.with_borrow(|handles| {
         let mut index = 0;
         loop {
             let handle = *handles.get(&(hash, index))?;
-            if OBJECT_MAP.with_borrow(|map| map[&(handle as usize)].object == obj) {
+            if matches_object(handle, obj) {
                 return Some(handle);
             }
             index += 1;
@@ -211,7 +315,7 @@ fn remember_object(obj: v8::Local<v8::Object>, handle: *mut jsapi::JSObject) {
                 }
                 Entry::Occupied(mut entry) => {
                     let known = *entry.get();
-                    if OBJECT_MAP.with_borrow(|map| map[&(known as usize)].object == obj) {
+                    if matches_object(known, obj) {
                         if handle < known {
                             entry.insert(handle);
                             HOT_RECEIVERS.set([None, None]);
@@ -306,7 +410,7 @@ pub(crate) fn with_return_slot<R>(slot: *mut jsapi::JSVal, f: impl FnOnce() -> R
             std::mem::swap(&mut *self.0.borrow_mut(), &mut self.1);
             if self.1.rooted_object {
                 RECEIVER_SLOTS.set([None; 2]);
-                OBJECT_MAP.with_borrow_mut(|map| map.remove(&(self.1.ptr as usize)));
+                OBJECT_MAP.with_borrow_mut(|map| map.temporary.remove(&(self.1.ptr as usize)));
             }
         }
     }
@@ -433,8 +537,8 @@ pub(crate) fn store_return_object(
         return store_object(scope, obj);
     };
     OBJECT_MAP.with_borrow_mut(|map| {
-        map.insert(slot as usize, ObjectRecord {
-            object: v8::Global::new(scope, obj),
+        map.temporary.insert(slot as usize, ObjectRecord {
+            object: Some(v8::Global::new(scope, obj)),
             realm: ptr::null_mut(),
             prototype: ptr::null_mut(),
             slots: Default::default(),
@@ -454,17 +558,27 @@ pub(crate) fn store_object(
     scope: &v8::PinScope,
     obj: v8::Local<v8::Object>,
 ) -> *mut jsapi::JSObject {
-    let handle = root_object(scope, obj, ptr::null_mut());
-    remember_object(obj, handle);
-    handle
+    root_object(scope, obj, ptr::null_mut(), ptr::null(), Default::default())
 }
 
 fn root_object(
     scope: &v8::PinScope,
     obj: v8::Local<v8::Object>,
     prototype: *mut jsapi::JSObject,
+    class: *const jsapi::JSClass,
+    slots: [jsapi::JSVal; INLINE_SLOT_COUNT],
 ) -> *mut jsapi::JSObject {
-    let handle = allocate_object_handle();
+    let handle = new_record(Some(v8::Global::new(scope, obj)), prototype, class, slots);
+    remember_object(obj, handle);
+    handle
+}
+
+fn new_record(
+    object: Option<v8::Global<v8::Object>>,
+    prototype: *mut jsapi::JSObject,
+    class: *const jsapi::JSClass,
+    slots: [jsapi::JSVal; INLINE_SLOT_COUNT],
+) -> *mut jsapi::JSObject {
     let realm = current_global_object();
     OBJECT_MAP.with_borrow_mut(|map| {
         let realm = if realm.is_null() {
@@ -472,28 +586,64 @@ fn root_object(
         } else {
             realm
         };
-        map.insert(handle as usize, ObjectRecord {
-            object: v8::Global::new(scope, obj),
-            realm,
-            prototype,
-            slots: Default::default(),
-        });
-    });
-    handle
+        map.push(ObjectRecord { object, realm, prototype, slots }, class)
+    })
+}
+
+/// Only for ordinary DOM nodes with the binding's own canonical prototype.
+pub fn new_native_node(
+    class: &'static jsapi::JSClass,
+    prototype: *mut jsapi::JSObject,
+    slots: [jsapi::JSVal; INLINE_SLOT_COUNT],
+) -> *mut jsapi::JSObject {
+    new_record(None, prototype, class, slots)
 }
 
 pub(crate) fn object_local<'s>(
     scope: &v8::PinScope<'s, '_>,
     handle: *mut jsapi::JSObject,
 ) -> Option<v8::Local<'s, v8::Object>> {
-    OBJECT_MAP.with_borrow(|map| Some(v8::Local::new(scope, &map.get(&(handle as usize))?.object)))
-}
-
-pub(crate) fn lookup_object(ptr: *mut jsapi::JSObject) -> Option<v8::Global<v8::Object>> {
-    if ptr.is_null() {
-        return None;
-    }
-    OBJECT_MAP.with_borrow(|map| Some(map.get(&(ptr as usize))?.object.clone()))
+    let key = handle as usize;
+    let state = OBJECT_MAP.with_borrow(|map| {
+        let record = map.get(&key)?;
+        Some(match &record.object {
+            Some(object) => Ok(v8::Local::new(scope, object)),
+            None => Err((record.realm, record.prototype)),
+        })
+    })?;
+    let (realm, prototype) = match state {
+        Ok(object) => return Some(object),
+        Err(pending) => pending,
+    };
+    // Never hold a borrow of the object table while allocating in V8. A node
+    // may first become visible after adoption into another document. Allocate
+    // it in its original realm, without consulting page-modifiable globals.
+    let object = if let Some(object) = canonical_object(scope, prototype) {
+        object
+    } else {
+        let parent = object_local(scope, prototype)?;
+        let object = if parent.get_creation_context(scope)? == scope.get_current_context() {
+            v8::Object::new(scope)
+        } else {
+            let ctor = REALMS.with_borrow(|realms| realms.get(&(realm as usize)).map(|r| r.object_ctor))?;
+            let constructor = object_local(scope, ctor as *mut jsapi::JSObject)?
+                .try_cast::<v8::Function>().ok()?;
+            constructor.new_instance(scope, &[])?
+        };
+        if object.set_prototype(scope, parent.into()) != Some(true) {
+            return None;
+        }
+        object
+    };
+    // A call into V8 can drain microtasks before returning. Keep the wrapper
+    // a nested lookup already exposed instead of replacing its identity.
+    let root = v8::Global::new(scope, object);
+    let object = OBJECT_MAP.with_borrow_mut(|map| {
+        let slot = &mut map.get_mut(&key)?.object;
+        Some(v8::Local::new(scope, &*slot.get_or_insert(root)))
+    })?;
+    remember_object(object, handle);
+    Some(object)
 }
 
 thread_local! {
@@ -748,6 +898,8 @@ pub fn create_agent_global(
             let value = constructor.get(cs, key.into()).unwrap().to_object(cs).unwrap();
             store_object(cs, value)
         };
+        let object_key = v8::String::new(cs, "Object").unwrap();
+        let object_ctor = store_object(cs, global_obj.get(cs, object_key.into()).unwrap().to_object(cs).unwrap());
         let object_proto = prototype("Object");
         let function_proto = prototype("Function");
         let error_proto = prototype("Error");
@@ -777,14 +929,13 @@ pub fn create_agent_global(
         REALM_ITERATOR_PROTOTYPE.with(|prototype| {
             *prototype.borrow_mut() = Some(iterator_proto as usize);
         });
-        if let Ok(mut classes) = object_classes().lock() {
-            classes.insert(global as usize, clasp as usize);
-        }
+        register_class(global, clasp);
         REALMS.with(|realms| {
             realms.borrow_mut().insert(
                 global as usize,
                 Realm {
                     context: ctx_id,
+                    object_ctor: object_ctor as usize,
                     object_proto: object_proto as usize,
                     function_proto: function_proto as usize,
                     error_proto: error_proto as usize,
@@ -851,8 +1002,8 @@ pub fn define_interface(global: *mut jsapi::JSObject, name: &std::ffi::CStr, obj
     // Replace the lazy accessor on the global itself. A property on Window.prototype
     // would remain visible after the page deletes its own constructor.
     with_scope(|scope| {
-        let target = v8::Local::new(scope, lookup_object(global)?);
-        let value = v8::Local::new(scope, lookup_object(obj)?);
+        let target = object_local(scope, global)?;
+        let value = object_local(scope, obj)?;
         let name = name.to_str().ok()?;
         let key = v8::String::new(scope, name)?;
         // Defining over a native accessor can invoke it again before the
@@ -880,7 +1031,7 @@ pub fn interface_constructor(
             scope, name.to_str().ok()?, call, Some(construct), length, html_constructor,
         )?;
         let ctor = object_local(scope, handle)?;
-        let proto = v8::Local::new(scope, lookup_object(prototype)?);
+        let proto = object_local(scope, prototype)?;
         let key = v8::String::new(scope, "prototype")?;
         let attrs = Attr::DONT_ENUM | Attr::DONT_DELETE | Attr::READ_ONLY;
         if !ctor.define_own_property(scope, key.into(), proto.into(), attrs)? {
@@ -896,10 +1047,7 @@ pub fn interface_constructor(
     })
     .expect("create WebIDL constructor");
     if let Some(class) = class {
-        object_classes()
-            .lock()
-            .unwrap()
-            .insert(handle as usize, std::ptr::from_ref(class) as usize);
+        register_class(handle, class);
     }
     handle
 }
@@ -912,7 +1060,7 @@ pub fn js_new_object_with_proto(
     class: *const jsapi::JSClass,
     proto: *mut jsapi::JSObject,
 ) -> *mut jsapi::JSObject {
-    new_wrapper(class, proto, None)
+    new_dom_wrapper(class, proto, None, Default::default())
 }
 
 fn set_stack(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
@@ -953,20 +1101,71 @@ fn install_error_stack(scope: &mut v8::PinScope, prototype: v8::Local<v8::Object
     assert_eq!(prototype.define_property(scope, key.into(), &stack), Some(true));
 }
 
-pub fn new_dom_exception(
-    class: *const jsapi::JSClass,
+#[derive(Default)]
+struct DomTemplates(RefCell<FxHashMap<usize, v8::Global<v8::ObjectTemplate>>>);
+
+/// Bind a private constructor to the prototype once, instead of transitioning
+/// each new wrapper from Object.prototype. Never use a caller's new.target.
+fn canonical_object<'s>(
+    scope: &v8::PinScope<'s, '_>,
     proto: *mut jsapi::JSObject,
-    message: &str,
-) -> *mut jsapi::JSObject {
-    new_wrapper(class, proto, Some(message))
+) -> Option<v8::Local<'s, v8::Object>> {
+    if proto.is_null() || current_global_object().is_null() || scope.is_execution_terminating() {
+        return None;
+    }
+    let context = scope.get_current_context();
+    let templates = context.get_slot::<DomTemplates>().unwrap_or_else(|| {
+        let templates = std::rc::Rc::new(DomTemplates::default());
+        context.set_slot(templates.clone());
+        templates
+    });
+    // These are permanent shim handles, never movable V8 addresses. Release
+    // the cache borrow before V8 can run a nested callback.
+    let key = proto as usize;
+    let hit = templates.0.borrow().get(&key).map(|t| v8::Local::new(scope, t));
+    if let Some(template) = hit {
+        return template.new_instance(scope);
+    }
+    let parent = object_local(scope, proto)?;
+    if parent.is_proxy() || parent.get_creation_context(scope)? != context {
+        return None;
+    }
+    let factory = v8::FunctionTemplate::new_without_callback(scope);
+    let template = factory.instance_template(scope);
+    let constructor = factory.get_function(scope)?;
+    let name = v8::String::new(scope, "prototype")?;
+    use v8::PropertyAttribute as Attr;
+    let attrs = Attr::DONT_ENUM | Attr::DONT_DELETE | Attr::READ_ONLY;
+    if !constructor.define_own_property(scope, name.into(), parent.into(), attrs)? {
+        return None;
+    }
+    let first = template.new_instance(scope)?;
+    if first.get_creation_context(scope)? != context || first.get_prototype(scope)? != parent {
+        return None;
+    }
+    let template = v8::Global::new(scope, template);
+    templates.0.borrow_mut().insert(key, template);
+    Some(first)
 }
 
-fn new_wrapper(
+pub fn new_canonical_wrapper(
+    class: &'static jsapi::JSClass,
+    proto: *mut jsapi::JSObject,
+    slots: [jsapi::JSVal; INLINE_SLOT_COUNT],
+) -> *mut jsapi::JSObject {
+    with_scope(|scope| {
+        let object = canonical_object(scope, proto)?;
+        Some(root_object(scope, object, proto, class, slots))
+    }).unwrap_or_else(|| new_dom_wrapper(class, proto, None, slots))
+}
+
+pub fn new_dom_wrapper(
     class: *const jsapi::JSClass,
     proto: *mut jsapi::JSObject,
     exception_message: Option<&str>,
+    slots: [jsapi::JSVal; INLINE_SLOT_COUNT],
 ) -> *mut jsapi::JSObject {
-    let obj = with_scope(|scope| {
+    with_scope(|scope| {
         let object = if let Some(message) = exception_message {
             let message = v8::String::new(scope, message).unwrap();
             let error = v8::Exception::error(scope, message).to_object(scope).unwrap();
@@ -983,16 +1182,8 @@ fn new_wrapper(
         if let Some(parent) = object_local(scope, proto) {
             let _ = object.set_prototype(scope, parent.into());
         }
-        let handle = root_object(scope, object, proto);
-        remember_object(object, handle);
-        handle
-    });
-    if !class.is_null() {
-        if let Ok(mut classes) = object_classes().lock() {
-            classes.insert(obj as usize, class as usize);
-        }
-    }
-    obj
+        root_object(scope, object, proto, class, slots)
+    })
 }
 
 pub fn get_realm_object_prototype() -> *mut jsapi::JSObject {
@@ -1024,9 +1215,8 @@ pub fn get_realm_error_prototype() -> *mut jsapi::JSObject {
 
 pub fn define_iterator_alias(prototype: *mut jsapi::JSObject, method: jsapi::JSVal, asynchronous: bool) -> bool {
     with_scope(|scope| {
-        let Some(object) = lookup_object(prototype) else { return false };
+        let Some(object) = object_local(scope, prototype) else { return false };
         let Some(value) = crate::bindings_bridge::jsval_to_v8(scope, method) else { return false };
-        let object = v8::Local::new(scope, object);
         let key = if asynchronous {
             v8::Symbol::get_async_iterator(scope)
         } else {
@@ -1152,6 +1342,24 @@ pub fn leave_realm(previous: Option<usize>) {
 /// so the page cannot see what it stores. Every other name is found on the
 /// page. Returns `None` when the script failed, with its exception pending.
 pub fn evaluate_in_host_world(page: *mut jsapi::JSObject, script: &str) -> Option<jsapi::JSVal> {
+    run_in_host_world(page, script, crate::bindings_bridge::v8_to_jsval)
+}
+
+pub fn evaluate_in_host_world_for_embedder<'a>(
+    page: *mut jsapi::JSObject,
+    script: &str,
+    rval: jsapi::MutableHandleValue<'a>,
+) -> Option<ScriptReply<'a>> {
+    run_in_host_world(page, script, |scope, value| {
+        ScriptReply::capture(scope, value, rval)
+    })
+}
+
+fn run_in_host_world<T>(
+    page: *mut jsapi::JSObject,
+    script: &str,
+    finish: impl FnOnce(&v8::PinScope, v8::Local<v8::Value>) -> T,
+) -> Option<T> {
     if !REALMS.with(|realms| realms.borrow().contains_key(&(page as usize))) {
         return None;
     }
@@ -1179,7 +1387,7 @@ pub fn evaluate_in_host_world(page: *mut jsapi::JSObject, script: &str) -> Optio
             }
             return None;
         };
-        Some(crate::bindings_bridge::v8_to_jsval(scope, value))
+        Some(finish(scope, value))
     })
 }
 
@@ -1337,6 +1545,7 @@ const ARRAY_METHODS: [&str; 4] = ["values", "keys", "entries", "forEach"];
 #[derive(Clone, Copy)]
 struct Realm {
     context: usize,
+    object_ctor: usize,
     object_proto: usize,
     function_proto: usize,
     error_proto: usize,
@@ -1412,7 +1621,7 @@ pub(crate) fn object_value<'s>(
     let window = resolve_window_proxy(handle);
     if window != handle {
         let current = scope.get_current_context();
-        let global = v8::Local::new(scope, lookup_object(window)?);
+        let global = object_local(scope, window)?;
         if global == current.global(scope) || global.get_creation_context(scope).is_some_and(|other| {
             other.get_security_token(scope) == current.get_security_token(scope)
         }) {
@@ -1713,9 +1922,6 @@ pub fn new_proxy_object(
     } else {
         js_new_object()
     };
-    if let Ok(mut classes) = object_classes().lock() {
-        classes.insert(obj as usize, &jsapi::ProxyClass as *const _ as usize);
-    }
     let extra = registered.or_else(|| last_proxy_handler_extra().lock().ok().and_then(|last| *last));
     if let Some(extra) = extra {
         if let Ok(mut extras) = proxy_object_extras().lock() {
@@ -1817,7 +2023,7 @@ fn realm_function<'s>(
 ) -> Option<v8::Local<'s, v8::Function>> {
     let global = current_global_object() as usize;
     let handle = REALMS.with_borrow(|realms| realms.get(&global).map(member))?;
-    v8::Local::try_from(v8::Local::new(scope, lookup_object(handle as *mut jsapi::JSObject)?)).ok()
+    object_local(scope, handle as *mut jsapi::JSObject)?.try_cast().ok()
 }
 
 pub(crate) fn realm_array_method<'s>(
@@ -2956,32 +3162,9 @@ pub fn set_pending_exception(val: jsapi::JSVal) {
 }
 
 pub fn get_object_class(obj: *mut jsapi::JSObject) -> *const jsapi::JSClass {
-    // Class registrations are immutable and registered handles never recycled.
-    // Keep alternating receivers hot without writing on hits or caching misses.
-    thread_local! {
-        static LAST_CLASS: std::cell::Cell<[(usize, usize); 2]> =
-            const { std::cell::Cell::new([(0, 0); 2]) };
-    }
-    if obj.is_null() {
-        return &jsapi::ProxyClass;
-    }
-    let key = obj as usize;
-    let [last, previous] = LAST_CLASS.get();
-    if last.0 == key {
-        return last.1 as *const jsapi::JSClass;
-    }
-    if previous.0 == key {
-        return previous.1 as *const jsapi::JSClass;
-    }
-    let class = object_classes()
-        .lock()
-        .ok()
-        .and_then(|classes| classes.get(&key).copied());
-    let Some(class) = class else {
-        return &jsapi::ProxyClass;
-    };
-    LAST_CLASS.set([(key, class), last]);
-    class as *const jsapi::JSClass
+    Identities::slot(obj).map_or(ptr::from_ref(&jsapi::ProxyClass), |slot| {
+        slot.load(Ordering::Acquire).cast_const()
+    })
 }
 
 /// The expando object of a DOM proxy, or undefined when it has none.
@@ -3055,7 +3238,7 @@ fn write_property_by_name(
     }
     let written = with_scope(|hs| {
         v8::tc_scope!(scope, hs);
-        let target = v8::Local::new(scope, lookup_object(obj)?);
+        let target = object_local(scope, obj)?;
         let key = v8::String::new(scope, name)?;
         let value = crate::bindings_bridge::jsval_to_v8(scope, val)?;
         let result = if let Some(flags) = attributes {
@@ -3214,10 +3397,9 @@ fn object_has(obj: *mut jsapi::JSObject, id: jsapi::jsid) -> bool {
         return false;
     }
     with_scope(|hs| {
-        let Some(target) = lookup_object(obj) else {
+        let Some(target) = object_local(hs, obj) else {
             return false;
         };
-        let target = v8::Local::new(hs, target);
         let Some(key) = property_key(hs, id) else {
             return false;
         };
@@ -3396,13 +3578,7 @@ pub fn define_property_by_id(
     _id: *const jsapi::jsid,
     _desc: *const jsapi::JSPropertySpec,
 ) -> bool {
-    with_scope(|hs| match lookup_object(obj) {
-        Some(g) => {
-            let _local = v8::Local::new(hs, g);
-            true // property definition skipped for now; bindings survive
-        },
-        None => false,
-    })
+    with_scope(|hs| object_local(hs, obj).is_some())
 }
 
 pub fn set_data_property_descriptor() {}
@@ -3545,7 +3721,7 @@ pub fn create_proxy_handler(
 }
 
 pub fn get_proxy_handler_extra(proxy: *mut jsapi::JSObject) -> *mut std::ffi::c_void {
-    // Like LAST_CLASS, cache only immutable registrations, never a miss.
+    // Cache only immutable registrations, never a miss.
     thread_local! {
         static LAST_PROXY: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
     }
@@ -3575,7 +3751,11 @@ pub fn get_reserved_slot(obj: *mut jsapi::JSObject, slot: u32) -> jsapi::JSVal {
             _ => {},
         }
     }
-    if let Some(value) = OBJECT_MAP.with_borrow(|map| map.get(&key)?.slots.get(slot as usize).copied()) {
+    // Every DOM wrapper reads the global's prototype table from an out-of-line slot.
+    let index = slot as usize;
+    if index < INLINE_SLOT_COUNT
+        && let Some(value) = OBJECT_MAP.with_borrow(|map| Some(map.get(&key)?.slots[index]))
+    {
         if slot == 0 {
             RECEIVER_SLOTS.set([Some((receiver, value)), RECEIVER_SLOTS.get()[0]]);
         }
@@ -3648,6 +3828,28 @@ pub struct BoundScript {
     realm: usize,
 }
 
+/// A top-level embedder reply needs an owned string, not a permanent JSString
+/// handle. Everything else stays in the caller's root across script cleanup.
+pub enum ScriptReply<'a> {
+    String(String),
+    Value(jsapi::HandleValue<'a>),
+}
+
+impl<'a> ScriptReply<'a> {
+    fn capture(
+        scope: &v8::PinScope,
+        value: v8::Local<v8::Value>,
+        mut rval: jsapi::MutableHandleValue<'a>,
+    ) -> Self {
+        if let Ok(text) = v8::Local::<v8::String>::try_from(value) {
+            Self::String(text.to_rust_string_lossy(scope))
+        } else {
+            rval.set(crate::bindings_bridge::v8_to_jsval(scope, value));
+            Self::Value(rval.into_handle())
+        }
+    }
+}
+
 pub fn store_source_text(source: &str) -> *const std::ffi::c_void {
     let id = next_handle();
     SOURCE_TEXTS.with(|m| {
@@ -3715,9 +3917,23 @@ impl BoundScript {
     }
 
     pub fn run(&self) -> Option<jsapi::JSVal> {
+        self.run_with(crate::bindings_bridge::v8_to_jsval)
+    }
+
+    pub fn run_for_embedder<'a>(
+        &self,
+        rval: jsapi::MutableHandleValue<'a>,
+    ) -> Option<ScriptReply<'a>> {
+        self.run_with(|scope, value| ScriptReply::capture(scope, value, rval))
+    }
+
+    fn run_with<T>(
+        &self,
+        finish: impl FnOnce(&v8::PinScope, v8::Local<v8::Value>) -> T,
+    ) -> Option<T> {
         let _realm = (CURRENT_REALM.with(|current| *current.borrow()) != Some(self.realm))
             .then(|| crate::realms::AutoRealm::new((), self.realm as *mut jsapi::JSObject));
-        run_script(|scope| Some(v8::Local::new(scope, &self.script)))
+        run_script(|scope| Some(v8::Local::new(scope, &self.script)), finish)
     }
 }
 
@@ -3903,15 +4119,19 @@ pub fn evaluate_script(script: &str) -> bool {
 }
 
 pub fn evaluate_script_value(script: &str) -> Option<jsapi::JSVal> {
-    run_script(|scope| {
-        let source = v8::String::new(scope, script)?;
-        v8::Script::compile(scope, source, None)
-    })
+    run_script(
+        |scope| {
+            let source = v8::String::new(scope, script)?;
+            v8::Script::compile(scope, source, None)
+        },
+        crate::bindings_bridge::v8_to_jsval,
+    )
 }
 
-fn run_script(
+fn run_script<T>(
     prepare: impl for<'s> FnOnce(&v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Script>>,
-) -> Option<jsapi::JSVal> {
+    finish: impl FnOnce(&v8::PinScope, v8::Local<v8::Value>) -> T,
+) -> Option<T> {
     with_scope(|hs| {
         v8::tc_scope!(scope, hs);
         let run = prepare(scope).and_then(|script| script.run(scope));
@@ -3923,7 +4143,7 @@ fn run_script(
             }
             return None;
         };
-        Some(crate::bindings_bridge::v8_to_jsval(scope, value))
+        Some(finish(scope, value))
     })
 }
 
@@ -4271,6 +4491,99 @@ mod tests {
     };
 
     #[test]
+    fn canonical_instances_do_not_consult_a_modified_prototype_constructor() {
+        static NODE: jsapi::JSClass = jsapi::JSClass {
+            flags: jsapi::JSCLASS_IS_DOMJSCLASS,
+            ..GLOBAL_CLASS
+        };
+        for _ in 0..2 {
+            let page = create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+            let prototype = js_new_object();
+            define_interface(page, c"example", prototype);
+            assert_eq!(evaluate_to_string(
+                "globalThis.reads = 0; Object.defineProperty(example, 'constructor', { get() { ++reads; throw 1 } }); 'ok'"
+            ).as_deref(), Some("ok"));
+            for i in 0..3 {
+                let slot = jsapi::JSVal::from_int32(i);
+                let handle = new_canonical_wrapper(&NODE, prototype, [slot, jsapi::JSVal::undefined()]);
+                assert_eq!(get_reserved_slot(handle, 0), slot);
+                assert_eq!(get_non_ccw_object_global(handle), page);
+                define_interface(page, c"item", handle);
+                assert_eq!(evaluate_to_string(
+                    "if (Object.getPrototypeOf(item) !== example || 'own' in item || reads) throw 1; item.own = 1; 'ok'"
+                ).as_deref(), Some("ok"));
+                collect_garbage();
+            }
+        }
+    }
+
+    #[test]
+    fn native_nodes_keep_identity_when_first_seen_from_another_realm() {
+        static NODE_CLASS: jsapi::JSClass = jsapi::JSClass {
+            name: ptr::null(), flags: jsapi::JSCLASS_IS_DOMJSCLASS,
+            cOps: ptr::null(), spec: ptr::null(), ext: ptr::null(), oOps: ptr::null(),
+        };
+        let page = create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let prototype = js_new_object();
+        let slots = [jsapi::JSVal::from_uint32(37), jsapi::JSVal::from_private(ptr::null())];
+        let node = new_native_node(&NODE_CLASS, prototype, slots);
+        assert_eq!(get_reserved_slot(node, 1), slots[1]);
+        assert_eq!(get_prototype(node), prototype);
+        assert_eq!(get_non_ccw_object_global(node), page);
+        assert!(ptr::eq(get_object_class(node), &NODE_CLASS));
+        collect_garbage();
+        assert_eq!(evaluate_to_string("Object = () => { throw 1 }; 'changed'").as_deref(), Some("changed"));
+        let second = create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        assert_ne!(page, second);
+        thread_local! {
+            static QUEUED_READ: std::cell::Cell<Option<v8::Global<v8::Object>>> =
+                const { std::cell::Cell::new(None) };
+        }
+        fn read_node(
+            scope: &mut v8::PinScope,
+            args: v8::FunctionCallbackArguments,
+            _: v8::ReturnValue,
+        ) {
+            let Ok(data) = v8::Local::<v8::External>::try_from(args.data()) else { return };
+            if let Some(wrapper) = object_local(scope, data.value().cast()) {
+                QUEUED_READ.set(Some(v8::Global::new(scope, wrapper)));
+            }
+        }
+        with_scope(|scope| {
+            assert_eq!(scope.get_microtasks_policy(), v8::MicrotasksPolicy::Auto);
+            let data = v8::External::new(scope, node.cast());
+            let job = v8::Function::builder(read_node).data(data.into()).build(scope).unwrap();
+            scope.enqueue_microtask(job);
+            let object = object_local(scope, node).unwrap();
+            let early = QUEUED_READ.take();
+            let reentered = early.is_some();
+            scope.perform_microtask_checkpoint();
+            let queued = early.or_else(|| QUEUED_READ.take()).expect("queued lookup did not run");
+            let seen = v8::Local::new(scope, &queued);
+            assert_eq!(
+                (seen == object, object_handle(seen) == Some(node)),
+                (true, true),
+                "identity and reverse lookup after queued read; reentered={reentered}",
+            );
+            let parent = object_local(scope, prototype).unwrap();
+            assert_ne!(object.get_creation_context(scope).unwrap(), scope.get_current_context());
+            assert_eq!(object.get_creation_context(scope), parent.get_creation_context(scope));
+            assert_eq!(object.get_prototype(scope).unwrap(), parent);
+            assert_eq!(object_handle(object), Some(node));
+            let value = v8::Integer::new(scope, 23);
+            assert_eq!(object.set_index(scope, 0, value.into()), Some(true));
+        });
+        collect_garbage();
+        enter_realm(page);
+        with_scope(|scope| {
+            let object = object_local(scope, node).unwrap();
+            assert_eq!(object.get_index(scope, 0).unwrap().int32_value(scope), Some(23));
+            assert_eq!(object_handle(object), Some(node));
+        });
+        assert_eq!(get_reserved_slot(node, 0), jsapi::JSVal::from_uint32(37));
+    }
+
+    #[test]
     fn explicit_gc_runs_v8_callbacks_and_preserves_rooted_objects() {
         thread_local! {
             static PHASES: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, true)) };
@@ -4533,7 +4846,9 @@ mod tests {
             evaluate_script_value("({date: new Date(42), data: new Uint8Array([9])})").unwrap();
         let bytes =
             structured_clone::write(original, &[], &mut Plain, &mut Destination::Stored).unwrap();
-        let roots = || OBJECT_MAP.with_borrow(|map| map.len());
+        let roots = || OBJECT_MAP.with_borrow(|map| {
+            map.pages.values().map(Vec::len).sum::<usize>() + map.temporary.len()
+        });
         let before = roots();
         let snapshot = || {
             let mut value = structured_clone::StoredSnapshot::default();
@@ -4882,8 +5197,21 @@ mod tests {
     #[test]
     fn binding_descriptor_and_native_callee_agree_in_each_realm() {
         // Leaving vp[0] alone returns the actual callee to the script.
-        unsafe extern "C" fn identity(_: *mut jsapi::JSContext, _: u32, _: *mut jsapi::JSVal) -> bool {
-            true
+        unsafe extern "C" fn identity(cx: *mut jsapi::JSContext, argc: u32, vp: *mut jsapi::JSVal) -> bool {
+            let args = unsafe { jsapi::CallArgs::from_vp(vp, argc) };
+            let global = function_global(args.callee().get().to_object());
+            if global != current_global_object() {
+                return false;
+            }
+            if argc != 0 {
+                let other = args.get(0).get();
+                let mut result = jsapi::JSVal::undefined();
+                if !call_function(cx, jsapi::JSVal::undefined(), other,
+                    jsapi::HandleValueArray::empty(), &raw mut result) || result != other {
+                    return false;
+                }
+            }
+            global == current_global_object()
         }
         let method = jsapi::JSFunctionSpec {
             name: jsapi::JSPropertySpec_Name { string_: c"identity".as_ptr() },
@@ -4903,12 +5231,19 @@ mod tests {
             assert!(get_property_descriptor_by_jsid(holder, id, &mut desc, &mut missing));
             assert!(!missing);
             assert_ne!(desc.value().to_object(), previous);
-            previous = desc.value().to_object();
             assert!(set_property(global, "saved", desc.value()));
             assert!(set_property(global, "holder", jsapi::JSVal::from_object(holder)));
             assert_eq!(evaluate_to_string("saved === holder.identity && saved.length === 1 &&
                 holder.identity() === saved && delete holder.identity && saved() === saved")
                 .as_deref(), Some("true"));
+            if !previous.is_null() {
+                assert!(set_property(global, "other", jsapi::JSVal::from_object(previous)));
+                collect_garbage();
+                assert_eq!(evaluate_to_string("saved(other) === saved && other() === other &&
+                    other(saved) === other && saved() === saved").as_deref(), Some("true"));
+                assert_eq!(current_global_object(), global);
+            }
+            previous = desc.value().to_object();
             assert!(get_property_descriptor_by_jsid(holder, id, &mut desc, &mut missing));
             assert!(missing);
         }
@@ -4971,6 +5306,37 @@ mod tests {
         let object = js_new_object_with_proto(std::ptr::null(), proto);
 
         assert_eq!(get_non_ccw_object_global(object), global);
+    }
+
+    #[test]
+    fn layout_can_read_classes_without_the_script_threads_v8_roots() {
+        let handles = std::thread::spawn(|| {
+            create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+            let mut handles = Vec::new();
+            for i in 0..2049 {
+                let object = if i % 3 == 0 {
+                    js_new_object()
+                } else {
+                    js_new_object_with_class(&GLOBAL_CLASS)
+                };
+                set_reserved_slot(object, 0, jsapi::JSVal::from_int32(i));
+                handles.push(object.addr());
+            }
+            collect_garbage();
+            for (i, &address) in handles.iter().enumerate().rev() {
+                let handle = address as *mut jsapi::JSObject;
+                assert_eq!(get_reserved_slot(handle, 0).to_int32(), i as i32);
+            }
+            handles
+        })
+        .join()
+        .unwrap();
+        for (i, &address) in handles.iter().enumerate() {
+            let class = if i % 3 == 0 { &jsapi::ProxyClass } else { &GLOBAL_CLASS };
+            assert!(ptr::eq(get_object_class(address as *mut _), class));
+            assert!(ptr::eq(get_object_class((address + 1) as *mut _), &jsapi::ProxyClass));
+        }
+        assert!(ptr::eq(get_object_class(ptr::null_mut()), &jsapi::ProxyClass));
     }
 
     #[test]
