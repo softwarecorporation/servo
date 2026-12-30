@@ -102,6 +102,7 @@ use crate::dom::html::htmllinkelement::HTMLLinkElement;
 use crate::dom::html::htmloptionelement::HTMLOptionElement;
 use crate::dom::html::htmlslotelement::{HTMLSlotElement, Slottable};
 use crate::dom::html::htmltitleelement::HTMLTitleElement;
+use crate::dom::html::input_element::HTMLInputElement;
 use crate::dom::iterators::{
     ShadowIncluding, UnrootedFollowingNodeIterator, UnrootedPrecedingNodeIterator,
 };
@@ -3719,9 +3720,17 @@ impl Node {
         self.collect_text_contents(true)
     }
 
+    /// Script can append light children to an input even without a UA shadow
+    /// tree. A selection crossing nested inputs must skip the outermost one.
+    pub(crate) fn outermost_input(&self) -> Option<&Node> {
+        std::iter::successors(Some(self), |node| node.parent_node.if_is_some(|p| p))
+            .filter(|node| node.is::<HTMLInputElement>())
+            .last()
+    }
+
     /// The range handles partial strings and keeps both endpoints rooted. Like
     /// collect_text_contents, this walk must not run script or mutate the tree.
-    pub(crate) fn append_contained_text(
+    pub(crate) fn append_contained_text<const FOR_SELECTION: bool>(
         &self,
         start_offset: u32,
         end: &Node,
@@ -3758,8 +3767,12 @@ impl Node {
             }
         }
 
-        let mut next = after(self, start_offset);
-        let stop = if end.is::<Text>() {
+        let mut next = if FOR_SELECTION && self.is::<HTMLInputElement>() {
+            past_subtree(self)
+        } else {
+            after(self, start_offset)
+        };
+        let stop = if end.is::<Text>() || (FOR_SELECTION && end.is::<HTMLInputElement>()) {
             Some(end)
         } else if self == end &&
             end_offset - start_offset < end.children_count().saturating_sub(end_offset)
@@ -3776,6 +3789,10 @@ impl Node {
         while let Some(node) = next {
             if Some(node) == stop {
                 break;
+            }
+            if FOR_SELECTION && node.is::<HTMLInputElement>() {
+                next = past_subtree(node);
+                continue;
             }
             if let Some(text) = node.downcast::<Text>() && include(node) {
                 text.upcast::<CharacterData>().append_to(buffer);
