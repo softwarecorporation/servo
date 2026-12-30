@@ -254,7 +254,15 @@ impl LayoutBoxBase {
 
         let cache = &**cache;
         if cache.resolved_block_size != resolved_block_size {
-            return None;
+            // A size that only restates the measured content height moves nothing inside,
+            // unless a positioned descendant was placed against the earlier size.
+            let content = cache.result.content_block_size;
+            let confirms = |size: Option<Au>| size.is_none_or(|size| size == content);
+            if !cache.positioning_context.is_empty()
+                || !(confirms(cache.resolved_block_size) && confirms(resolved_block_size))
+            {
+                return None;
+            }
         }
         if cache.containing_block_for_children_size.inline !=
             containing_block_for_children.size.inline
