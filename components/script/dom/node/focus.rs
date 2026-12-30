@@ -287,7 +287,7 @@ impl Node {
     /// that match the specification. That is why the arguments to this method do not match the
     /// specification yet.
     ///
-    /// Return `true` if anything was focused or `false` otherwise.
+    /// Return `false` for a rejected request or a repeat of the currently focused node.
     pub(crate) fn run_the_focusing_steps(
         &self,
         cx: &mut JSContext,
@@ -336,11 +336,7 @@ impl Node {
         // > 6.1. Let new chain be the focus chain of new focus target.
         // > 6.2. Run the focus update steps with old chain, new chain, and new focus target
         // >      respectively.
-        //
-        // TODO: Handle all of these steps by converting the focus transaction code to follow
-        // the HTML focus specification.
-        document.focus_handler().focus(cx, focusable_area);
-        true
+        document.focus_handler().focus(cx, focusable_area)
     }
 
     /// If this node is a focus navigation scope owner, return the corresponding

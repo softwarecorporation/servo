@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Repeated focus() on an already focused element does not scroll</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/interaction.html#dom-focus">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  #scroller { width: 200px; height: 100px; overflow: auto; overflow-anchor: none; }
+  #spacer { height: 1000px; }
+  #target { display: block; }
+</style>
+<div id="scroller">
+  <div id="spacer"></div>
+  <input id="target" value="target">
+</div>
+<script>
+const twoFrames = () => new Promise(resolve =>
+  requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+promise_test(async (t) => {
+  const scroller = document.getElementById('scroller');
+  const target = document.getElementById('target');
+
+  scroller.scrollTop = 0;
+  target.focus();
+  await twoFrames();
+  assert_equals(document.activeElement, target, 'initial focus');
+  assert_greater_than(scroller.scrollTop, 0, 'initial focus() scrolls target into view');
+
+  scroller.scrollTop = 20;
+  await twoFrames();
+  assert_equals(scroller.scrollTop, 20, 'scroller stays at 20 before the repeated focus');
+
+  let focusEvents = 0;
+  target.addEventListener('focus', () => ++focusEvents);
+
+  target.focus();
+  assert_equals(scroller.scrollTop, 20, 'repeated focus() does not scroll synchronously');
+  await twoFrames();
+  assert_equals(scroller.scrollTop, 20, 'repeated focus() does not scroll after frames');
+  assert_equals(document.activeElement, target, 'target remains focused');
+  assert_equals(focusEvents, 0, 'repeated focus() fires no focus event');
+}, 'Repeated focus() on an already focused element does not scroll it into view');
+</script>

@@ -270,10 +270,22 @@ impl DocumentFocusHandler {
 
     /// Reassign the focus context to the element that last requested focus during this
     /// transaction, or the document if no elements requested it.
-    pub(crate) fn focus(&self, cx: &mut JSContext, new_focus_target: FocusableArea) {
-        let old_focus_chain = self.current_focus_chain();
-        let new_focus_chain = new_focus_target.focus_chain();
-        self.focus_update_steps(cx, new_focus_chain, old_focus_chain, &new_focus_target);
+    /// Return false only for a node that already had focus all the way to the top level.
+    pub(crate) fn focus(&self, cx: &mut JSContext, new_focus_target: FocusableArea) -> bool {
+        // Identical chains fire no events. Still advertise the sequence below so that
+        // an older focus notification cannot overwrite this request.
+        let mut repeated = self.has_focus() &&
+            *self.focused_area() == new_focus_target &&
+            matches!(&new_focus_target, FocusableArea::Node { node, .. }
+                if node.is_connected() && node.owner_doc() == self.window.Document());
+        if !repeated {
+            self.focus_update_steps(
+                cx,
+                new_focus_target.focus_chain(),
+                self.current_focus_chain(),
+                &new_focus_target,
+            );
+        }
 
         // Advertise the change in the focus chain.
         // <https://html.spec.whatwg.org/multipage/#focus-chain>
@@ -301,7 +313,7 @@ impl DocumentFocusHandler {
             FocusableArea::IFrameViewport { iframe_element, .. } => {
                 // A focus handler may have redirected focus or removed the frame.
                 if self.focused_area().element() != Some(iframe_element.upcast::<Element>()) {
-                    return;
+                    return true;
                 }
                 iframe_element.browsing_context_id()
             },
@@ -313,6 +325,7 @@ impl DocumentFocusHandler {
         // Advance only the uninterrupted, still-current part of the local chain.
         let mut local_ancestors = Vec::new();
         let mut child = self.window.Document();
+        repeated = repeated && child.is_fully_active();
         while let Some(proxy) = child.window().undiscarded_window_proxy() &&
             let Some(frame) = proxy.frame_element() &&
             let Some(iframe) = frame.downcast::<HTMLIFrameElement>() &&
@@ -323,6 +336,13 @@ impl DocumentFocusHandler {
             if !handler.has_focus() || handler.focused_area().element() != Some(frame) {
                 break;
             }
+            repeated = repeated &&
+                parent.is_fully_active() &&
+                frame.upcast::<Node>().is_connected() &&
+                matches!(
+                    *handler.focused_area(),
+                    FocusableArea::IFrameViewport { .. }
+                );
             local_ancestors.push((parent.pipeline_id(), handler.increment_fetch_focus_sequence()));
             child = parent;
         }
@@ -339,6 +359,11 @@ impl DocumentFocusHandler {
                 local_ancestors,
             ),
         );
+
+        // A remote or interrupted chain cannot establish top-level focus.
+        !repeated ||
+            !child.window().is_top_level() ||
+            child.window().undiscarded_window_proxy().is_none()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#focus-update-steps>
