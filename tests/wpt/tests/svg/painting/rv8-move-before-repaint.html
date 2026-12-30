@@ -1,0 +1,34 @@
+<!doctype html>
+<html class="reftest-wait">
+<meta charset="utf-8">
+<title>Atomic moves repaint the old and new enclosing SVGs</title>
+<link rel="match" href="/css/reference/ref-filled-green-100px-square-only.html">
+<style>svg { display: block }</style>
+<p>Test passes if there is a filled green square.</p>
+<svg width="100" height="20">
+  <g id="layers">
+    <rect id="green" width="100" height="20" fill="green" />
+    <rect width="100" height="20" fill="red" />
+  </g>
+</svg>
+<svg width="100" height="40" fill="red">
+  <rect width="100" height="40" fill="green" />
+  <rect id="tile" width="100" height="40" />
+</svg>
+<svg id="destination" width="100" height="40" fill="green">
+  <rect width="100" height="40" fill="red" />
+</svg>
+<script src="/common/reftest-wait.js"></script>
+<script src="/common/rendering-utils.js"></script>
+<script>
+  addEventListener("load", async () => {
+    await waitForAtLeastOneFrame();
+    // Change paint order inside a group, then move a tile between two roots.
+    // The tile inherits its fill, so all three strips must turn green.
+    document.getElementById("layers").moveBefore(document.getElementById("green"), null);
+    document.getElementById("destination").moveBefore(document.getElementById("tile"), null);
+    await waitForAtLeastOneFrame();
+    takeScreenshot();
+  });
+</script>
+</html>
