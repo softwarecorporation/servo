@@ -15,7 +15,7 @@ use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
-use crate::dom::characterdata::CharacterData;
+use crate::dom::characterdata::{CharacterData, TextBuffer};
 use crate::dom::document::Document;
 use crate::dom::html::htmlslotelement::{HTMLSlotElement, Slottable};
 use crate::dom::node::Node;
@@ -81,10 +81,19 @@ impl TextMethods<crate::DomTypeHolder> for Text {
         }
         // Step 3.
         let count = length - offset;
+        let node = self.upcast::<Node>();
+        // Only a parentless split can combine steps 4–5 and 8. Insertion
+        // can run script and invalidate a previously resolved byte offset.
+        // ASCII already has direct byte offsets in SubstringData and ReplaceData.
+        if !node.has_parent() &&
+            cdata.data().len() != length as usize &&
+            cdata.unpaired_units().is_none()
+        {
+            return Ok(cdata.split_detached_utf8(cx, offset, count));
+        }
         // Step 4.
         let new_data = cdata.SubstringData(offset, count).unwrap();
         // Step 5.
-        let node = self.upcast::<Node>();
         let owner_doc = node.owner_doc();
         let new_node = owner_doc.CreateTextNode(cx, new_data);
         // Step 6.
@@ -95,10 +104,25 @@ impl TextMethods<crate::DomTypeHolder> for Text {
                 .InsertBefore(cx, new_node.upcast(), node.GetNextSibling().as_deref())
                 .unwrap();
             // Steps 7.2-3.
-            node.ranges()
-                .move_to_following_text_sibling_above(node, offset, new_node.upcast());
+            if !node.ranges_is_empty() {
+                node.ranges()
+                    .move_to_following_text_sibling_above(node, offset, new_node.upcast());
+            }
             // Steps 7.4-5.
-            parent.ranges().increment_at(parent, node.index() + 1);
+            if !parent.ranges_is_empty() {
+                // Insertion can run script. Only use the count if the source
+                // still has exactly one following sibling in this parent.
+                let split_index = if parent.is_parent_of(node)
+                    && node
+                        .GetNextSibling()
+                        .is_some_and(|next| next.GetNextSibling().is_none())
+                {
+                    parent.children_count() - 1
+                } else {
+                    node.index() + 1
+                };
+                parent.ranges().increment_at(parent, split_index);
+            }
         }
         // Step 8.
         cdata.DeleteData(cx, offset, count).unwrap();
@@ -117,12 +141,12 @@ impl TextMethods<crate::DomTypeHolder> for Text {
         let nodes = first
             .inclusively_following_siblings_unrooted(cx.no_gc())
             .take_while(|node| node.is::<Text>());
-        let mut text = String::new();
+        let mut text = TextBuffer::default();
         for ref node in nodes {
             let cdata = node.downcast::<CharacterData>().unwrap();
-            text.push_str(&cdata.data());
+            cdata.append_to(&mut text);
         }
-        DOMString::from(text)
+        text.into_dom_string()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-slotable-assignedslot>

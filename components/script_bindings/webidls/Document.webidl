@@ -81,6 +81,7 @@ enum DocumentReadyState { "loading", "interactive", "complete" };
 enum DocumentVisibilityState { "visible", "hidden" };
 
 dictionary ElementCreationOptions {
+  CustomElementRegistry? customElementRegistry;
   DOMString is;
 };
 
@@ -109,8 +110,8 @@ partial /*sealed*/ interface Document {
   getter NamedPropertyValue (DOMString name);
   [CEReactions]
            attribute DOMString title;
-  // [CEReactions]
-  //       attribute DOMString dir;
+  [CEReactions]
+           attribute DOMString dir;
   [CEReactions, SetterThrows]
            attribute HTMLElement? body;
   readonly attribute HTMLHeadElement? head;
@@ -127,7 +128,7 @@ partial /*sealed*/ interface Document {
   [SameObject]
   readonly attribute HTMLCollection scripts;
   NodeList getElementsByName(DOMString elementName);
-  readonly attribute HTMLScriptElement? currentScript;
+  readonly attribute (HTMLScriptElement or SVGScriptElement)? currentScript;
 
   // dynamic markup insertion
   [CEReactions, Throws]
@@ -144,8 +145,8 @@ partial /*sealed*/ interface Document {
   // user interaction
   readonly attribute Window?/*Proxy?*/ defaultView;
   boolean hasFocus();
-  // [CEReactions]
-  // attribute DOMString designMode;
+  [CEReactions]
+  attribute DOMString designMode;
   [CEReactions, Throws, Pref="dom_exec_command_enabled"]
   boolean execCommand(DOMString commandId, optional boolean showUI = false, optional (TrustedHTML or DOMString) value = "");
   [Pref="dom_exec_command_enabled"] boolean queryCommandEnabled(DOMString commandId);
@@ -158,6 +159,7 @@ partial /*sealed*/ interface Document {
 
   // special event handler IDL attributes that only apply to Document objects
   [LegacyLenientThis] attribute EventHandler onreadystatechange;
+  attribute EventHandler onvisibilitychange;
 
   // also has obsolete members
 };
@@ -168,17 +170,9 @@ partial interface Document {
   [CEReactions]
   attribute [LegacyNullToEmptyString] DOMString fgColor;
 
-  // https://github.com/servo/servo/issues/8715
-  // [CEReactions, LegacyNullToEmptyString]
-  // attribute DOMString linkColor;
-
-  // https://github.com/servo/servo/issues/8716
-  // [CEReactions, LegacyNullToEmptyString]
-  // attribute DOMString vlinkColor;
-
-  // https://github.com/servo/servo/issues/8717
-  // [CEReactions, LegacyNullToEmptyString]
-  // attribute DOMString alinkColor;
+  [CEReactions] attribute [LegacyNullToEmptyString] DOMString linkColor;
+  [CEReactions] attribute [LegacyNullToEmptyString] DOMString vlinkColor;
+  [CEReactions] attribute [LegacyNullToEmptyString] DOMString alinkColor;
 
   [CEReactions]
   attribute [LegacyNullToEmptyString] DOMString bgColor;
@@ -193,14 +187,14 @@ partial interface Document {
   undefined captureEvents();
   undefined releaseEvents();
 
-  // Tracking issue for document.all: https://github.com/servo/servo/issues/7396
-  // readonly attribute HTMLAllCollection all;
+  [SameObject]
+  readonly attribute HTMLAllCollection all;
 };
 
 // https://fullscreen.spec.whatwg.org/#api
 partial interface Document {
   [LegacyLenientSetter] readonly attribute boolean fullscreenEnabled;
-  [LegacyLenientSetter] readonly attribute boolean fullscreen; // historical
+  [LegacyLenientSetter, Unscopable] readonly attribute boolean fullscreen; // historical
 
   Promise<undefined> exitFullscreen();
 
@@ -212,13 +206,14 @@ Document includes DocumentOrShadowRoot;
 
 // https://drafts.csswg.org/cssom-view/#extensions-to-the-document-interface
 partial interface Document {
-  // CaretPosition? caretPositionFromPoint(double x, double y, optional CaretPositionFromPointOptions options = {});
+  CaretPosition? caretPositionFromPoint(double x, double y, optional CaretPositionFromPointOptions options = {});
+  Range? caretRangeFromPoint(optional double x = 0, optional double y = 0);
   readonly attribute Element? scrollingElement;
 };
 
-// dictionary CaretPositionFromPointOptions {
-//   sequence<ShadowRoot> shadowRoots = [];
-// };
+dictionary CaretPositionFromPointOptions {
+  sequence<ShadowRoot> shadowRoots = [];
+};
 
 // https://w3c.github.io/selection-api/#dom-document
 partial interface Document {

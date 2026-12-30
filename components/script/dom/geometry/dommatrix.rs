@@ -125,13 +125,8 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
         global: &GlobalScope,
         array: CustomAutoRooterGuard<Float32Array>,
     ) -> Fallible<DomRoot<DOMMatrix>> {
-        let vec: Vec<f64> = array.to_vec().iter().map(|&x| x as f64).collect();
-        DOMMatrix::Constructor(
-            cx,
-            global,
-            None,
-            Some(StringOrUnrestrictedDoubleSequence::UnrestrictedDoubleSequence(vec)),
-        )
+        entries_to_matrix(array.as_slice())
+            .map(|(is2D, matrix)| Self::new(global, is2D, matrix, cx))
     }
 
     /// <https://drafts.fxtf.org/geometry-1/#dom-dommatrix-fromfloat64array>
@@ -140,13 +135,8 @@ impl DOMMatrixMethods<crate::DomTypeHolder> for DOMMatrix {
         global: &GlobalScope,
         array: CustomAutoRooterGuard<Float64Array>,
     ) -> Fallible<DomRoot<DOMMatrix>> {
-        let vec: Vec<f64> = array.to_vec();
-        DOMMatrix::Constructor(
-            cx,
-            global,
-            None,
-            Some(StringOrUnrestrictedDoubleSequence::UnrestrictedDoubleSequence(vec)),
-        )
+        entries_to_matrix(array.as_slice())
+            .map(|(is2D, matrix)| Self::new(global, is2D, matrix, cx))
     }
 
     /// <https://drafts.fxtf.org/geometry-1/#dom-dommatrixreadonly-m11>

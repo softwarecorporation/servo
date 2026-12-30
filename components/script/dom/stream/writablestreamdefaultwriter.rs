@@ -10,23 +10,30 @@ use js::context::JSContext;
 use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject as SafeHandleObject, HandleValue as SafeHandleValue};
+use js::v8_glue::promises::StreamResolver;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx};
 
 use crate::dom::bindings::codegen::Bindings::WritableStreamDefaultWriterBinding::WritableStreamDefaultWriterMethods;
 use crate::dom::bindings::error::{Error, ErrorToJsval};
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
 use crate::dom::stream::writablestream::WritableStream;
+
+#[derive(JSTraceable, MallocSizeOf)]
+enum Readiness {
+    Pending(Dom<GlobalScope>),
+    Fulfilled(Dom<GlobalScope>),
+    Materialized(#[conditional_malloc_size_of] Rc<Promise>),
+}
 
 /// <https://streams.spec.whatwg.org/#writablestreamdefaultwriter>
 #[dom_struct]
 pub struct WritableStreamDefaultWriter {
     reflector_: Reflector,
 
-    #[conditional_malloc_size_of]
-    ready_promise: RefCell<Rc<Promise>>,
+    ready_promise: RefCell<Readiness>,
 
     /// <https://streams.spec.whatwg.org/#writablestreamdefaultwriter-closedpromise>
     #[conditional_malloc_size_of]
@@ -44,7 +51,7 @@ impl WritableStreamDefaultWriter {
             reflector_: Reflector::new(),
             stream: Default::default(),
             closed_promise: RefCell::new(Promise::new_in_realm(cx)),
-            ready_promise: RefCell::new(Promise::new_in_realm(cx)),
+            ready_promise: RefCell::new(Readiness::Materialized(Promise::new_in_realm(cx))),
         }
     }
 
@@ -87,7 +94,7 @@ impl WritableStreamDefaultWriter {
             } else {
                 // Otherwise, set writer.[[readyPromise]] to a promise resolved with undefined.
                 // Note: new promise created in `new_inherited`.
-                self.ready_promise.borrow().resolve_native(cx, &());
+                self.resolve_ready_promise_with_undefined(cx);
             }
 
             // Set writer.[[closedPromise]] to a new promise.
@@ -103,7 +110,7 @@ impl WritableStreamDefaultWriter {
             // Set writer.[[readyPromise]] to a promise rejected with stream.[[storedError]].
             // Set writer.[[readyPromise]].[[PromiseIsHandled]] to true.
             // Note: new promise created in `new_inherited`.
-            let ready_promise = self.ready_promise.borrow();
+            let ready_promise = self.Ready(cx);
             ready_promise.reject_native(cx, &error.handle());
             ready_promise.set_promise_is_handled(cx);
 
@@ -116,7 +123,7 @@ impl WritableStreamDefaultWriter {
         if stream.is_closed() {
             // Set writer.[[readyPromise]] to a promise resolved with undefined.
             // Note: new promise created in `new_inherited`.
-            self.ready_promise.borrow().resolve_native(cx, &());
+            self.resolve_ready_promise_with_undefined(cx);
 
             // Set writer.[[closedPromise]] to a promise resolved with undefined.
             // Note: new promise created in `new_inherited`.
@@ -135,7 +142,7 @@ impl WritableStreamDefaultWriter {
         // Set writer.[[readyPromise]] to a promise rejected with stream.[[storedError]].
         // Set writer.[[readyPromise]].[[PromiseIsHandled]] to true.
         // Note: new promise created in `new_inherited`.
-        let ready_promise = self.ready_promise.borrow();
+        let ready_promise = self.Ready(cx);
         ready_promise.reject_native(cx, &error.handle());
         ready_promise.set_promise_is_handled(cx);
 
@@ -161,12 +168,25 @@ impl WritableStreamDefaultWriter {
         self.closed_promise.borrow().set_promise_is_handled(cx);
     }
 
-    pub(crate) fn set_ready_promise(&self, promise: Rc<Promise>) {
-        *self.ready_promise.borrow_mut() = promise;
+    pub(crate) fn reset_ready_promise(&self, global: &GlobalScope) {
+        // A new backpressure cycle must have a fresh identity even if nobody
+        // reads ready until after the queue drains.
+        *self.ready_promise.borrow_mut() = Readiness::Pending(Dom::from_ref(global));
     }
 
     pub(crate) fn resolve_ready_promise_with_undefined(&self, cx: &mut JSContext) {
-        self.ready_promise.borrow().resolve_native(cx, &());
+        let promise = {
+            let mut ready = self.ready_promise.borrow_mut();
+            match &*ready {
+                Readiness::Pending(global) => {
+                    *ready = Readiness::Fulfilled(global.clone());
+                    return;
+                },
+                Readiness::Fulfilled(_) => return,
+                Readiness::Materialized(promise) => promise.clone(),
+            }
+        };
+        promise.resolve_native(cx, &());
     }
 
     pub(crate) fn resolve_closed_promise_with_undefined(&self, cx: &mut JSContext) {
@@ -180,7 +200,7 @@ impl WritableStreamDefaultWriter {
         global: &GlobalScope,
         error: SafeHandleValue,
     ) {
-        let ready_promise = self.ready_promise.borrow().clone();
+        let ready_promise = self.Ready(cx);
 
         // If writer.[[readyPromise]].[[PromiseState]] is "pending",
         if ready_promise.is_pending() {
@@ -195,7 +215,7 @@ impl WritableStreamDefaultWriter {
 
             // Set writer.[[readyPromise]].[[PromiseIsHandled]] to true.
             promise.set_promise_is_handled(cx);
-            *self.ready_promise.borrow_mut() = promise;
+            *self.ready_promise.borrow_mut() = Readiness::Materialized(promise);
         }
     }
 
@@ -260,7 +280,7 @@ impl WritableStreamDefaultWriter {
         cx: &mut JSContext,
         global: &GlobalScope,
         chunk: SafeHandleValue,
-    ) -> Rc<Promise> {
+    ) -> Result<Rc<StreamResolver>, Rc<Promise>> {
         // Let stream be writer.[[stream]].
         let Some(stream) = self.stream.get() else {
             // Assert: stream is not undefined.
@@ -288,7 +308,7 @@ impl WritableStreamDefaultWriter {
                 cx,
                 Error::Type(c"Stream is not equal to writer stream".to_owned()),
             );
-            return promise;
+            return Err(promise);
         }
 
         // Let state be stream.[[state]].
@@ -299,7 +319,7 @@ impl WritableStreamDefaultWriter {
             stream.get_stored_error(error.handle_mut());
             let promise = Promise::new(cx, global);
             promise.reject_native(cx, &error.handle());
-            return promise;
+            return Err(promise);
         }
 
         // If ! WritableStreamCloseQueuedOrInFlight(stream) is true
@@ -312,7 +332,7 @@ impl WritableStreamDefaultWriter {
                 cx,
                 Error::Type(c"Stream has been closed, or has close queued or in-flight".to_owned()),
             );
-            return promise;
+            return Err(promise);
         }
 
         // If state is "erroring",
@@ -322,20 +342,18 @@ impl WritableStreamDefaultWriter {
             stream.get_stored_error(error.handle_mut());
             let promise = Promise::new(cx, global);
             promise.reject_native(cx, &error.handle());
-            return promise;
+            return Err(promise);
         }
 
         // Assert: state is "writable".
         assert!(stream.is_writable());
 
         // Let promise be ! WritableStreamAddWriteRequest(stream).
-        let promise = stream.add_write_request(cx, global);
+        let resolver = stream.add_write_request(cx, global);
 
         // Perform ! WritableStreamDefaultControllerWrite(controller, chunk, chunkSize).
         controller.write(cx, global, chunk, chunk_size);
-
-        // Return promise.
-        promise
+        Ok(resolver)
     }
 
     /// <https://streams.spec.whatwg.org/#writable-stream-default-writer-release>
@@ -434,9 +452,14 @@ impl WritableStreamDefaultWriterMethods<crate::DomTypeHolder> for WritableStream
     }
 
     /// <https://streams.spec.whatwg.org/#default-writer-ready>
-    fn Ready(&self) -> Rc<Promise> {
-        // Return this.[[readyPromise]].
-        return self.ready_promise.borrow().clone();
+    fn Ready(&self, cx: &mut JSContext) -> Rc<Promise> {
+        let promise = match &*self.ready_promise.borrow() {
+            Readiness::Materialized(promise) => return promise.clone(),
+            Readiness::Pending(global) => Promise::new(cx, global),
+            Readiness::Fulfilled(global) => Promise::new_resolved(cx, global, ()),
+        };
+        *self.ready_promise.borrow_mut() = Readiness::Materialized(promise.clone());
+        promise
     }
 
     /// <https://streams.spec.whatwg.org/#default-writer-abort>
@@ -511,7 +534,13 @@ impl WritableStreamDefaultWriterMethods<crate::DomTypeHolder> for WritableStream
         }
 
         // Return ! WritableStreamDefaultWriterWrite(this, chunk).
-        self.write(cx, &global, chunk)
+        let resolver = match self.write(cx, &global, chunk) {
+            Ok(resolver) => resolver,
+            Err(rejection) => return rejection,
+        };
+        // The sink may synchronously reenter script. Claim the return slot only afterwards.
+        rooted!(&in(cx) let promise = resolver.return_promise());
+        Promise::new_with_js_promise(cx, promise.handle())
     }
 
     /// <https://streams.spec.whatwg.org/#default-writer-constructor>

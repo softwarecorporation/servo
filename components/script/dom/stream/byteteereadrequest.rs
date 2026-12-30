@@ -9,6 +9,7 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::jsapi::Heap;
 use js::jsval::{JSVal, UndefinedValue};
+use js::rust::HandleValue;
 use js::typedarray::ArrayBufferViewU8;
 use script_bindings::error::Fallible;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
@@ -103,11 +104,11 @@ impl ByteTeeReadRequest {
         &self,
         cx: &mut JSContext,
         global: &GlobalScope,
-        chunk: RootedTraceableBox<Heap<JSVal>>,
+        chunk: HandleValue,
     ) {
         // Queue a microtask to perform the following steps:
         let byte_tee_read_request_chunk = ByteTeeReadRequestMicrotask {
-            chunk: Heap::boxed(*chunk.handle()),
+            chunk: Heap::boxed(chunk.get()),
             tee_read_request: Dom::from_ref(self),
         };
         global.enqueue_microtask(

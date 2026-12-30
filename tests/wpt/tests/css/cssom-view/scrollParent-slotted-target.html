@@ -1,0 +1,26 @@
+<!doctype html>
+<title>Slotted content scrolls its shadow container without exposing it</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-htmlelement-scrollparent">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const mode of ['open', 'closed']) {
+  test(t => {
+    const outer = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => outer.remove());
+    outer.style.cssText = 'overflow:auto;height:90px';
+    const host = outer.appendChild(document.createElement('div'));
+    const root = host.attachShadow({mode});
+    root.innerHTML = '<div style="overflow:auto;height:60px"><div style="height:180px"></div><slot></slot><div style="height:80px"></div></div>';
+    const scroller = root.firstChild;
+    const target = host.appendChild(document.createElement('div'));
+    target.style.height = '10px';
+    assert_equals(scroller.firstChild.scrollParent(), scroller);
+    assert_equals(target.scrollParent(), outer);
+    target.scrollIntoView({behavior: 'instant', block: 'start'});
+    assert_equals(scroller.scrollTop, 180);
+    assert_equals(target.getBoundingClientRect().top, scroller.getBoundingClientRect().top);
+  }, `A slotted child's scrollParent skips the ${mode} shadow scroller but scrollIntoView uses it`);
+}
+</script>

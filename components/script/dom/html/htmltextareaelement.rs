@@ -21,7 +21,6 @@ use crate::clipboard_provider::EmbedderClipboardProvider;
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLFormElementBinding::SelectionMode;
 use crate::dom::bindings::codegen::Bindings::HTMLTextAreaElementBinding::HTMLTextAreaElementMethods;
-use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::error::ErrorResult;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
@@ -36,6 +35,7 @@ use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::event::Event;
 use crate::dom::event::event::{EventBubbles, EventCancelable, EventComposed};
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::form::autocomplete::autocomplete;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlfieldsetelement::HTMLFieldSetElement;
 use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
@@ -105,6 +105,14 @@ const DEFAULT_MAX_LENGTH: i32 = -1;
 const DEFAULT_MIN_LENGTH: i32 = -1;
 
 impl HTMLTextAreaElement {
+    fn set_dimension(&self, cx: &mut JSContext, name: &LocalName, value: u32, default: u32) {
+        let value = match value {
+            1..=crate::dom::values::UNSIGNED_LONG_MAX => value,
+            _ => default,
+        };
+        self.upcast::<Element>().set_attribute(cx, name, value.into());
+    }
+
     fn new_inherited(
         local_name: LocalName,
         prefix: Option<Prefix>,
@@ -170,6 +178,10 @@ impl HTMLTextAreaElement {
         !(self.upcast::<Element>().disabled_state() || self.ReadOnly())
     }
 
+    pub(crate) fn take_user_change(&self) -> Option<bool> {
+        self.textinput.borrow_mut().take_user_change()
+    }
+
     fn handle_focus_event(&self, event: &FocusEvent) {
         let event_type = event.upcast::<Event>().type_();
         if *event_type == *"blur" {
@@ -201,10 +213,11 @@ impl HTMLTextAreaElement {
         self.validity_state(cx)
             .perform_validation_and_update(cx, ValidationFlags::all());
 
-        let placeholder_shown =
-            self.textinput.borrow().is_empty() && !self.placeholder.borrow().is_empty();
-        self.upcast::<Element>()
-            .set_placeholder_shown_state(placeholder_shown);
+        let element = self.upcast::<Element>();
+        element.set_placeholder_shown_state(
+            self.textinput.borrow().is_empty() &&
+                element.has_attribute(&local_name!("placeholder")),
+        );
 
         self.text_input_widget.borrow().update_shadow_tree(cx, self);
         self.text_input_widget
@@ -275,7 +288,7 @@ impl TextControlElement for HTMLTextAreaElement {
     }
 
     fn has_selectable_text(&self) -> bool {
-        !self.textinput.borrow().get_content().is_empty()
+        !self.textinput.borrow().is_empty()
     }
 
     fn has_uncollapsed_selection(&self) -> bool {
@@ -335,11 +348,21 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
     // TODO A few of these attributes have default values and additional
     // constraints
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete>
+    fn Autocomplete(&self) -> DOMString {
+        autocomplete(self.upcast::<Element>(), false)
+    }
+
+    // https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete
+    make_setter!(SetAutocomplete, "autocomplete");
+
     // https://html.spec.whatwg.org/multipage/#dom-textarea-cols
     make_uint_getter!(Cols, "cols", DEFAULT_COLS);
 
     // https://html.spec.whatwg.org/multipage/#dom-textarea-cols
-    make_limited_uint_setter!(SetCols, "cols", DEFAULT_COLS);
+    fn SetCols(&self, cx: &mut JSContext, value: u32) {
+        self.set_dimension(cx, &local_name!("cols"), value, DEFAULT_COLS);
+    }
 
     // https://html.spec.whatwg.org/multipage/#dom-input-dirName
     make_getter!(DirName, "dirname");
@@ -398,7 +421,9 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
     make_uint_getter!(Rows, "rows", DEFAULT_ROWS);
 
     // https://html.spec.whatwg.org/multipage/#dom-textarea-rows
-    make_limited_uint_setter!(SetRows, "rows", DEFAULT_ROWS);
+    fn SetRows(&self, cx: &mut JSContext, value: u32) {
+        self.set_dimension(cx, &local_name!("rows"), value, DEFAULT_ROWS);
+    }
 
     // https://html.spec.whatwg.org/multipage/#dom-textarea-wrap
     make_getter!(Wrap, "wrap");
@@ -413,7 +438,7 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea-defaultvalue>
     fn DefaultValue(&self) -> DOMString {
-        self.upcast::<Node>().GetTextContent().unwrap()
+        self.upcast::<Node>().child_text_content()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea-defaultvalue>
@@ -421,10 +446,9 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
         self.upcast::<Node>()
             .set_text_content_for_element(cx, Some(value));
 
-        // if the element's dirty value flag is false, then the element's
-        // raw value must be set to the value of the element's textContent IDL attribute
+        // Keep the raw value in sync with child text content until it is dirty.
         if !self.value_dirty.get() {
-            self.reset(cx);
+            self.restore_default_value(cx, false);
         }
     }
 
@@ -435,11 +459,9 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea-value>
     fn SetValue(&self, cx: &mut JSContext, value: DOMString) {
-        // Step 1: Let oldAPIValue be this element's API value.
-        let old_api_value = self.Value();
-
-        // Step 2:  Set this element's raw value to the new value.
-        self.textinput.borrow_mut().set_content(value);
+        let mut textinput = self.textinput.borrow_mut();
+        let was_user_edit = !textinput.was_last_change_by_set_content();
+        let changed = textinput.set_content(value);
 
         // Step 3: Set this element's dirty value flag to true.
         self.value_dirty.set(true);
@@ -448,9 +470,17 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
         // the text entry cursor position to the end of the text control,
         // unselecting any selected text and resetting the selection direction to
         // "none".
-        if old_api_value != self.Value() {
-            self.textinput.borrow_mut().clear_selection_to_end();
+        if changed {
+            textinput.clear_selection_to_end();
+        }
+        drop(textinput);
+        if changed {
             self.handle_text_content_changed(cx);
+        } else if was_user_edit {
+            self.validity_state(cx).perform_validation_and_update(
+                cx,
+                ValidationFlags::TOO_LONG | ValidationFlags::TOO_SHORT,
+            );
         }
     }
 
@@ -463,8 +493,8 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
     make_labels_getter!(Labels, labels_node_list);
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea/input-select>
-    fn Select(&self) {
-        self.selection().dom_select();
+    fn Select(&self, cx: &mut JSContext) {
+        self.selection().dom_select(cx);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea/input-selectionstart>
@@ -575,12 +605,21 @@ impl HTMLTextAreaElement {
 
     pub(crate) fn reset(&self, cx: &mut JSContext) {
         // https://html.spec.whatwg.org/multipage/#the-textarea-element:concept-form-reset-control
+        self.restore_default_value(cx, true);
+    }
+
+    fn restore_default_value(&self, cx: &mut JSContext, move_cursor: bool) {
+        self.textinput.borrow_mut().take_user_change();
         self.value_dirty.set(false);
-        self.textinput.borrow_mut().set_content(self.DefaultValue());
+        let mut textinput = self.textinput.borrow_mut();
+        if textinput.set_content(self.DefaultValue()) && move_cursor {
+            textinput.clear_selection_to_end();
+        }
+        drop(textinput);
         self.handle_text_content_changed(cx);
     }
 
-    fn selection(&self) -> TextControlSelection<'_, Self> {
+    pub(crate) fn selection(&self) -> TextControlSelection<'_, Self> {
         TextControlSelection::new(self, &self.textinput)
     }
 
@@ -630,17 +669,11 @@ impl VirtualMethods for HTMLTextAreaElement {
                     AttributeMutation::Set(..) => {
                         el.set_disabled_state(true);
                         el.set_enabled_state(false);
-
-                        el.set_read_write_state(false);
                     },
                     AttributeMutation::Removed => {
                         el.set_disabled_state(false);
                         el.set_enabled_state(true);
                         el.check_ancestors_disabled_state_for_form_control();
-
-                        if !el.disabled_state() && !el.read_write_state() {
-                            el.set_read_write_state(true);
-                        }
                     },
                 }
             },
@@ -652,18 +685,6 @@ impl VirtualMethods for HTMLTextAreaElement {
                         textinput.set_max_length(None);
                     } else {
                         textinput.set_max_length(Some(Utf16CodeUnitLength(value as usize)))
-                    }
-                },
-                _ => panic!("Expected an AttrValue::Int"),
-            },
-            local_name!("minlength") => match *attr.value() {
-                AttrValue::Int(_, value) => {
-                    let mut textinput = self.textinput.borrow_mut();
-
-                    if value < 0 {
-                        textinput.set_min_length(None);
-                    } else {
-                        textinput.set_min_length(Some(Utf16CodeUnitLength(value as usize)))
                     }
                 },
                 _ => panic!("Expected an AttrValue::Int"),
@@ -684,15 +705,7 @@ impl VirtualMethods for HTMLTextAreaElement {
                 self.handle_text_content_changed(cx);
             },
             local_name!("readonly") => {
-                let el = self.upcast::<Element>();
-                match mutation {
-                    AttributeMutation::Set(..) => {
-                        el.set_read_write_state(false);
-                    },
-                    AttributeMutation::Removed => {
-                        el.set_read_write_state(!el.disabled_state());
-                    },
-                }
+                self.upcast::<Element>().update_control_read_write_state();
             },
             local_name!("form") => {
                 self.form_attribute_mutated(cx, mutation);
@@ -764,10 +777,9 @@ impl VirtualMethods for HTMLTextAreaElement {
         }
         let el = copy.downcast::<HTMLTextAreaElement>().unwrap();
         el.value_dirty.set(self.value_dirty.get());
-        {
-            let mut textinput = el.textinput.borrow_mut();
-            textinput.set_content(self.textinput.borrow().get_content());
-        }
+        el.textinput
+            .borrow_mut()
+            .clone_content_from(&self.textinput.borrow());
         el.validity_state(cx)
             .perform_validation_and_update(cx, ValidationFlags::all());
     }
@@ -777,7 +789,14 @@ impl VirtualMethods for HTMLTextAreaElement {
             s.children_changed(cx, mutation);
         }
         if !self.value_dirty.get() {
-            self.reset(cx);
+            if let ChildrenMutation::ReplaceAll { removed, .. } = mutation {
+                if !removed.is_empty() {
+                    // ReplaceAll coalesces removal and insertion notifications. The raw value
+                    // becomes empty between them, clamping both selection offsets to zero.
+                    self.textinput.borrow_mut().set_content(DOMString::new());
+                }
+            }
+            self.restore_default_value(cx, false);
         }
     }
 
@@ -788,14 +807,16 @@ impl VirtualMethods for HTMLTextAreaElement {
             event.mark_as_handled();
         } else if event.type_() == atom!("keydown") && !event.DefaultPrevented() {
             if let Some(keyboard_event) = event.downcast::<KeyboardEvent>() {
-                // This can't be inlined, as holding on to textinput.borrow_mut()
-                // during self.implicit_submission will cause a panic.
-                let action = self.textinput.borrow_mut().handle_keydown(keyboard_event);
+                let action = self
+                    .textinput
+                    .borrow_mut()
+                    .handle_keydown(keyboard_event, self.is_mutable());
                 self.handle_key_reaction(cx, action, event);
             }
-        } else if event.type_() == atom!("compositionstart") ||
+        } else if (event.type_() == atom!("compositionstart") ||
             event.type_() == atom!("compositionupdate") ||
-            event.type_() == atom!("compositionend")
+            event.type_() == atom!("compositionend")) &&
+            self.is_mutable()
         {
             if let Some(compositionevent) = event.downcast::<CompositionEvent>() {
                 if event.type_() == atom!("compositionend") {
@@ -816,7 +837,9 @@ impl VirtualMethods for HTMLTextAreaElement {
                 self.maybe_update_shared_selection();
                 event.mark_as_handled();
             }
-        } else if let Some(clipboard_event) = event.downcast::<ClipboardEvent>() {
+        } else if let Some(clipboard_event) = event.downcast::<ClipboardEvent>() &&
+            (self.is_mutable() || event.Type() == "copy")
+        {
             let reaction = self
                 .textinput
                 .borrow_mut()
@@ -858,7 +881,9 @@ impl VirtualMethods for HTMLTextAreaElement {
         self.super_type().unwrap().pop(cx);
 
         // https://html.spec.whatwg.org/multipage/#the-textarea-element:stack-of-open-elements
-        self.reset(cx);
+        if !self.value_dirty.get() {
+            self.restore_default_value(cx, false);
+        }
     }
 }
 
@@ -867,7 +892,7 @@ impl FormControl for HTMLTextAreaElement {
         self.form_owner.get()
     }
 
-    fn set_form_owner(&self, form: Option<&HTMLFormElement>) {
+    fn set_form_owner(&self, _: &mut JSContext, form: Option<&HTMLFormElement>) {
         self.form_owner.set(form);
     }
 
@@ -903,21 +928,20 @@ impl Validatable for HTMLTextAreaElement {
         let mut failed_flags = ValidationFlags::empty();
 
         let textinput = self.textinput.borrow();
-        let Utf16CodeUnitLength(value_len) = textinput.len_utf16();
-        let last_edit_by_user = !textinput.was_last_change_by_set_content();
-        let value_dirty = self.value_dirty.get();
+        let empty = textinput.is_empty();
 
         // https://html.spec.whatwg.org/multipage/#suffering-from-being-missing
         // https://html.spec.whatwg.org/multipage/#the-textarea-element%3Asuffering-from-being-missing
         if validate_flags.contains(ValidationFlags::VALUE_MISSING) &&
             self.Required() &&
             self.is_mutable() &&
-            value_len == 0
+            empty
         {
             failed_flags.insert(ValidationFlags::VALUE_MISSING);
         }
 
-        if value_dirty && last_edit_by_user && value_len > 0 {
+        if self.value_dirty.get() && !textinput.was_last_change_by_set_content() && !empty {
+            let Utf16CodeUnitLength(value_len) = textinput.len_utf16();
             // https://html.spec.whatwg.org/multipage/#suffering-from-being-too-long
             // https://html.spec.whatwg.org/multipage/#limiting-user-input-length%3A-the-maxlength-attribute%3Asuffering-from-being-too-long
             if validate_flags.contains(ValidationFlags::TOO_LONG) {

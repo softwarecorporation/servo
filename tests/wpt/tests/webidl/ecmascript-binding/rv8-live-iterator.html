@@ -1,0 +1,72 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Default iterator index after reaching the end</title>
+<link rel="help" href="https://webidl.spec.whatwg.org/#es-iterator-prototype-object">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+for (const Interface of [URLSearchParams, FormData, Headers]) {
+  test(() => {
+    const pairs = new Interface();
+    pairs.append('a', 'first');
+    const iterator = pairs.entries();
+    assert_array_equals(iterator.next().value, ['a', 'first']);
+    assert_true(iterator.next().done);
+    assert_true(iterator.next().done);
+    pairs.append('b', 'second');
+    assert_array_equals(iterator.next().value, ['b', 'second']);
+    assert_true(iterator.next().done);
+  }, `${Interface.name}: polling at the end does not skip a later entry`);
+
+  test(() => {
+    const pairs = new Interface();
+    pairs.append('a', 'one');
+    pairs.append('b', 'two');
+    const iterator = pairs.entries();
+    const first = iterator.next();
+    const second = iterator.next();
+    const end = iterator.next();
+    assert_not_equals(first, second);
+    assert_not_equals(end, iterator.next());
+    assert_true(end.done);
+    assert_equals(end.value, undefined);
+    assert_false(first.done);
+    assert_array_equals(first.value, ['a', 'one']);
+    first.value[1] = 'edited';
+    assert_array_equals(second.value, ['b', 'two']);
+    assert_equals(pairs.get('a'), 'one');
+    for (const result of [first, second, end]) {
+      assert_equals(Object.getPrototypeOf(result), Object.prototype);
+      for (const field of ['done', 'value']) {
+        const descriptor = Object.getOwnPropertyDescriptor(result, field);
+        assert_true(descriptor.writable && descriptor.enumerable && descriptor.configurable);
+      }
+    }
+  }, `${Interface.name}: entry results stay independent after subsequent next() calls`);
+}
+
+test(() => {
+  const file = new File(['abc'], 'a.txt');
+  const pairs = new FormData();
+  pairs.append('attachment', file);
+  assert_equals(pairs.entries().next().value[1], file);
+  assert_equals(pairs.values().next().value, file);
+}, 'FormData iterators preserve the identity of a File');
+
+for (const replacement of ['edited', new File(['abc'], 'a.txt')]) {
+  test(() => {
+    const data = new FormData();
+    data.append('before', 'a');
+    data.append('key', 'old');
+    data.append('other', 'b');
+    data.append('key', 'duplicate');
+    const entries = data.entries();
+    assert_array_equals(entries.next().value, ['before', 'a']);
+    data.set('key', replacement);
+    data.set('after', 'c');
+    assert_array_equals(entries.next().value, ['key', replacement]);
+    assert_array_equals(Array.from(data.keys()), ['before', 'key', 'other', 'after']);
+    assert_array_equals(data.getAll('key'), [replacement]);
+  }, `FormData.set keeps the first entry's position when replacing duplicates with a ${typeof replacement === 'string' ? 'string' : 'File'}`);
+}
+</script>

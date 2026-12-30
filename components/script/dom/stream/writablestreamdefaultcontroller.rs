@@ -15,7 +15,6 @@ use js::rust::{HandleObject as SafeHandleObject, HandleValue as SafeHandleValue,
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 
 use crate::dom::bindings::callback::ExceptionHandling;
-use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategySize;
 use crate::dom::bindings::codegen::Bindings::UnderlyingSinkBinding::{
     UnderlyingSinkAbortCallback, UnderlyingSinkCloseCallback, UnderlyingSinkStartCallback,
     UnderlyingSinkWriteCallback,
@@ -29,6 +28,7 @@ use crate::dom::messageport::MessagePort;
 use crate::dom::promise::Promise;
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::readablestreamdefaultcontroller::{EnqueuedValue, QueueWithSizes, ValueWithSize};
+use crate::dom::stream::countqueuingstrategy::SizeAlgorithm;
 use crate::dom::stream::writablestream::WritableStream;
 use crate::dom::types::{AbortController, AbortSignal, TransformStream};
 use crate::realms::enter_auto_realm;
@@ -210,7 +210,7 @@ impl Callback for WriteAlgorithmFulfillmentHandler {
             .expect("Controller should have a stream.");
 
         // Perform ! WritableStreamFinishInFlightWrite(stream).
-        stream.finish_in_flight_write(cx);
+        stream.finish_in_flight_write();
 
         // Let state be stream.[[state]].
         // Assert: state is "writable" or "erroring".
@@ -327,6 +327,9 @@ pub struct WritableStreamDefaultController {
     /// <https://streams.spec.whatwg.org/#writablestreamdefaultcontroller-queue>
     queue: QueueWithSizes,
 
+    // Write reactions capture the controller, never a chunk or request.
+    write_handler: MutNullableDom<PromiseNativeHandler>,
+
     /// <https://streams.spec.whatwg.org/#writablestreamdefaultcontroller-started>
     started: Cell<bool>,
 
@@ -335,7 +338,7 @@ pub struct WritableStreamDefaultController {
 
     /// <https://streams.spec.whatwg.org/#writablestreamdefaultcontroller-strategysizealgorithm>
     #[ignore_malloc_size_of = "QueuingStrategySize"]
-    strategy_size: RefCell<Option<Rc<QueuingStrategySize>>>,
+    strategy_size: RefCell<Option<SizeAlgorithm>>,
 
     /// <https://streams.spec.whatwg.org/#writablestreamdefaultcontroller-stream>
     stream: MutNullableDom<WritableStream>,
@@ -352,12 +355,13 @@ impl WritableStreamDefaultController {
         global: &GlobalScope,
         underlying_sink_type: UnderlyingSinkType,
         strategy_hwm: f64,
-        strategy_size: Rc<QueuingStrategySize>,
+        strategy_size: SizeAlgorithm,
     ) -> WritableStreamDefaultController {
         WritableStreamDefaultController {
             reflector_: Reflector::new(),
             underlying_sink_type,
             queue: Default::default(),
+            write_handler: Default::default(),
             stream: Default::default(),
             underlying_sink_obj: Default::default(),
             strategy_hwm,
@@ -373,7 +377,7 @@ impl WritableStreamDefaultController {
         global: &GlobalScope,
         underlying_sink_type: UnderlyingSinkType,
         strategy_hwm: f64,
-        strategy_size: Rc<QueuingStrategySize>,
+        strategy_size: SizeAlgorithm,
     ) -> DomRoot<WritableStreamDefaultController> {
         reflect_dom_object_with_cx(
             Box::new(WritableStreamDefaultController::new_inherited(
@@ -404,6 +408,7 @@ impl WritableStreamDefaultController {
 
     /// <https://streams.spec.whatwg.org/#writable-stream-default-controller-clear-algorithms>
     fn clear_algorithms(&self) {
+        self.write_handler.set(None);
         match &self.underlying_sink_type {
             UnderlyingSinkType::Js {
                 abort,
@@ -563,8 +568,8 @@ impl WritableStreamDefaultController {
                 Ok(Promise::new_resolved(cx, global, ()))
             },
             UnderlyingSinkType::Transform(_, start_promise) => {
-                // Let startAlgorithm be an algorithm that returns startPromise.
-                Ok(start_promise.clone())
+                // Controller setup adopts the transform's start result in a new promise.
+                Ok(Promise::new_resolved(cx, global, start_promise))
             },
         }
     }
@@ -876,6 +881,18 @@ impl WritableStreamDefaultController {
         // Let sinkWritePromise be the result of performing controller.[[writeAlgorithm]], passing in chunk.
         let sink_write_promise = self.call_write_algorithm(cx, chunk, global);
 
+        let handler = self.write_handler(cx, global);
+        let mut realm = enter_auto_realm(cx, global);
+        sink_write_promise.append_native_handler(&mut realm.current_realm(), &handler);
+    }
+
+    fn write_handler(&self, cx: &mut JSContext, global: &GlobalScope) -> DomRoot<PromiseNativeHandler> {
+        // Don't retain a foreign realm or dispatch its callbacks in the controller's realm.
+        let local = ptr::eq(&*self.global(), global);
+        if local && let Some(handler) = self.write_handler.get() {
+            return handler;
+        }
+
         // Upon fulfillment of sinkWritePromise,
         rooted!(&in(cx) let mut fulfillment_handler = Some(WriteAlgorithmFulfillmentHandler {
             controller: Dom::from_ref(self),
@@ -893,9 +910,10 @@ impl WritableStreamDefaultController {
             fulfillment_handler.take().map(|h| Box::new(h) as Box<_>),
             rejection_handler.take().map(|h| Box::new(h) as Box<_>),
         );
-        let mut realm = enter_auto_realm(cx, global);
-        let realm = &mut realm.current_realm();
-        sink_write_promise.append_native_handler(realm, &handler);
+        if local {
+            self.write_handler.set(Some(&handler));
+        }
+        handler
     }
 
     /// <https://streams.spec.whatwg.org/#writable-stream-default-controller-get-desired-size>
@@ -935,7 +953,7 @@ impl WritableStreamDefaultController {
 
         // Let returnValue be the result of performing controller.[[strategySizeAlgorithm]],
         // passing in chunk, and interpreting the result as a completion record.
-        let result = strategy_size.Call__(cx, chunk, ExceptionHandling::Rethrow);
+        let result = strategy_size.run(cx, chunk);
 
         match result {
             // Let chunkSize be result.[[Value]].
@@ -967,7 +985,7 @@ impl WritableStreamDefaultController {
         let enqueue_result = self
             .queue
             .enqueue_value_with_size(EnqueuedValue::Js(ValueWithSize {
-                value: Heap::boxed(chunk.get()),
+                value: chunk.get(),
                 size: chunk_size,
             }));
 

@@ -150,7 +150,7 @@ impl Table {
 
         let ifc = IndependentFormattingContext::new(
             LayoutBoxBase::new((&table_info).into(), table_style),
-            IndependentFormattingContextContents::Table(table),
+            IndependentFormattingContextContents::Table(Box::new(table)),
             propagated_data,
         );
 

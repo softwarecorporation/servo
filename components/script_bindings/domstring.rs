@@ -7,27 +7,25 @@ use std::borrow::{Cow, ToOwned};
 use std::cell::{Ref, RefCell, RefMut};
 use std::default::Default;
 use std::ops::Deref;
-use std::ptr::{self, NonNull};
+use std::ptr::NonNull;
 use std::str::FromStr;
 use std::sync::LazyLock;
 use std::{fmt, slice, str};
 
 use html5ever::{LocalName, Namespace};
 use js::context::{JSContext, RawJSContext};
-use js::conversions::{ToJSValConvertible, jsstr_to_string};
+use js::conversions::ToJSValConvertible;
 use js::gc::{HandleValue, MutableHandleValue};
-use js::jsapi::{Heap, JS_GetLatin1StringCharsAndLength, JSString};
-use js::jsval::StringValue;
-use js::rust::{Runtime, Trace};
+use js::jsapi::{JSString, JSVal};
+use js::rust::Trace;
+use js::v8_glue;
 use malloc_size_of::MallocSizeOfOps;
-use num_traits::{ToPrimitive, Zero};
+use num_traits::ToPrimitive;
 use regex::Regex;
 use servo_base::text::{Utf8CodeUnitLength, Utf16CodeUnitLength};
 use style::Atom;
 use style::str::HTML_SPACE_CHARACTERS;
 use zeroize::Zeroize;
-
-use crate::trace::RootedTraceableBox;
 
 const ASCII_END: u8 = 0x7E;
 const ASCII_CAPITAL_A: u8 = 0x41;
@@ -39,25 +37,6 @@ const ASCII_NEWLINE: u8 = 0x0A;
 const ASCII_FORMFEED: u8 = 0x0C;
 const ASCII_CR: u8 = 0x0D;
 const ASCII_SPACE: u8 = 0x20;
-
-/// Gets the latin1 bytes from the js engine.
-/// Safety: Make sure the *mut JSString is not null.
-unsafe fn get_latin1_string_bytes(
-    rooted_traceable_box: &RootedTraceableBox<Heap<*mut JSString>>,
-) -> &[u8] {
-    debug_assert!(!rooted_traceable_box.get().is_null());
-    let mut length = 0;
-    unsafe {
-        let chars = JS_GetLatin1StringCharsAndLength(
-            Runtime::get().expect("JS runtime has shut down").as_ptr(),
-            ptr::null(),
-            rooted_traceable_box.get(),
-            &mut length,
-        );
-        assert!(!chars.is_null());
-        slice::from_raw_parts(chars, length)
-    }
-}
 
 /// A type representing the underlying encoded bytes of a [`DOMString`].
 #[derive(Debug)]
@@ -98,9 +77,11 @@ impl EncodedBytes<'_> {
 enum DOMStringType {
     /// A simple rust string
     Rust(String),
-    /// A JS String stored in mozjs.
+    /// Owned results of code-unit operations, not permanent interner entries.
+    Wide(Vec<u16>),
+    /// Thread-local interner index, never a pointer into the V8 heap.
     #[zeroize(skip)]
-    JSString(RootedTraceableBox<Heap<*mut JSString>>),
+    Interned(NonNull<JSString>),
     #[cfg(test)]
     /// This is used for testing of the bindings to give
     /// a raw u8 Latin1 encoded string without having a js engine.
@@ -121,8 +102,13 @@ impl DOMStringType {
     fn as_raw_bytes(&self) -> &[u8] {
         match self {
             DOMStringType::Rust(s) => s.as_bytes(),
-            DOMStringType::JSString(rooted_traceable_box) => unsafe {
-                get_latin1_string_bytes(rooted_traceable_box)
+            DOMStringType::Wide(_) => unreachable!("encoded_bytes converts wide strings first"),
+            DOMStringType::Interned(handle) => {
+                let mut length = 0;
+                let chars = v8_glue::latin1_chars_and_len(handle.as_ptr(), &mut length);
+                assert!(!chars.is_null());
+                // The thread-local interner keeps each boxed byte slice immutable and stable.
+                unsafe { slice::from_raw_parts(chars, length) }
             },
             #[cfg(test)]
             DOMStringType::Latin1Vec(items) => items,
@@ -132,10 +118,9 @@ impl DOMStringType {
     fn ensure_rust_string(&mut self) -> &mut String {
         let new_string = match self {
             DOMStringType::Rust(string) => return string,
-            DOMStringType::JSString(rooted_traceable_box) => {
-                let cx = unsafe { JSContext::get_from_thread() };
-                let cx = cx.as_ref().expect("JS runtime has shut down");
-                unsafe { jsstr_to_string(cx, NonNull::new(rooted_traceable_box.get()).unwrap()) }
+            DOMStringType::Wide(units) => String::from_utf16_lossy(units),
+            DOMStringType::Interned(handle) => {
+                v8_glue::string_text(handle.as_ptr()).expect("interned JS string")
             },
             #[cfg(test)]
             DOMStringType::Latin1Vec(items) => {
@@ -211,22 +196,9 @@ impl Ord for StringView<'_> {
     }
 }
 
-/// Safety comment:
-///
-/// This method will _not_ trace the pointer if the rust string exists.
-/// The js string could be garbage collected and, hence, violating this
-/// could lead to undefined behavior
+// Neither owned bytes nor thread-local string indices refer to a GC object.
 unsafe impl Trace for DOMStringType {
-    unsafe fn trace(&self, tracer: *mut js::jsapi::JSTracer) {
-        unsafe {
-            match self {
-                DOMStringType::Rust(_s) => {},
-                DOMStringType::JSString(rooted_traceable_box) => rooted_traceable_box.trace(tracer),
-                #[cfg(test)]
-                DOMStringType::Latin1Vec(_s) => {},
-            }
-        }
-    }
+    unsafe fn trace(&self, _: *mut js::jsapi::JSTracer) {}
 }
 
 unsafe impl js::gc::Traceable for DOMStringType {
@@ -239,10 +211,8 @@ impl malloc_size_of::MallocSizeOf for DOMStringType {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         match self {
             DOMStringType::Rust(s) => s.size_of(ops),
-            DOMStringType::JSString(_rooted_traceable_box) => {
-                // Managed by JS Engine
-                0
-            },
+            DOMStringType::Wide(units) => units.size_of(ops),
+            DOMStringType::Interned(_) => 0,
             #[cfg(test)]
             DOMStringType::Latin1Vec(s) => s.size_of(ops),
         }
@@ -253,7 +223,8 @@ impl std::fmt::Debug for DOMStringType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DOMStringType::Rust(s) => f.debug_struct("DOMString").field("rust_string", s).finish(),
-            DOMStringType::JSString(_rooted_traceable_box) => f.debug_struct("DOMString").finish(),
+            DOMStringType::Wide(units) => f.debug_tuple("Wide").field(units).finish(),
+            DOMStringType::Interned(_) => f.debug_struct("DOMString").finish(),
             #[cfg(test)]
             DOMStringType::Latin1Vec(s) => f
                 .debug_struct("DOMString")
@@ -279,20 +250,9 @@ impl std::fmt::Debug for DOMStringType {
 /// what to do with values being passed from JavaScript to Rust that contain
 /// unpaired surrogates.
 ///
-/// The hypothesis is that it does not matter much how exactly those values are
-/// transformed, because  passing unpaired surrogates into the DOM is very rare.
-/// Instead Servo withh replace the unpaired surrogate by a U+FFFD replacement
-/// character.
-///
-/// Currently, the lack of crash reports about this issue provides some
-/// evidence to support the hypothesis. This evidence will hopefully be used to
-/// convince other browser vendors that it would be safe to replace unpaired
-/// surrogates at the boundary between JavaScript and native code. (This would
-/// unify the `DOMString` and `USVString` types, both in the WebIDL standard
-/// and in Servo.)
-///
-/// This string class will keep either the Reference to the mozjs object alive
-/// or will have an internal rust string.
+/// Interned JS strings retain their original code units. Requesting a Rust
+/// string replaces unpaired surrogates with U+FFFD. Code-unit operations must
+/// therefore read the wide representation before requesting UTF-8.
 /// We currently default to doing most of the string operation on the rust side.
 /// You should use `str()` to get the Rust string (represented by a `StringView`
 /// which you can deref to a `&str`). You should assume that this conversion is
@@ -304,7 +264,13 @@ pub struct DOMString(RefCell<DOMStringType>);
 
 impl Clone for DOMString {
     fn clone(&self) -> Self {
-        self.ensure_rust_string().clone().into()
+        if let DOMStringType::Wide(units) = &*self.0.borrow() {
+            return Self::from_code_units(units);
+        }
+        if let DOMStringType::Interned(handle) = *self.0.borrow() {
+            return Self(RefCell::new(DOMStringType::Interned(handle)));
+        }
+        self.str().to_string().into()
     }
 }
 
@@ -318,29 +284,83 @@ impl DOMString {
         Default::default()
     }
 
-    /// Creates the string from js. If the string can be encoded in latin1, just take the reference
-    /// to the JSString. Otherwise do the conversion to utf8 now.
+    /// Move a getter's owned code units into the callback instead of cloning them.
+    ///
+    /// # Safety
+    /// The context and result handle must be valid for `ToJSValConvertible::to_jsval`.
+    pub unsafe fn into_jsval(mut self, cx: *mut RawJSContext, rval: MutableHandleValue) {
+        match self.0.get_mut() {
+            DOMStringType::Rust(text) => v8_glue::set_string(rval, std::mem::take(text)),
+            DOMStringType::Wide(units) => v8_glue::set_utf16_string(rval, std::mem::take(units)),
+            _ => unsafe { self.to_jsval(cx, rval) },
+        }
+    }
+
+    /// Sequence items already need bridge handles. Intern borrowed text before
+    /// collecting the sequence so it needs no intermediate owned UTF-8 copy.
+    pub fn for_sequence_return(text: &str) -> Self {
+        match NonNull::new(v8_glue::string_to_jsval(text).to_string()) {
+            Some(handle) => Self(RefCell::new(DOMStringType::Interned(handle))),
+            None => Self::from(text),
+        }
+    }
+
+    pub(crate) fn from_callback_string(string: v8_glue::CallbackString) -> Self {
+        match string {
+            v8_glue::CallbackString::Utf8(text) => text.into(),
+            v8_glue::CallbackString::Utf16(units) => Self::from_owned_units(units),
+        }
+    }
+
+    /// Keep V8 strings in the bridge's interner until a caller needs UTF-8.
     pub fn from_js_string(
         cx: &mut JSContext,
         value: HandleValue,
     ) -> Result<DOMString, DOMStringErrorType> {
-        let string_ptr = unsafe { js::rust::ToString(cx, value) };
-        if string_ptr.is_null() {
-            debug!("ToString failed");
-            Err(DOMStringErrorType::JSConversionError)
-        } else {
-            let latin1 = unsafe { js::jsapi::JS_DeprecatedStringHasLatin1Chars(string_ptr) };
-            let inner = if latin1 {
-                let h = RootedTraceableBox::from_box(Heap::boxed(string_ptr));
-                DOMStringType::JSString(h)
-            } else {
-                // We need to convert the string anyway as it is not just latin1
-                DOMStringType::Rust(unsafe {
-                    jsstr_to_string(cx, NonNull::new(string_ptr).unwrap())
-                })
-            };
-            Ok(DOMString(RefCell::new(inner)))
+        if let Some(string) = v8_glue::take_setter_string(value)
+            .map_err(|_| DOMStringErrorType::JSConversionError)?
+        {
+            return Ok(Self::from_callback_string(string));
         }
+        let handle = NonNull::new(unsafe { js::rust::ToString(cx, value) })
+            .ok_or(DOMStringErrorType::JSConversionError)?;
+        Ok(Self(RefCell::new(DOMStringType::Interned(handle))))
+    }
+
+    pub fn from_code_units(units: &[u16]) -> Self {
+        Self::from_owned_units(units.to_vec())
+    }
+
+    pub fn from_owned_units(units: Vec<u16>) -> Self {
+        Self(RefCell::new(DOMStringType::Wide(units)))
+    }
+
+    pub fn wide_units(&self) -> Option<Ref<'_, [u16]>> {
+        Ref::filter_map(self.0.borrow(), |inner| {
+            if let DOMStringType::Wide(units) = inner {
+                return Some(units.as_slice());
+            }
+            let DOMStringType::Interned(handle) = inner else {
+                return None;
+            };
+            if v8_glue::has_latin1_chars(handle.as_ptr()) {
+                return None;
+            }
+            let mut len = 0;
+            let units = v8_glue::two_byte_chars_and_len(handle.as_ptr(), &mut len);
+            assert!(!units.is_null());
+            // The interner owns immutable boxed slices for the life of this thread.
+            Some(unsafe { slice::from_raw_parts(units, len) })
+        })
+        .ok()
+    }
+
+    /// Comparing a filter must not replace unpaired surrogates with U+FFFD.
+    pub fn matches_attribute_name(&self, name: &str) -> bool {
+        if let Some(units) = self.wide_units() {
+            return units.iter().copied().eq(name.encode_utf16());
+        }
+        self == name
     }
 
     /// Transforms the internal storage of this [`DOMString`] into a Rust string if it is not
@@ -348,22 +368,6 @@ impl DOMString {
     fn ensure_rust_string(&self) -> RefMut<'_, String> {
         let inner = self.0.borrow_mut();
         RefMut::map(inner, |inner| inner.ensure_rust_string())
-    }
-
-    /// Debug the current  state of the string without modifying it.
-    #[expect(unused)]
-    fn debug_js(&self, cx: &JSContext) {
-        match *self.0.borrow() {
-            DOMStringType::Rust(ref s) => info!("Rust String ({})", s),
-            DOMStringType::JSString(ref rooted_traceable_box) => {
-                let s = unsafe {
-                    jsstr_to_string(cx, NonNull::new(rooted_traceable_box.get()).unwrap())
-                };
-                info!("JSString ({})", s);
-            },
-            #[cfg(test)]
-            DOMStringType::Latin1Vec(ref items) => info!("Latin1 string"),
-        }
     }
 
     /// Returns the underlying rust string.
@@ -382,9 +386,11 @@ impl DOMString {
         self.str()
     }
 
-    /// Return the [`EncodedBytes`] of this [`DOMString`]. This returns the original encoded
-    /// bytes of the string without doing any conversions.
+    /// Return Latin-1 bytes directly, converting wide strings to UTF-8 on demand.
     pub fn encoded_bytes(&self) -> EncodedBytes<'_> {
+        if self.wide_units().is_some() {
+            self.ensure_rust_string();
+        }
         let inner = self.0.borrow();
         match &*inner {
             DOMStringType::Rust(..) => {
@@ -404,6 +410,12 @@ impl DOMString {
     }
 
     pub fn is_empty(&self) -> bool {
+        if let DOMStringType::Wide(units) = &*self.0.borrow() {
+            return units.is_empty();
+        }
+        if let DOMStringType::Interned(handle) = *self.0.borrow() {
+            return v8_glue::string_len(handle.as_ptr()) == 0;
+        }
         self.encoded_bytes().is_empty()
     }
 
@@ -430,7 +442,21 @@ impl DOMString {
     /// Note: This is different than the number of Unicode characters (or code points). A
     /// character may require multiple UTF-16 code units.
     pub fn len_utf16(&self) -> Utf16CodeUnitLength {
-        Utf16CodeUnitLength(self.str().chars().map(char::len_utf16).sum())
+        self.known_utf16_length()
+            .unwrap_or_else(|| Utf16CodeUnitLength(self.str().chars().map(char::len_utf16).sum()))
+    }
+
+    /// Return the code-unit count only if the representation already stores it.
+    pub fn known_utf16_length(&self) -> Option<Utf16CodeUnitLength> {
+        match &*self.0.borrow() {
+            DOMStringType::Wide(units) => Some(Utf16CodeUnitLength(units.len())),
+            DOMStringType::Interned(handle) => {
+                Some(Utf16CodeUnitLength(v8_glue::string_len(handle.as_ptr())))
+            },
+            #[cfg(test)]
+            DOMStringType::Latin1Vec(bytes) => Some(Utf16CodeUnitLength(bytes.len())),
+            DOMStringType::Rust(_) => None,
+        }
     }
 
     pub fn make_ascii_lowercase(&mut self) {
@@ -447,9 +473,25 @@ impl DOMString {
             .push_str(string_to_push);
     }
 
+    pub fn trim_ascii_units(units: &[u16]) -> &[u16] {
+        let keep = |&unit: &u16| !matches!(unit, 9 | 10 | 12 | 13 | 32);
+        let start = units.iter().position(keep).unwrap_or(0);
+        let end = units.iter().rposition(keep).map_or(0, |i| i + 1);
+        &units[start..end]
+    }
+
     /// <https://infra.spec.whatwg.org/#strip-leading-and-trailing-ascii-whitespace>
     pub fn strip_leading_and_trailing_ascii_whitespace(&mut self) {
         if self.is_empty() {
+            return;
+        }
+        if let Some(units) = self.wide_units() {
+            let trimmed = Self::trim_ascii_units(&units);
+            if trimmed.len() != units.len() {
+                let trimmed = trimmed.to_vec();
+                drop(units);
+                self.0.replace(DOMStringType::Wide(trimmed));
+            }
             return;
         }
 
@@ -471,12 +513,7 @@ impl DOMString {
 
     /// <https://html.spec.whatwg.org/multipage/#valid-floating-point-number>
     pub fn is_valid_floating_point_number_string(&self) -> bool {
-        static RE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"^-?(?:\d+\.\d+|\d+|\.\d+)(?:(e|E)(\+|\-)?\d+)?$").unwrap()
-        });
-
-        RE.is_match(self.0.borrow_mut().ensure_rust_string()) &&
-            self.parse_floating_point_number().is_some()
+        parse_valid_floating_point_number(&self.str()).is_some()
     }
 
     pub fn parse<T: FromStr>(&self) -> Result<T, <T as FromStr>::Err> {
@@ -489,13 +526,8 @@ impl DOMString {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#best-representation-of-the-number-as-a-floating-point-number>
-    pub fn set_best_representation_of_the_floating_point_number(&mut self) {
-        if let Some(val) = self.parse_floating_point_number() {
-            // [tc39] Step 2: If x is either +0 or -0, return "0".
-            let parsed_value = if val.is_zero() { 0.0_f64 } else { val };
-
-            *self.0.borrow_mut() = DOMStringType::Rust(parsed_value.to_string());
-        }
+    pub fn from_number(value: f64) -> Self {
+        v8_glue::number_to_string(value).into()
     }
 
     pub fn to_lowercase(&self) -> String {
@@ -509,10 +541,28 @@ impl DOMString {
     pub fn strip_newlines(&mut self) {
         // > To strip newlines from a string, remove any U+000A LF and U+000D CR code
         // > points from the string.
-        self.0
-            .borrow_mut()
-            .ensure_rust_string()
-            .retain(|character| character != '\r' && character != '\n');
+        // Decoding first would lose lone surrogates, even ones joined by stripping CR/LF.
+        if let Some(units) = self.wide_units() {
+            if units.iter().any(|&u| matches!(u, 10 | 13)) {
+                let stripped = units.iter().copied().filter(|&u| !matches!(u, 10 | 13)).collect();
+                drop(units);
+                self.0.replace(DOMStringType::Wide(stripped));
+            }
+            return;
+        }
+        // CR and LF have the same bytes in both encodings. Keep an unchanged
+        // V8 string in its original representation until a caller needs UTF-8.
+        if self
+            .encoded_bytes()
+            .bytes()
+            .iter()
+            .any(|&b| matches!(b, ASCII_CR | ASCII_NEWLINE))
+        {
+            self.0
+                .get_mut()
+                .ensure_rust_string()
+                .retain(|c| c != '\r' && c != '\n');
+        }
     }
 
     /// Normalize newlines according to <https://infra.spec.whatwg.org/#normalize-newlines>.
@@ -520,9 +570,25 @@ impl DOMString {
         // > To normalize newlines in a string, replace every U+000D CR U+000A LF code point
         // > pair with a single U+000A LF code point, and then replace every remaining
         // > U+000D CR code point with a U+000A LF code point.
-        let mut inner = self.0.borrow_mut();
-        let string = inner.ensure_rust_string();
-        *string = string.replace("\r\n", "\n").replace("\r", "\n")
+        if let Some(units) = self.wide_units() {
+            if units.contains(&13) {
+                let mut normalized = Vec::with_capacity(units.len());
+                let mut previous_cr = false;
+                for &unit in units.iter() {
+                    if unit != 10 || !previous_cr {
+                        normalized.push(if unit == 13 { 10 } else { unit });
+                    }
+                    previous_cr = unit == 13;
+                }
+                drop(units);
+                self.0.replace(DOMStringType::Wide(normalized));
+            }
+            return;
+        }
+        if self.encoded_bytes().bytes().contains(&ASCII_CR) {
+            let string = self.0.get_mut().ensure_rust_string();
+            *string = string.replace("\r\n", "\n").replace('\r', "\n");
+        }
     }
 
     pub fn replace(self, needle: &str, replace_char: &str) -> DOMString {
@@ -552,6 +618,13 @@ impl DOMString {
     }
 
     pub fn contains(&self, needle: &str) -> bool {
+        // Checking ASCII delimiters must not replace lone surrogates in the
+        // original DOMString before it becomes CharacterData.
+        if needle.is_ascii() && let Some(units) = self.wide_units() {
+            return needle.is_empty() || units.windows(needle.len()).any(|window| {
+                window.iter().copied().eq(needle.bytes().map(u16::from))
+            });
+        }
         self.str().contains(needle)
     }
 
@@ -672,7 +745,7 @@ impl DOMString {
 
     /// Call the callback with a `&str` reference of the string stored in this [`DOMString`]. Note
     /// that if the [`DOMString`] cannot be interpreted as a Rust string a conversion will be done.
-    fn with_str_reference<Result>(&self, callback: fn(&str) -> Result) -> Result {
+    pub fn with_str_reference<Result>(&self, callback: impl FnOnce(&str) -> Result) -> Result {
         match self.encoded_bytes() {
             // If the Latin1 string is all ASCII bytes, then it is safe to interpret it as UTF-8.
             EncodedBytes::Latin1(latin1_bytes) => {
@@ -729,18 +802,38 @@ impl DOMString {
     }
 }
 
+/// <https://html.spec.whatwg.org/multipage/#valid-floating-point-number>
+pub fn parse_valid_floating_point_number(input: &str) -> Option<f64> {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$").unwrap()
+    });
+    if !RE.is_match(input) {
+        return None;
+    }
+    input.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
 /// <https://html.spec.whatwg.org/multipage/#rules-for-parsing-floating-point-number-values>
 pub fn parse_floating_point_number(input: &str) -> Option<f64> {
-    // Steps 15-16 are telling us things about IEEE rounding modes
-    // for floating-point significands; this code assumes the Rust
-    // compiler already matches them in any cases where
-    // that actually matters. They are not
-    // related to f64::round(), which is for rounding to integers.
-    input.trim().parse::<f64>().ok().filter(|value| {
-        // A valid number is the same as what rust considers to be valid,
-        // except for +1., NaN, and Infinity.
-        !(value.is_infinite() || value.is_nan() || input.ends_with('.') || input.starts_with('+'))
-    })
+    let input = input.trim_start_matches(HTML_SPACE_CHARACTERS);
+    let mut rest = input.strip_prefix(['+', '-']).unwrap_or(input);
+    let digits = |c: char| c.is_ascii_digit();
+    rest = rest.trim_start_matches(digits);
+    if let Some(fraction) = rest.strip_prefix('.') {
+        rest = fraction.trim_start_matches(digits);
+    }
+    // An incomplete exponent leaves the preceding number intact.
+    if let Some(exponent) = rest.strip_prefix(['e', 'E']) {
+        let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+        let suffix = exponent.trim_start_matches(digits);
+        if suffix.len() < exponent.len() {
+            rest = suffix;
+        }
+    }
+    input[..input.len() - rest.len()]
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
 }
 
 pub struct BytesView<'a>(Ref<'a, DOMStringType>);
@@ -779,8 +872,9 @@ impl ToJSValConvertible for DOMString {
             DOMStringType::Rust(ref s) => unsafe {
                 s.to_jsval(cx, rval);
             },
-            DOMStringType::JSString(ref rooted_traceable_box) => unsafe {
-                rval.set(StringValue(&*rooted_traceable_box.get()));
+            DOMStringType::Wide(ref units) => v8_glue::set_utf16_string(rval, units),
+            DOMStringType::Interned(handle) => {
+                rval.set(JSVal::from_string(handle.as_ptr()));
             },
             #[cfg(test)]
             DOMStringType::Latin1Vec(ref items) => {
@@ -915,7 +1009,7 @@ impl From<DOMString> for String {
         let inner = val.0.take();
         match inner {
             DOMStringType::Rust(s) => s,
-            DOMStringType::JSString(_) => unreachable!(),
+            DOMStringType::Wide(_) | DOMStringType::Interned(_) => unreachable!(),
             #[cfg(test)]
             DOMStringType::Latin1Vec(items) => String::from_utf8(items).expect("Not valid latin1"),
         }
@@ -928,7 +1022,7 @@ impl From<DOMString> for Vec<u8> {
         let inner = value.0.take();
         match inner {
             DOMStringType::Rust(s) => s.into_bytes(),
-            DOMStringType::JSString(_) => unreachable!(),
+            DOMStringType::Wide(_) | DOMStringType::Interned(_) => unreachable!(),
             #[cfg(test)]
             DOMStringType::Latin1Vec(items) => items,
         }
@@ -1013,6 +1107,40 @@ mod tests {
 
     fn from_latin1(l1vec: Vec<u8>) -> DOMString {
         DOMString(RefCell::new(DOMStringType::Latin1Vec(l1vec)))
+    }
+
+    #[test]
+    fn sequence_owns_primitive_strings_without_replacing_surrogates() {
+        use std::ptr::null_mut;
+
+        use js::conversions::FromJSValConvertible;
+
+        use crate::conversions::StringificationBehavior;
+
+        v8_glue::create_dom_global(null_mut(), null_mut(), null_mut());
+        let input = v8_glue::evaluate_script_value(
+            r#"['é\0ÿ', '\ud800\0\udfff\ud83d\ude00', '界'.repeat(16384)]"#,
+        )
+        .unwrap();
+        // SAFETY: input outlives conversion; the V8 shim uses its thread-local context.
+        let values = unsafe {
+            Vec::<DOMString>::from_jsval(
+                null_mut(),
+                HandleValue::from_marked_location(&input),
+                StringificationBehavior::Default,
+            )
+        }
+        .unwrap()
+        .get_success_value()
+        .unwrap();
+        assert_eq!(values.len(), 3);
+        assert!(values.iter().all(|v| !matches!(*v.0.borrow(), DOMStringType::Interned(_))));
+        assert_eq!(values[0], "é\0ÿ");
+        assert_eq!(
+            &*values[1].wide_units().unwrap(),
+            &[0xd800, 0, 0xdfff, 0xd83d, 0xde00]
+        );
+        assert_eq!(&*values[2].wide_units().unwrap(), &[0x754c; 16384]);
     }
 
     #[test]

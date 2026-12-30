@@ -1,0 +1,223 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>document.title follows tree mutations and live child text</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/dom.html#document.title">
+<link rel="help" href="https://dom.spec.whatwg.org/#dom-parentnode-movebefore">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+"use strict";
+
+function newDocument() {
+  return document.implementation.createHTMLDocument();
+}
+
+function titleElement(doc, text) {
+  const title = doc.createElement("title");
+  title.textContent = text;
+  return title;
+}
+
+test(() => {
+  const doc = newDocument();
+  assert_equals(doc.title, "");
+  const unrelated = doc.createElement("div");
+  doc.body.appendChild(unrelated);
+  unrelated.setAttribute("data-state", "changed");
+  assert_equals(doc.title, "");
+  const title = titleElement(doc, "late");
+  doc.body.appendChild(title);
+  assert_equals(doc.title, "late");
+  title.remove();
+  assert_equals(doc.title, "");
+  title.textContent = "returned";
+  doc.head.appendChild(title);
+  assert_equals(doc.title, "returned");
+}, "Adding and removing the only title after reads with no title");
+
+test(() => {
+  const doc = newDocument();
+  const later = titleElement(doc, "later");
+  doc.body.appendChild(later);
+  assert_equals(doc.title, "later");
+  const first = titleElement(doc, "first");
+  doc.head.appendChild(first);
+  assert_equals(doc.title, "first");
+  const empty = titleElement(doc, "");
+  first.replaceWith(empty);
+  assert_equals(doc.title, "", "An empty first title still masks later titles");
+  empty.remove();
+  assert_equals(doc.title, "later");
+}, "Insertion, replacement and removal select the first title, even when empty");
+
+test(() => {
+  const doc = newDocument();
+  const first = doc.createElement("div");
+  const nested = doc.createElement("div");
+  nested.appendChild(titleElement(doc, "nested"));
+  first.appendChild(nested);
+  const second = doc.createElement("div");
+  second.appendChild(titleElement(doc, "second"));
+  assert_equals(doc.title, "");
+  doc.body.append(first, second);
+  assert_equals(doc.title, "nested");
+  doc.body.appendChild(first);
+  assert_equals(doc.title, "second");
+  second.remove();
+  assert_equals(doc.title, "nested");
+  first.remove();
+  assert_equals(doc.title, "");
+}, "Inserting, reordering and removing ancestors updates title tree order");
+
+test(() => {
+  const source = newDocument();
+  const destination = newDocument();
+  const subtree = source.createElement("div");
+  subtree.appendChild(titleElement(source, "adopted"));
+  source.body.appendChild(subtree);
+  assert_equals(source.title, "adopted");
+  assert_equals(destination.title, "");
+  destination.adoptNode(subtree);
+  assert_equals(source.title, "", "Adoption removes the old document's title");
+  assert_equals(destination.title, "", "Detached adopted titles are not used");
+  destination.body.appendChild(subtree);
+  assert_equals(destination.title, "adopted");
+  source.body.appendChild(subtree);
+  assert_equals(source.title, "adopted");
+  assert_equals(destination.title, "");
+}, "Explicit and implicit adoption invalidate both documents' title selection");
+
+for (const mode of ["open", "closed"]) {
+  test(() => {
+    const doc = newDocument();
+    const host = doc.createElement("div");
+    const shadow = host.attachShadow({mode});
+    const hidden = titleElement(doc, "shadow");
+    shadow.appendChild(hidden);
+    doc.body.appendChild(host);
+    assert_equals(doc.title, "", "Shadow titles are not document titles");
+    doc.title = "light";
+    assert_equals(doc.title, "light");
+    assert_equals(hidden.textContent, "shadow", "The setter must ignore shadow titles");
+    const light = doc.head.querySelector("title");
+    shadow.appendChild(light);
+    assert_equals(doc.title, "", "Moving the selected title into shadow removes it");
+    doc.body.appendChild(hidden);
+    assert_equals(doc.title, "shadow", "Moving a shadow title into light DOM selects it");
+    host.remove();
+    assert_equals(doc.title, "shadow");
+  }, `Titles in ${mode} shadow trees are excluded, including after subtree changes`);
+}
+
+test(() => {
+  const doc = newDocument();
+  const title = titleElement(doc, "initial");
+  doc.head.appendChild(title);
+  assert_equals(doc.title, "initial");
+  title.firstChild.data = "  edited\t text\n";
+  assert_equals(doc.title, "edited text");
+  title.firstChild.replaceData(2, 6, "live");
+  assert_equals(doc.title, "live text");
+  title.appendChild(doc.createTextNode("\tmore"));
+  assert_equals(doc.title, "live text more");
+  const nested = doc.createElement("span");
+  nested.textContent = "ignored descendant";
+  title.appendChild(nested);
+  assert_equals(doc.title, "live text more", "Only child text counts");
+  title.text = "  via\n text  ";
+  assert_equals(doc.title, "via text");
+  title.textContent = "  via\t textContent  ";
+  assert_equals(doc.title, "via textContent");
+  doc.title = "  via\n setter  ";
+  assert_equals(doc.title, "via setter");
+  assert_equals(title.textContent, "  via\n setter  ");
+}, "The selected title's child text is read live and HTML whitespace is normalized");
+
+test(() => {
+  const doc = newDocument();
+  assert_equals(doc.title, "");
+  doc.title = "created";
+  assert_equals(doc.title, "created");
+  const root = doc.documentElement;
+  root.remove();
+  assert_equals(doc.title, "");
+  doc.appendChild(root);
+  assert_equals(doc.title, "created");
+  doc.replaceChild(doc.createElement("html"), root);
+  assert_equals(doc.title, "");
+  doc.documentElement.appendChild(titleElement(doc, "replacement"));
+  assert_equals(doc.title, "replacement");
+}, "The setter and removal or replacement of the document element update title selection");
+
+for (const wrap of [false, true]) {
+  test(() => {
+    const doc = newDocument();
+    const title = titleElement(doc, "moving");
+    const moving = wrap ? doc.createElement("div") : title;
+    if (wrap) {
+      moving.appendChild(title);
+    }
+    const other = titleElement(doc, "other");
+    doc.body.append(moving, other);
+    assert_equals(doc.title, "moving");
+    doc.body.moveBefore(other, moving);
+    assert_equals(doc.title, "other");
+    doc.body.moveBefore(moving, other);
+    assert_equals(doc.title, "moving");
+  }, `Atomic moves reorder ${wrap ? "a title-bearing subtree" : "title elements"}`);
+
+  test(() => {
+    const doc = newDocument();
+    const host = doc.createElement("div");
+    const shadow = host.attachShadow({mode: "open"});
+    const title = titleElement(doc, "moving");
+    const moving = wrap ? doc.createElement("div") : title;
+    if (wrap) {
+      moving.appendChild(title);
+    }
+    doc.body.append(moving, host);
+    assert_equals(doc.title, "moving");
+    shadow.moveBefore(moving, null);
+    assert_equals(doc.title, "", "Atomic light-to-shadow moves must discard the old title");
+    doc.body.moveBefore(moving, host);
+    assert_equals(doc.title, "moving", "Atomic shadow-to-light moves must discard absence");
+    const fallback = titleElement(doc, "fallback");
+    doc.body.appendChild(fallback);
+    assert_equals(doc.title, "moving");
+    shadow.moveBefore(moving, null);
+    assert_equals(doc.title, "fallback");
+    doc.body.moveBefore(moving, host);
+    assert_equals(doc.title, "moving");
+  }, `Atomic light/shadow moves update ${wrap ? "a title-bearing subtree" : "a title element"}`);
+}
+
+test(() => {
+  const svgNS = "http://www.w3.org/2000/svg";
+  const doc = document.implementation.createDocument(svgNS, "svg", null);
+  const root = doc.documentElement;
+  assert_equals(doc.title, "");
+  const htmlTitle = document.createElement("title");
+  htmlTitle.textContent = "not SVG";
+  root.appendChild(htmlTitle);
+  assert_equals(doc.title, "");
+  const svgTitle = doc.createElementNS(svgNS, "title");
+  svgTitle.textContent = "  SVG\n title ";
+  root.appendChild(svgTitle);
+  assert_equals(doc.title, "SVG title");
+  svgTitle.firstChild.data = "changed";
+  assert_equals(doc.title, "changed");
+  const group = doc.createElementNS(svgNS, "g");
+  root.appendChild(group);
+  group.appendChild(svgTitle);
+  assert_equals(doc.title, "", "SVG titles must be direct children of the SVG root");
+  const htmlRoot = doc.createElementNS("http://www.w3.org/1999/xhtml", "html");
+  doc.replaceChild(htmlRoot, root);
+  assert_equals(doc.title, "");
+  htmlRoot.appendChild(htmlTitle);
+  assert_equals(doc.title, "not SVG");
+  doc.replaceChild(root, htmlRoot);
+  assert_equals(doc.title, "", "Switching back must use SVG title selection");
+  root.appendChild(svgTitle);
+  assert_equals(doc.title, "changed");
+}, "SVG root documents keep their separate direct-child title selection across mutations");
+</script>

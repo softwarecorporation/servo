@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>A nested float follows the relative offset of the outer inline</title>
+<link rel=help href="https://drafts.csswg.org/css-position-3/#relative-position">
+<link rel=help href="https://drafts.csswg.org/css2/#float-position">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  main { width: 320px; overflow: hidden; height: 52px; font: 16px/20px serif }
+  span { padding: 3px 17px 5px 11px; border: 2px solid transparent; margin: 0 7px 0 4px }
+  main > span { position: relative; left: 13px; top: 7px }
+  i { width: 37px; height: 23px }
+</style>
+<main><span>Hello<span><i></i></span></span>Kitty</main>
+<script>
+const container = document.querySelector('main');
+const floater = document.querySelector('i');
+for (const dir of ['ltr', 'rtl']) {
+  for (const side of ['left', 'right']) {
+    test(() => {
+      container.dir = dir;
+      floater.style.cssFloat = side;
+      const line = container.getBoundingClientRect();
+      const box = floater.getBoundingClientRect();
+      assert_equals(box.left - line.left, (side === 'left' ? 0 : 320 - 37) + 13, 'horizontal offset');
+      assert_equals(box.top - line.top, 7, 'vertical offset');
+    }, `${dir}: float ${side} in nested padded inlines`);
+  }
+}
+</script>

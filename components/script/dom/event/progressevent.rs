@@ -117,6 +117,7 @@ impl ProgressEventMethods<crate::DomTypeHolder> for ProgressEvent {
             init.loaded,
             init.total,
         );
+        ev.upcast::<Event>().set_composed(init.parent.composed);
         Ok(ev)
     }
 

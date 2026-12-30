@@ -12,7 +12,9 @@ use script_bindings::reflector::reflect_dom_object_with_cx;
 use servo_base::generic_channel::GenericSend;
 use servo_url::origin::ImmutableOrigin;
 use storage_traits::client_storage::StorageProxyMap;
-use storage_traits::indexeddb::{BackendResult, IndexedDBThreadMsg, SyncOperation};
+use storage_traits::indexeddb::{
+    BackendResult, DeleteDatabaseMsg, IndexedDBThreadMsg, SyncOperation,
+};
 use stylo_atoms::Atom;
 use uuid::Uuid;
 
@@ -220,11 +222,10 @@ impl IDBOpenDBRequest {
             if did_throw {
                 transaction.initiate_abort(cx, Error::Abort(None));
                 transaction.request_backend_abort();
-            } else {
-                // The upgrade transaction auto-commits once inactive and quiescent.
-                transaction.maybe_commit(cx);
             }
         }
+        // An explicit commit during upgradeneeded cannot override a failed index build.
+        transaction.maybe_commit(cx);
     }
 
     pub(crate) fn delete_database(
@@ -245,7 +246,15 @@ impl IDBOpenDBRequest {
         let callback = GenericCallback::new(global.time_profiler_chan().clone(), move |message| {
             let response_listener = response_listener.clone();
             task_source.queue(task!(request_callback: move |cx| {
-                response_listener.handle_delete_db(cx, message.unwrap());
+                match message {
+                    Ok(DeleteDatabaseMsg::Blocked { old_version }) => {
+                        response_listener.open_request.root().dispatch_blocked(cx, old_version, None);
+                    },
+                    Ok(DeleteDatabaseMsg::Finished(result)) => {
+                        response_listener.handle_delete_db(cx, result);
+                    },
+                    Err(err) => error!("Error in IndexedDB delete callback: {err:?}"),
+                }
             }))
         })
         .expect("Could not create delete database callback");

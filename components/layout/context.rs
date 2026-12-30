@@ -68,10 +68,12 @@ impl LayoutContext<'_> {
     }
 
     pub(crate) fn should_parallelize_layout(&self, jobs: impl Iterator<Item = usize>) -> bool {
-        self.allow_parallel_layout &&
-            jobs.filter(|job| *job >= self.parallelism_job_size_minimum)
-                .count() >=
-                self.parallelism_job_count_minimum
+        self.allow_parallel_layout
+            && jobs
+                .filter(|job| *job >= self.parallelism_job_size_minimum)
+                .take(self.parallelism_job_count_minimum)
+                .count()
+                >= self.parallelism_job_count_minimum
     }
 }
 
@@ -255,7 +257,7 @@ impl ImageResolver {
         size: DeviceIntSize,
         node: OpaqueNode,
         svg_id: Option<String>,
-    ) -> Option<RasterImage> {
+    ) -> Option<Arc<RasterImage>> {
         let result = self
             .image_cache
             .rasterize_vector_image(image_id, size, svg_id);

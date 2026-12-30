@@ -8,7 +8,6 @@ use js::jsapi::Heap;
 use js::jsval::JSVal;
 use js::rust::{HandleObject, HandleValue, MutableHandleValue};
 use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
-use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::CustomEventBinding;
 use crate::dom::bindings::codegen::Bindings::CustomEventBinding::CustomEventMethods;
@@ -61,7 +60,7 @@ impl CustomEvent {
         cx: &mut JSContext,
         global: &GlobalScope,
         proto: Option<HandleObject>,
-        type_: Atom,
+        type_: DOMString,
         bubbles: bool,
         cancelable: bool,
         detail: HandleValue,
@@ -73,7 +72,7 @@ impl CustomEvent {
 
     fn init_custom_event(
         &self,
-        type_: Atom,
+        type_: DOMString,
         can_bubble: bool,
         cancelable: bool,
         detail: HandleValue,
@@ -84,7 +83,7 @@ impl CustomEvent {
         }
 
         self.detail.set(detail.get());
-        event.init_event(type_, can_bubble, cancelable);
+        event.init_event_type(type_.into(), can_bubble, cancelable);
     }
 }
 
@@ -101,7 +100,7 @@ impl CustomEventMethods<crate::DomTypeHolder> for CustomEvent {
             cx,
             global,
             proto,
-            Atom::from(type_),
+            type_,
             init.parent.bubbles,
             init.parent.cancelable,
             init.detail.handle(),
@@ -124,7 +123,7 @@ impl CustomEventMethods<crate::DomTypeHolder> for CustomEvent {
         cancelable: bool,
         detail: HandleValue,
     ) {
-        self.init_custom_event(Atom::from(type_), can_bubble, cancelable, detail)
+        self.init_custom_event(type_, can_bubble, cancelable, detail)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>

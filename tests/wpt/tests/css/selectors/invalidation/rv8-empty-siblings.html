@@ -1,0 +1,39 @@
+<!doctype html>
+<title>Changes to :empty affect following siblings and their descendants</title>
+<link rel=help href="https://drafts.csswg.org/selectors/#the-empty-pseudo">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const shadow of [false, true]) {
+  test(t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    const root = shadow ? host.attachShadow({mode: 'open'}) : host;
+    root.innerHTML = `<style>
+      #anchor:not(:empty) + div { height: 17px }
+      #anchor:not(:empty) + div > b { display: block; height: 23px }
+      #anchor:not(:empty) ~ aside { height: 19px }
+    </style><main id=anchor></main><!--gap--> <div><b></b></div><aside></aside>`;
+    const anchor = root.querySelector('main');
+    const next = anchor.nextElementSibling;
+    function check(nonempty) {
+      assert_equals(next.offsetHeight, nonempty ? 17 : 0);
+      assert_equals(next.firstElementChild.offsetHeight, nonempty ? 23 : 0);
+      assert_equals(next.nextElementSibling.offsetHeight, nonempty ? 19 : 0);
+    }
+    check(false);
+    const child = anchor.appendChild(document.createElement('section'));
+    check(true);
+    child.remove();
+    check(false);
+    const text = document.createTextNode('');
+    anchor.append(document.createComment('ignored'), text);
+    check(false);
+    text.data = ' ';
+    check(true);
+    text.data = '';
+    check(false);
+  }, `Sibling selectors after :not(:empty) in a ${shadow ? 'shadow' : 'light'} tree`);
+}
+</script>

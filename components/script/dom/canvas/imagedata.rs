@@ -2,7 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::borrow::Cow;
 use std::vec::Vec;
 
 use dom_struct::dom_struct;
@@ -31,6 +30,7 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::serializable::Serializable;
 use crate::dom::bindings::structuredclone::StructuredData;
 use crate::dom::globalscope::GlobalScope;
+use crate::realms::enter_auto_realm;
 
 #[dom_struct]
 pub(crate) struct ImageData {
@@ -63,6 +63,10 @@ impl ImageData {
             pixelFormat: ImageDataPixelFormat::Rgba_unorm8,
         };
 
+        // A borrowed canvas method can run in a different realm from the canvas.
+        // Allocate both the pixel view and its backing buffer in the ImageData realm.
+        let mut realm = enter_auto_realm(cx, global);
+        let cx = &mut *realm;
         if let Some(ref mut d) = data {
             d.resize(len as usize, 0);
 
@@ -154,52 +158,56 @@ impl ImageData {
         ))
     }
 
-    pub(crate) fn is_detached(&self, cx: &mut JSContext) -> bool {
-        self.data.is_detached_buffer(cx)
+    pub(crate) fn is_detached(&self, _cx: &mut JSContext) -> bool {
+        !self
+            .data
+            .get_typed_array()
+            .is_ok_and(|view| view.len() != 0)
     }
 
     pub(crate) fn get_size(&self) -> Size2D<u32> {
         Size2D::new(self.Width(), self.Height())
     }
 
-    /// Nothing must change the array on the JS side while the slice is live.
-    #[expect(unsafe_code)]
-    pub(crate) unsafe fn as_slice(&self) -> &[u8] {
-        assert!(self.data.is_initialized());
-        let internal_data = self
-            .data
+    pub(crate) fn copy_rect_into(
+        &self,
+        src: Rect<u32>,
+        dest: &mut Snapshot,
+        rect: Rect<u32>,
+    ) -> Option<()> {
+        let stride = self.get_size().width as usize * 4;
+        let start = src.origin.y as usize * stride + src.origin.x as usize * 4;
+        let left = rect.origin.x as usize * 4;
+        let right = left + src.size.width as usize * 4;
+        let dest_stride = dest.size().width as usize * 4;
+        let rows = dest
+            .as_raw_bytes_mut()
+            .chunks_exact_mut(dest_stride)
+            .skip(rect.origin.y as usize)
+            .take(src.size.height as usize)
+            .map(|row| &mut row[left..right]);
+        self.data
             .get_typed_array()
-            .expect("Failed to get Data from ImageData.");
-        // NOTE(nox): This is just as unsafe as `as_slice` itself even though we
-        // are extending the lifetime of the slice, because the data in
-        // this ImageData instance will never change. The method is thus unsafe
-        // because the array may be manipulated from JS while the reference
-        // is live.
-        unsafe {
-            let ptr: *const [u8] = internal_data.as_slice() as *const _;
-            &*ptr
+            .ok()?
+            .copy_rows(start, stride, rows)
+    }
+
+    pub(crate) fn get_snapshot_rect(&self, rect: Rect<u32>) -> Option<Snapshot> {
+        if rect == Rect::from_size(self.get_size()) {
+            return Some(self.get_snapshot());
         }
-    }
-
-    /// Nothing must change the array on the JS side while the slice is live.
-    #[expect(unsafe_code)]
-    pub(crate) unsafe fn get_rect(&self, rect: Rect<u32>) -> Cow<'_, [u8]> {
-        pixels::rgba8_get_rect(unsafe { self.as_slice() }, self.get_size().to_u32(), rect)
-    }
-
-    #[expect(unsafe_code)]
-    pub(crate) fn get_snapshot_rect(&self, rect: Rect<u32>) -> Snapshot {
-        Snapshot::from_vec(
+        let mut snapshot = Snapshot::from_vec(
             rect.size,
             SnapshotPixelFormat::RGBA,
             SnapshotAlphaMode::Transparent {
                 premultiplied: false,
             },
-            unsafe { self.get_rect(rect).into_owned() },
-        )
+            vec![0; rect.size.width as usize * rect.size.height as usize * 4],
+        );
+        self.copy_rect_into(rect, &mut snapshot, Rect::from_size(rect.size))?;
+        Some(snapshot)
     }
 
-    #[expect(unsafe_code)]
     pub(crate) fn get_snapshot(&self) -> Snapshot {
         Snapshot::from_vec(
             self.get_size(),
@@ -207,20 +215,19 @@ impl ImageData {
             SnapshotAlphaMode::Transparent {
                 premultiplied: false,
             },
-            unsafe { self.as_slice().to_vec() },
+            self.to_vec(),
         )
     }
 
-    #[expect(unsafe_code)]
     pub(crate) fn to_shared_memory(&self) -> GenericSharedMemory {
-        // This is safe because we copy the slice content
-        GenericSharedMemory::from_bytes(unsafe { self.as_slice() })
+        GenericSharedMemory::from_bytes(&self.to_vec())
     }
 
-    #[expect(unsafe_code)]
     pub(crate) fn to_vec(&self) -> Vec<u8> {
-        // This is safe because we copy the slice content
-        unsafe { self.as_slice() }.to_vec()
+        self.data
+            .get_typed_array()
+            .map(|view| view.snapshot())
+            .unwrap_or_default()
     }
 }
 
@@ -232,6 +239,9 @@ impl Serializable for ImageData {
     fn serialize(&self) -> Result<(ImageDataId, Self::Data), ()> {
         // Step 1 Set serialized.[[Data]] to the sub-serialization of the value of value's data attribute.
         let data = self.to_vec();
+        if data.is_empty() {
+            return Err(());
+        }
 
         // Step 2 Set serialized.[[Width]] to the value of value's width attribute.
         // Step 3 Set serialized.[[Height]] to the value of value's height attribute.

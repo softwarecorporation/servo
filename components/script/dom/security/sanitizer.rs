@@ -40,7 +40,6 @@ use crate::dom::eventtarget::CONTENT_EVENT_HANDLER_NAMES;
 use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
 use crate::dom::node::node::NodeTraits;
 use crate::dom::processinginstruction::ProcessingInstruction;
-use crate::dom::servoparser::ServoParser;
 use crate::dom::window::Window;
 
 #[dom_struct]
@@ -201,21 +200,8 @@ impl Sanitizer {
             safe,
         )?;
 
-        // Step 3. Let newChildren be the result of the HTML fragment parsing algorithm given
-        // contextElement, html, and true.
-        let new_children = ServoParser::parse_html_fragment(cx, context_element, html, true);
-
-        // Step 4. Let fragment be a new DocumentFragment whose node document is contextElement’s
-        // node document.
-        let context_document = context_element.owner_document();
-        let fragment = DomRoot::upcast::<Node>(DocumentFragment::new(cx, &context_document));
-
-        // Step 5. For each node in newChildren, append node to fragment.
-        for child in new_children {
-            fragment
-                .AppendChild(cx, &child)
-                .expect("Must be able to append child to node");
-        }
+        // Steps 3-5. Use the target's registry even when the parsing context is its host.
+        let fragment = DomRoot::upcast::<Node>(context_element.parse_fragment_for(html, cx, target, true)?);
 
         // Step 6. Run sanitize on fragment using sanitizer and safe.
         sanitizer.sanitize(cx, &fragment, safe)?;

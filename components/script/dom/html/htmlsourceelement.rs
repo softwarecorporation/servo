@@ -21,7 +21,7 @@ use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmlmediaelement::HTMLMediaElement;
 use crate::dom::html::htmlpictureelement::HTMLPictureElement;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{BindContext, Node, NodeDamage, UnbindContext};
+use crate::dom::node::{BindContext, MoveContext, Node, NodeDamage, UnbindContext};
 
 #[dom_struct]
 pub(crate) struct HTMLSourceElement {
@@ -173,6 +173,26 @@ impl VirtualMethods for HTMLSourceElement {
         }
     }
 
+    fn moving_steps(&self, cx: &mut JSContext, context: &MoveContext) {
+        self.super_type().unwrap().moving_steps(cx, context);
+        let Some(old_parent) = context.old_parent else {
+            return;
+        };
+        // An atomic move skips removal and insertion hooks. Reordering within
+        // one picture can change which images follow this source in either direction.
+        let parent = self.upcast::<Node>().GetParentNode();
+        for picture in std::iter::once(old_parent)
+            .chain(parent.as_deref().filter(|p| *p != old_parent))
+            .filter(|p| p.is::<HTMLPictureElement>())
+        {
+            Self::iterate_next_html_image_element_siblings_with_cx(
+                cx,
+                picture.children(),
+                |cx, image| image.update_the_image_data(cx),
+            );
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#the-source-element:html-element-removing-steps>
     fn unbind_from_tree(&self, cx: &mut js::context::JSContext, context: &UnbindContext) {
         self.super_type().unwrap().unbind_from_tree(cx, context);
@@ -207,7 +227,7 @@ impl HTMLSourceElementMethods<crate::DomTypeHolder> for HTMLSourceElement {
     make_setter!(SetType, "type");
 
     // https://html.spec.whatwg.org/multipage/#dom-source-srcset
-    make_url_getter!(Srcset, "srcset");
+    make_getter!(Srcset, "srcset", USVString);
 
     // https://html.spec.whatwg.org/multipage/#dom-source-srcset
     make_url_setter!(SetSrcset, "srcset");

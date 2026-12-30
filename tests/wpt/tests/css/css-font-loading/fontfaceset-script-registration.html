@@ -1,0 +1,76 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>FontFaceSet membership controls which script-loaded faces render text</title>
+<link rel="help" href="https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-add">
+<link rel="help" href="https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-delete">
+<link rel="help" href="https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-clear">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+"use strict";
+
+const source = 'url("/fonts/Ahem.ttf")';
+const ahemWidth = 160; // Four glyphs at 40px each.
+
+function sample(t, family) {
+  const span = document.createElement("span");
+  span.style.font = `40px "${family}", monospace`;
+  span.textContent = "iiii";
+  document.body.appendChild(span);
+  t.add_cleanup(() => span.remove());
+  const fallback = span.offsetWidth;
+  assert_not_equals(fallback, ahemWidth, "Fallback must be distinguishable from Ahem");
+  return {span, fallback};
+}
+
+async function addFace(t, family) {
+  const face = new FontFace(family, source);
+  document.fonts.add(face);
+  t.add_cleanup(() => { document.fonts.delete(face); });
+  return face.load();
+}
+
+for (const operation of ["delete", "clear"]) {
+  promise_test(async t => {
+    const family = `ScriptRemoval${operation}`;
+    const {span, fallback} = sample(t, family);
+    const face = await addFace(t, family);
+    assert_equals(span.offsetWidth, ahemWidth, "The added face renders the text");
+    if (operation === "delete") {
+      assert_true(document.fonts.delete(face));
+    } else {
+      document.fonts.clear();
+    }
+    assert_equals(face.status, "loaded");
+    assert_equals(span.offsetWidth, fallback, "Removal restores fallback");
+    document.fonts.add(face);
+    assert_equals(span.offsetWidth, ahemWidth, "Re-adding the loaded face restores Ahem");
+  }, `FontFaceSet.${operation}() removes a loaded face from layout until it is re-added`);
+}
+
+promise_test(async t => {
+  const a = sample(t, "ScriptFirst");
+  const b = sample(t, "ScriptSecond");
+  const first = await addFace(t, "ScriptFirst");
+  await addFace(t, "ScriptSecond");
+  assert_equals(a.span.offsetWidth, ahemWidth, "First family uses Ahem");
+  assert_equals(b.span.offsetWidth, ahemWidth, "Second family uses Ahem");
+  document.fonts.delete(first);
+  assert_equals(b.span.offsetWidth, ahemWidth, "Second family still uses Ahem");
+  assert_equals(a.span.offsetWidth, a.fallback, "Only the first family falls back");
+  document.fonts.clear();
+  assert_equals(b.span.offsetWidth, b.fallback, "Clearing removes the remaining face");
+}, "Two families using the same URL have independent registrations");
+
+promise_test(async t => {
+  const {span, fallback} = sample(t, "ScriptShared");
+  const first = await addFace(t, "ScriptShared");
+  const second = await addFace(t, "ScriptShared");
+  assert_equals(span.offsetWidth, ahemWidth);
+  document.fonts.delete(first);
+  assert_equals(span.offsetWidth, ahemWidth, "One face remains registered");
+  document.fonts.delete(second);
+  assert_equals(span.offsetWidth, fallback, "Neither face remains registered");
+}, "Faces sharing a family and URL render until the last face is deleted");
+</script>

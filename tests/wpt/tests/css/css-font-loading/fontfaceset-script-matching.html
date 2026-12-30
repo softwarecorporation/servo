@@ -1,0 +1,173 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>FontFaceSet matching and loading of script-added URL faces</title>
+<link rel="help" href="https://drafts.csswg.org/css-font-loading/#find-the-matching-font-faces">
+<link rel="help" href="https://drafts.csswg.org/css-font-loading/#font-face-set-load">
+<link rel="help" href="https://drafts.csswg.org/css-font-loading/#font-face-set-check">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+"use strict";
+
+function add_face(t, family, descriptors = {}, source = 'url("/fonts/Ahem.ttf")') {
+  const face = new FontFace(family, source, descriptors);
+  document.fonts.add(face);
+  t.add_cleanup(() => { document.fonts.delete(face); });
+  return face;
+}
+
+for (const font of ["", "16px", "inherit", '16px/ "ScriptValidity"']) {
+  promise_test(async t => {
+    const face = add_face(t, "ScriptValidity");
+    assert_throws_dom("SyntaxError", () => document.fonts.check(font, "A"));
+    await promise_rejects_dom(t, "SyntaxError", document.fonts.load(font, "A"));
+    assert_equals(face.status, "unloaded", "Invalid shorthand must not load a face");
+  }, `Invalid font shorthand ${JSON.stringify(font)} throws from check and rejects load`);
+}
+
+promise_test(async t => {
+  const face = add_face(t, "Script Full Shorthand", {style: "italic", weight: "700"});
+  const font = 'italic bold 16px/1.5 "Script Full Shorthand", serif';
+  assert_false(document.fonts.check(font, "A"));
+  assert_equals(face.status, "unloaded");
+  assert_array_equals(await document.fonts.load(font, "A"), [face]);
+  assert_true(document.fonts.check(font, "A"));
+}, "A full font shorthand with style, weight, line-height and family fallback matches a script-added face");
+
+promise_test(async t => {
+  const face = add_face(t, "ScriptCheck");
+  assert_false(document.fonts.check('16px "ScriptCheck"', "A"));
+  assert_equals(face.status, "unloaded", "check must not initiate a load");
+  await Promise.resolve();
+  assert_equals(face.status, "unloaded", "check must not queue a load in a microtask");
+  assert_false(document.fonts.check('16px "ScriptCheck"', "A"));
+}, "Checking an unloaded script-added URL face returns false without loading it");
+
+promise_test(async t => {
+  const a = add_face(t, "ScriptUnicode", {unicodeRange: "U+0041"});
+  const b = add_face(t, "ScriptUnicode", {unicodeRange: "U+0042"});
+  const font = '16px "ScriptUnicode"';
+  assert_true(document.fonts.check(font, "C"), "Uncovered text does not need either face");
+  assert_false(document.fonts.check(font, "A"));
+  assert_equals(a.status, "unloaded");
+  assert_equals(b.status, "unloaded");
+  assert_array_equals(await document.fonts.load(font, "C"), []);
+  assert_equals(a.status, "unloaded");
+  assert_equals(b.status, "unloaded");
+  assert_array_equals(await document.fonts.load(font, "A"), [a]);
+  assert_equals(a.status, "loaded");
+  assert_equals(b.status, "unloaded", "A nonmatching unicode range must not load");
+  assert_true(document.fonts.check(font, "A"));
+  assert_false(document.fonts.check(font, "B"));
+  assert_array_equals(await document.fonts.load(font, "B"), [b]);
+  assert_true(document.fonts.check(font, "AB"));
+}, "Text filters script-added faces by unicode-range for both check and load");
+
+promise_test(async t => {
+  const regular = add_face(t, "ScriptVariant", {unicodeRange: "U+0041"});
+  const bold = add_face(t, "ScriptVariant", {weight: "700", unicodeRange: "U+0042"});
+  assert_true(document.fonts.check("16px ScriptVariant", "B"));
+  assert_array_equals(await document.fonts.load("16px ScriptVariant", "B"), []);
+  assert_equals(regular.status, "unloaded");
+  assert_equals(bold.status, "unloaded");
+}, "Unicode filtering does not fall back to a different weight");
+
+promise_test(async t => {
+  const space = add_face(t, "ScriptSpace", {unicodeRange: "U+0020"});
+  const emoji = add_face(t, "ScriptSpace", {unicodeRange: "U+1F600"});
+  const font = "16px ScriptSpace";
+  assert_array_equals(await document.fonts.load(font, ""), []);
+  assert_equals(space.status, "unloaded");
+  assert_array_equals(await document.fonts.load(font), [space]);
+  assert_equals(emoji.status, "unloaded");
+  assert_array_equals(await document.fonts.load(font, "\u{1F600}"), [emoji]);
+}, "Omitted text matches space, empty text matches nothing, and supplementary characters stay intact");
+
+for (const [request, preferred, other] of [
+  ["italic 700 condensed", {stretch: "condensed", weight: "100"}, {stretch: "expanded", style: "italic", weight: "700"}],
+  ["italic 700", {style: "italic", weight: "100"}, {weight: "700"}],
+  ["450", {weight: "500"}, {weight: "400"}],
+  ["700", {weight: "900"}, {weight: "600"}],
+]) {
+  promise_test(async t => {
+    const rejected = add_face(t, "ScriptPriority", other);
+    const selected = add_face(t, "ScriptPriority", preferred);
+    const font = `${request} 16px ScriptPriority`;
+    const pending = document.fonts.load(font);
+    assert_equals(selected.status, "loading");
+    assert_equals(document.fonts.status, "loading");
+    assert_equals(rejected.status, "unloaded");
+    assert_array_equals(await pending, [selected]);
+    assert_true(document.fonts.check(font));
+    await document.fonts.ready;
+    assert_equals(document.fonts.status, "loaded");
+  }, `Match width before style before weight and start the selected face synchronously: ${request}`);
+}
+
+promise_test(async t => {
+  const face = add_face(t, "ScriptIdentity");
+  const loaded = face.loaded;
+  const result = await document.fonts.load('16px "ScriptIdentity"', "A");
+  assert_array_equals(result, [face], "The result must contain the original FontFace");
+  assert_equals(face.status, "loaded");
+  assert_equals(await loaded, face, "FontFace.loaded resolves with the same face");
+  assert_equals(face.loaded, loaded, "The loaded promise retains its identity");
+  assert_array_equals(await document.fonts.load('16px "ScriptIdentity"', "A"), [face]);
+  assert_true(document.fonts.check('16px "ScriptIdentity"', "A"));
+}, "Successful and repeated loads return the original script-added FontFace");
+
+promise_test(async t => {
+  const face = add_face(t, "ScriptNonmatch");
+  const font = '16px "ScriptMissingFamily"';
+  assert_true(document.fonts.check(font, "A"));
+  assert_array_equals(await document.fonts.load(font, "A"), []);
+  assert_equals(face.status, "unloaded", "A different family must not load");
+}, "An unmatched family checks true and loads an empty result");
+
+promise_test(async t => {
+  const face = add_face(t, "ScriptFailure", {},
+                        'url("/fonts/fontfaceset-script-matching-missing.ttf")');
+  const font = '16px "ScriptFailure"';
+  const face_error = face.loaded.then(
+    t.unreached_func("The missing font must not load"), error => error);
+  assert_false(document.fonts.check(font, "A"));
+  assert_equals(face.status, "unloaded");
+  await promise_rejects_dom(t, "NetworkError", document.fonts.load(font, "A"));
+  const error = await face_error;
+  assert_equals(error.name, "NetworkError");
+  assert_equals(face.status, "error");
+  await promise_rejects_exactly(t, error, document.fonts.load(font, "A"));
+  assert_false(document.fonts.check(font, "A"), "An errored matching face is not loaded");
+}, "FontFaceSet.load propagates a URL face's load failure, including on repeated loads");
+
+promise_test(async t => {
+  const face = add_face(t, "ScriptDelete");
+  const font = '16px "ScriptDelete"';
+  assert_false(document.fonts.check(font, "A"));
+  assert_true(document.fonts.has(face));
+  assert_true(document.fonts.delete(face));
+  assert_false(document.fonts.has(face));
+  assert_false(document.fonts.delete(face), "Deleting an absent face returns false");
+  assert_true(document.fonts.check(font, "A"));
+  assert_array_equals(await document.fonts.load(font, "A"), []);
+  assert_equals(face.status, "unloaded", "A deleted face must not load");
+}, "Deleting a script-added face removes it from matching");
+
+promise_test(async t => {
+  const a = add_face(t, "ScriptClearA");
+  const b = add_face(t, "ScriptClearB");
+  assert_false(document.fonts.check('16px "ScriptClearA"', "A"));
+  assert_false(document.fonts.check('16px "ScriptClearB"', "A"));
+  document.fonts.clear();
+  assert_equals(document.fonts.size, 0);
+  assert_false(document.fonts.has(a));
+  assert_false(document.fonts.has(b));
+  for (const family of ["ScriptClearA", "ScriptClearB"]) {
+    const font = `16px "${family}"`;
+    assert_true(document.fonts.check(font, "A"));
+    assert_array_equals(await document.fonts.load(font, "A"), []);
+  }
+  assert_equals(a.status, "unloaded");
+  assert_equals(b.status, "unloaded");
+}, "Clearing the set removes all script-added faces from matching");
+</script>

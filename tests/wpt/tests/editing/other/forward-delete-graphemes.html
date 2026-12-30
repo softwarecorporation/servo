@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Forward deletion at a grapheme boundary</title>
+<link rel=help href="https://w3c.github.io/editing/docs/execCommand/#the-forwarddelete-command">
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<body>
+<script>
+for (const cluster of ['x', '😄', 'a\u0301', '👩‍🚀', '🇳🇿', '\ud800', '\udc00']) {
+  test(t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    host.contentEditable = 'true';
+    host.textContent = '𝄞' + cluster + 'end';
+    host.focus();
+    const selection = getSelection();
+    selection.collapse(host.firstChild, 2);
+    const events = [];
+    host.oninput = e => events.push(e.inputType);
+    assert_true(document.execCommand('forwardDelete'));
+    assert_equals(host.textContent, '𝄞end');
+    assert_true(selection.isCollapsed);
+    assert_equals(selection.anchorOffset, 2);
+    assert_array_equals(events, ['deleteContentForward']);
+  }, `Delete ${JSON.stringify(cluster)} after a surrogate pair`);
+}
+</script>

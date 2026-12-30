@@ -60,14 +60,12 @@ pub(crate) unsafe fn trace_object(
     description: &str,
     obj: &Heap<*mut JSObject>,
 ) {
-    unsafe {
-        trace!("tracing {}", description);
-        CallObjectTracer(
-            tracer,
-            obj.get() as *mut _,
-            GCTraceKindToAscii(TraceKind::Object),
-        );
-    }
+    trace!("tracing {}", description);
+    CallObjectTracer(
+        tracer,
+        obj.get() as *mut _,
+        GCTraceKindToAscii(TraceKind::Object),
+    );
 }
 
 /// For use on non-jsmanaged types
@@ -301,8 +299,15 @@ unsafe impl<Handle: JSTraceable + Clone, Sink: TokenSink<Handle = Handle> + Cust
 }
 
 #[expect(unsafe_code)]
+unsafe impl<Sink: CustomTraceable> CustomTraceable for XmlTokenizer<Sink> {
+    unsafe fn trace(&self, trc: *mut JSTracer) {
+        unsafe { self.sink.trace(trc) };
+    }
+}
+
+#[expect(unsafe_code)]
 unsafe impl<Handle: JSTraceable + Clone, Sink: JSTraceable + XmlTreeSink<Handle = Handle>>
-    CustomTraceable for XmlTokenizer<XmlTreeBuilder<Handle, Sink>>
+    CustomTraceable for XmlTreeBuilder<Handle, Sink>
 {
     unsafe fn trace(&self, trc: *mut JSTracer) {
         struct Tracer<Handle>(*mut JSTracer, PhantomData<Handle>);
@@ -317,9 +322,8 @@ unsafe impl<Handle: JSTraceable + Clone, Sink: JSTraceable + XmlTreeSink<Handle 
             }
         }
 
-        let tree_builder = &self.sink;
-        tree_builder.trace_handles(&tracer);
-        unsafe { tree_builder.sink.trace(trc) };
+        self.trace_handles(&tracer);
+        unsafe { self.sink.trace(trc) };
     }
 }
 

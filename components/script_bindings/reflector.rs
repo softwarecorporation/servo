@@ -115,9 +115,7 @@ impl<T: AssociatedMemorySize> Reflector<T> {
 
     /// This function should be called from finalize of the DOM objects
     pub fn drop_memory<D>(&self, d: &D) {
-        unsafe {
-            RemoveAssociatedMemory(self.object.get(), self.rust_size(d), MemoryUse::DOMBinding);
-        }
+        RemoveAssociatedMemory(self.object.get(), self.rust_size(d), MemoryUse::DOMBinding);
     }
 }
 
@@ -127,11 +125,9 @@ impl Reflector<AssociatedMemory> {
         if self.size.size() == new_size {
             return;
         }
-        unsafe {
-            RemoveAssociatedMemory(self.object.get(), self.rust_size(d), MemoryUse::DOMBinding);
-            self.size.0.set(new_size);
-            AddAssociatedMemory(self.object.get(), self.rust_size(d), MemoryUse::DOMBinding);
-        }
+        RemoveAssociatedMemory(self.object.get(), self.rust_size(d), MemoryUse::DOMBinding);
+        self.size.0.set(new_size);
+        AddAssociatedMemory(self.object.get(), self.rust_size(d), MemoryUse::DOMBinding);
     }
 }
 

@@ -12,7 +12,6 @@ interface HTMLElement : Element {
   [CEReactions] attribute DOMString lang;
   [CEReactions] attribute boolean translate;
   [CEReactions] attribute DOMString dir;
-  readonly attribute DOMStringMap dataset;
 
   [Pref="dom_microdata_testing_enabled"]
   sequence<DOMString>? propertyNames();
@@ -21,7 +20,7 @@ interface HTMLElement : Element {
 
   // user interaction
   [CEReactions] attribute boolean hidden;
-  // [CEReactions, Reflect] attribute boolean inert;
+  [CEReactions] attribute boolean inert;
   undefined click();
   [CEReactions] attribute DOMString accessKey;
   readonly attribute DOMString accessKeyLabel;

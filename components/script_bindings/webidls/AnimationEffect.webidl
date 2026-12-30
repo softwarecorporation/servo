@@ -5,9 +5,29 @@
 // https://drafts.csswg.org/web-animations-1/#animationeffect
 [Exposed=Window, Pref="dom_web_animations_enabled"]
 interface AnimationEffect {
-//     EffectTiming         getTiming();
-//     ComputedEffectTiming getComputedTiming();
-//     undefined            updateTiming(optional OptionalEffectTiming timing = {});
+    [Pref="dom_web_animations_enabled"]
+    EffectTiming getTiming();
+    [Pref="dom_web_animations_enabled"]
+    ComputedEffectTiming getComputedTiming();
+    [Throws, Pref="dom_web_animations_enabled"]
+    undefined updateTiming(optional OptionalEffectTiming timing = {});
+};
+
+// Computed durations are numbers or percentages, never the specified string "auto".
+dictionary ComputedEffectTiming {
+  double delay = 0;
+  double endDelay = 0;
+  FillMode fill = "auto";
+  double iterationStart = 0;
+  unrestricted double iterations = 1;
+  PlaybackDirection direction = "normal";
+  DOMString easing = "linear";
+  required (unrestricted double or CSSNumericValue) duration;
+  required (unrestricted double or CSSNumericValue) endTime;
+  required (unrestricted double or CSSNumericValue) activeDuration;
+  CSSNumberish? localTime = null;
+  double? progress = null;
+  unrestricted double? currentIteration = null;
 };
 
 // https://drafts.csswg.org/web-animations-1/#the-effecttiming-dictionaries

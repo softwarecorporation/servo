@@ -1,0 +1,46 @@
+<!doctype html>
+<title>Reversed flex axes change the scroll origin but not inline alignment</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#overflow-directions">
+<link rel="help" href="https://drafts.csswg.org/css-flexbox/#flex-wrap-property">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  #box { overflow: hidden; width: 100px; height: 90px; }
+  #content { flex: none; position: relative; width: 400px; height: 310px; }
+  #target { position: absolute; left: 160px; top: 130px; width: 20px; height: 15px; }
+</style>
+<div id="box"><div id="content"><div id="target"></div></div></div>
+<script>
+const box = document.getElementById('box');
+const content = document.getElementById('content');
+const target = document.getElementById('target');
+for (const [display, flow, direction, x, y] of [
+  ['flex', 'row-reverse', 'ltr', -300, 220],
+  ['flex', 'row-reverse', 'rtl', 300, 220],
+  ['inline-flex', 'column-reverse', 'ltr', 300, -220],
+  ['flex', 'row wrap-reverse', 'rtl', -300, -220],
+  ['flex', 'column wrap-reverse', 'ltr', -300, 220],
+  ['flex', 'column-reverse wrap-reverse', 'rtl', 300, -220],
+  ['flex', 'row-reverse wrap-reverse', 'ltr', -300, -220],
+  ['block', 'row-reverse wrap-reverse', 'ltr', 300, 220],
+]) {
+  test(() => {
+    box.style.cssText = `display: ${display}; flex-flow: ${flow}; direction: ${direction}`;
+    assert_array_equals([box.scrollWidth, box.scrollHeight], [400, 310], 'scrollable area');
+    box.scrollTo(-x, -y);
+    assert_array_equals([box.scrollLeft, box.scrollTop], [0, 0], 'origin');
+    box.scrollTo(2 * x, 2 * y);
+    assert_array_equals([box.scrollLeft, box.scrollTop], [x, y], 'far corner');
+    const outer = box.getBoundingClientRect();
+    const inner = content.getBoundingClientRect();
+    assert_array_equals([inner.left - outer.left, inner.top - outer.top],
+                        [Math.min(0, -x), Math.min(0, -y)], 'content moves with the scroll offset');
+    target.scrollIntoView({inline: 'start', block: 'start'});
+    const rect = target.getBoundingClientRect();
+    const port = box.getBoundingClientRect();
+    assert_equals(rect.top, port.top, 'block start');
+    assert_equals(direction === 'rtl' ? rect.right - port.right : rect.left - port.left,
+                  0, 'inline start follows direction');
+  }, `${display} ${flow} ${direction}`);
+}
+</script>

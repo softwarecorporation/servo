@@ -28,7 +28,6 @@ use stylo_atoms::Atom;
 
 use crate::document_loader::{LoadBlocker, LoadType};
 use crate::dom::bindings::codegen::Bindings::DOMTokenListBinding::DOMTokenListMethods;
-use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLScriptElementBinding::HTMLScriptElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::UnionTypes::{
@@ -51,9 +50,10 @@ use crate::dom::element::{
 };
 use crate::dom::event::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::globalscope::script_execution::{ClassicScript, ErrorReporting, RethrowErrors};
+use crate::dom::globalscope::script_execution::{ClassicScript, ErrorReporting};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::virtualmethods::VirtualMethods;
+use crate::dom::svg::svgscriptelement::SVGScriptElement;
 use crate::dom::node::{ChildrenMutation, CloneChildrenFlag, Node, NodeTraits, UnbindContext};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::trustedtypes::trustedscript::TrustedScript;
@@ -109,8 +109,9 @@ pub(crate) struct HTMLScriptElement {
     /// `prepare`
     marked_as_render_blocking: Cell<bool>,
 
-    /// <https://html.spec.whatwg.org/multipage/#concept-script-result>
-    result: DomRefCell<Option<ScriptResult>>,
+    /// Keep the non-Send module graph rooted until the networking task runs.
+    #[conditional_malloc_size_of]
+    inline_module: DomRefCell<Option<Rc<ModuleTree>>>,
 }
 
 impl HTMLScriptElement {
@@ -133,7 +134,7 @@ impl HTMLScriptElement {
             from_an_external_file: Cell::new(false),
             blocking: Default::default(),
             marked_as_render_blocking: Default::default(),
-            result: DomRefCell::new(None),
+            inline_module: Default::default(),
         }
     }
 
@@ -173,18 +174,12 @@ impl HTMLScriptElement {
     ///
     /// <https://html.spec.whatwg.org/multipage/#prepare-the-script-element>
     fn get_script_kind(&self, script_type: ScriptType) -> ExternalScriptKind {
-        let element = self.upcast::<Element>();
-
-        if element.has_attribute(&local_name!("async")) || self.non_blocking.get() {
-            ExternalScriptKind::Asap
-        } else if !self.parser_inserted.get() {
-            ExternalScriptKind::AsapInOrder
-        } else if element.has_attribute(&local_name!("defer")) || script_type == ScriptType::Module
-        {
-            ExternalScriptKind::Deferred
-        } else {
-            ExternalScriptKind::ParsingBlocking
-        }
+        ExternalScriptKind::for_script(
+            self.upcast(),
+            self.parser_inserted.get(),
+            self.Async(),
+            script_type,
+        )
     }
 
     /// <https://html.spec.whatwg.org/multipage/#prepare-the-script-element>
@@ -226,38 +221,6 @@ pub(crate) enum ScriptType {
     ImportMap,
 }
 
-/// <https://html.spec.whatwg.org/multipage/#steps-to-run-when-the-result-is-ready>
-fn finish_fetching_a_script(
-    elem: &HTMLScriptElement,
-    script_kind: ExternalScriptKind,
-    cx: &mut JSContext,
-) {
-    let load = elem.result.take().expect("Result must be ready to proceed");
-
-    // Step 2. If el's steps to run when the result is ready are not null, then run them.
-    match script_kind {
-        ExternalScriptKind::Asap => {
-            let document = elem.preparation_time_document.get().unwrap();
-            document.asap_script_loaded(cx, elem, load)
-        },
-        ExternalScriptKind::AsapInOrder => {
-            let document = elem.preparation_time_document.get().unwrap();
-            document.asap_in_order_script_loaded(cx, elem, load)
-        },
-        ExternalScriptKind::Deferred => {
-            let document = elem.parser_document.as_rooted();
-            document.deferred_script_loaded(cx, elem, load);
-        },
-        ExternalScriptKind::ParsingBlocking => {
-            let document = elem.parser_document.as_rooted();
-            document.pending_parsing_blocking_script_loaded(elem, load, cx);
-        },
-    }
-
-    // Step 4. Set el's delaying the load event to false.
-    LoadBlocker::terminate(&elem.delaying_the_load_event, cx);
-}
-
 pub(crate) type ScriptResult = Result<Script, ()>;
 
 // TODO merge classic and module scripts
@@ -271,7 +234,7 @@ pub(crate) enum Script {
 /// The context required for asynchronously loading an external script source.
 struct ClassicContext {
     /// The element that initiated the request.
-    elem: Trusted<HTMLScriptElement>,
+    elem: Trusted<Element>,
     /// The kind of external script.
     kind: ExternalScriptKind,
     /// The (fallback) character encoding argument to the "fetch a classic
@@ -289,6 +252,55 @@ struct ClassicContext {
     fetch_options: ScriptFetchOptions,
     /// Used to set muted errors flag of classic scripts
     response_was_cors_cross_origin: bool,
+}
+
+impl Element {
+    fn inline_module(&self) -> &DomRefCell<Option<Rc<ModuleTree>>> {
+        if let Some(html) = self.downcast::<HTMLScriptElement>() {
+            &html.inline_module
+        } else {
+            self.downcast::<SVGScriptElement>().unwrap().inline_module()
+        }
+    }
+
+    pub(crate) fn queue_inline_module(
+        &self,
+        kind: ExternalScriptKind,
+        tree: Option<Rc<ModuleTree>>,
+    ) {
+        *self.inline_module().borrow_mut() = tree;
+        let trusted = Trusted::new(self);
+        self.owner_global()
+            .task_manager()
+            .networking_task_source()
+            .queue(task!(terminate_module_fetch: move |cx| {
+                let element = trusted.root();
+                let result = element.inline_module().take().map(Script::Module).ok_or(());
+                element.finish_script_fetch(cx, kind, result);
+            }));
+    }
+
+    pub(crate) fn finish_script_fetch(
+        &self,
+        cx: &mut JSContext,
+        kind: ExternalScriptKind,
+        result: ScriptResult,
+    ) {
+        if let Some(html) = self.downcast::<HTMLScriptElement>() {
+            kind.finish(cx, &html.get_script_active_document(kind), self, result);
+            LoadBlocker::terminate(&html.delaying_the_load_event, cx);
+        } else if let Some(svg) = self.downcast::<SVGScriptElement>() {
+            svg.finish_fetch(cx, kind, result);
+        }
+    }
+
+    pub(crate) fn execute_script(&self, cx: &mut JSContext, result: ScriptResult) {
+        if let Some(html) = self.downcast::<HTMLScriptElement>() {
+            html.execute(cx, result);
+        } else if let Some(svg) = self.downcast::<SVGScriptElement>() {
+            svg.execute(cx, result);
+        }
+    }
 }
 
 impl FetchResponseListener for ClassicContext {
@@ -360,8 +372,7 @@ impl FetchResponseListener for ClassicContext {
             (Err(error), _) | (_, Err(error)) => {
                 error!("Fetching classic script failed {:?} ({})", error, self.url);
                 // Step 6, response is an error.
-                *elem.result.borrow_mut() = Some(Err(()));
-                finish_fetching_a_script(&elem, self.kind, cx);
+                elem.finish_script_fetch(cx, self.kind, Err(()));
                 return;
             },
             _ => {},
@@ -434,8 +445,7 @@ impl FetchResponseListener for ClassicContext {
                 .is_null());
             }
         } else {*/
-        *elem.result.borrow_mut() = Some(Ok(Script::Classic(script)));
-        finish_fetching_a_script(&elem, self.kind, cx);
+        elem.finish_script_fetch(cx, self.kind, Ok(Script::Classic(script)));
         // }
     }
 
@@ -453,13 +463,7 @@ impl FetchResponseListener for ClassicContext {
 
 impl ResourceTimingListener for ClassicContext {
     fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
-        let initiator_type = InitiatorType::LocalName(
-            self.elem
-                .root()
-                .upcast::<Element>()
-                .local_name()
-                .to_string(),
-        );
+        let initiator_type = InitiatorType::LocalName(self.elem.root().local_name().to_string());
         (initiator_type, self.url.clone())
     }
 
@@ -495,8 +499,8 @@ pub(crate) fn script_fetch_request(
 }
 
 /// <https://html.spec.whatwg.org/multipage/#fetch-a-classic-script>
-fn fetch_a_classic_script(
-    script: &HTMLScriptElement,
+pub(crate) fn fetch_a_classic_script(
+    script: &Element,
     kind: ExternalScriptKind,
     url: ServoUrl,
     cors_setting: Option<CorsSettings>,
@@ -721,15 +725,11 @@ impl HTMLScriptElement {
         let module_credentials_mode = cors_settings_attribute_credential_mode(element);
 
         // Step 24. Let cryptographic nonce be el's [[CryptographicNonce]] internal slot's value.
-        // If the element has a nonce content attribute but is not nonceable strip the nonce to prevent injection attacks.
-        // Elements without a nonce content attribute (e.g. JS-created with .nonce = "abc")
-        // use the internal slot directly — the nonceable check only applies to parser-created elements.
-        let cryptographic_nonce =
-            if element.is_nonceable() || !element.has_attribute(&local_name!("nonce")) {
-                element.nonce_value().trim().to_owned()
-            } else {
-                String::new()
-            };
+        let cryptographic_nonce = if element.is_nonceable() {
+            element.nonce_value().trim().to_owned()
+        } else {
+            String::new()
+        };
 
         // Step 25. If el has an integrity attribute, then let integrity metadata be that attribute's value.
         // Otherwise, let integrity metadata be the empty string.
@@ -811,11 +811,12 @@ impl HTMLScriptElement {
                 options.render_blocking = true;
             }
 
+            kind.enqueue(&delayed_document, element);
             // Step 31.11. Switch on el's type:
             match script_type {
                 ScriptType::Classic => {
                     // Step 31.11. Fetch a classic script.
-                    fetch_a_classic_script(self, kind, url, cors_setting, options, encoding);
+                    fetch_a_classic_script(element, kind, url, cors_setting, options, encoding);
                 },
                 ScriptType::Module => {
                     // If el does not have an integrity attribute, then set options's integrity metadata to
@@ -826,7 +827,7 @@ impl HTMLScriptElement {
                             .resolve_a_module_integrity_metadata(&url);
                     }
 
-                    let script = DomRoot::from_ref(self);
+                    let script = DomRoot::from_ref(element);
 
                     // Step 31.11. Fetch an external module script graph.
                     fetch_an_external_module_script(
@@ -836,9 +837,7 @@ impl HTMLScriptElement {
                         options,
                         move |cx, module_tree| {
                             let load = module_tree.map(Script::Module).ok_or(());
-                            *script.result.borrow_mut() = Some(load);
-
-                            finish_fetching_a_script(&script, kind, cx);
+                            script.finish_script_fetch(cx, kind, load);
                         },
                     );
                 },
@@ -848,8 +847,6 @@ impl HTMLScriptElement {
             // Step 32. If el does not have a src content attribute:
 
             assert!(!text.is_empty());
-
-            let text_rc = Rc::new(text.clone());
 
             // Step 32.2: Switch on el's type:
             match script_type {
@@ -874,7 +871,7 @@ impl HTMLScriptElement {
                         doc.has_a_stylesheet_that_is_blocking_scripts()
                     {
                         // Step 34.2: classic, has no src, was parser-inserted, is blocked on stylesheet.
-                        doc.set_pending_parsing_blocking_script(self, Some(result));
+                        doc.set_pending_parsing_blocking_script(element, Some(result));
                     } else {
                         // Step 34.3: otherwise.
                         self.execute(cx, result);
@@ -897,40 +894,26 @@ impl HTMLScriptElement {
                         options.render_blocking = true;
                     }
 
-                    let script = DomRoot::from_ref(self);
+                    kind.enqueue(&delayed_document, element);
+                    let script = DomRoot::from_ref(element);
                     // Step 32.2.2.3 Fetch an inline module script graph, given source text, base
                     // URL, settings object, options, and with the following steps given result:
                     fetch_inline_module_script(
                         cx,
                         global,
-                        text_rc,
+                        Rc::new(text),
                         base_url,
                         options,
                         self.line_number as u32,
                         introduction_type,
-                        move |_, module_tree| {
-                            let load = module_tree.map(Script::Module).ok_or(());
-                            *script.result.borrow_mut() = Some(load);
-
-                            let trusted = Trusted::new(&*script);
-
-                            // Queue an element task on the networking task source given el to perform the following steps:
-                            script
-                                .owner_global()
-                                .task_manager()
-                                .networking_task_source()
-                                .queue(task!(terminate_module_fetch: move |cx| {
-                                    // Mark as ready el given result.
-                                    finish_fetching_a_script(&trusted.root(), kind, cx);
-                                }));
-                        },
+                        move |_, tree| script.queue_inline_module(kind, tree),
                     );
                 },
                 ScriptType::ImportMap => {
                     // Step 32.1 Let result be the result of creating an import map
                     // parse result given source text and base URL.
                     let import_map_result =
-                        parse_an_import_map_string(cx, global, Rc::clone(&text_rc), base_url);
+                        parse_an_import_map_string(cx, global, Rc::new(text), base_url);
                     let script = Script::ImportMap(import_map_result);
 
                     // Step 34.3
@@ -938,16 +921,6 @@ impl HTMLScriptElement {
                     return;
                 },
             }
-        }
-
-        // Step 33.2/33.3/33.4/33.5, substeps 1-2. Add el to the corresponding script list.
-        match kind {
-            ExternalScriptKind::Deferred => delayed_document.add_deferred_script(self),
-            ExternalScriptKind::ParsingBlocking => {
-                delayed_document.set_pending_parsing_blocking_script(self, None);
-            },
-            ExternalScriptKind::AsapInOrder => delayed_document.push_asap_in_order_script(self),
-            ExternalScriptKind::Asap => delayed_document.add_asap_script(self),
         }
     }
 
@@ -963,10 +936,25 @@ impl HTMLScriptElement {
 
         // Step 3. Unblock rendering on el.
         if self.marked_as_render_blocking.replace(false) {
-            self.marked_as_render_blocking.set(false);
             doc.decrement_render_blocking_element_count();
         }
+        self.upcast::<Element>().run_prepared_script(
+            cx,
+            &doc,
+            self.from_an_external_file.get(),
+            result,
+        );
+    }
+}
 
+impl Element {
+    pub(crate) fn run_prepared_script(
+        &self,
+        cx: &mut JSContext,
+        document: &Document,
+        external: bool,
+        result: ScriptResult,
+    ) {
         let script = match result {
             // Step 4. If el's result is null, then fire an event named error at el, and return.
             Err(_) => {
@@ -980,41 +968,18 @@ impl HTMLScriptElement {
         // Step 5.
         // If el's from an external file is true, or el's type is "module", then increment document's
         // ignore-destructive-writes counter.
-        let neutralized_doc =
-            if self.from_an_external_file.get() || matches!(script, Script::Module(_)) {
-                let doc = self.owner_document();
-                doc.incr_ignore_destructive_writes_counter();
-                Some(doc)
-            } else {
-                None
-            };
-
-        let document = self.owner_document();
+        let ignore_writes = external || matches!(script, Script::Module(_));
+        if ignore_writes {
+            document.incr_ignore_destructive_writes_counter();
+        }
 
         match script {
             Script::Classic(script) => {
-                // Step 6."classic".1. Let oldCurrentScript be the value to which document's currentScript object was most recently set.
-                let old_script = document.GetCurrentScript();
-
-                // Step 6."classic".2. If el's root is not a shadow root,
-                // then set document's currentScript attribute to el. Otherwise, set it to null.
-                if self.upcast::<Node>().is_in_a_shadow_tree() {
-                    document.set_current_script(None)
-                } else {
-                    document.set_current_script(Some(self))
-                }
-
-                // Step 6."classic".3. Run the classic script given by el's result.
-                _ = self
-                    .owner_global()
-                    .run_a_classic_script(cx, script, RethrowErrors::No);
-
-                // Step 6."classic".4. Set document's currentScript attribute to oldCurrentScript.
-                document.set_current_script(old_script.as_deref());
+                document.run_classic_script_for_element(cx, self, script);
             },
             Script::Module(module_tree) => {
                 // TODO Step 6."module".1. Assert: document's currentScript attribute is null.
-                document.set_current_script(None);
+                document.clear_current_script();
 
                 // Step 6."module".2. Run the module script given by el's result.
                 self.owner_global()
@@ -1028,16 +993,18 @@ impl HTMLScriptElement {
 
         // Step 7.
         // Decrement the ignore-destructive-writes counter of document, if it was incremented in the earlier step.
-        if let Some(doc) = neutralized_doc {
-            doc.decr_ignore_destructive_writes_counter();
+        if ignore_writes {
+            document.decr_ignore_destructive_writes_counter();
         }
 
         // Step 8. If el's from an external file is true, then fire an event named load at el.
-        if self.from_an_external_file.get() {
+        if external {
             self.upcast::<EventTarget>().fire_event(cx, atom!("load"));
         }
     }
+}
 
+impl HTMLScriptElement {
     pub(crate) fn queue_error_event(&self) {
         self.owner_global()
             .task_manager()
@@ -1149,6 +1116,13 @@ impl VirtualMethods for HTMLScriptElement {
     fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
         if let Some(s) = self.super_type() {
             s.children_changed(cx, mutation);
+        }
+
+        // A removal alone must not prepare a previously inert script.
+        if matches!(mutation, ChildrenMutation::Replace { added: [], .. } |
+            ChildrenMutation::ReplaceAll { added: [], .. })
+        {
+            return;
         }
 
         if self.upcast::<Node>().is_connected() && !self.parser_inserted.get() {
@@ -1304,6 +1278,16 @@ impl HTMLScriptElementMethods<crate::DomTypeHolder> for HTMLScriptElement {
     // https://html.spec.whatwg.org/multipage/#dom-script-referrerpolicy
     make_setter!(SetReferrerPolicy, "referrerpolicy");
 
+    // https://html.spec.whatwg.org/multipage/#dom-script-fetchpriority
+    make_enumerated_getter!(
+        FetchPriority,
+        "fetchpriority",
+        "high" | "low" | "auto",
+        missing => "auto",
+        invalid => "auto"
+    );
+    make_setter!(SetFetchPriority, "fetchpriority");
+
     /// <https://w3c.github.io/trusted-types/dist/spec/#dom-htmlscriptelement-innertext>
     fn InnerText(&self) -> TrustedScriptOrString {
         // Step 1: Return the result of running get the text steps with this.
@@ -1400,9 +1384,55 @@ pub fn substitute_with_local_script(script_source: &str, script: &mut Cow<'_, st
 }
 
 #[derive(Clone, Copy)]
-enum ExternalScriptKind {
+pub(crate) enum ExternalScriptKind {
     Deferred,
     ParsingBlocking,
     AsapInOrder,
     Asap,
+}
+
+impl ExternalScriptKind {
+    pub(crate) fn for_script(
+        element: &Element,
+        parser_inserted: bool,
+        asynchronous: bool,
+        script_type: ScriptType,
+    ) -> Self {
+        if asynchronous {
+            Self::Asap
+        } else if !parser_inserted {
+            Self::AsapInOrder
+        } else if script_type == ScriptType::Module || element.has_attribute(&local_name!("defer"))
+        {
+            Self::Deferred
+        } else {
+            Self::ParsingBlocking
+        }
+    }
+
+    pub(crate) fn enqueue(self, doc: &Document, element: &Element) {
+        match self {
+            Self::Deferred => doc.add_deferred_script(element),
+            Self::ParsingBlocking => doc.set_pending_parsing_blocking_script(element, None),
+            Self::AsapInOrder => doc.push_asap_in_order_script(element),
+            Self::Asap => doc.add_asap_script(element),
+        }
+    }
+
+    pub(crate) fn finish(
+        self,
+        cx: &mut JSContext,
+        doc: &Document,
+        element: &Element,
+        result: ScriptResult,
+    ) {
+        match self {
+            Self::Deferred => doc.deferred_script_loaded(cx, element, result),
+            Self::ParsingBlocking => {
+                doc.pending_parsing_blocking_script_loaded(element, result, cx)
+            },
+            Self::AsapInOrder => doc.asap_in_order_script_loaded(cx, element, result),
+            Self::Asap => doc.asap_script_loaded(cx, element, result),
+        }
+    }
 }

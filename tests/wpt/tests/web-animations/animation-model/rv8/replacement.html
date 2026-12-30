@@ -1,0 +1,56 @@
+<!doctype html>
+<title>Replacement preserves interleaved persisted effects and composite order</title>
+<link rel="help" href="https://drafts.csswg.org/web-animations-1/#removing-replaced-animations">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>div::before { content: 'sample'; }</style>
+<body>
+<script>
+promise_test(async t => {
+  const targets = [document.createElement('div'), document.createElement('div')];
+  document.body.append(...targets);
+  t.add_cleanup(() => targets.forEach(el => el.remove()));
+  const removed = [];
+  const effects = Array.from({length: 24}, (_, i) => {
+    const a = targets[i % 2].animate({ opacity: [0, (i + 1) / 32] },
+      { duration: 100, fill: 'both', pseudoElement: i % 4 < 2 ? null : '::before' });
+    a.onremove = () => removed.push(i);
+    if (i % 5 === 1) a.persist();
+    a.finish();
+    return a;
+  });
+  t.add_cleanup(() => effects.forEach(a => a.cancel()));
+  await new Promise(requestAnimationFrame);
+  assert_array_equals(removed.sort((a, b) => a - b),
+    [0, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19]);
+  for (const [i, target] of targets.entries()) {
+    const live = target.getAnimations({subtree: true});
+    assert_array_equals(live, effects.filter((_, j) => j % 2 === i && (j % 5 === 1 || j >= 20)));
+    assert_approx_equals(+getComputedStyle(target).opacity, (21 + i) / 32, 0.001);
+    assert_approx_equals(+getComputedStyle(target, '::before').opacity, (23 + i) / 32, 0.001);
+  }
+}, 'Only covered effects fire removal events and surviving samples stay in composite order');
+
+promise_test(async t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  const effects = [0.25, 0.5, 0.75].map(opacity => {
+    const a = target.animate({opacity: [0, opacity]}, {duration: 100, fill: 'both'});
+    a.finish();
+    return a;
+  });
+  t.add_cleanup(() => effects.forEach(a => a.cancel()));
+  const [first, second, last] = effects;
+  const seen = [];
+  first.onremove = () => {
+    seen.push(...target.getAnimations());
+    first.persist();
+    last.cancel();
+  };
+  await new Promise(requestAnimationFrame);
+  assert_array_equals(seen, [last]);
+  assert_equals(second.replaceState, 'removed');
+  assert_array_equals(target.getAnimations(), [first]);
+  assert_equals(getComputedStyle(target).opacity, '0.25');
+}, 'Removal listeners see the whole batch retired and can restore a removed effect');
+</script>

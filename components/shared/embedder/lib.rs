@@ -29,6 +29,7 @@ use http::{HeaderMap, Method, StatusCode};
 use log::warn;
 use malloc_size_of::malloc_size_of_is_0;
 use malloc_size_of_derive::MallocSizeOf;
+pub use pixels::AnimationPlayer;
 use pixels::SharedRasterImage;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use servo_base::Epoch;

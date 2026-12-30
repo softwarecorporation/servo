@@ -1,0 +1,45 @@
+<!doctype html>
+<html class="reftest-wait">
+<meta charset="utf-8">
+<title>Connected selects repaint after value, selectedness, option text and form reset changes</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element:concept-form-reset-control">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-value">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-selected">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-label">
+<link rel="match" href="select-label-update-ref.html">
+<style>
+  html { background: #eee; }
+  html.reftest-wait { background: red; }
+  select { display: block; width: 12em; }
+</style>
+<select id="by-value">
+  <option>Alpha</option>
+  <option value="c">Charlie</option>
+</select>
+<select>
+  <option>Alpha</option>
+  <option id="by-selectedness">Bravo</option>
+</select>
+<select>
+  <option id="by-text" label="">Alpha</option>
+</select>
+<form id="reset-form">
+  <select id="by-reset">
+    <option>Alpha</option>
+    <option selected>Default</option>
+  </select>
+</form>
+<script>
+  function afterPaint(callback) {
+    requestAnimationFrame(() => requestAnimationFrame(callback));
+  }
+
+  document.getElementById('by-reset').selectedIndex = 0;
+  afterPaint(() => {
+    document.getElementById('by-value').value = 'c';
+    document.getElementById('by-selectedness').selected = true;
+    document.getElementById('by-text').textContent = 'Fallback';
+    document.getElementById('reset-form').reset();
+    afterPaint(() => document.documentElement.classList.remove('reftest-wait'));
+  });
+</script>

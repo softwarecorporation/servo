@@ -6,11 +6,11 @@ use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::jsapi::CallArgs;
-use js::jsval::{Int32Value, JSVal};
-use js::rust::HandleObject;
+use js::rust::{HandleObject, HandleValue};
+use js::v8_glue::stream_buffers::{self, QueuingStrategy as Strategy};
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx};
 
+use crate::dom::bindings::callback::ExceptionHandling;
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
 use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::{
     CountQueuingStrategyMethods, QueuingStrategy, QueuingStrategyInit, QueuingStrategySize,
@@ -19,7 +19,7 @@ use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::types::GlobalScope;
-use crate::{native_fn, native_raw_obj_fn};
+use crate::realms::enter_auto_realm;
 
 #[dom_struct]
 pub(crate) struct CountQueuingStrategy {
@@ -70,25 +70,18 @@ impl CountQueuingStrategyMethods<crate::DomTypeHolder> for CountQueuingStrategy 
             return Ok(fun);
         }
 
-        // Step 1. Let steps be the following steps, given chunk
-        // Note: See ByteLengthQueuingStrategySize instead.
-
-        // Step 2. Let F be !CreateBuiltinFunction(steps, 1, "size", « »,
-        // globalObject’s relevant Realm).
-        let fun = native_fn!(cx, count_queuing_strategy_size, c"size", 0, 0);
-        // Step 3. Set globalObject’s count queuing strategy size function to
-        // a Function that represents a reference to F,
-        // with callback context equal to globalObject’s relevant settings object.
+        let fun = size_function(cx, &global, Strategy::Count);
         global.set_count_queuing_strategy_size(fun.clone());
         Ok(fun)
     }
 }
 
-/// <https://streams.spec.whatwg.org/#count-queuing-strategy-size-function>
-pub(crate) fn count_queuing_strategy_size(_cx: &mut JSContext, args: CallArgs) -> bool {
-    // Step 1.1. Return 1.
-    args.rval().set(Int32Value(1));
-    true
+#[expect(unsafe_code)]
+pub(super) fn size_function(cx: &mut JSContext, global: &GlobalScope, strategy: Strategy) -> Rc<Function> {
+    let mut realm = enter_auto_realm(cx, global);
+    let function = stream_buffers::size_function(strategy);
+    // SAFETY: V8 created and rooted this callable in the strategy's realm.
+    unsafe { Function::new(&mut realm.current_realm(), function) }
 }
 
 /// Extract the high water mark from a QueuingStrategy.
@@ -113,20 +106,26 @@ pub(crate) fn extract_high_water_mark(
     Ok(high_water_mark)
 }
 
-/// Extract the size algorithm from a QueuingStrategy.
-/// If the size algorithm is not set, return a fallback function which always returns 1.
-///
-/// <https://streams.spec.whatwg.org/#make-size-algorithm-from-size-function>
-pub(crate) fn extract_size_algorithm(
-    cx: &mut JSContext,
-    strategy: &QueuingStrategy,
-) -> Rc<QueuingStrategySize> {
-    if strategy.size.is_none() {
-        let fun_obj = native_raw_obj_fn!(cx, count_queuing_strategy_size, c"size", 0, 0);
-        #[expect(unsafe_code)]
-        unsafe {
-            return QueuingStrategySize::new(cx, fun_obj);
-        };
+/// Controllers use `None` for a cleared algorithm, distinct from the default count.
+#[derive(Clone, JSTraceable)]
+pub(crate) enum SizeAlgorithm {
+    Count,
+    Callback(Rc<QueuingStrategySize>),
+}
+
+impl SizeAlgorithm {
+    pub(crate) fn run(&self, cx: &mut JSContext, chunk: HandleValue) -> Fallible<f64> {
+        match self {
+            Self::Count => Ok(1.0),
+            Self::Callback(callback) => callback.Call__(cx, chunk, ExceptionHandling::Rethrow),
+        }
     }
-    strategy.size.as_ref().unwrap().clone()
+}
+
+/// <https://streams.spec.whatwg.org/#make-size-algorithm-from-size-function>
+pub(crate) fn extract_size_algorithm(strategy: &QueuingStrategy) -> SizeAlgorithm {
+    strategy
+        .size
+        .clone()
+        .map_or(SizeAlgorithm::Count, SizeAlgorithm::Callback)
 }

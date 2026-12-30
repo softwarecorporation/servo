@@ -13,7 +13,7 @@ use layout_api::LayoutDamage;
 use malloc_size_of_derive::MallocSizeOf;
 use servo_arc::Arc as ServoArc;
 use style::computed_values::position::T as Position;
-use style::logical_geometry::WritingMode;
+use style::logical_geometry::{Direction, WritingMode};
 use style::properties::ComputedValues;
 use style::values::specified::align::AlignFlags;
 use style_traits::CSSPixel;
@@ -29,6 +29,7 @@ use crate::fragment_tree::{
 use crate::geom::LogicalSides1D;
 use crate::positioned::{PositioningContext, relative_adjustement};
 use crate::sizing::{ComputeInlineContentSizes, InlineContentSizesResult, SizeConstraint};
+use crate::style_ext::AspectRatio;
 use crate::traversal::ElementDamageSet;
 use crate::{ConstraintSpace, ContainingBlock, ContainingBlockSize};
 
@@ -115,6 +116,40 @@ impl LayoutBoxBase {
             layout_box.compute_inline_content_sizes_with_fixup(layout_context, constraint_space);
         *cache = Some(Box::new((constraint_space.block_size, result)));
         result
+    }
+
+    /// A flex item uses an indefinite block constraint for its intrinsic measurement.
+    /// Reusing just the measured size avoids replacing the final layout and its fragments.
+    pub(crate) fn intrinsic_block_size(
+        &self,
+        inline_size: Au,
+        containing_block: &ContainingBlock,
+        measure: impl FnOnce() -> Au,
+    ) -> Au {
+        if !self.cached_layout_result_dirty.load(Ordering::Relaxed) &&
+            let Some(LayoutResultAndInputs::IndependentFormattingContext(layout)) =
+                &*self.cached_layout_result.borrow() &&
+            let Some(size) = &layout.intrinsic_block_size &&
+            size.inline_size == inline_size &&
+            size.containing_block_size == containing_block.size &&
+            size.writing_mode == containing_block.style.writing_mode
+        {
+            return size.block_size;
+        }
+
+        // Measuring lays out the item, which can itself replace the layout cache.
+        let block_size = measure();
+        if let Some(LayoutResultAndInputs::IndependentFormattingContext(layout)) =
+            &mut *self.cached_layout_result.borrow_mut()
+        {
+            layout.intrinsic_block_size = Some(Box::new(IntrinsicBlockSize {
+                inline_size,
+                containing_block_size: containing_block.size.clone(),
+                writing_mode: containing_block.style.writing_mode,
+                block_size,
+            }));
+        }
+        block_size
     }
 
     pub(crate) fn fragments(&self) -> AtomicRef<'_, Vec<Fragment>> {
@@ -205,6 +240,8 @@ impl LayoutBoxBase {
         &self,
         positioning_context: &mut PositioningContext,
         containing_block_for_children: &ContainingBlock<'_>,
+        resolved_block_size: Option<Au>,
+        replaced_aspect_ratio: Option<AspectRatio>,
     ) -> Option<IndependentFormattingContextLayoutResult> {
         if self.cached_layout_result_dirty.load(Ordering::Relaxed) {
             return None;
@@ -216,6 +253,9 @@ impl LayoutBoxBase {
         };
 
         let cache = &**cache;
+        if cache.resolved_block_size != resolved_block_size {
+            return None;
+        }
         if cache.containing_block_for_children_size.inline !=
             containing_block_for_children.size.inline
         {
@@ -227,6 +267,15 @@ impl LayoutBoxBase {
         {
             return None;
         }
+        // Percentage padding can change a border-box ratio's transferred size
+        // even when both tentative block constraints clamp to zero.
+        if let Some(ratio) = replaced_aspect_ratio
+            && ratio
+                .compute_dependent_size(Direction::Block, containing_block_for_children.size.inline)
+                != cache.result.content_block_size
+        {
+            return None;
+        }
 
         positioning_context.append(cache.positioning_context.clone());
         Some(cache.result.clone())
@@ -235,19 +284,29 @@ impl LayoutBoxBase {
     pub(crate) fn cache_independent_formatting_context_layout(
         &self,
         containing_block_for_children: &ContainingBlock<'_>,
+        resolved_block_size: Option<Au>,
         child_positioning_context: &PositioningContext,
         result: &IndependentFormattingContextLayoutResult,
     ) {
-        self.cached_layout_result_dirty
-            .store(false, Ordering::Relaxed);
-        *self.cached_layout_result.borrow_mut() =
-            Some(LayoutResultAndInputs::IndependentFormattingContext(
-                Box::new(IndependentFormattingContextLayoutResultAndInputs {
-                    result: result.clone(),
-                    positioning_context: child_positioning_context.clone(),
-                    containing_block_for_children_size: containing_block_for_children.size.clone(),
-                }),
-            ));
+        let mut cache = self.cached_layout_result.borrow_mut();
+        let dirty = self
+            .cached_layout_result_dirty
+            .swap(false, Ordering::Relaxed);
+        let intrinsic_block_size = match &mut *cache {
+            Some(LayoutResultAndInputs::IndependentFormattingContext(previous)) if !dirty => {
+                previous.intrinsic_block_size.take()
+            },
+            _ => None,
+        };
+        *cache = Some(LayoutResultAndInputs::IndependentFormattingContext(
+            Box::new(IndependentFormattingContextLayoutResultAndInputs {
+                result: result.clone(),
+                positioning_context: child_positioning_context.clone(),
+                containing_block_for_children_size: containing_block_for_children.size.clone(),
+                resolved_block_size,
+                intrinsic_block_size,
+            }),
+        ));
     }
 
     pub(crate) fn cached_same_formatting_context_block_if_applicable(
@@ -287,6 +346,9 @@ impl LayoutBoxBase {
                     .to_physical_vector(containing_block.style.writing_mode)
             }
             fragment.base.set_rect_origin(origin);
+            // Placement can move this block even when its own layout is unchanged.
+            // Its cached overflow includes the previous containing-block offset.
+            fragment.clear_scrollable_overflow();
         }
 
         Some(fragment)
@@ -399,9 +461,23 @@ pub(crate) struct IndependentFormattingContextLayoutResultAndInputs {
     /// for the box itself.
     pub containing_block_for_children_size: ContainingBlockSize,
 
+    /// A flex sibling can change this box's size without changing the
+    /// indefinite block constraint passed on to its children.
+    resolved_block_size: Option<Au>,
+
     /// A [`PositioningContext`] holding absolutely-positioned descendants
     /// collected during the layout of this box.
     pub positioning_context: PositioningContext,
+
+    intrinsic_block_size: Option<Box<IntrinsicBlockSize>>,
+}
+
+#[derive(MallocSizeOf)]
+struct IntrinsicBlockSize {
+    inline_size: Au,
+    containing_block_size: ContainingBlockSize,
+    writing_mode: WritingMode,
+    block_size: Au,
 }
 
 #[derive(Clone, MallocSizeOf)]

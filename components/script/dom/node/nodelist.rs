@@ -5,10 +5,12 @@
 use std::cell::RefCell;
 
 use dom_struct::dom_struct;
+use html5ever::{local_name, ns};
+use script_bindings::inheritance::Castable;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use stylo_atoms::Atom;
 
-use crate::dom::ChildrenMutation;
+use crate::dom::attr::Attr;
 use crate::dom::bindings::codegen::Bindings::NodeListBinding::NodeListMethods;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
@@ -16,6 +18,7 @@ use crate::dom::document::Document;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::HTMLFormElement;
 use crate::dom::node::Node;
+use crate::dom::types::Element;
 use crate::dom::window::Window;
 use crate::script_runtime::CanGc;
 
@@ -175,14 +178,14 @@ impl NodeList {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct ChildrenList {
     node: Dom<Node>,
-    cached_children: RefCell<Option<Vec<Dom<Node>>>>,
+    cached_prefix: RefCell<Vec<Dom<Node>>>,
 }
 
 impl ChildrenList {
     pub(crate) fn new(node: &Node) -> ChildrenList {
         ChildrenList {
             node: Dom::from_ref(node),
-            cached_children: RefCell::new(None),
+            cached_prefix: RefCell::new(Vec::new()),
         }
     }
 
@@ -191,26 +194,47 @@ impl ChildrenList {
     }
 
     pub(crate) fn item(&self, index: u32) -> Option<DomRoot<Node>> {
-        self.cached_children
-            .borrow_mut()
-            .get_or_insert_with(|| {
-                self.node
-                    .children()
-                    .map(|child| Dom::from_ref(&*child))
-                    .collect()
-            })
+        let len = self.len();
+        if index >= len {
+            return None;
+        }
+        if index == 0 {
+            return self.node.first_child().get();
+        }
+        let mut prefix = self.cached_prefix.borrow_mut();
+        if let Some(child) = prefix.get(index as usize) {
+            return Some(DomRoot::from_ref(&**child));
+        }
+        // Bound backwards traversal so a reverse scan still takes linear time.
+        let from_end = len - 1 - index;
+        if from_end <= 8 && from_end <= index - prefix.len() as u32 {
+            drop(prefix);
+            return self.node.child_at(index);
+        }
+        loop {
+            let next = match prefix.last() {
+                Some(child) => child.next_sibling().get(),
+                None => self.node.first_child().get(),
+            }?;
+            prefix.push(Dom::from_ref(&*next));
+            if prefix.len() > index as usize {
+                return Some(next);
+            }
+        }
+    }
+
+    pub(crate) fn cached_item(&self, index: u32) -> Option<DomRoot<Node>> {
+        self.cached_prefix
+            .borrow()
             .get(index as usize)
             .map(|child| DomRoot::from_ref(&**child))
     }
 
-    pub(crate) fn children_changed(&self, mutation: &ChildrenMutation) {
-        match mutation {
-            ChildrenMutation::Append { .. } |
-            ChildrenMutation::Insert { .. } |
-            ChildrenMutation::Prepend { .. } |
-            ChildrenMutation::Replace { .. } |
-            ChildrenMutation::ReplaceAll { .. } => *self.cached_children.borrow_mut() = None,
-            ChildrenMutation::ChangeText => {},
+    pub(crate) fn invalidate_prefix(&self, at_end: bool) {
+        // A tail removal preserves a prefix that did not include the removed child.
+        let mut prefix = self.cached_prefix.borrow_mut();
+        if !prefix.is_empty() && (!at_end || prefix.len() > self.len() as usize) {
+            *prefix = Vec::new();
         }
     }
 }
@@ -250,7 +274,7 @@ impl LabelsList {
 // so a radio list can cache and cache-invalidate its contents
 // just by hooking into what the form already knows without a
 // separate mutation observer. FIXME #25482
-#[derive(Clone, Copy, JSTraceable, MallocSizeOf)]
+#[derive(Clone, Copy, PartialEq, JSTraceable, MallocSizeOf)]
 pub(crate) enum RadioListMode {
     ControlsExceptImageInputs,
     Images,
@@ -274,6 +298,10 @@ impl RadioList {
         }
     }
 
+    pub(crate) fn matches(&self, mode: RadioListMode, name: &Atom) -> bool {
+        self.mode == mode && self.name == *name
+    }
+
     pub(crate) fn len(&self) -> u32 {
         self.form.count_for_radio_list(self.mode, &self.name)
     }
@@ -287,24 +315,45 @@ impl RadioList {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct ElementsByNameList {
     document: Dom<Document>,
-    name: DOMString,
+    #[no_trace]
+    name: Atom,
+    original: Option<Box<DOMString>>,
 }
 
 impl ElementsByNameList {
     pub(crate) fn new(document: &Document, name: DOMString) -> ElementsByNameList {
         ElementsByNameList {
             document: Dom::from_ref(document),
-            name,
+            original: Attr::unpaired_units(&name),
+            name: Atom::from(name),
         }
     }
 
+    // Lone surrogates and literal U+FFFD share an index key. Recheck the live
+    // attribute even when a mutation leaves that key unchanged.
+    fn exact_matches(&self) -> impl Iterator<Item = DomRoot<Node>> + '_ {
+        (0..self.document.elements_by_name_count(&self.name))
+            .filter_map(|i| self.document.nth_element_by_name(i, &self.name))
+            .filter(|node| {
+                node.downcast::<Element>().is_some_and(|element| {
+                    element.with_attribute(&ns!(), &local_name!("name"), |attr| {
+                        attr.matches_original_units(self.original.as_deref())
+                    }).unwrap_or(false)
+                })
+            })
+    }
+
     pub(crate) fn len(&self) -> u32 {
+        if self.name.contains('\u{fffd}') {
+            return self.exact_matches().count() as u32;
+        }
         self.document.elements_by_name_count(&self.name)
     }
 
     pub(crate) fn item(&self, index: u32) -> Option<DomRoot<Node>> {
-        self.document
-            .nth_element_by_name(index, &self.name)
-            .map(|n| DomRoot::from_ref(&*n))
+        if self.name.contains('\u{fffd}') {
+            return self.exact_matches().nth(index as usize);
+        }
+        self.document.nth_element_by_name(index, &self.name)
     }
 }

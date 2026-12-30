@@ -90,6 +90,7 @@ pub(crate) struct CallbackInit {
 pub(crate) enum InitType {
     RealmErrorPrototype,
     RealmIteratorPrototype,
+    RealmAsyncIteratorPrototype,
     RealmObjectPrototype,
     Parent(ParentFn),
 }
@@ -118,12 +119,11 @@ pub(crate) unsafe fn create_namespace_interface_objects<D: DomTypes>(
     cache: *mut ProtoOrIfaceArray,
 ) {
     rooted!(&in(cx) let mut proto: *mut JSObject = std::ptr::null_mut());
-    unsafe {
-        if init.is_proto_hack {
-            proto.set(GetRealmObjectPrototype(cx))
-        } else {
-            proto.set(JS_NewPlainObject(cx))
-        };
+    if init.is_proto_hack {
+        // The console namespace has an extra empty object in its prototype chain.
+        proto.set(JS_NewPlainObject(cx));
+    } else {
+        proto.set(GetRealmObjectPrototype(cx));
     }
 
     assert!(!proto.is_null());
@@ -176,13 +176,16 @@ pub(crate) unsafe fn create_interface<D: DomTypes>(
 ) -> *mut JSObject {
     rooted!(&in(cx) let mut prototype_proto = ptr::null_mut::<JSObject>());
     match init.init_type {
-        InitType::RealmErrorPrototype => unsafe {
+        InitType::RealmErrorPrototype => {
             prototype_proto.set(GetRealmErrorPrototype(cx));
         },
-        InitType::RealmIteratorPrototype => unsafe {
+        InitType::RealmIteratorPrototype => {
             prototype_proto.set(GetRealmIteratorPrototype(cx));
         },
-        InitType::RealmObjectPrototype => unsafe {
+        InitType::RealmAsyncIteratorPrototype => {
+            prototype_proto.set(js::v8_glue::iterator::async_prototype());
+        },
+        InitType::RealmObjectPrototype => {
             prototype_proto.set(GetRealmObjectPrototype(cx));
         },
         InitType::Parent(f) => f(cx, global, prototype_proto.handle_mut()),
@@ -200,6 +203,27 @@ pub(crate) unsafe fn create_interface<D: DomTypes>(
     }
 
     rooted!(&in(cx) let mut prototype = ptr::null_mut::<JSObject>());
+    if matches!(init.prototype_id, PrototypeList::ID::Window | PrototypeList::ID::EventTarget) &&
+        crate::interface::is_exposed_in(global, crate::codegen::Globals::Globals::WINDOW)
+    {
+        prototype.set(js::v8_glue::window_properties::interface_prototype(
+            init.prototype_class,
+            prototype_proto.get(),
+            matches!(init.prototype_id, PrototypeList::ID::Window),
+        ));
+    } else if matches!(
+        init.prototype_id,
+        PrototypeList::ID::DedicatedWorkerGlobalScope |
+            PrototypeList::ID::SharedWorkerGlobalScope |
+            PrototypeList::ID::ServiceWorkerGlobalScope
+    ) && let Ok(class) = unsafe { crate::conversions::get_dom_class(global.get()) } &&
+        class.interface_chain[class.depth as usize] == init.prototype_id
+    {
+        prototype.set(js::v8_glue::window_properties::worker_prototype(
+            init.prototype_class,
+            prototype_proto.get(),
+        ));
+    }
     create_interface_prototype_object::<D>(
         cx,
         global,

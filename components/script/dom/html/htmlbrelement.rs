@@ -6,7 +6,9 @@ use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix};
 use js::rust::HandleObject;
 
+use crate::dom::bindings::codegen::Bindings::HTMLBRElementBinding::HTMLBRElementMethods;
 use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::Node;
@@ -14,6 +16,11 @@ use crate::dom::node::Node;
 #[dom_struct]
 pub(crate) struct HTMLBRElement {
     htmlelement: HTMLElement,
+}
+
+impl HTMLBRElementMethods<crate::DomTypeHolder> for HTMLBRElement {
+    make_getter!(Clear, "clear");
+    make_setter!(SetClear, "clear");
 }
 
 impl HTMLBRElement {

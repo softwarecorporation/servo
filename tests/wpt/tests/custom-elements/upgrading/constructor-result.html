@@ -1,0 +1,27 @@
+<!doctype html>
+<title>Custom element constructors must return HTML elements</title>
+<link rel="help" href="https://dom.spec.whatwg.org/#concept-create-element">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+setup({allow_uncaught_exception: true});
+test(t => {
+  const errors = [];
+  function onError(event) {
+    errors.push(event.error);
+    event.preventDefault();
+  }
+  addEventListener('error', onError);
+  t.add_cleanup(() => removeEventListener('error', onError));
+  customElements.define('x-wrong-namespace', class extends HTMLElement {
+    constructor() {
+      return document.createElementNS('http://www.w3.org/2000/svg', 'x-wrong-namespace');
+    }
+  });
+  const result = document.createElement('x-wrong-namespace');
+  assert_true(result instanceof HTMLUnknownElement);
+  assert_equals(result.localName, 'x-wrong-namespace');
+  assert_equals(errors.length, 1);
+  assert_true(errors[0] instanceof TypeError);
+}, 'Returning an SVG element with the requested local name reports a TypeError');
+</script>

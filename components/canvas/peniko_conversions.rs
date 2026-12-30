@@ -17,26 +17,6 @@ impl Convert<peniko::FontData> for fonts::FontDataAndIndex {
     }
 }
 
-impl Convert<kurbo::Join> for LineJoinStyle {
-    fn convert(self) -> kurbo::Join {
-        match self {
-            LineJoinStyle::Round => kurbo::Join::Round,
-            LineJoinStyle::Bevel => kurbo::Join::Bevel,
-            LineJoinStyle::Miter => kurbo::Join::Miter,
-        }
-    }
-}
-
-impl Convert<kurbo::Cap> for LineCapStyle {
-    fn convert(self) -> kurbo::Cap {
-        match self {
-            LineCapStyle::Butt => kurbo::Cap::Butt,
-            LineCapStyle::Round => kurbo::Cap::Round,
-            LineCapStyle::Square => kurbo::Cap::Square,
-        }
-    }
-}
-
 impl Convert<peniko::Color> for AbsoluteColor {
     fn convert(self) -> peniko::Color {
         let srgb = self.into_srgb_legacy();
@@ -103,23 +83,7 @@ impl Convert<peniko::Mix> for BlendingStyle {
 
 impl Convert<kurbo::Stroke> for LineOptions {
     fn convert(self) -> kurbo::Stroke {
-        let LineOptions {
-            width,
-            cap_style,
-            join_style,
-            miter_limit,
-            dash,
-            dash_offset,
-        } = self;
-        kurbo::Stroke {
-            width,
-            join: join_style.convert(),
-            miter_limit,
-            start_cap: cap_style.convert(),
-            end_cap: cap_style.convert(),
-            dash_pattern: dash.iter().map(|x| *x as f64).collect(),
-            dash_offset,
-        }
+        self.into_stroke()
     }
 }
 

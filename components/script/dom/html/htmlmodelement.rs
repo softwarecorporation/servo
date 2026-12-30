@@ -6,7 +6,9 @@ use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix};
 use js::rust::HandleObject;
 
+use crate::dom::bindings::codegen::Bindings::HTMLModElementBinding::HTMLModElementMethods;
 use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::document::Document;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::Node;
@@ -14,6 +16,13 @@ use crate::dom::node::Node;
 #[dom_struct]
 pub(crate) struct HTMLModElement {
     htmlelement: HTMLElement,
+}
+
+impl HTMLModElementMethods<crate::DomTypeHolder> for HTMLModElement {
+    make_url_getter!(Cite, "cite");
+    make_url_setter!(SetCite, "cite");
+    make_getter!(DateTime, "datetime");
+    make_setter!(SetDateTime, "datetime");
 }
 
 impl HTMLModElement {

@@ -52,6 +52,9 @@ pub(crate) struct ConstellationWebView {
     /// `ScriptThread`s so that they know how to render the contents of a particular `WebView.
     theme: Theme,
 
+    /// Match the painter's initially shown WebView, including across navigations.
+    pub hidden: bool,
+
     /// Whether accessibility is active for this webview.
     ///
     /// Set by [`crate::Constellation::set_accessibility_active()`], and forwarded to the
@@ -77,6 +80,7 @@ impl ConstellationWebView {
             last_mouse_move_point: Default::default(),
             session_history: JointSessionHistory::new(),
             theme: Theme::Light,
+            hidden: false,
             accessibility_active: false,
         }
     }

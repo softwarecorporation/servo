@@ -15,6 +15,7 @@ use crate::dom::document::Document;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::html::htmlelement::HTMLElement;
+use crate::dom::html::htmltableelement::parse_span;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeDamage};
 
@@ -56,6 +57,22 @@ impl HTMLTableColElement {
 }
 
 impl HTMLTableColElementMethods<crate::DomTypeHolder> for HTMLTableColElement {
+    // https://html.spec.whatwg.org/multipage/#dom-col-align
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+
+    // https://html.spec.whatwg.org/multipage/#dom-col-ch
+    make_getter!(Ch, "char");
+    make_setter!(SetCh, "char");
+
+    // https://html.spec.whatwg.org/multipage/#dom-col-choff
+    make_getter!(ChOff, "charoff");
+    make_setter!(SetChOff, "charoff");
+
+    // https://html.spec.whatwg.org/multipage/#dom-col-valign
+    make_getter!(VAlign, "valign");
+    make_setter!(SetVAlign, "valign");
+
     // <https://html.spec.whatwg.org/multipage/#attr-col-span>
     make_uint_getter!(Span, "span", 1);
     // <https://html.spec.whatwg.org/multipage/#attr-col-span>
@@ -118,16 +135,7 @@ impl VirtualMethods for HTMLTableColElement {
 
     fn parse_plain_attribute(&self, local_name: &LocalName, value: DOMString) -> AttrValue {
         match *local_name {
-            local_name!("span") => {
-                let mut attr = AttrValue::from_u32(value.into(), 1);
-                if let AttrValue::UInt(_, ref mut val) = attr {
-                    // From <https://html.spec.whatwg.org/multipage/#attr-col-span>:
-                    // > The span IDL attribute must reflect the content attribute of the same name.
-                    // > It is clamped to the range [1, 1000], and its default value is 1.
-                    *val = (*val).clamp(1, 1000);
-                }
-                attr
-            },
+            local_name!("span") => parse_span(value, 1, 1000),
             local_name!("width") => AttrValue::from_dimension(value.into()),
             _ => self
                 .super_type()

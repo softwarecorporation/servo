@@ -17,7 +17,6 @@ use crate::dom::bindings::error::ErrorToJsval;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::structuredclone;
-use crate::dom::bindings::trace::RootedTraceableBox;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
 use crate::dom::stream::defaultteeunderlyingsource::DefaultTeeUnderlyingSource;
@@ -112,11 +111,11 @@ impl DefaultTeeReadRequest {
     pub(crate) fn enqueue_chunk_steps(
         &self,
         cx: &mut JSContext,
-        chunk: RootedTraceableBox<Heap<JSVal>>,
+        chunk: SafeHandleValue,
     ) {
         // Queue a microtask to perform the following steps:
         let tee_read_request_chunk = DefaultTeeReadRequestMicrotask {
-            chunk: Heap::boxed(*chunk.handle()),
+            chunk: Heap::boxed(chunk.get()),
             tee_read_request: Dom::from_ref(self),
         };
         self.stream.global().enqueue_microtask(

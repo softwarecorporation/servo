@@ -103,7 +103,7 @@ impl HashChangeEventMethods<crate::DomTypeHolder> for HashChangeEvent {
         type_: DOMString,
         init: &HashChangeEventBinding::HashChangeEventInit,
     ) -> Fallible<DomRoot<HashChangeEvent>> {
-        Ok(HashChangeEvent::new_with_proto(
+        let event = HashChangeEvent::new_with_proto(
             cx,
             window,
             proto,
@@ -112,7 +112,9 @@ impl HashChangeEventMethods<crate::DomTypeHolder> for HashChangeEvent {
             init.parent.cancelable,
             init.oldURL.0.clone(),
             init.newURL.0.clone(),
-        ))
+        );
+        event.upcast::<Event>().set_composed(init.parent.composed);
+        Ok(event)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-hashchangeevent-oldurl>

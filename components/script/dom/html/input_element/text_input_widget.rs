@@ -20,7 +20,7 @@ use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::textcontrol::TextControlElement;
 
-const PASSWORD_REPLACEMENT_CHAR: char = '●';
+pub(crate) const PASSWORD_REPLACEMENT_CHAR: char = '●';
 
 #[derive(Default, JSTraceable, MallocSizeOf, PartialEq)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
@@ -211,7 +211,7 @@ impl TextInputWidgetShadowTree {
         };
 
         if let Some(character_data) = self.value_character_data() &&
-            character_data.Data() != value_text
+            *character_data.data() != value_text
         {
             character_data.SetData(cx, value_text);
         }

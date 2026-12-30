@@ -26,7 +26,6 @@ use crate::drag_data_store::{DragDataStore, Kind, Mode};
 pub(crate) struct DataTransferItem {
     reflector_: Reflector,
     #[conditional_malloc_size_of]
-    #[no_trace]
     data_store: Rc<RefCell<Option<DragDataStore>>>,
     id: u16,
     pending_callbacks: DomRefCell<Vec<PendingStringCallback>>,
@@ -134,16 +133,14 @@ impl DataTransferItemMethods<crate::DomTypeHolder> for DataTransferItem {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-datatransferitem-getasfile>
-    fn GetAsFile(&self, cx: &mut JSContext) -> Option<DomRoot<File>> {
+    fn GetAsFile(&self, _cx: &mut JSContext) -> Option<DomRoot<File>> {
         // Step 1 If the DataTransferItem object is not in the read/write mode or the read-only mode, then return null.
         if !self.can_read() {
             return None;
         }
 
         // Step 2 If the drag data item kind is not File, then return null.
-        // Step 3 Return a new File object representing the actual data
-        // of the item represented by the DataTransferItem object.
         self.item_kind()
-            .and_then(|item| item.as_file(cx, &self.global()))
+            .and_then(|item| item.as_file().map(|file| file.as_rooted()))
     }
 }

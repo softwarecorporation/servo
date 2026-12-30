@@ -44,6 +44,23 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         let state = state.push_stacking_context(stacking_context);
         let stacking_context_state = self.handler.visit_stacking_context(stacking_context);
 
+        // Steps 9–10 cover everything below them. Only the topmost query ignores
+        // outlines and can finish after the first child context that yields a hit.
+        let mut children = stacking_context.children.as_slice();
+        if self.handler.seeking_topmost_hit() {
+            while let Some((child, rest)) = children.split_last() {
+                if child.z_index < 0 {
+                    break;
+                }
+                self.traverse_stacking_context(&state, child);
+                if !self.handler.seeking_topmost_hit() {
+                    self.handler.leave_stacking_context(&state, stacking_context_state);
+                    return;
+                }
+                children = rest;
+            }
+        }
+
         // > Step 1: If root is an element, paint a stacking context given root’s principal
         // > box and canvas, then return.
         // > Step 2: Assert: root is a box, and generates a stacking context.
@@ -72,7 +89,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         // > Step 5: For each of root’s positioned descendants with negative (non-zero) z-index
         // > values, sort those descendants by z-index order (most negative first) then tree
         // > order, and paint a stacking context given each descendant and canvas.
-        let mut children = stacking_context.children.iter().peekable();
+        let mut children = children.iter().peekable();
         while children.peek().is_some_and(|child| child.z_index < 0) {
             self.traverse_stacking_context(
                 &state,
@@ -122,6 +139,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
 
         // > Step 6: For each of root’s in-flow, non-positioned, block-level descendants, in
         // > tree order, paint a block’s decorations given the descendant and canvas.
+        self.visit_block_in_inline_wrapper(state, root);
         let inner_state = state.push_box_fragment(root);
         for child in root.children.iter() {
             saw_inline_level_or_replaced |=
@@ -228,6 +246,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
 
                 // Don't paint any inline boxes, but do descend into them, in case they contain floats.
                 if box_fragment.is_inline_box() {
+                    self.visit_block_in_inline_wrapper(state, box_fragment);
                     saw_inline_level_or_replaced = true;
                 } else {
                     self.handle_box(state, box_fragment);
@@ -416,7 +435,13 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
 
         // > Step 1: Paint the backgrounds of root’s fragments that are in line box into canvas.
         // > Step 2: Paint the borders of root’s fragments that are in line box into canvas.
-        self.handle_box(state, box_fragment);
+        if !box_fragment
+            .base
+            .flags
+            .contains(FragmentFlags::IS_BLOCK_IN_INLINE_WRAPPER)
+        {
+            self.handle_box(state, box_fragment);
+        }
 
         // > Step 3:
         //
@@ -459,10 +484,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                     );
                 },
                 Fragment::Image(image_fragment) => {
-                    let containing_block =
-                        PhysicalRect::new(state.origin, box_fragment.content_rect().size);
-                    self.handler
-                        .visit_image(state, containing_block, image_fragment);
+                    self.handler.visit_image(state, box_fragment, image_fragment);
                 },
                 Fragment::IFrame(iframe_fragment) => {
                     self.handler.visit_iframe(state, iframe_fragment);
@@ -479,6 +501,26 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         }
     }
 
+    // A split creates one anonymous block, even when several inlines are split.
+    // Hit it behind the block child, using the innermost inline as its target.
+    // DO_NOT_PAINT suppresses decorations; bypass handle_box to omit the outline too.
+    fn visit_block_in_inline_wrapper(
+        &mut self,
+        state: &TraversalState,
+        fragment: &BoxFragmentWithStyle<'_>,
+    ) {
+        let wrapper = FragmentFlags::IS_BLOCK_IN_INLINE_WRAPPER;
+        if !fragment.base.flags.contains(wrapper) {
+            return;
+        }
+        if fragment.children.iter().any(
+            |child| matches!(child, Fragment::Box(child) if child.base.flags.contains(wrapper)),
+        ) {
+            return;
+        }
+        self.handler.visit_box(state, fragment);
+    }
+
     fn handle_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>) {
         if fragment.has_outline() {
             self.outlines
@@ -490,6 +532,10 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
 
 pub(crate) trait PaintTraversalHandler {
     type StackingContextState;
+
+    fn seeking_topmost_hit(&self) -> bool {
+        false
+    }
 
     fn visit_stacking_context(
         &mut self,
@@ -506,7 +552,7 @@ pub(crate) trait PaintTraversalHandler {
     fn visit_image(
         &mut self,
         _state: &TraversalState,
-        _containing_block: PhysicalRect<Au>,
+        _box_fragment: &BoxFragment,
         _fragment: &Arc<ImageFragment>,
     ) {
     }
@@ -548,10 +594,10 @@ impl TraversalState {
         // > positioned descendants, nor to the contents of atomic inline-level descendants
         // > such as inline blocks and inline tables.
         //
-        // Also do not propagate text decorations to floats or replaced content.
+        // Also do not propagate text decorations to outside list markers or replaced content.
         let mut propagated_text_decorations = self.text_decorations.clone();
         if box_fragment.is_atomic_inline_level() ||
-            box_fragment.base.flags.contains(
+            box_fragment.base.flags.intersects(
                 FragmentFlags::IS_OUTSIDE_LIST_ITEM_MARKER | FragmentFlags::IS_REPLACED,
             )
         {

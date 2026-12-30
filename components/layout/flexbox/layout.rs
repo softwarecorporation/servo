@@ -112,7 +112,8 @@ enum FlexContent {
 
 /// Return type of `FlexItem::layout`
 struct FlexItemLayoutResult {
-    hypothetical_cross_size: Au,
+    /// Hypothetical during line sizing, then the used size after stretch layout.
+    cross_size: Au,
     fragments: Vec<Fragment>,
     positioning_context: PositioningContext,
 
@@ -291,7 +292,8 @@ impl FlexLineItem<'_> {
         if style.clone_position() == Position::Relative {
             fragment.base.translate_rect(
                 relative_adjustement(style, containing_block)
-                    .to_physical_size(containing_block.style.writing_mode),
+                    .to_physical_vector(container_writing_mode)
+                    .into(),
             );
         }
 
@@ -347,9 +349,30 @@ impl FlexContainerConfig {
         )
     }
 
+    fn logical_justify_content(&self) -> AlignFlags {
+        let alignment = self.justify_content.primary();
+        let left = match alignment.value() {
+            AlignFlags::LEFT => true,
+            AlignFlags::RIGHT => false,
+            _ => return alignment,
+        };
+        // Rows use line-left/right. Columns use physical left/right when horizontal,
+        // otherwise both keywords fall back to block-start. Reversal happens later.
+        let start = match self.flex_axis {
+            FlexAxis::Row => left == self.writing_mode.is_bidi_ltr(),
+            FlexAxis::Column if self.writing_mode.is_horizontal() => true,
+            FlexAxis::Column => left == self.writing_mode.is_vertical_lr(),
+        };
+        if start {
+            AlignFlags::START | alignment.flags()
+        } else {
+            AlignFlags::END | alignment.flags()
+        }
+    }
+
     fn resolve_justify_content_for_child(&self) -> AlignFlags {
         self.resolve_reversable_flex_alignment(
-            self.justify_content.primary(),
+            self.logical_justify_content(),
             self.flex_direction_is_reversed,
         )
     }
@@ -541,7 +564,7 @@ impl FlexContainer {
             },
             LengthPercentageOrNormal::Normal => Au::zero(),
         };
-        let extra_space_from_main_gap = main_gap * (item_infos.len() as i32 - 1);
+        let extra_space_from_main_gap = gap_sum(main_gap, item_infos.len());
         let mut container_max_content_size = extra_space_from_main_gap;
         let mut container_min_content_size = if self.config.flex_wrap == FlexWrap::Nowrap {
             extra_space_from_main_gap
@@ -722,7 +745,7 @@ impl FlexContainer {
             .iter()
             .map(|layout| layout.line_size.cross)
             .sum::<Au>() +
-            cross_gap * (line_count as i32 - 1);
+            gap_sum(cross_gap, line_count);
         let content_block_size = match self.config.flex_axis {
             FlexAxis::Row => content_cross_size,
             FlexAxis::Column => container_main_size,
@@ -892,8 +915,9 @@ impl FlexContainer {
                     all_baselines.last = line_all_baselines.last;
                 }
 
-                let physical_line_position =
-                    flow_relative_line_position.to_physical_size(self.style.writing_mode);
+                let physical_line_position = flow_relative_line_position
+                    .to_physical_vector(self.style.writing_mode)
+                    .into();
                 for (fragment, _) in &mut final_line_layout.item_fragments {
                     fragment.base.translate_rect(physical_line_position);
                 }
@@ -992,11 +1016,11 @@ impl FlexContainer {
             let make_flex_only_values_directional_for_absolutes =
                 |value: AlignFlags, reversed: bool| match (value.value(), reversed) {
                     (AlignFlags::NORMAL | AlignFlags::AUTO | AlignFlags::STRETCH, true) => {
-                        AlignFlags::END | AlignFlags::SAFE
+                        AlignFlags::END
                     },
-                    (AlignFlags::STRETCH, false) => AlignFlags::START | AlignFlags::SAFE,
-                    (AlignFlags::SPACE_BETWEEN, false) => AlignFlags::START | AlignFlags::SAFE,
-                    (AlignFlags::SPACE_BETWEEN, true) => AlignFlags::END | AlignFlags::SAFE,
+                    (AlignFlags::STRETCH, false) => AlignFlags::START,
+                    (AlignFlags::SPACE_BETWEEN, false) => AlignFlags::START,
+                    (AlignFlags::SPACE_BETWEEN, true) => AlignFlags::END,
                     _ => value,
                 };
             let cross = make_flex_only_values_directional_for_absolutes(
@@ -1042,6 +1066,10 @@ impl FlexContainer {
             });
         }
     }
+}
+
+fn gap_sum(gap: Au, count: usize) -> Au {
+    gap * count.saturating_sub(1) as i32
 }
 
 /// Align all flex lines per `align-content` according to
@@ -1227,7 +1255,7 @@ impl InitialFlexLineLayout<'_> {
         let (item_used_main_sizes, free_space_in_main_axis) = Self::resolve_flexible_lengths(
             &items,
             outer_hypothetical_main_sizes_sum,
-            container_main_size - main_gap * (item_count as i32 - 1),
+            container_main_size - gap_sum(main_gap, item_count),
         );
 
         // https://drafts.csswg.org/css-flexbox/#algo-cross-item
@@ -1498,17 +1526,15 @@ impl InitialFlexLineLayout<'_> {
                 item.item.align_self.0.value(),
                 AlignFlags::BASELINE | AlignFlags::LAST_BASELINE
             ) {
-                let baseline = item.get_or_synthesize_baseline_with_cross_size(
-                    item.layout_result.hypothetical_cross_size,
-                );
+                let baseline =
+                    item.get_or_synthesize_baseline_with_cross_size(item.layout_result.cross_size);
                 let hypothetical_margin_box_cross_size =
-                    item.layout_result.hypothetical_cross_size + item.item.pbm_auto_is_zero.cross;
+                    item.layout_result.cross_size + item.item.pbm_auto_is_zero.cross;
                 max_ascent = max_ascent.max(baseline);
                 max_descent = max_descent.max(hypothetical_margin_box_cross_size - baseline);
             } else {
-                max_outer_hypothetical_cross_size = max_outer_hypothetical_cross_size.max(
-                    item.layout_result.hypothetical_cross_size + item.item.pbm_auto_is_zero.cross,
-                );
+                max_outer_hypothetical_cross_size = max_outer_hypothetical_cross_size
+                    .max(item.layout_result.cross_size + item.item.pbm_auto_is_zero.cross);
             }
         }
 
@@ -1557,8 +1583,6 @@ impl InitialFlexLineLayout<'_> {
         // https://drafts.csswg.org/css-flexbox/#algo-stretch
         let item_count = self.items.len();
         let mut shared_alignment_baseline = None;
-        let mut item_used_cross_sizes = Vec::with_capacity(item_count);
-        let mut item_margins = Vec::with_capacity(item_count);
         for item in self.items.iter_mut() {
             let cross_axis = match flex_context.config.flex_axis {
                 FlexAxis::Row => Direction::Block,
@@ -1584,7 +1608,6 @@ impl InitialFlexLineLayout<'_> {
                 item.item.box_.independent_formatting_context.is_table() &&
                     cross_axis == Direction::Inline,
             );
-            item_used_cross_sizes.push(used_cross_size);
 
             // “If the flex item has `align-self: stretch`, redo layout for its contents,
             // treating this used size as its definite cross size so that percentage-sized
@@ -1618,6 +1641,7 @@ impl InitialFlexLineLayout<'_> {
                     item.item
                         .layout(item.used_main_size, flex_context, Some(used_cross_size));
             }
+            layout.cross_size = used_cross_size;
 
             let baseline = item.get_or_synthesize_baseline_with_cross_size(used_cross_size);
             if matches!(
@@ -1629,13 +1653,6 @@ impl InitialFlexLineLayout<'_> {
             }
             item.layout_result
                 .flex_alignment_baseline_relative_to_margin_box = Some(baseline);
-
-            item_margins.push(item.item.resolve_auto_margins(
-                flex_context,
-                final_line_cross_size,
-                used_cross_size,
-                space_distributed_to_auto_main_margins,
-            ));
         }
 
         // Align the items along the main-axis per justify-content.
@@ -1644,7 +1661,7 @@ impl InitialFlexLineLayout<'_> {
         // In addition to the spec at https://www.w3.org/TR/css-align-3/ this implementation follows
         // the resolution of https://github.com/w3c/csswg-drafts/issues/10154
         let resolved_justify_content: AlignFlags = {
-            let justify_content_style = flex_context.config.justify_content.primary();
+            let justify_content_style = flex_context.config.logical_justify_content();
 
             // Inital values from the style system
             let mut resolved_justify_content = justify_content_style.value();
@@ -1672,18 +1689,19 @@ impl InitialFlexLineLayout<'_> {
             resolved_justify_content
         };
 
-        // Implement "unsafe" alignment. "safe" alignment is handled by the fallback process above.
+        // The cursor is flex-relative. Only flow-relative start/end need reversing;
+        // rect_to_flow_relative maps the resulting item positions back to logical coordinates.
         let main_start_position = match resolved_justify_content {
-            AlignFlags::START => Au::zero(),
-            AlignFlags::FLEX_START => {
+            AlignFlags::FLEX_START => Au::zero(),
+            AlignFlags::START => {
                 if flex_context.config.flex_direction_is_reversed {
                     free_space_in_main_axis
                 } else {
                     Au::zero()
                 }
             },
-            AlignFlags::END => free_space_in_main_axis,
-            AlignFlags::FLEX_END => {
+            AlignFlags::FLEX_END => free_space_in_main_axis,
+            AlignFlags::END => {
                 if flex_context.config.flex_direction_is_reversed {
                     Au::zero()
                 } else {
@@ -1720,11 +1738,19 @@ impl InitialFlexLineLayout<'_> {
         let mut main_position_cursor = main_start_position;
 
         let items = std::mem::take(&mut self.items);
-        let item_fragments = izip!(items, item_margins, item_used_cross_sizes.iter())
-            .map(|(item, item_margin, item_used_cross_size)| {
+        let item_fragments = items
+            .into_iter()
+            .map(|item| {
+                let used_cross_size = item.layout_result.cross_size;
+                let item_margin = item.item.resolve_auto_margins(
+                    flex_context,
+                    final_line_cross_size,
+                    used_cross_size,
+                    space_distributed_to_auto_main_margins,
+                );
                 let item_used_size = FlexRelativeVec2 {
                     main: item.used_main_size,
-                    cross: *item_used_cross_size,
+                    cross: used_cross_size,
                 };
                 item.collect_fragment(
                     &self,
@@ -1848,7 +1874,7 @@ impl FlexItem<'_> {
             {
                 SizeConstraint::Definite(used_main_size)
             } else {
-                SizeConstraint::default()
+                SizeConstraint::MinMax(self.content_min_main_size, self.content_max_main_size)
             };
             (cross_size, main_size)
         };
@@ -1942,7 +1968,7 @@ impl FlexItem<'_> {
             };
 
         FlexItemLayoutResult {
-            hypothetical_cross_size,
+            cross_size: hypothetical_cross_size,
             fragments,
             positioning_context,
             content_baselines_for_parent_relative_to_margin_box,
@@ -2543,13 +2569,13 @@ impl FlexItemBox {
                 // > and if that containing block’s size is indefinite,
                 // > the used value for `flex-basis` is `content`.
                 size => {
-                    let apply_box_sizing = |length: Au| {
-                        match style_position.box_sizing {
-                            BoxSizing::ContentBox => length,
-                            // This may make `length` negative,
-                            // but it will be clamped in the hypothetical main size
-                            BoxSizing::BorderBox => length - main_padding_border_sum,
-                        }
+                    let apply_box_sizing = |length: Au| match style_position.box_sizing {
+                        BoxSizing::ContentBox => length,
+                        // https://www.w3.org/TR/css-sizing-3/#valdef-box-sizing-border-box
+                        // > the content box width and height are calculated by subtracting the border
+                        // > and padding in the corresponding axis from the specified <length-percentage>,
+                        // > and flooring the result at zero (as the inner size of a box cannot be negative)
+                        BoxSizing::BorderBox => Au::zero().max(length - main_padding_border_sum),
                     };
                     size.resolve_percentages_for_preferred(container_definite_main_size)
                         .map(apply_box_sizing)
@@ -2570,7 +2596,6 @@ impl FlexItemBox {
         intrinsic_sizing_mode: IntrinsicSizingMode,
     ) -> Au {
         let content_block_size = || {
-            let mut positioning_context = PositioningContext::default();
             let style = self.independent_formatting_context.style();
 
             // We are computing the intrinsic block size, so the tentative block size that we use
@@ -2606,16 +2631,21 @@ impl FlexItemBox {
                 },
                 style,
             };
-            self.independent_formatting_context
-                .layout(
-                    flex_context.layout_context,
-                    &mut positioning_context,
-                    &item_as_containing_block,
-                    flex_context.containing_block,
-                    preferred_aspect_ratio,
-                    &LazySize::intrinsic(),
-                )
-                .content_block_size
+            let context = &self.independent_formatting_context;
+            context
+                .base
+                .intrinsic_block_size(inline_size, flex_context.containing_block, || {
+                    context
+                        .layout(
+                            flex_context.layout_context,
+                            &mut PositioningContext::default(),
+                            &item_as_containing_block,
+                            flex_context.containing_block,
+                            preferred_aspect_ratio,
+                            &LazySize::intrinsic(),
+                        )
+                        .content_block_size
+                })
         };
         match intrinsic_sizing_mode {
             IntrinsicSizingMode::Contribution => {

@@ -4,7 +4,7 @@
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, QualName, local_name, ns};
-use js::context::{JSContext, NoGC};
+use js::context::JSContext;
 use js::rust::HandleObject;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 use style::color::AbsoluteColor;
@@ -65,18 +65,25 @@ impl HTMLTableRowElement {
         n.upcast::<Node>().set_weird_parser_insertion_mode();
         n
     }
-
-    /// Determine the index for this `HTMLTableRowElement` within the given
-    /// `HTMLCollection`. Returns `-1` if not found within collection.
-    fn row_index(&self, no_gc: &NoGC, collection: DomRoot<HTMLCollection>) -> i32 {
-        collection
-            .elements_iter(no_gc)
-            .position(|elem| (&elem as &Element) == self.upcast())
-            .map_or(-1, |i| i as i32)
-    }
 }
 
 impl HTMLTableRowElementMethods<crate::DomTypeHolder> for HTMLTableRowElement {
+    // https://html.spec.whatwg.org/multipage/#dom-tr-align
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+
+    // https://html.spec.whatwg.org/multipage/#dom-tr-ch
+    make_getter!(Ch, "char");
+    make_setter!(SetCh, "char");
+
+    // https://html.spec.whatwg.org/multipage/#dom-tr-choff
+    make_getter!(ChOff, "charoff");
+    make_setter!(SetChOff, "charoff");
+
+    // https://html.spec.whatwg.org/multipage/#dom-tr-valign
+    make_getter!(VAlign, "valign");
+    make_setter!(SetVAlign, "valign");
+
     // https://html.spec.whatwg.org/multipage/#dom-tr-bgcolor
     make_getter!(BgColor, "bgcolor");
 
@@ -139,7 +146,7 @@ impl HTMLTableRowElementMethods<crate::DomTypeHolder> for HTMLTableRowElement {
         };
         if let Some(table) = parent.downcast::<HTMLTableElement>() {
             let rows = table.Rows(cx);
-            return self.row_index(cx.no_gc(), rows);
+            return rows.row_index(cx.no_gc(), self);
         }
         if !parent.is::<HTMLTableSectionElement>() {
             return -1;
@@ -152,7 +159,7 @@ impl HTMLTableRowElementMethods<crate::DomTypeHolder> for HTMLTableRowElement {
             .downcast::<HTMLTableElement>()
             .map_or(-1, |table| {
                 let rows = table.Rows(cx);
-                self.row_index(cx.no_gc(), rows)
+                rows.row_index(cx.no_gc(), self)
             })
     }
 
@@ -169,7 +176,7 @@ impl HTMLTableRowElementMethods<crate::DomTypeHolder> for HTMLTableRowElement {
         } else {
             return -1;
         };
-        self.row_index(cx.no_gc(), collection)
+        collection.row_index(cx.no_gc(), self)
     }
 }
 

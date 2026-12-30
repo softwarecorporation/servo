@@ -2570,13 +2570,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     fn GetSupportedExtensions(&self) -> Option<Vec<DOMString>> {
         self.extension_manager
             .init_once(|| self.get_gl_extensions());
-        let extensions = self.extension_manager.get_supported_extensions();
-        Some(
-            extensions
-                .iter()
-                .map(|name| DOMString::from(*name))
-                .collect(),
-        )
+        Some(self.extension_manager.get_supported_extensions())
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.14>

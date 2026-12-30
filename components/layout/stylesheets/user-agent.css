@@ -68,6 +68,7 @@ dialog {
   color: black; /* FIXME: should be CanvasText */
 }
 dialog:modal {
+  -servo-top-layer: top;
   position: fixed;
   overflow: auto;
   inset-block: 0;

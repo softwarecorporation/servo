@@ -114,7 +114,11 @@ impl HTMLButtonElementMethods<crate::DomTypeHolder> for HTMLButtonElement {
             CommandState::Unknown => DOMString::default(),
             // Step 4. Return the keyword corresponding to the value of command.
             CommandState::Close => DOMString::from("close"),
+            CommandState::RequestClose => DOMString::from("request-close"),
             CommandState::ShowModal => DOMString::from("show-modal"),
+            CommandState::TogglePopover => DOMString::from("toggle-popover"),
+            CommandState::ShowPopover => DOMString::from("show-popover"),
+            CommandState::HidePopover => DOMString::from("hide-popover"),
         }
     }
 
@@ -312,8 +316,20 @@ impl HTMLButtonElement {
         if value == "close" {
             return CommandState::Close;
         }
+        if value == "request-close" {
+            return CommandState::RequestClose;
+        }
         if value == "show-modal" {
             return CommandState::ShowModal;
+        }
+        if value == "toggle-popover" {
+            return CommandState::TogglePopover;
+        }
+        if value == "show-popover" {
+            return CommandState::ShowPopover;
+        }
+        if value == "hide-popover" {
+            return CommandState::HidePopover;
         }
 
         CommandState::Unknown
@@ -388,6 +404,7 @@ impl VirtualMethods for HTMLButtonElement {
                 self.validity_state(cx)
                     .perform_validation_and_update(cx, ValidationFlags::all());
             },
+            local_name!("type") if mutation.is_removal() => self.set_type(cx, DOMString::new()),
             local_name!("type") => self.set_type(cx, attr.to_dom_string()),
             local_name!("command") => self.set_type(
                 cx,
@@ -438,7 +455,7 @@ impl FormControl for HTMLButtonElement {
         self.form_owner.get()
     }
 
-    fn set_form_owner(&self, form: Option<&HTMLFormElement>) {
+    fn set_form_owner(&self, _: &mut JSContext, form: Option<&HTMLFormElement>) {
         self.form_owner.set(form);
     }
 
@@ -591,4 +608,8 @@ pub(crate) enum CommandState {
     Custom,
     ShowModal,
     Close,
+    RequestClose,
+    TogglePopover,
+    ShowPopover,
+    HidePopover,
 }

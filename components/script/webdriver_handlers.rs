@@ -24,6 +24,7 @@ use js::rust::wrappers2::{
     JS_GetPropertyById, JS_HasOwnProperty, JS_IsExceptionPending, JS_TypeOfValue,
 };
 use js::rust::{HandleObject, HandleValue, IdVector, ToString};
+use js::v8_glue::ScriptReply;
 use net_traits::CookieSource::{HTTP, NonHTTP};
 use net_traits::CoreResourceMsg::{DeleteCookie, DeleteCookies, GetCookiesForUrl, SetCookieForUrl};
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
@@ -40,6 +41,7 @@ use crate::document_collection::DocumentCollection;
 use crate::dom::attr::is_boolean_attribute;
 use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
 use crate::dom::bindings::codegen::Bindings::DOMRectBinding::DOMRectMethods;
+use crate::dom::bindings::codegen::Bindings::DOMRectListBinding::DOMRectListMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::{
     ElementMethods, ScrollIntoViewOptions, ScrollLogicalPosition,
@@ -68,6 +70,7 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
+use crate::dom::css::cssstyledeclaration::CSSStyleDeclaration;
 use crate::dom::document::Document;
 use crate::dom::domrect::DOMRect;
 use crate::dom::element::Element;
@@ -373,7 +376,19 @@ pub(crate) fn jsval_to_webdriver(
     global_scope: &GlobalScope,
     val: HandleValue,
 ) -> WebDriverJSResult {
+    script_reply_to_webdriver(cx, global_scope, ScriptReply::Value(val))
+}
+
+pub(crate) fn script_reply_to_webdriver(
+    cx: &mut CurrentRealm,
+    global_scope: &GlobalScope,
+    reply: ScriptReply,
+) -> WebDriverJSResult {
     run_a_script::<DomTypeHolder, _, _>(cx, global_scope, |cx| {
+        let val = match reply {
+            ScriptReply::String(text) => return Ok(JSValue::String(text)),
+            ScriptReply::Value(val) => val,
+        };
         let mut seen = HashSet::new();
         let result = jsval_to_webdriver_inner(cx, global_scope, val, &mut seen);
 
@@ -713,7 +728,7 @@ fn get_element_in_view_center_point(cx: &mut JSContext, element: &Element) -> Op
     let doc = element.owner_document();
     // Step 1: Let rectangle be the first element of the DOMRect sequence
     // returned by calling getClientRects() on element.
-    element.GetClientRects(cx).first().map(|rectangle| {
+    element.GetClientRects(cx).Item(cx, 0).map(|rectangle| {
         let x = rectangle.X();
         let y = rectangle.Y();
         let width = rectangle.Width();
@@ -1754,6 +1769,7 @@ pub(crate) fn handle_get_css(
                 String::from(
                     window
                         .GetComputedStyle(cx, &element, None)
+                        .upcast::<CSSStyleDeclaration>()
                         .GetPropertyValue(DOMString::from(name)),
                 )
             }),

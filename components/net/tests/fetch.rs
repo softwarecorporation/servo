@@ -1312,6 +1312,186 @@ fn test_response_cache_status_is_local() {
 }
 
 #[test]
+fn test_revalidate_selected_named_variant() {
+    let handler = |request: HyperRequest<Incoming>,
+                   response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+        let (tag, body, policy) = if request.headers().contains_key("x-variant") {
+            ("\"present\"", "present", "no-cache")
+        } else {
+            ("\"absent\"", "absent", "max-age=3600")
+        };
+        response
+            .headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("X-Variant"));
+        response
+            .headers_mut()
+            .insert(header::ETAG, HeaderValue::from_static(tag));
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static(policy));
+        if request
+            .headers()
+            .get(header::IF_NONE_MATCH)
+            .is_some_and(|value| value == tag)
+        {
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
+        } else {
+            *response.body_mut() = make_body(body.as_bytes().to_vec());
+        }
+    };
+    let (server, url) = make_server(handler);
+    let mut context = new_fetch_context(None, None);
+    let mut request = RequestBuilder::new(Some(TEST_WEBVIEW_ID), url.clone(), Referrer::NoReferrer)
+        .origin(url.origin())
+        .policy_container(Default::default())
+        .build();
+    let first = fetch_with_context(request.clone(), &mut context);
+    assert_eq!(*first.body.lock(), ResponseBody::Done(b"absent".to_vec()));
+    request
+        .headers
+        .insert("x-variant", HeaderValue::from_static("B"));
+    let second = fetch_with_context(request.clone(), &mut context);
+    assert_eq!(*second.body.lock(), ResponseBody::Done(b"present".to_vec()));
+    let validated = fetch_with_context(request, &mut context);
+    assert!(matches!(validated.cache_state, CacheState::Validated));
+    assert_eq!(
+        *validated.body.lock(),
+        ResponseBody::Done(b"present".to_vec())
+    );
+    let _ = server.close();
+}
+
+#[test]
+fn test_completed_replacement_releases_only_the_superseded_variant() {
+    let handler = |request: HyperRequest<Incoming>,
+                   response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+        let validator = request.headers().get(header::IF_NONE_MATCH);
+        let (body, tag) = if request.headers().contains_key("x-variant") {
+            ("B", "\"B\"")
+        } else if validator.is_some() {
+            ("A2", "\"A2\"")
+        } else {
+            ("A1", "\"A1\"")
+        };
+        response
+            .headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("X-Variant"));
+        response
+            .headers_mut()
+            .insert(header::ETAG, HeaderValue::from_static(tag));
+        response
+            .headers_mut()
+            .typed_insert(CacheControl::new().with_no_cache());
+        if validator.is_some_and(|value| value == tag) {
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
+        } else {
+            *response.body_mut() = make_body(body.as_bytes().to_vec());
+        }
+    };
+    let (server, url) = make_server(handler);
+    let mut context = new_fetch_context(None, None);
+    let a = RequestBuilder::new(Some(TEST_WEBVIEW_ID), url.clone(), Referrer::NoReferrer)
+        .origin(url.origin())
+        .policy_container(Default::default())
+        .build();
+    let mut b = a.clone();
+    b.headers.insert("x-variant", HeaderValue::from_static("B"));
+    let held = fetch_with_context(a.clone(), &mut context).body.clone();
+    assert!(!held.is_unique());
+    let other = fetch_with_context(b.clone(), &mut context).body.clone();
+    let replacement = fetch_with_context(a.clone(), &mut context);
+    assert_eq!(*replacement.body.lock(), ResponseBody::Done(b"A2".to_vec()));
+    assert!(held.is_unique());
+    assert_eq!(*held.lock(), ResponseBody::Done(b"A1".to_vec()));
+    assert!(!other.is_unique());
+    for (request, expected) in [(a, "A2"), (b, "B")] {
+        let validated = fetch_with_context(request, &mut context);
+        assert!(matches!(validated.cache_state, CacheState::Validated));
+        assert_eq!(
+            *validated.body.lock(),
+            ResponseBody::Done(expected.as_bytes().to_vec())
+        );
+    }
+    let _ = server.close();
+}
+
+#[test]
+fn test_304_updates_cache_freshness() {
+    for (initial, updated) in [("max-age=3600", "no-cache"), ("max-age=0", "max-age=3600")] {
+        let handler =
+            move |request: HyperRequest<Incoming>,
+                  response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+                let validating = request
+                    .headers()
+                    .get(header::IF_NONE_MATCH)
+                    .is_some_and(|value| value == "\"v1\"");
+                response
+                    .headers_mut()
+                    .insert(header::ETAG, HeaderValue::from_static("\"v1\""));
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static(if validating { updated } else { initial }),
+                );
+                if validating {
+                    *response.status_mut() = StatusCode::NOT_MODIFIED;
+                } else if request.headers().contains_key(header::RANGE) {
+                    *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+                    response.headers_mut().insert(
+                        header::CONTENT_RANGE,
+                        HeaderValue::from_static("bytes 1-2/4"),
+                    );
+                    *response.body_mut() = make_body(b"bc".to_vec());
+                } else {
+                    *response.body_mut() = make_body(b"abcd".to_vec());
+                }
+            };
+        let (server, url) = make_server(handler);
+        for (status, body) in [
+            (StatusCode::OK, "abcd"),
+            (StatusCode::PARTIAL_CONTENT, "bc"),
+        ] {
+            let mut context = new_fetch_context(None, None);
+            let mut request =
+                RequestBuilder::new(Some(TEST_WEBVIEW_ID), url.clone(), Referrer::NoReferrer)
+                    .origin(url.origin())
+                    .policy_container(Default::default())
+                    .build();
+            if status == StatusCode::PARTIAL_CONTENT {
+                request
+                    .headers
+                    .insert(header::RANGE, HeaderValue::from_static("bytes=1-2"));
+            }
+            let seed = fetch_with_context(request.clone(), &mut context);
+            assert_eq!(seed.status.code(), status);
+            let mut validate = request.clone();
+            if initial == "max-age=3600" {
+                validate
+                    .headers
+                    .typed_insert(CacheControl::new().with_no_cache());
+            }
+            let renewed = fetch_with_context(validate, &mut context);
+            assert!(matches!(renewed.cache_state, CacheState::Validated));
+            assert_eq!(renewed.headers[header::CACHE_CONTROL], updated);
+            let next = fetch_with_context(request, &mut context);
+            assert_eq!(next.status.code(), status);
+            assert_eq!(
+                *next.body.lock(),
+                ResponseBody::Done(body.as_bytes().to_vec())
+            );
+            if updated == "no-cache" {
+                assert!(
+                    matches!(next.cache_state, CacheState::Validated),
+                    "{status}"
+                );
+            } else {
+                assert!(matches!(next.cache_state, CacheState::Local), "{status}");
+            }
+        }
+        let _ = server.close();
+    }
+}
+
+#[test]
 fn test_response_cache_status_is_validated() {
     static MESSAGE: &'static [u8] = b"cacheable content";
     let handler =

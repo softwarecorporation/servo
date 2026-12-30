@@ -30,6 +30,9 @@ interface HTMLImageElement : HTMLElement {
   readonly attribute USVString currentSrc;
   [CEReactions]
            attribute DOMString referrerPolicy;
+  [CEReactions] attribute DOMString loading;
+  [CEReactions] attribute DOMString decoding;
+  [CEReactions] attribute DOMString fetchPriority;
 
   Promise<undefined> decode();
 
@@ -40,8 +43,8 @@ interface HTMLImageElement : HTMLElement {
 partial interface HTMLImageElement {
   [CEReactions]
            attribute DOMString name;
-  // [CEReactions]
-  //          attribute DOMString lowsrc;
+  [CEReactions]
+           attribute USVString lowsrc;
   [CEReactions]
            attribute DOMString align;
   [CEReactions]
@@ -57,6 +60,6 @@ partial interface HTMLImageElement {
 
 // https://drafts.csswg.org/cssom-view/#extensions-to-the-htmlimageelement-interface
 partial interface HTMLImageElement {
-  // readonly attribute long x;
-  // readonly attribute long y;
+  readonly attribute long x;
+  readonly attribute long y;
 };

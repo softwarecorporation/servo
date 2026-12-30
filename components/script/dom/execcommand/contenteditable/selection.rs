@@ -40,6 +40,7 @@ pub(crate) enum SelectionDeletionBlockMerging {
 pub(crate) enum SelectionDeletionStripWrappers {
     #[default]
     Strip,
+    Keep,
 }
 
 #[derive(Default, PartialEq)]
@@ -365,29 +366,13 @@ impl Selection {
         // Step 24. For each node contained in the active range, append node to node list if the
         // last member of node list (if any) is not an ancestor of node; node is editable;
         // and node is not a thead, tbody, tfoot, tr, th, or td.
-        let Ok(contained_children) = active_range.contained_children() else {
-            unreachable!("Must always have contained children");
-        };
-        for node in contained_children.contained_children {
-            // This type is only used to tell the compiler how to handle the type of `node_list.last()`.
-            // It is not allowed to add a `& DomRoot<Node>` annotation, as test-tidy disallows that.
-            // However, if we omit the type, the compiler doesn't know what it is, since we also
-            // aren't allowed to add a type annotation to `node_list` itself, as that is handled
-            // by the `rooted_vec` macro. Lastly, we also can't make it `&Node`, since then the compiler
-            // thinks that the contents of the `RootedVec` is `Node`, whereas it is should be
-            // `RootedVec<DomRoot<Node>>`. The type alias here doesn't upset test-tidy,
-            // while also providing the necessary information to the compiler to work.
-            type DomRootNode = DomRoot<Node>;
-            if node.is_editable() &&
+        for node in active_range.contained_subtrees(|node| {
+            node.is_editable() &&
                 !(node.is::<HTMLTableSectionElement>() ||
                     node.is::<HTMLTableRowElement>() ||
-                    node.is::<HTMLTableCellElement>()) &&
-                node_list
-                    .last()
-                    .is_none_or(|last: &DomRootNode| !last.is_ancestor_of(&node))
-            {
-                node_list.push(node);
-            }
+                    node.is::<HTMLTableCellElement>())
+        }) {
+            node_list.push(node);
         }
 
         // Step 25. For each node in node list:
@@ -766,6 +751,20 @@ impl Selection {
 
         // Step 40. Remove extraneous line breaks at the end of start block.
         start_block.remove_extraneous_line_breaks_at_the_end_of(cx);
+
+        // A backward join leaves a block boundary. Prefer the preceding text
+        // endpoint so typing continues in the surviving inline formatting.
+        if direction == SelectionDeleteDirection::Backward &&
+            self.active_range().as_ref() == Some(&active_range) && active_range.collapsed()
+        {
+            let (node, offset) =
+                (active_range.start_container(), active_range.start_offset()).first_equivalent_point();
+            if node.is::<Text>() && offset > 0 && offset == node.len() &&
+                node.same_editing_host(&start_block)
+            {
+                self.collapse_current_range(&node, offset);
+            }
+        }
 
         // Step 41. Restore states and values from overrides.
         active_range.restore_states_and_values(cx, self, context_object, overrides);

@@ -1,0 +1,24 @@
+<!doctype html>
+<title>Logical effect replacement follows the target's direction</title>
+<link rel="help" href="https://drafts.csswg.org/web-animations-1/#removing-replaced-animations">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+promise_test(async t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  const options = { duration: 1, fill: 'forwards' };
+  const physical = target.animate({ marginRight: '10px' }, options);
+  const logical = target.animate({ marginInlineStart: '20px' }, options);
+  t.add_cleanup(() => { physical.cancel(); logical.cancel(); });
+  await Promise.all([physical.finished, logical.finished]);
+  assert_equals(physical.replaceState, 'active');
+  target.style.direction = 'rtl';
+  assert_equals(physical.replaceState, 'active');
+  await new Promise(requestAnimationFrame);
+  await new Promise(requestAnimationFrame);
+  assert_equals(physical.replaceState, 'removed');
+  assert_equals(logical.replaceState, 'active');
+}, 'A logical margin covers the right margin only after switching to RTL');
+</script>

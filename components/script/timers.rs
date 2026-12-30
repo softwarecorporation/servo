@@ -12,9 +12,8 @@ use std::time::{Duration, Instant};
 use deny_public_fields::DenyPublicFields;
 use js::context::JSContext;
 use js::jsapi::Heap;
-use js::jsval::{JSVal, UndefinedValue};
-use js::rust::wrappers2::JS_GetScriptedCallerPrivate;
-use js::rust::{HandleValue, IntoHandle};
+use js::jsval::JSVal;
+use js::rust::HandleValue;
 use net_traits::request::ParserMetadata;
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
@@ -23,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use servo_base::id::PipelineId;
 use servo_config::pref;
 use servo_url::ServoUrl;
-use timers::{BoxedTimerCallback, TimerEventRequest};
+use timers::{BoxedTimerCallback, TimerEventRequest, TimerId};
 
 use crate::dom::bindings::callback::ExceptionHandling::Report;
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
@@ -44,7 +43,7 @@ use crate::dom::testbinding::TestBindingCallback;
 use crate::dom::trustedtypes::trustedscript::TrustedScript;
 use crate::dom::types::{Window, WorkerGlobalScope};
 use crate::dom::xmlhttprequest::XHRTimeoutCallback;
-use crate::script_module::{ScriptFetchOptions, module_script_from_reference_private};
+use crate::script_module::{ModuleScript, ScriptFetchOptions};
 use crate::script_runtime::IntroductionType;
 use crate::script_thread::ScriptThread;
 use crate::task_source::SendableTaskSource;
@@ -94,6 +93,8 @@ pub(crate) struct OneshotTimers {
     ///    original timer is rescheduled when it is the next one to get called.
     #[no_trace]
     expected_event_id: Cell<TimerEventId>,
+    #[no_trace]
+    scheduled_timer: Cell<Option<TimerId>>,
     /// <https://html.spec.whatwg.org/multipage/#map-of-active-timers>
     /// TODO this should also be used for the other timers
     /// as per <html.spec.whatwg.org/multipage/#map-of-settimeout-and-setinterval-ids>Z.
@@ -197,6 +198,7 @@ impl OneshotTimers {
             suspended_since: Cell::new(None),
             suspension_offset: Cell::new(Duration::ZERO),
             expected_event_id: Cell::new(TimerEventId(0)),
+            scheduled_timer: Cell::new(None),
             map_of_active_timers: Default::default(),
             runsteps_queues: Default::default(),
             next_runsteps_key: Cell::new(1),
@@ -324,7 +326,7 @@ impl OneshotTimers {
 
     /// <https://html.spec.whatwg.org/multipage/#timer-initialisation-steps>
     pub(crate) fn fire_timer(&self, id: TimerEventId, global: &GlobalScope, cx: &mut JSContext) {
-        // Step 9.2. If id does not exist in global's map of setTimeout and setInterval IDs, then abort these steps.
+        // The scheduler may have already dispatched an invalidated wakeup.
         let expected_id = self.expected_event_id.get();
         if expected_id != id {
             debug!(
@@ -334,6 +336,7 @@ impl OneshotTimers {
             return;
         }
 
+        self.scheduled_timer.set(None);
         assert!(self.suspended_since.get().is_none());
 
         let base_time = self.base_time();
@@ -368,7 +371,14 @@ impl OneshotTimers {
             }
             match &timer.callback {
                 // TODO: https://github.com/servo/servo/issues/40060
-                OneshotTimerCallback::RunStepsAfterTimeout { ordering_id, .. } => {
+                OneshotTimerCallback::RunStepsAfterTimeout {
+                    ordering_id, timer_key, ..
+                } => {
+                    // Unload can clear the map after this batch was drained.
+                    if !self.map_of_active_timers.borrow().contains_key(timer_key) {
+                        continue;
+                    }
+
                     // Step 4.2 Wait until any invocations of this algorithm that had the same global and orderingIdentifier,
                     // that started before this one, and whose milliseconds is less than or equal to this one's, have completed.
                     let head_handle_opt = {
@@ -425,8 +435,20 @@ impl OneshotTimers {
                     }
                 },
                 _ => {
-                    let cb = timer.callback;
-                    cb.invoke(global, &self.js_timers, cx);
+                    // Steps 9.2–9.3. An earlier callback can clear a timer already in this batch.
+                    if let OneshotTimerCallback::JsTimer(task) = &timer.callback {
+                        let mut active = self.js_timers.active_timers.borrow_mut();
+                        if active
+                            .get(&task.handle)
+                            .is_none_or(|entry| entry.oneshot_handle != timer.handle)
+                        {
+                            continue;
+                        }
+                        if task.is_interval == IsInterval::NonInterval {
+                            active.remove(&task.handle);
+                        }
+                    }
+                    timer.callback.invoke(global, &self.js_timers, cx);
                 },
             }
         }
@@ -450,6 +472,26 @@ impl OneshotTimers {
 
     pub(crate) fn speed_up(&self) {
         self.js_timers.remove_min_duration();
+    }
+
+    pub(crate) fn clear_active_timers(&self) {
+        if self.js_timers.active_timers.borrow().is_empty() &&
+            self.map_of_active_timers.borrow().is_empty()
+        {
+            return;
+        }
+        self.invalidate_expected_event_id();
+        self.js_timers.active_timers.borrow_mut().clear();
+        self.map_of_active_timers.borrow_mut().clear();
+        self.runsteps_queues.borrow_mut().clear();
+        // Other users of the scheduler, such as XHR, have their own cleanup.
+        self.timers.borrow_mut().retain(|timer| {
+            !matches!(
+                timer.callback,
+                OneshotTimerCallback::JsTimer(_) | OneshotTimerCallback::RunStepsAfterTimeout { .. }
+            )
+        });
+        self.schedule_timer_call();
     }
 
     pub(crate) fn suspend(&self) {
@@ -510,10 +552,15 @@ impl OneshotTimers {
             duration: timer.scheduled_for - self.base_time(),
         };
 
-        self.global_scope.schedule_timer(event_request);
+        self.scheduled_timer
+            .set(self.global_scope.schedule_timer(event_request));
     }
 
     fn invalidate_expected_event_id(&self) -> TimerEventId {
+        // Already dispatched tasks still need the event id check in fire_timer.
+        if let Some(id) = self.scheduled_timer.take() {
+            self.global_scope.cancel_timer(id);
+        }
         let TimerEventId(currently_expected) = self.expected_event_id.get();
         let next_id = TimerEventId(currently_expected + 1);
         debug!(
@@ -658,7 +705,7 @@ impl JsTimers {
                     &sink,
                 )?;
 
-                let initiating_script_fetch_info = active_script_fetch_info(cx, global);
+                let initiating_script_fetch_info = active_script_fetch_info(global);
 
                 // Step 9.6.3. Perform EnsureCSPDoesNotBlockStringCompilation(realm, « », handler, handler, timer, « », handler).
                 // If this throws an exception, catch it, report it for global, and abort these steps.
@@ -785,9 +832,6 @@ fn clamp_duration(nesting_level: u32, unclamped: Duration) -> Duration {
 impl JsTimerTask {
     // see https://html.spec.whatwg.org/multipage/#timer-initialisation-steps
     fn invoke<T: DomObject>(self, this: &T, timers: &JsTimers, cx: &mut JSContext) {
-        // step 9.2 can be ignored, because we proactively prevent execution
-        // of this task when its scheduled execution is canceled.
-
         // prep for step ? in nested set_timeout_or_interval calls
         timers.nesting_level.set(self.nesting_level);
 
@@ -915,16 +959,10 @@ struct InitiatingScriptFetchInfo {
     base_url: ServoUrl,
 }
 
-#[expect(unsafe_code)]
 /// <https://html.spec.whatwg.org/multipage/#timer-initialisation-steps>
-fn active_script_fetch_info(cx: &mut JSContext, global: &GlobalScope) -> InitiatingScriptFetchInfo {
-    rooted!(&in(cx) let mut value = UndefinedValue());
-    unsafe { JS_GetScriptedCallerPrivate(cx, value.handle_mut()) };
-
-    let reference_private = value.handle().into_handle();
-
+fn active_script_fetch_info(global: &GlobalScope) -> InitiatingScriptFetchInfo {
     // Step 7. Let initiating script be the active script.
-    let initiating_script = unsafe { module_script_from_reference_private(&reference_private) };
+    let initiating_script = js::v8_glue::current_script_origin().and_then(ModuleScript::from_origin);
 
     let (fetch_options, base_url) = match initiating_script {
         // Step 9.6.7. If initiating script is not null, then:
@@ -932,7 +970,7 @@ fn active_script_fetch_info(cx: &mut JSContext, global: &GlobalScope) -> Initiat
             // Step 9.6.7.1. Set fetch options to a script fetch options whose
             ScriptFetchOptions {
                 // cryptographic nonce is initiating script's fetch options's cryptographic nonce,
-                cryptographic_nonce: script.options.cryptographic_nonce.clone(),
+                cryptographic_nonce: script.options.cryptographic_nonce,
                 // integrity metadata is the empty string,
                 integrity_metadata: String::new(),
                 // parser metadata is "not-parser-inserted",
@@ -945,7 +983,7 @@ fn active_script_fetch_info(cx: &mut JSContext, global: &GlobalScope) -> Initiat
                 render_blocking: false,
             },
             // Step 9.6.7.2. Set base URL to initiating script's base URL.
-            script.base_url.clone(),
+            script.base_url,
         ),
         None => (
             // Step 9.6.5. Let fetch options be the default script fetch options.

@@ -3,15 +3,14 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use html5ever::{LocalName, Prefix, local_name};
+use html5ever::{LocalName, Prefix, local_name, ns};
 use js::rust::HandleObject;
+use style::Atom;
 use style::attr::AttrValue;
 
 use crate::dom::activation::Activatable;
-use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLLabelElementBinding::HTMLLabelElementMethods;
-use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
@@ -23,7 +22,7 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::{FormControl, FormControlElementHelpers, HTMLFormElement};
 use crate::dom::iterators::ShadowIncluding;
-use crate::dom::node::Node;
+use crate::dom::node::{BindContext, Node, UnbindContext};
 use crate::dom::node::virtualmethods::VirtualMethods;
 
 #[dom_struct]
@@ -100,51 +99,51 @@ impl HTMLLabelElementMethods<crate::DomTypeHolder> for HTMLLabelElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-label-control>
     fn GetControl(&self) -> Option<DomRoot<HTMLElement>> {
-        let Some(for_value) = self
-            .upcast::<Element>()
-            .get_attribute_string_value(&local_name!("for"))
-        else {
+        self.resolve_control(None)
+    }
+}
+
+impl HTMLLabelElement {
+    pub(crate) fn resolve_control(&self, expected: Option<(&Atom, &Node)>) -> Option<DomRoot<HTMLElement>> {
+        let Some(first) = self.upcast::<Element>().with_attribute(&ns!(), &local_name!("for"), |attr| {
+            // Equal atoms still need exact UTF-16 and first-in-tree resolution.
+            if let Some((id, _)) = expected &&
+                matches!(&*attr.value(), AttrValue::Atom(key) if key != id)
+            {
+                return None;
+            }
+            self.upcast::<Node>().resolve_id_reference(attr)
+        }) else {
+            if let Some((_, control)) = expected && !self.upcast::<Node>().is_ancestor_of(control) {
+                return None;
+            }
             return self.first_labelable_descendant();
         };
 
-        // "If the attribute is specified and there is an element in the tree
-        // whose ID is equal to the value of the for attribute, and the first
-        // such element in tree order is a labelable element, then that
-        // element is the label element's labeled control."
-        // Two subtle points here: we need to search the _tree_, which is
-        // not necessarily the document if we're detached from the document,
-        // and we only consider one element even if a later element with
-        // the same ID is labelable.
-
-        let maybe_found = self
-            .upcast::<Node>()
-            .GetRootNode(&GetRootNodeOptions::empty())
-            .traverse_preorder(ShadowIncluding::No)
-            .find_map(|e| {
-                if let Some(htmle) = e.downcast::<HTMLElement>() {
-                    if htmle.upcast::<Element>().Id() == for_value {
-                        Some(DomRoot::from_ref(htmle))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            });
-        // We now have the element that we would return, but only return it
-        // if it's labelable.
-        if let Some(ref maybe_labelable) = maybe_found &&
-            maybe_labelable.is_labelable_element()
-        {
-            return maybe_found;
-        }
-        None
+        // A foreign or non-labelable first match still masks later controls.
+        first.and_then(DomRoot::downcast::<HTMLElement>)
+            .filter(|element| element.is_labelable_element())
     }
 }
 
 impl VirtualMethods for HTMLLabelElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
+    }
+
+    fn bind_to_tree(&self, cx: &mut js::context::JSContext, context: &BindContext) {
+        // An atomic move into a connected shadow tree skips unbind_from_tree.
+        if context.tree_connected || context.tree_is_in_a_document_tree {
+            self.upcast::<Node>().owner_doc().invalidate_label_candidates();
+        }
+        self.super_type().unwrap().bind_to_tree(cx, context);
+    }
+
+    fn unbind_from_tree(&self, cx: &mut js::context::JSContext, context: &UnbindContext) {
+        if context.tree_is_in_a_document_tree {
+            self.upcast::<Node>().owner_doc().invalidate_label_candidates();
+        }
+        self.super_type().unwrap().unbind_from_tree(cx, context);
     }
 
     fn parse_plain_attribute(&self, name: &LocalName, value: DOMString) -> AttrValue {
@@ -191,7 +190,7 @@ impl FormControl for HTMLLabelElement {
             })
     }
 
-    fn set_form_owner(&self, _: Option<&HTMLFormElement>) {
+    fn set_form_owner(&self, _: &mut js::context::JSContext, _: Option<&HTMLFormElement>) {
         // Label is a special case for form owner, it reflects its control's
         // form owner. Therefore it doesn't hold form owner itself.
     }

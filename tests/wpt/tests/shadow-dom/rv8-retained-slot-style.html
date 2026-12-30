@@ -1,0 +1,74 @@
+<!doctype html>
+<title>Retained computed styles follow slot assignment before and after layout</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const mode of ['named', 'manual']) {
+  test(t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    const root = host.attachShadow({mode: 'open', slotAssignment: mode});
+    root.innerHTML = '<slot><section><b></b></section></slot>';
+    const slot = root.firstChild;
+    const child = document.createElement('div');
+    const leaf = child.appendChild(document.createElement('i'));
+    const fallbackLeaf = root.querySelector('b');
+    const fallback = getComputedStyle(fallbackLeaf);
+    const assigned = getComputedStyle(leaf);
+    function check(active) {
+      for (const flush of [false, true]) {
+        if (flush) void host.offsetWidth;
+        assert_equals(child.assignedSlot, active ? slot : null);
+        assert_not_equals((active ? assigned : fallback).item(0), '');
+        assert_equals(assigned.item(0), getComputedStyle(leaf).item(0), 'assigned descendant');
+        assert_equals(fallback.item(0), getComputedStyle(fallbackLeaf).item(0), 'fallback descendant');
+      }
+    }
+    check(false);
+    host.appendChild(child);
+    if (mode === 'manual') slot.assign(child);
+    check(true);
+    if (mode === 'manual') slot.assign();
+    else slot.name = 'other';
+    check(false);
+    if (mode === 'manual') slot.assign(child);
+    else child.slot = 'other';
+    check(true);
+    child.remove();
+    check(false);
+  }, `Retained computed styles with ${mode} slots`);
+}
+
+for (const nested of [false, true]) {
+  test(t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    const root = host.attachShadow({mode: 'open'});
+    root.innerHTML = nested ? '<section><slot></slot></section>' : '<slot></slot>';
+    const moved = root.firstChild;
+    const slot = root.querySelector('slot');
+    const first = host.appendChild(document.createElement('div'));
+    assert_equals(first.assignedSlot, slot);
+    assert_greater_than(first.offsetWidth, 0);
+
+    document.body.moveBefore(moved, host);
+    t.add_cleanup(() => moved.remove());
+    assert_array_equals(slot.assignedNodes(), []);
+    assert_equals(first.assignedSlot, null);
+    const second = host.appendChild(document.createElement('div'));
+    assert_equals(second.assignedSlot, null);
+    assert_equals(second.offsetWidth, 0);
+
+    const other = root.appendChild(document.createElement('slot'));
+    assert_array_equals(other.assignedNodes(), [first, second]);
+    root.moveBefore(moved, other);
+    assert_array_equals(slot.assignedNodes(), [first, second]);
+    assert_array_equals(other.assignedNodes(), []);
+    root.moveBefore(moved, null);
+    assert_array_equals(slot.assignedNodes(), []);
+    assert_array_equals(other.assignedNodes(), [first, second]);
+    assert_greater_than(second.offsetWidth, 0);
+  }, `moveBefore updates assignment and layout when moving ${nested ? 'a slot parent' : 'a slot'}`);
+}
+</script>

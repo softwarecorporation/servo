@@ -13,7 +13,7 @@ use http::{HeaderMap, Method};
 use hyper_serde::Serde;
 use log::error;
 use net_traits::http_status::HttpStatus;
-use net_traits::request::{Destination, Request};
+use net_traits::request::{Destination, Request, RequestId};
 use net_traits::response::{CacheState, Response};
 use net_traits::{DebugVec, FetchMetadata};
 use servo_base::id::{BrowsingContextId, PipelineId};
@@ -77,6 +77,9 @@ pub(crate) fn send_response_to_devtools(
     response: &Response,
     body_data: Option<Vec<u8>>,
 ) {
+    let Some(target) = DevtoolsTarget::new(request, context) else {
+        return;
+    };
     let meta = match response.metadata() {
         Ok(FetchMetadata::Unfiltered(m)) => m,
         Ok(FetchMetadata::Filtered { unsafe_, .. }) => unsafe_,
@@ -85,31 +88,38 @@ pub(crate) fn send_response_to_devtools(
             return;
         },
     };
-    send_response_values_to_devtools(
+    target.send_response(
         meta.headers.map(Serde::into_inner),
         meta.status,
         body_data,
         response.cache_state,
-        request,
-        context.devtools_chan.clone(),
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn send_response_values_to_devtools(
-    headers: Option<HeaderMap>,
-    status: HttpStatus,
-    body: Option<Vec<u8>>,
-    cache_state: CacheState,
-    request: &Request,
-    devtools_chan: Option<Sender<DevtoolsControlMsg>>,
-) {
-    if let (Some(devtools_chan), Some(pipeline_id), Some(webview_id)) = (
-        devtools_chan,
-        request.pipeline_id,
-        request.target_webview_id,
+pub(crate) struct DevtoolsTarget {
+    pub(crate) sender: Sender<DevtoolsControlMsg>,
+    pub(crate) request_id: RequestId,
+    pub(crate) pipeline_id: PipelineId,
+    pub(crate) browsing_context_id: BrowsingContextId,
+}
+
+impl DevtoolsTarget {
+    pub(crate) fn new(request: &Request, context: &FetchContext) -> Option<Self> {
+        Some(Self {
+            sender: context.devtools_chan.clone()?,
+            request_id: request.id,
+            pipeline_id: request.pipeline_id?,
+            browsing_context_id: request.target_webview_id?.into(),
+        })
+    }
+
+    pub(crate) fn send_response(
+        &self,
+        headers: Option<HeaderMap>,
+        status: HttpStatus,
+        body: Option<Vec<u8>>,
+        cache_state: CacheState,
     ) {
-        let browsing_context_id = webview_id.into();
         let from_cache = matches!(cache_state, CacheState::Local | CacheState::Validated);
 
         let devtoolsresponse = DevtoolsHttpResponse {
@@ -117,15 +127,17 @@ pub(crate) fn send_response_values_to_devtools(
             status,
             body: body.map(DebugVec::from),
             from_cache,
-            pipeline_id,
-            browsing_context_id,
+            pipeline_id: self.pipeline_id,
+            browsing_context_id: self.browsing_context_id,
         };
         let net_event_response = NetworkEvent::HttpResponse(devtoolsresponse);
 
-        let msg =
-            ChromeToDevtoolsControlMsg::NetworkEvent(request.id.0.to_string(), net_event_response);
+        let msg = ChromeToDevtoolsControlMsg::NetworkEvent(
+            self.request_id.0.to_string(),
+            net_event_response,
+        );
 
-        let _ = devtools_chan.send(DevtoolsControlMsg::FromChrome(msg));
+        let _ = self.sender.send(DevtoolsControlMsg::FromChrome(msg));
     }
 }
 
@@ -134,6 +146,11 @@ pub(crate) fn send_security_info_to_devtools(
     context: &FetchContext,
     response: &Response,
 ) {
+    let (Some(devtools_chan), Some(webview_id)) =
+        (&context.devtools_chan, request.target_webview_id)
+    else {
+        return;
+    };
     let meta = match response.metadata() {
         Ok(FetchMetadata::Unfiltered(m)) => m,
         Ok(FetchMetadata::Filtered { unsafe_, .. }) => unsafe_,
@@ -143,11 +160,7 @@ pub(crate) fn send_security_info_to_devtools(
         },
     };
 
-    if let (Some(devtools_chan), Some(security_info), Some(webview_id)) = (
-        context.devtools_chan.clone(),
-        meta.tls_security_info,
-        request.target_webview_id,
-    ) {
+    if let Some(security_info) = meta.tls_security_info {
         let update = NetworkEvent::SecurityInfo(SecurityInfoUpdate {
             browsing_context_id: webview_id.into(),
             security_info: Some(security_info),

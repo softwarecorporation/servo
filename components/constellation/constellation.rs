@@ -942,7 +942,7 @@ where
         // If this is an about:blank or about:srcdoc load, it must share the creator's
         // event loop. This must match the logic in the ScriptThread when determining
         // the proper origin.
-        if load_data.url.as_str() == "about:blank" || load_data.url.as_str() == "about:srcdoc" {
+        if load_data.url.matches_about_blank() || load_data.url.as_str() == "about:srcdoc" {
             if let Some(parent) =
                 parent_pipeline_id.and_then(|pipeline_id| self.pipelines.get(&pipeline_id))
             {
@@ -1028,14 +1028,12 @@ where
         }
 
         debug!("Creating new pipeline ({new_pipeline_id:?}) in {browsing_context_id}");
-        let Some(theme) = self
-            .webviews
-            .get(&webview_id)
-            .map(ConstellationWebView::theme)
-        else {
+        let Some(webview) = self.webviews.get(&webview_id) else {
             warn!("Tried to create Pipeline for uknown WebViewId: {webview_id:?}");
             return;
         };
+        let theme = webview.theme();
+        let webview_hidden = webview.hidden;
 
         let event_loop = match self.get_or_create_event_loop_for_new_pipeline(
             webview_id,
@@ -1062,6 +1060,7 @@ where
             load_data,
             viewport_details: initial_viewport_details,
             user_content_manager_id,
+            webview_hidden,
             theme,
             target_snapshot_params,
         };
@@ -1219,6 +1218,23 @@ where
         self.pending_changes.push(change);
     }
 
+    /// A later navigation replaces any loads still waiting to commit in this context.
+    fn close_pending_pipelines(&mut self, browsing_context_id: BrowsingContextId) {
+        let pending: Vec<_> = self
+            .pending_changes
+            .iter()
+            .filter(|change| change.browsing_context_id == browsing_context_id)
+            .map(|change| change.new_pipeline_id)
+            .collect();
+        for pipeline_id in pending {
+            self.close_pipeline(
+                pipeline_id,
+                DiscardBrowsingContext::No,
+                ExitPipelineMode::Normal,
+            );
+        }
+    }
+
     /// Handles loading pages, navigation, and granting access to `Paint`.
     #[servo_tracing::instrument(skip_all)]
     fn handle_request(&mut self) {
@@ -1331,8 +1347,7 @@ where
                 self.handle_exit();
             },
             // Perform a navigation previously requested by script, if approved by the embedder.
-            // If there is already a pending page (self.pending_changes), it will not be overridden;
-            // However, if the id is not encompassed by another change, it will be.
+            // A navigation that is still pending for the same page gives way to it.
             EmbedderToConstellationMessage::AllowNavigationResponse(pipeline_id, allowed) => {
                 let pending = self.pending_approval_navigations.remove(&pipeline_id);
 
@@ -1383,8 +1398,7 @@ where
                 }
             },
             // Load a new page from a typed url
-            // If there is already a pending page (self.pending_changes), it will not be overridden;
-            // However, if the id is not encompassed by another change, it will be.
+            // A navigation that is still pending for the same webview gives way to it.
             EmbedderToConstellationMessage::LoadUrl(webview_id, url_request) => {
                 let mut load_data = LoadData::new_for_new_unrelated_webview(url_request.url);
 
@@ -1396,7 +1410,34 @@ where
                 let pipeline_id = match self.browsing_contexts.get(&ctx_id) {
                     Some(ctx) => ctx.pipeline_id,
                     None => {
-                        return warn!("{}: LoadUrl for unknown browsing context", webview_id);
+                        // The first page of the webview is still loading, and no
+                        // browsing context exists until it arrives. The new address
+                        // takes its place. The load used to be dropped, so a first
+                        // page that never finished kept its webview blank.
+                        let first = self
+                            .pending_changes
+                            .iter()
+                            .position(|change| change.webview_id == webview_id && change.new_browsing_context_info.is_some());
+                        let Some(index) = first else {
+                            return warn!("{}: LoadUrl for unknown browsing context", webview_id);
+                        };
+                        let change = self.pending_changes.remove(index);
+                        let info = change
+                            .new_browsing_context_info
+                            .expect("checked when the change was found");
+                        self.close_pipeline(
+                            change.new_pipeline_id,
+                            DiscardBrowsingContext::No,
+                            ExitPipelineMode::Normal,
+                        );
+                        self.start_first_page(
+                            webview_id,
+                            change.viewport_details,
+                            load_data,
+                            info.is_private,
+                            info.throttled,
+                        );
+                        return;
                     },
                 };
                 // Since this is a top-level load, initiated by the embedder, go straight to load_url,
@@ -1450,6 +1491,17 @@ where
             EmbedderToConstellationMessage::ThemeChange(webview_id, theme) => {
                 self.handle_theme_change(webview_id, theme);
             },
+            EmbedderToConstellationMessage::SetWebViewHidden(webview_id, hidden) => {
+                if let Some(webview) = self.webviews.get_mut(&webview_id) {
+                    webview.hidden = hidden;
+                    for pipeline in self.pipelines.values().filter(|p| p.webview_id == webview_id) {
+                        let message = ScriptThreadMessage::SetWebViewHidden(pipeline.id, hidden);
+                        if let Err(error) = pipeline.event_loop.send(message) {
+                            warn!("{}: Failed to send visibility change: {error:?}", pipeline.id);
+                        }
+                    }
+                }
+            },
             EmbedderToConstellationMessage::TickAnimation(webview_ids) => {
                 self.handle_tick_animation(webview_ids)
             },
@@ -1496,7 +1548,14 @@ where
                 evaluation_id,
                 script,
             ) => {
-                self.handle_evaluate_javascript(webview_id, evaluation_id, script);
+                self.handle_evaluate_javascript(webview_id, evaluation_id, script, false);
+            },
+            EmbedderToConstellationMessage::EvaluateJavaScriptInHostWorld(
+                webview_id,
+                evaluation_id,
+                script,
+            ) => {
+                self.handle_evaluate_javascript(webview_id, evaluation_id, script, true);
             },
             EmbedderToConstellationMessage::CreateMemoryReport(sender) => {
                 self.mem_profiler_chan.send(ProfilerMsg::Report(sender));
@@ -1647,11 +1706,13 @@ where
     }
 
     #[servo_tracing::instrument(skip_all)]
+    #[allow(clippy::too_many_arguments)]
     fn handle_evaluate_javascript(
         &mut self,
         webview_id: WebViewId,
         evaluation_id: JavaScriptEvaluationId,
         script: String,
+        host_world: bool,
     ) {
         let browsing_context_id = BrowsingContextId::from(webview_id);
         let Some(pipeline) = self
@@ -1666,15 +1727,31 @@ where
             return;
         };
 
-        if pipeline
-            .event_loop
-            .send(ScriptThreadMessage::EvaluateJavaScript(
+        // A link can replace the top-level document before the next response
+        // reaches script. Do not route a host command to the outgoing page.
+        if self.pending_approval_navigations.contains_key(&pipeline.id) ||
+            self.pending_changes
+                .iter()
+                .any(|change| change.browsing_context_id == browsing_context_id)
+        {
+            self.handle_finish_javascript_evaluation(
+                evaluation_id,
+                Err(JavaScriptEvaluationError::WebViewNotReady),
+            );
+            return;
+        }
+
+        let message = if host_world {
+            ScriptThreadMessage::EvaluateJavaScriptInHostWorld(
                 webview_id,
                 pipeline.id,
                 evaluation_id,
                 script,
-            ))
-            .is_err()
+            )
+        } else {
+            ScriptThreadMessage::EvaluateJavaScript(webview_id, pipeline.id, evaluation_id, script)
+        };
+        if pipeline.event_loop.send(message).is_err()
         {
             self.handle_finish_javascript_evaluation(
                 evaluation_id,
@@ -1880,11 +1957,13 @@ where
             ScriptToConstellationMessage::FocusAncestorBrowsingContextsForFocusingSteps(
                 focused_child_browsing_context_id,
                 sequence,
+                local_ancestors,
             ) => {
                 self.handle_focus_ancestor_browsing_contexts_for_focusing_steps(
                     source_pipeline_id,
                     focused_child_browsing_context_id,
                     sequence,
+                    local_ancestors,
                 );
             },
             ScriptToConstellationMessage::FocusRemoteBrowsingContext(
@@ -3290,6 +3369,25 @@ where
         self.browsing_context_group_set
             .insert(new_bc_group_id, new_bc_group);
 
+        self.start_first_page(webview_id, viewport_details, load_data, is_private, throttled);
+
+        let painter_id = PainterId::from(webview_id);
+        self.system_font_service
+            .prefetch_font_keys_for_painter(painter_id);
+    }
+
+    /// Starts the first page of a webview: a pipeline whose activation makes
+    /// the browsing context of the webview.
+    fn start_first_page(
+        &mut self,
+        webview_id: WebViewId,
+        viewport_details: ViewportDetails,
+        load_data: LoadData,
+        is_private: bool,
+        throttled: bool,
+    ) {
+        let pipeline_id = PipelineId::new();
+        let browsing_context_id = BrowsingContextId::from(webview_id);
         self.new_pipeline(
             pipeline_id,
             browsing_context_id,
@@ -3315,10 +3413,6 @@ where
             }),
             viewport_details,
         });
-
-        let painter_id = PainterId::from(webview_id);
-        self.system_font_service
-            .prefetch_font_keys_for_painter(painter_id);
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -3368,11 +3462,12 @@ where
     fn handle_iframe_size_msg(&mut self, iframe_sizes: Vec<IFrameSizeMsg>) {
         for IFrameSizeMsg {
             browsing_context_id,
+            notified_pipeline,
             size,
             type_,
         } in iframe_sizes
         {
-            self.resize_browsing_context(size, type_, browsing_context_id);
+            self.resize_browsing_context(size, type_, browsing_context_id, notified_pipeline);
         }
     }
 
@@ -3509,6 +3604,7 @@ where
             );
         }
 
+        self.close_pending_pipelines(browsing_context_id);
         // Create the new pipeline, attached to the parent and push to pending changes
         self.new_pipeline(
             new_pipeline_id,
@@ -3899,13 +3995,12 @@ where
                 None
             },
             None => {
-                // Make sure no pending page would be overridden.
-                for change in &self.pending_changes {
-                    if change.browsing_context_id == browsing_context_id {
-                        // id that sent load msg is being changed already; abort
-                        return None;
-                    }
-                }
+                // A navigation of this page that is still pending gives way to the
+                // new one: the pipeline it was loading is closed, which takes it
+                // off the pending changes. The new navigation used to be dropped
+                // here, so a page whose load never finished kept its webview from
+                // loading anything else.
+                self.close_pending_pipelines(browsing_context_id);
 
                 if self.get_activity(source_id) == DocumentActivity::Inactive {
                     // Disregard this load if the navigating pipeline is not actually
@@ -4222,6 +4317,19 @@ where
                     None => None,
                 };
                 let new_pipeline_id = PipelineId::new();
+                if let Some(parent) = parent_pipeline_id {
+                    // Unlike ordinary iframe navigation, a history reload allocates
+                    // its pipeline here. Tell the frame which response to accept.
+                    self.close_pending_pipelines(browsing_context_id);
+                    let msg = ScriptThreadMessage::UpdatePipelineId(
+                        parent,
+                        browsing_context_id,
+                        webview_id,
+                        new_pipeline_id,
+                        UpdatePipelineIdReason::StartTraversalReload,
+                    );
+                    self.send_message_to_pipeline(parent, msg, "Child traversed after closure");
+                }
                 self.new_pipeline(
                     new_pipeline_id,
                     browsing_context_id,
@@ -4484,39 +4592,51 @@ where
         pipeline_id: PipelineId,
         focused_child_browsing_context_id: Option<BrowsingContextId>,
         sequence: FocusSequenceNumber,
+        local_ancestors: Vec<(PipelineId, FocusSequenceNumber)>,
     ) {
-        let (browsing_context_id, webview_id) = match self.pipelines.get_mut(&pipeline_id) {
-            Some(pipeline) => {
-                pipeline.focus_sequence = sequence;
-                (pipeline.browsing_context_id, pipeline.webview_id)
-            },
-            None => return warn!("{}: Focus parent after closure", pipeline_id),
+        let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) else {
+            return warn!("{}: Focus parent after closure", pipeline_id);
         };
+        pipeline.focus_sequence = sequence;
+        let browsing_context_id = pipeline.browsing_context_id;
+        let webview_id = pipeline.webview_id;
+        let event_loop_id = pipeline.event_loop.id();
 
-        // Ignore if the pipeline isn't fully active.
-        if self.get_activity(pipeline_id) != DocumentActivity::FullyActive {
+        // An inactive pipeline cannot take focus, but its sequence numbers
+        // still have to be recorded for later requests.
+        if self.get_activity(pipeline_id) == DocumentActivity::FullyActive {
+            self.constellation_to_embedder_proxy
+                .send(ConstellationToEmbedderMsg::WebViewFocused(webview_id, true));
+            let focused_browsing_context_id =
+                focused_child_browsing_context_id.unwrap_or(browsing_context_id);
+            self.focus_browsing_context(Some(pipeline_id), focused_browsing_context_id);
+        } else {
             debug!(
                 "Ignoring the focus request because pipeline {} is not \
                 fully active",
                 pipeline_id
             );
-            return;
         }
 
-        // Focus the top-level browsing context.
-        self.constellation_to_embedder_proxy
-            .send(ConstellationToEmbedderMsg::WebViewFocused(webview_id, true));
-
-        // If a container with a non-null nested browsing context is focused,
-        // the nested browsing context's active document becomes the focused
-        // area of the top-level browsing context instead.
-        let focused_browsing_context_id =
-            focused_child_browsing_context_id.unwrap_or(browsing_context_id);
-
-        // Send focus messages to the affected pipelines, except
-        // `pipeline_id`, which has already its local focus state
-        // updated.
-        self.focus_browsing_context(Some(pipeline_id), focused_browsing_context_id);
+        // This operation's notifications carry the previous sequence, so the
+        // ancestors which applied it synchronously discard the echo. Subsequent
+        // operations (including remote focus) must see the new sequences.
+        let mut child = browsing_context_id;
+        for (id, sequence) in local_ancestors {
+            if self.browsing_contexts.get(&child).and_then(|bc| bc.parent_pipeline_id) != Some(id) {
+                break;
+            }
+            let Some(parent) = self.pipelines.get_mut(&id) else {
+                break;
+            };
+            if parent.event_loop.id() != event_loop_id {
+                break;
+            }
+            if parent.focus_sequence < sequence {
+                parent.focus_sequence = sequence;
+            }
+            child = parent.browsing_context_id;
+        }
     }
 
     fn handle_focus_remote_browsing_context(
@@ -5269,7 +5389,7 @@ where
         );
 
         let browsing_context_id = BrowsingContextId::from(webview_id);
-        self.resize_browsing_context(new_viewport_details, size_type, browsing_context_id);
+        self.resize_browsing_context(new_viewport_details, size_type, browsing_context_id, None);
     }
 
     /// Called when the window exits from fullscreen mode
@@ -5444,6 +5564,7 @@ where
         new_viewport_details: ViewportDetails,
         size_type: WindowSizeType,
         browsing_context_id: BrowsingContextId,
+        notified_pipeline: Option<PipelineId>,
     ) {
         if let Some(browsing_context) = self.browsing_contexts.get_mut(&browsing_context_id) {
             browsing_context.viewport_details = new_viewport_details;
@@ -5452,11 +5573,14 @@ where
             let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
                 return warn!("{}: Resized after closing", pipeline_id);
             };
-            let _ = pipeline.event_loop.send(ScriptThreadMessage::Resize(
-                pipeline.id,
-                new_viewport_details,
-                size_type,
-            ));
+            // An asynchronous echo can overwrite a newer size applied by parent layout.
+            if notified_pipeline != Some(pipeline.id) {
+                let _ = pipeline.event_loop.send(ScriptThreadMessage::Resize(
+                    pipeline.id,
+                    new_viewport_details,
+                    size_type,
+                ));
+            }
             let pipeline_ids = browsing_context
                 .pipelines
                 .iter()
@@ -5483,7 +5607,9 @@ where
                 warn!("{}: Pending pipeline is closed", pipeline_id);
                 continue;
             };
-            if pipeline.browsing_context_id == browsing_context_id {
+            if pipeline.browsing_context_id == browsing_context_id &&
+                notified_pipeline != Some(pipeline.id)
+            {
                 let _ = pipeline.event_loop.send(ScriptThreadMessage::Resize(
                     pipeline.id,
                     new_viewport_details,
@@ -5640,6 +5766,19 @@ where
     // Discard the pipeline for a given document, udpdate the joint session history.
     #[servo_tracing::instrument(skip_all)]
     fn handle_discard_document(&mut self, webview_id: WebViewId, pipeline_id: PipelineId) {
+        // Replacing an entry or removing the frame may already have sent ExitPipeline.
+        if let Some(pipeline) = self.pipelines.get(&pipeline_id)
+            && !self
+                .browsing_contexts
+                .get(&pipeline.browsing_context_id)
+                .is_some_and(|context| context.pipelines.contains(&pipeline_id))
+            && !self
+                .pending_changes
+                .iter()
+                .any(|change| change.new_pipeline_id == pipeline_id)
+        {
+            return;
+        }
         let Some(load_data) = self.refresh_load_data(pipeline_id) else {
             return warn!("{}: Discarding closed pipeline", pipeline_id);
         };

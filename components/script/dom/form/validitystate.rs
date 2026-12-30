@@ -14,6 +14,7 @@ use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 use stylo_dom::ElementState;
 
 use crate::dom::bindings::codegen::Bindings::ElementInternalsBinding::ValidityStateFlags;
+use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::ValidityStateBinding::ValidityStateMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot};
@@ -21,6 +22,7 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::element::Element;
 use crate::dom::html::htmlfieldsetelement::HTMLFieldSetElement;
 use crate::dom::html::htmlformelement::FormControlElementHelpers;
+use crate::dom::html::input_element::HTMLInputElement;
 use crate::dom::node::Node;
 use crate::dom::window::Window;
 
@@ -79,6 +81,7 @@ pub(crate) struct ValidityState {
     element: Dom<Element>,
     custom_error_message: DomRefCell<DOMString>,
     invalid_flags: Cell<ValidationFlags>,
+    user_validity: Cell<bool>,
 }
 
 impl ValidityState {
@@ -88,6 +91,7 @@ impl ValidityState {
             element: Dom::from_ref(element),
             custom_error_message: DomRefCell::new(DOMString::new()),
             invalid_flags: Cell::new(ValidationFlags::empty()),
+            user_validity: Cell::new(false),
         }
     }
 
@@ -104,8 +108,9 @@ impl ValidityState {
         self.custom_error_message.borrow()
     }
 
-    // https://html.spec.whatwg.org/multipage/#custom-validity-error-message
-    pub(crate) fn set_custom_error_message(&self, cx: &mut JSContext, error: DOMString) {
+    // https://html.spec.whatwg.org/multipage/#dom-cva-setcustomvalidity
+    pub(crate) fn set_custom_error_message(&self, cx: &mut JSContext, mut error: DOMString) {
+        error.normalize_newlines();
         *self.custom_error_message.borrow_mut() = error;
         self.perform_validation_and_update(cx, ValidationFlags::CUSTOM_ERROR);
     }
@@ -147,14 +152,45 @@ impl ValidityState {
         self.invalid_flags.get()
     }
 
+    pub(crate) fn set_user_validity(&self, value: bool) {
+        if self.user_validity.replace(value) != value {
+            self.update_user_pseudo_classes();
+        }
+    }
+
+    fn update_user_pseudo_classes(&self) {
+        let state = self.element.state();
+        let user = self.user_validity.get();
+        self.element.set_state(ElementState::USER_VALID, user && state.contains(ElementState::VALID));
+        self.element.set_state(ElementState::USER_INVALID, user && state.contains(ElementState::INVALID));
+    }
+
     pub(crate) fn update_pseudo_classes(&self, cx: &mut JSContext) {
+        let was_invalid = self.element.state().contains(ElementState::INVALID);
         if self.element.is_instance_validatable() {
-            let is_valid = self.invalid_flags.get().is_empty();
+            let flags = self.invalid_flags.get();
+            let is_valid = flags.is_empty();
             self.element.set_state(ElementState::VALID, is_valid);
             self.element.set_state(ElementState::INVALID, !is_valid);
+            // https://html.spec.whatwg.org/multipage/#selector-out-of-range
+            // Custom elements can report range errors without having range limitations.
+            let out_of_range = flags.intersects(
+                ValidationFlags::RANGE_UNDERFLOW | ValidationFlags::RANGE_OVERFLOW,
+            ) && self.element.is::<HTMLInputElement>();
+            self.element.set_state(ElementState::OUTOFRANGE, out_of_range);
         } else {
             self.element.set_state(ElementState::VALID, false);
             self.element.set_state(ElementState::INVALID, false);
+            self.element.set_state(ElementState::OUTOFRANGE, false);
+        }
+        if self.user_validity.get() {
+            self.update_user_pseudo_classes();
+        }
+
+        // Only transitions into or out of :invalid affect the aggregate result.
+        // Tree insertion and removal update membership independently.
+        if was_invalid == self.element.state().contains(ElementState::INVALID) {
+            return;
         }
 
         if let Some(form_control) = self.element.as_maybe_form_control() &&
@@ -163,13 +199,8 @@ impl ValidityState {
             form_owner.update_validity(cx);
         }
 
-        if let Some(fieldset) = self
-            .element
-            .upcast::<Node>()
-            .ancestors()
-            .find_map(DomRoot::downcast::<HTMLFieldSetElement>)
-        {
-            fieldset.update_validity(cx);
+        if let Some(parent) = self.element.upcast::<Node>().GetParentNode() {
+            HTMLFieldSetElement::update_ancestor_validity(cx, &parent);
         }
     }
 }

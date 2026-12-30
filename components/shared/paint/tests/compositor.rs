@@ -6,7 +6,7 @@ use std::cell::Cell;
 
 use euclid::Size2D;
 use paint_api::display_list::{
-    AxesScrollSensitivity, ScrollTree, ScrollType, ScrollableNodeInfo, SpatialTreeNodeInfo,
+    AxesScrollSensitivity, OverflowDirection, ScrollTree, ScrollType, ScrollableNodeInfo, SpatialTreeNodeInfo,
 };
 use servo_base::id::ScrollTreeNodeId;
 use webrender_api::units::LayoutVector2D;
@@ -29,6 +29,7 @@ fn add_mock_scroll_node(tree: &mut ScrollTree) -> (ScrollTreeNodeId, ExternalScr
         SpatialTreeNodeInfo::Scroll(ScrollableNodeInfo {
             external_id,
             content_rect: Size2D::new(200.0, 200.0).into(),
+            overflow_direction: OverflowDirection::RIGHT_DOWN,
             clip_rect: Size2D::new(100.0, 100.0).into(),
             scroll_sensitivity: AxesScrollSensitivity {
                 x: ScrollType::Script | ScrollType::InputEvents,
@@ -39,6 +40,28 @@ fn add_mock_scroll_node(tree: &mut ScrollTree) -> (ScrollTreeNodeId, ExternalScr
         }),
     );
     (scroll_node_id, external_id)
+}
+
+#[test]
+fn test_scroll_tree_signed_element_offsets() {
+    let mut tree = ScrollTree::default();
+    let (id, external_id) = add_mock_scroll_node(&mut tree);
+    let SpatialTreeNodeInfo::Scroll(info) = &mut tree.get_node_mut(id).info else {
+        unreachable!()
+    };
+    info.overflow_direction.rightward = false;
+    for (x, y, expected_x, expected_y) in [
+        (-80., 10., -80., 10.),
+        (-120., 130., -100., 100.),
+        (20., -30., 0., 0.),
+    ] {
+        tree.set_scroll_offset_for_node_with_external_scroll_id(
+            external_id,
+            LayoutVector2D::new(x, y),
+            ScrollType::Script,
+        ).unwrap();
+        assert_eq!(tree.scroll_offset(external_id), Some(LayoutVector2D::new(expected_x, expected_y)));
+    }
 }
 
 #[test]
@@ -96,6 +119,7 @@ fn test_scroll_tree_simple_scroll_chaining() {
         SpatialTreeNodeInfo::Scroll(ScrollableNodeInfo {
             external_id: unscrollable_external_id,
             content_rect: Size2D::new(100.0, 100.0).into(),
+            overflow_direction: OverflowDirection::RIGHT_DOWN,
             clip_rect: Size2D::new(100.0, 100.0).into(),
             scroll_sensitivity: AxesScrollSensitivity {
                 x: ScrollType::Script | ScrollType::InputEvents,

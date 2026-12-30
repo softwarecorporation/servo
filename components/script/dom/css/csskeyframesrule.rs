@@ -70,6 +70,7 @@ impl CSSKeyframesRule {
                 cx,
                 self.global().as_window(),
                 parent_stylesheet,
+                Some(&self.css_rule),
                 RulesSource::Keyframes(self.keyframes_rule.borrow().clone()),
             )
         })
@@ -109,6 +110,23 @@ impl CSSKeyframesRule {
 }
 
 impl CSSKeyframesRuleMethods<crate::DomTypeHolder> for CSSKeyframesRule {
+    /// <https://drafts.csswg.org/css-animations/#dom-csskeyframesrule-length>
+    fn Length(&self) -> u32 {
+        let guard = self.css_rule.shared_lock().read();
+        self.keyframes_rule
+            .borrow()
+            .read_with(&guard)
+            .keyframes
+            .len() as u32
+    }
+
+    /// <https://drafts.csswg.org/css-animations/#interface-csskeyframesrule>
+    fn IndexedGetter(&self, cx: &mut JSContext, index: u32) -> Option<DomRoot<CSSKeyframeRule>> {
+        self.rulelist(cx)
+            .item(cx, index)
+            .and_then(DomRoot::downcast)
+    }
+
     /// <https://drafts.csswg.org/css-animations/#dom-csskeyframesrule-cssrules>
     fn CssRules(&self, cx: &mut JSContext) -> DomRoot<CSSRuleList> {
         self.rulelist(cx)
@@ -203,11 +221,5 @@ impl SpecificCSSRule for CSSKeyframesRule {
             .read_with(&guard)
             .to_css_string(&guard)
             .into()
-    }
-
-    fn deparent_children(&self) {
-        if let Some(list) = self.rule_list.get() {
-            list.deparent_all()
-        }
     }
 }

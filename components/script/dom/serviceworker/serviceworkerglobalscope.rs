@@ -460,6 +460,7 @@ impl ServiceWorkerGlobalScope {
                     JS_AddInterruptCallback(cx.raw_cx(), Some(interrupt_callback));
                 }
 
+                let foreground = WorkerGlobalScope::register_v8_tasks(global.event_loop_sender());
                 {
                     // TODO: use AutoWorkerReset as in dedicated worker?
                     let mut realm = enter_auto_realm(cx, worker_scope);
@@ -498,6 +499,7 @@ impl ServiceWorkerGlobalScope {
                     CommonScriptMsg::CollectReports,
                 );
 
+                drop(foreground);
                 worker_scope.clear_js_runtime();
             })
             .expect("Thread spawning failed")
@@ -545,7 +547,7 @@ impl ServiceWorkerGlobalScope {
                     CanGc::from_cx(cx),
                 );
                 if let Ok(ports) =
-                    structuredclone::read(cx, scope.upcast(), *msg.data, message.handle_mut())
+                    structuredclone::read_worker(cx, scope.upcast(), *msg.data, message.handle_mut())
                 {
                     ExtendableMessageEvent::dispatch_jsval(
                         cx,

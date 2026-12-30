@@ -2,13 +2,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::Cell;
+use std::cell::{Cell, LazyCell};
 use std::default::Default;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 use std::{char, mem};
 
-use app_units::Au;
 use cssparser::{Parser, ParserInput};
 use dom_struct::dom_struct;
 use euclid::default::Point2D;
@@ -16,20 +15,19 @@ use html5ever::{LocalName, Prefix, QualName, local_name, ns};
 use js::context::JSContext;
 use js::realm::AutoRealm;
 use js::rust::HandleObject;
+use layout_api::BoxAreaType;
 use mime::{self, Mime};
 use net_traits::http_status::HttpStatus;
 use net_traits::image_cache::{
-    Image, ImageCache, ImageCacheResult, ImageLoadListener, ImageOrMetadataAvailable,
+    Image, ImageCache, ImageCacheResult, ImageOrMetadataAvailable,
     ImageResponse, PendingImageId,
 };
 use net_traits::request::{CorsSettings, Destination, Initiator, RequestId};
 use net_traits::{
     FetchMetadata, FetchResponseMsg, NetworkError, ReferrerPolicy, ResourceFetchTiming,
 };
-use num_traits::ToPrimitive;
 use pixels::{CorsStatus, ImageMetadata, Snapshot};
 use regex::Regex;
-use rustc_hash::FxHashSet;
 use script_bindings::cell::{DomRefCell, RefMut};
 use servo_url::ServoUrl;
 use servo_url::origin::MutableOrigin;
@@ -41,11 +39,7 @@ use url::Url;
 
 use crate::css::parser_context_for_anonymous_content;
 use crate::document_loader::{LoadBlocker, LoadType};
-use crate::dom::activation::Activatable;
-use crate::dom::bindings::codegen::Bindings::DOMRectBinding::DOMRect_Binding::DOMRectMethods;
-use crate::dom::bindings::codegen::Bindings::ElementBinding::Element_Binding::ElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLImageElementBinding::HTMLImageElementMethods;
-use crate::dom::bindings::codegen::Bindings::MouseEventBinding::MouseEventMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, Fallible};
@@ -65,7 +59,7 @@ use crate::dom::element::{
 use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::html::htmlareaelement::HTMLAreaElement;
+use crate::dom::html::htmlareaelement::{Area, HTMLAreaElement};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
 use crate::dom::html::htmlmapelement::HTMLMapElement;
@@ -73,7 +67,6 @@ use crate::dom::html::htmlpictureelement::HTMLPictureElement;
 use crate::dom::html::htmlsourceelement::HTMLSourceElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::medialist::MediaList;
-use crate::dom::mouseevent::MouseEvent;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{BindContext, MoveContext, Node, NodeDamage, NodeTraits, UnbindContext};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
@@ -102,29 +95,6 @@ const SUPPORTED_IMAGE_MIME_TYPES: &[&str] = &[
     "image/x-icon",
     "image/webp",
 ];
-
-#[derive(Clone, Copy, Debug)]
-enum ParseState {
-    InDescriptor,
-    InParens,
-    AfterDescriptor,
-}
-
-/// <https://html.spec.whatwg.org/multipage/#source-set>
-#[derive(MallocSizeOf)]
-pub(crate) struct SourceSet {
-    image_sources: Vec<ImageSource>,
-    source_size: SourceSizeList,
-}
-
-impl SourceSet {
-    fn new() -> SourceSet {
-        SourceSet {
-            image_sources: Vec::new(),
-            source_size: SourceSizeList::empty(),
-        }
-    }
-}
 
 #[derive(Clone, Debug, MallocSizeOf, PartialEq)]
 pub struct ImageSource {
@@ -171,15 +141,26 @@ struct ImageRequest {
     current_pixel_density: Option<f64>,
 }
 
+#[derive(MallocSizeOf)]
+enum LazyImageLoad {
+    Fetch(ServoUrl),
+    EmptySource,
+}
+
 #[dom_struct]
 pub(crate) struct HTMLImageElement {
     htmlelement: HTMLElement,
+    loader_owner: MutNullableDom<Element>,
     image_request: Cell<ImageRequestPhase>,
     current_request: DomRefCell<ImageRequest>,
     pending_request: DomRefCell<ImageRequest>,
+    /// Resolve against the base URL at selection time, not when scrolling.
+    #[no_trace]
+    lazy_load: DomRefCell<Option<LazyImageLoad>>,
     form_owner: MutNullableDom<HTMLFormElement>,
     generation: Cell<u32>,
-    source_set: DomRefCell<SourceSet>,
+    /// A failed HTML selection still owes one error if the source is removed before dispatch.
+    pending_source_error: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#concept-img-dimension-attribute-source>
     /// Always non-null after construction.
     dimension_attribute_source: MutNullableDom<Element>,
@@ -187,11 +168,35 @@ pub(crate) struct HTMLImageElement {
     last_selected_source: DomRefCell<Option<USVString>>,
     #[conditional_malloc_size_of]
     image_decode_promises: DomRefCell<Vec<Rc<Promise>>>,
+    /// Cached raster data is available before its load task publishes currentSrc.
+    cache_hit_pending: Cell<bool>,
     /// Line number this element was created on
     line_number: u64,
 }
 
 impl HTMLImageElement {
+    // Image coordinates are relative to the initial containing block, before
+    // transforms. A detached image cannot have a layout box.
+    fn border_origin(&self) -> Point2D<i32> {
+        let node = self.upcast::<Node>();
+        if !node.is_connected() {
+            return Point2D::zero();
+        }
+        node.owner_window()
+            .box_area_query(node, BoxAreaType::Border, true)
+            .map(|rect| Point2D::new(rect.origin.x.to_px(), rect.origin.y.to_px()))
+            .unwrap_or_default()
+    }
+
+    // Without a layout box, each dimension uses its own attribute before the natural size.
+    fn dimension_attribute(&self, name: &LocalName) -> Option<u32> {
+        self.upcast::<Element>()
+            .with_attribute(&ns!(), name, |attr| {
+                parse_unsigned_integer(attr.value().chars()).ok()
+            })
+            .flatten()
+    }
+
     // https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument
     pub(crate) fn is_usable(&self) -> Fallible<bool> {
         // If image has an intrinsic width or intrinsic height (or both) equal to zero, then return bad.
@@ -393,7 +398,7 @@ impl HTMLImageElement {
         let trusted_node = Trusted::new(self);
         let generation = self.generation_id();
         let window = self.owner_window();
-        let callback = window.register_image_cache_listener(id, move |response, _| {
+        window.register_image_cache_listener(id, move |response, _| {
             let trusted_node = trusted_node.clone();
             let window = trusted_node.root().owner_window();
             let callback_type = change_type.clone();
@@ -422,12 +427,6 @@ impl HTMLImageElement {
                 }
             }));
         });
-
-        window.image_cache().add_listener(ImageLoadListener::new(
-            callback,
-            window.pipeline_id(),
-            id,
-        ));
     }
 
     fn fetch_request(&self, img_url: &ServoUrl, id: PendingImageId) {
@@ -554,19 +553,20 @@ impl HTMLImageElement {
             },
         };
 
-        // Fire image.onload and loadend
-        if trigger_image_load {
-            // TODO: https://html.spec.whatwg.org/multipage/#fire-a-progress-event-or-event
-            self.upcast::<EventTarget>().fire_event(cx, atom!("load"));
-            self.upcast::<EventTarget>()
-                .fire_event(cx, atom!("loadend"));
+        // A parent can capture even non-bubbling events. Only a standalone
+        // image without handlers can skip creating the event wrappers entirely.
+        if self.loader_owner.get().is_none() &&
+            !self.upcast::<Node>().has_parent() && !self.upcast::<EventTarget>().has_handlers()
+        {
+            return;
         }
 
-        // Fire image.onerror
+        if trigger_image_load {
+            self.upcast::<EventTarget>().fire_event(cx, atom!("load"));
+        }
+
         if trigger_image_error {
             self.upcast::<EventTarget>().fire_event(cx, atom!("error"));
-            self.upcast::<EventTarget>()
-                .fire_event(cx, atom!("loadend"));
         }
     }
 
@@ -624,268 +624,115 @@ impl HTMLImageElement {
         request.metadata = None;
         request.current_pixel_density = None;
 
-        if matches!(state, State::Broken) {
+        // CompletelyAvailable here belongs to a synchronous cache replacement,
+        // not the aborted request whose decode promises are still outstanding.
+        if matches!(state, State::Broken | State::CompletelyAvailable) {
             self.reject_image_decode_promises();
-        } else if matches!(state, State::CompletelyAvailable) {
-            self.resolve_image_decode_promises();
         }
-    }
-
-    /// <https://html.spec.whatwg.org/multipage/#create-a-source-set>
-    fn create_source_set(&self) -> SourceSet {
-        let element = self.upcast::<Element>();
-
-        // Step 1. Let source set be an empty source set.
-        let mut source_set = SourceSet::new();
-
-        // Step 2. If srcset is not an empty string, then set source set to the result of parsing
-        // srcset.
-        if let Some(srcset) = element.get_attribute_string_value(&local_name!("srcset")) {
-            source_set.image_sources = parse_a_srcset_attribute(&srcset);
-        }
-
-        // Step 3. Set source set's source size to the result of parsing sizes with img.
-        if let Some(sizes) = element.get_attribute_string_value(&local_name!("sizes")) {
-            source_set.source_size = parse_a_sizes_attribute(&sizes);
-        }
-
-        // Step 4. If default source is not the empty string and source set does not contain an
-        // image source with a pixel density descriptor value of 1, and no image source with a width
-        // descriptor, append default source to source set.
-        let src = element.get_string_attribute(&local_name!("src"));
-        let no_density_source_of_1 = source_set
-            .image_sources
-            .iter()
-            .all(|source| source.descriptor.density != Some(1.));
-        let no_width_descriptor = source_set
-            .image_sources
-            .iter()
-            .all(|source| source.descriptor.width.is_none());
-        if !src.is_empty() && no_density_source_of_1 && no_width_descriptor {
-            source_set.image_sources.push(ImageSource {
-                url: String::from(src),
-                descriptor: Descriptor {
-                    width: None,
-                    density: None,
-                },
-            })
-        }
-
-        // Step 5. Normalize the source densities of source set.
-        self.normalise_source_densities(&mut source_set);
-
-        // Step 6. Return source set.
-        source_set
     }
 
     /// <https://html.spec.whatwg.org/multipage/#update-the-source-set>
-    fn update_source_set(&self) {
-        // Step 1. Set el's source set to an empty source set.
-        *self.source_set.borrow_mut() = SourceSet::new();
-
-        // Step 2. Let elements be « el ».
-        // Step 3. If el is an img element whose parent node is a picture element, then replace the
-        // contents of elements with el's parent node's child elements, retaining relative order.
-        // Step 4. Let img be el if el is an img element, otherwise null.
+    fn picture_source(&self) -> Option<(DomRoot<Element>, Vec<ImageSource>)> {
         let elem = self.upcast::<Element>();
-        let parent = elem.upcast::<Node>().GetParentElement();
-        let elements = match parent.as_ref() {
-            Some(p) => {
-                if p.is::<HTMLPictureElement>() {
-                    p.upcast::<Node>()
-                        .children()
-                        .filter_map(DomRoot::downcast::<Element>)
-                        .map(|n| DomRoot::from_ref(&*n))
-                        .collect()
-                } else {
-                    vec![DomRoot::from_ref(elem)]
-                }
-            },
-            None => vec![DomRoot::from_ref(elem)],
-        };
-
-        // Step 5. For each child in elements:
-        for element in &elements {
-            // Step 5.1. If child is el:
-            if *element == DomRoot::from_ref(elem) {
-                // Step 5.1.10. Set el's source set to the result of creating a source set given
-                // default source, srcset, sizes, and img.
-                *self.source_set.borrow_mut() = self.create_source_set();
-
-                // Step 5.1.11. Return.
-                return;
+        let parent = elem
+            .upcast::<Node>()
+            .GetParentElement()
+            .filter(|p| p.is::<HTMLPictureElement>())?;
+        for element in parent
+            .upcast::<Node>()
+            .children()
+            .filter_map(DomRoot::downcast::<Element>)
+        {
+            if &*element == elem {
+                break;
             }
             // Step 5.2. If child is not a source element, then continue.
             if !element.is::<HTMLSourceElement>() {
                 continue;
             }
 
-            let mut source_set = SourceSet::new();
-
-            // Step 5.3. If child does not have a srcset attribute, continue to the next child.
-            // Step 5.4. Parse child's srcset attribute and let source set be the returned source
-            // set.
-            match element.get_attribute_string_value(&local_name!("srcset")) {
-                Some(srcset) => {
-                    source_set.image_sources = parse_a_srcset_attribute(&srcset);
-                },
-                _ => continue,
-            }
-
-            // Step 5.5. If source set has zero image sources, continue to the next child.
-            if source_set.image_sources.is_empty() {
+            let Some(srcset) = element.get_attribute_string_value(&local_name!("srcset")) else {
+                continue;
+            };
+            let sources = parse_a_srcset_attribute(&srcset);
+            if sources.is_empty() {
                 continue;
             }
 
             // Step 5.6. If child has a media attribute, and its value does not match the
             // environment, continue to the next child.
-            if let Some(media) = element.get_attribute_string_value(&local_name!("media")) &&
-                !MediaList::matches_environment(&element.owner_document(), &media)
+            if let Some(media) = element.get_attribute_string_value(&local_name!("media"))
+                && !MediaList::matches_environment(&element.owner_document(), &media)
             {
                 continue;
             }
 
-            // Step 5.7. Parse child's sizes attribute with img, and let source set's source size be
-            // the returned value.
-            if let Some(sizes) = element.get_attribute_string_value(&local_name!("sizes")) {
-                source_set.source_size = parse_a_sizes_attribute(&sizes);
-            }
-
             // Step 5.8. If child has a type attribute, and its value is an unknown or unsupported
             // MIME type, continue to the next child.
-            if let Some(type_) = element.get_attribute_string_value(&local_name!("type")) &&
-                !is_supported_image_mime_type(&type_)
+            if let Some(type_) = element.get_attribute_string_value(&local_name!("type"))
+                && !is_supported_image_mime_type(&type_)
             {
                 continue;
             }
 
             // Step 5.9. If child has width or height attributes, set el's dimension attribute
             // source to child. Otherwise, set el's dimension attribute source to el.
-            if element.has_attribute(&local_name!("width")) ||
-                element.has_attribute(&local_name!("height"))
+            if element.has_attribute(&local_name!("width"))
+                || element.has_attribute(&local_name!("height"))
             {
-                self.dimension_attribute_source.set(Some(element));
+                self.dimension_attribute_source.set(Some(&element));
             } else {
                 self.dimension_attribute_source.set(Some(elem));
             }
 
-            // Step 5.10. Normalize the source densities of source set.
-            self.normalise_source_densities(&mut source_set);
-
-            // Step 5.11. Set el's source set to source set.
-            *self.source_set.borrow_mut() = source_set;
-
-            // Step 5.12. Return.
-            return;
+            return Some((element, sources));
         }
+        None
     }
 
-    fn evaluate_source_size_list(&self, source_size_list: &SourceSizeList) -> Au {
+    fn source_size(&self, element: &Element) -> f64 {
         let document = self.owner_document();
-        let quirks_mode = document.quirks_mode();
-        source_size_list.evaluate(document.window().layout().device(), quirks_mode)
-    }
-
-    /// <https://html.spec.whatwg.org/multipage/#normalise-the-source-densities>
-    fn normalise_source_densities(&self, source_set: &mut SourceSet) {
-        // Step 1. Let source size be source set's source size.
-        let source_size = self.evaluate_source_size_list(&source_set.source_size);
-
-        // Step 2. For each image source in source set:
-        for image_source in &mut source_set.image_sources {
-            // Step 2.1. If the image source has a pixel density descriptor, continue to the next
-            // image source.
-            if image_source.descriptor.density.is_some() {
-                continue;
-            }
-
-            // Step 2.2. Otherwise, if the image source has a width descriptor, replace the width
-            // descriptor with a pixel density descriptor with a value of the width descriptor value
-            // divided by source size and a unit of x.
-            if let Some(width) = image_source.descriptor.width {
-                image_source.descriptor.density = Some(width as f64 / source_size.to_f64_px());
-            } else {
-                // Step 2.3. Otherwise, give the image source a pixel density descriptor of 1x.
-                image_source.descriptor.density = Some(1_f64);
-            }
+        // A new iframe can select its first image before the child receives its
+        // initial resize. Resolve the default 100vw against the laid-out frame.
+        if !element.has_attribute(&local_name!("sizes")) &&
+            document.window().viewport_details().size.width == 0.0 &&
+            let Some(proxy) = document.browsing_context() &&
+            let Some(frame) = proxy.frame_element() &&
+            let Some(viewport) = frame.owner_window()
+                .get_iframe_viewport_details_if_known(proxy.browsing_context_id())
+        {
+            return f64::from(viewport.size.width);
         }
+        let sizes = element
+            .get_attribute_string_value(&local_name!("sizes"))
+            .map(|sizes| parse_a_sizes_attribute(&sizes))
+            .unwrap_or_else(SourceSizeList::empty);
+        sizes
+            .evaluate(document.window().layout().device(), document.quirks_mode())
+            .to_f64_px()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#select-an-image-source>
     fn select_image_source(&self) -> Option<(USVString, f64)> {
-        // Step 1. Update the source set for el.
-        self.update_source_set();
-
-        // Step 2. If el's source set is empty, return null as the URL and undefined as the pixel
-        // density.
-        if self.source_set.borrow().image_sources.is_empty() {
-            return None;
-        }
-
-        // Step 3. Return the result of selecting an image from el's source set.
-        self.select_image_source_from_source_set()
-    }
-
-    /// <https://html.spec.whatwg.org/multipage/#select-an-image-source-from-a-source-set>
-    fn select_image_source_from_source_set(&self) -> Option<(USVString, f64)> {
-        // Step 1. If an entry b in sourceSet has the same associated pixel density descriptor as an
-        // earlier entry a in sourceSet, then remove entry b. Repeat this step until none of the
-        // entries in sourceSet have the same associated pixel density descriptor as an earlier
-        // entry.
-        let source_set = self.source_set.borrow();
-        let len = source_set.image_sources.len();
-
-        // Using FxHash is ok here as the indices are just 0..len
-        let mut repeat_indices = FxHashSet::default();
-        for outer_index in 0..len {
-            if repeat_indices.contains(&outer_index) {
-                continue;
-            }
-            let imgsource = &source_set.image_sources[outer_index];
-            let pixel_density = imgsource.descriptor.density.unwrap();
-            for inner_index in (outer_index + 1)..len {
-                let imgsource2 = &source_set.image_sources[inner_index];
-                if pixel_density == imgsource2.descriptor.density.unwrap() {
-                    repeat_indices.insert(inner_index);
-                }
-            }
-        }
-
-        let mut max = (0f64, 0);
-        let img_sources = &mut vec![];
-        for (index, image_source) in source_set.image_sources.iter().enumerate() {
-            if repeat_indices.contains(&index) {
-                continue;
-            }
-            let den = image_source.descriptor.density.unwrap();
-            if max.0 < den {
-                max = (den, img_sources.len());
-            }
-            img_sources.push(image_source);
-        }
-
-        // Step 2. In an implementation-defined manner, choose one image source from sourceSet. Let
-        // selectedSource be this choice.
-        let mut best_candidate = max;
+        let (element, sources) = self.picture_source().unwrap_or_else(|| {
+            let elem = self.upcast::<Element>();
+            self.dimension_attribute_source.set(Some(elem));
+            let srcset = elem.get_attribute_string_value(&local_name!("srcset"));
+            let sources = create_source_set(srcset.as_deref().unwrap_or_default(), || {
+                elem.get_attribute_string_value(&local_name!("src"))
+            });
+            (DomRoot::from_ref(elem), sources)
+        });
         let device_pixel_ratio = self
             .owner_document()
             .window()
             .viewport_details()
             .hidpi_scale_factor
             .get() as f64;
-        for (index, image_source) in img_sources.iter().enumerate() {
-            let current_den = image_source.descriptor.density.unwrap();
-            if current_den < best_candidate.0 && current_den >= device_pixel_ratio {
-                best_candidate = (current_den, index);
-            }
-        }
-        let selected_source = img_sources.remove(best_candidate.1).clone();
-
-        // Step 3. Return selectedSource and its associated pixel density.
-        Some((
-            USVString(selected_source.url),
-            selected_source.descriptor.density.unwrap(),
-        ))
+        select_best_source(sources, device_pixel_ratio, || {
+            Some(self.source_size(&element))
+        })
+        .map(|(url, density)| (USVString(url), density))
     }
 
     fn init_image_request(
@@ -893,16 +740,18 @@ impl HTMLImageElement {
         request: &mut RefMut<'_, ImageRequest>,
         url: &ServoUrl,
         src: &USVString,
+        lazy: bool,
         cx: &mut js::context::JSContext,
     ) {
         request.parsed_url = Some(url.clone());
         request.source_url = Some(src.clone());
         request.image = None;
         request.metadata = None;
-        let document = self.owner_document();
         LoadBlocker::terminate(&request.blocker, cx);
-        *request.blocker.borrow_mut() =
-            Some(LoadBlocker::new(&document, LoadType::Image(url.clone())));
+        if !lazy {
+            *request.blocker.borrow_mut() =
+                Some(LoadBlocker::new(&self.owner_document(), LoadType::Image(url.clone())));
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#update-the-image-data>
@@ -913,6 +762,7 @@ impl HTMLImageElement {
         image_url: &ServoUrl,
         cx: &mut js::context::JSContext,
     ) {
+        let lazy = self.upcast::<Element>().will_lazy_load_element_steps();
         match self.image_request.get() {
             ImageRequestPhase::Pending => {
                 // Step 14. If the pending request is not null and urlString is the same as the
@@ -956,6 +806,7 @@ impl HTMLImageElement {
                             &mut pending_request,
                             image_url,
                             selected_source,
+                            lazy,
                             cx,
                         );
                         pending_request.current_pixel_density = Some(selected_pixel_density);
@@ -968,6 +819,7 @@ impl HTMLImageElement {
                             &mut current_request,
                             image_url,
                             selected_source,
+                            lazy,
                             cx,
                         );
                         current_request.current_pixel_density = Some(selected_pixel_density);
@@ -982,6 +834,7 @@ impl HTMLImageElement {
                             &mut pending_request,
                             image_url,
                             selected_source,
+                            lazy,
                             cx,
                         );
                         pending_request.current_pixel_density = Some(selected_pixel_density);
@@ -990,7 +843,63 @@ impl HTMLImageElement {
             },
         }
 
-        self.fetch_image(image_url, cx);
+        if lazy {
+            self.defer_load(LazyImageLoad::Fetch(image_url.clone()), cx);
+        } else {
+            self.fetch_image(image_url, cx);
+        }
+    }
+
+    fn defer_load(&self, load: LazyImageLoad, cx: &mut JSContext) {
+        *self.lazy_load.borrow_mut() = Some(load);
+        // The observer holds strong references. Detached images register on insertion.
+        if self.upcast::<Node>().is_connected() {
+            self.owner_document()
+                .start_intersection_observing_a_lazy_loading_element(cx, self.upcast());
+        }
+    }
+
+    pub(crate) fn has_lazy_load_resumption_steps(&self) -> bool {
+        self.lazy_load.borrow().is_some()
+    }
+
+    pub(crate) fn resume_lazy_load(&self, cx: &mut JSContext) {
+        let load = self.lazy_load.borrow_mut().take();
+        match load {
+            Some(LazyImageLoad::Fetch(url)) => self.fetch_image(&url, cx),
+            Some(LazyImageLoad::EmptySource) => self.queue_empty_source_error(),
+            None => {},
+        }
+    }
+
+    fn cancel_lazy_load(&self, document: &Document) {
+        if self.lazy_load.borrow_mut().take().is_some() {
+            document.stop_intersection_observing_a_lazy_loading_element(self.upcast());
+        }
+    }
+
+    fn queue_empty_source_error(&self) {
+        let image = Trusted::new(self);
+        let generation = self.generation_id();
+        if self.upcast::<Element>().has_attribute(&local_name!("src")) {
+            self.pending_source_error.set(true);
+        }
+        self.owner_global().task_manager().dom_manipulation_task_source().queue(
+            task!(image_null_source_error: move |cx| {
+                let image = image.root();
+                if image.generation_id() != generation {
+                    return;
+                }
+                {
+                    let mut request = image.current_request.borrow_mut();
+                    request.source_url = None;
+                    request.parsed_url = None;
+                }
+                if image.pending_source_error.replace(false) {
+                    image.upcast::<EventTarget>().fire_event(cx, atom!("error"));
+                }
+            }),
+        );
     }
 
     /// <https://html.spec.whatwg.org/multipage/#update-the-image-data>
@@ -1006,35 +915,14 @@ impl HTMLImageElement {
             self.abort_request(State::Unavailable, ImageRequestPhase::Pending, cx);
             self.image_request.set(ImageRequestPhase::Current);
 
-            // Step 11.2. Queue an element task on the DOM manipulation task source given the img
-            // element and the following steps:
-            let this = Trusted::new(self);
-
-            self.owner_global().task_manager().dom_manipulation_task_source().queue(
-                task!(image_null_source_error: move |cx| {
-                    let this = this.root();
-
-                    // Step 11.2.1. Change the current request's current URL to the empty string.
-                    {
-                        let mut current_request =
-                            this.current_request.borrow_mut();
-                        current_request.source_url = None;
-                        current_request.parsed_url = None;
-                    }
-
-                    // Step 11.2.2. If all of the following are true:
-                    // the element has a src attribute or it uses srcset or picture; and
-                    // maybe omit events is not set or previousURL is not the empty string,
-                    // then fire an event named error at the img element.
-                    // TODO: Add missing `maybe omit events` flag and previousURL.
-                    let has_src_attribute = this.upcast::<Element>().has_attribute(&local_name!("src"));
-
-                    if has_src_attribute || this.uses_srcset_or_picture() {
-                        this.upcast::<EventTarget>().fire_event(cx, atom!("error"));
-                    }
-                }));
-
-            // Step 11.2.3. Return.
+            let element = self.upcast::<Element>();
+            if self.current_request.borrow().parsed_url.is_none() &&
+                element.has_attribute(&local_name!("src")) && element.will_lazy_load_element_steps()
+            {
+                self.defer_load(LazyImageLoad::EmptySource, cx);
+            } else {
+                self.queue_empty_source_error();
+            }
             return;
         };
 
@@ -1054,12 +942,18 @@ impl HTMLImageElement {
             // Step 13.4. Queue an element task on the DOM manipulation task source given the img
             // element and the following steps:
             let this = Trusted::new(self);
+            let generation = self.generation_id();
+            self.pending_source_error.set(true);
 
             self.owner_global()
                 .task_manager()
                 .dom_manipulation_task_source()
                 .queue(task!(image_selected_source_error: move |cx| {
                     let this = this.root();
+                    if generation != this.generation_id() {
+                        return;
+                    }
+                    this.pending_source_error.set(false);
 
                     // Step 13.4.1. Change the current request's current URL to selected source.
                     {
@@ -1079,6 +973,7 @@ impl HTMLImageElement {
             return;
         };
 
+        self.pending_source_error.set(false);
         self.prepare_image_request(&selected_source, selected_pixel_density, &image_url, cx);
     }
 
@@ -1086,8 +981,29 @@ impl HTMLImageElement {
     pub(crate) fn update_the_image_data(&self, cx: &mut js::context::JSContext) {
         // Cancel any outstanding tasks that were queued before.
         self.generation.set(self.generation.get() + 1);
+        let was_cache_hit = self.cache_hit_pending.replace(false);
+        self.cancel_lazy_load(&self.owner_document());
+
+        // An internal loader follows its owner's source and document.
+        // Retire the old request before an inert document can skip selection or
+        // a cache hit can fulfill promises belonging to the previous source.
+        if self.loader_owner.get().is_some() {
+            self.pending_source_error.set(false);
+            self.abort_request(State::Broken, ImageRequestPhase::Current, cx);
+            self.abort_request(State::Unavailable, ImageRequestPhase::Pending, cx);
+            self.image_request.set(ImageRequestPhase::Current);
+        }
 
         // Step 1. If the element's node document is not fully active, then:
+        // Parser-created documents and template contents have no browsing context.
+        // Adopting the image into a live document restarts selection in adopting_steps.
+        if !self.owner_document().has_browsing_context() {
+            self.pending_source_error.set(false);
+            if was_cache_hit {
+                self.reject_image_decode_promises();
+            }
+            return;
+        }
         if !self.owner_document().is_active() {
             // TODO Step 1.1. Continue running this algorithm in parallel.
             // TODO Step 1.2. Wait until the element's node document is fully active.
@@ -1147,11 +1063,23 @@ impl HTMLImageElement {
 
                 // Step 7.4. If the list of available images contains an entry for key, then:
                 if let Some(image) = response {
+                    self.pending_source_error.set(false);
                     // TODO Step 7.4.1. Set the ignore higher-layer caching flag for that entry.
 
                     // Step 7.4.2. Abort the image request for the current request and the pending
                     // request.
-                    self.abort_request(State::CompletelyAvailable, ImageRequestPhase::Current, cx);
+                    // Reassigning the same cached raster or changing width can reschedule
+                    // publication without replacing the resource being decoded.
+                    let same_raster = was_cache_hit && matches!(
+                        (&self.current_request.borrow().image, &image),
+                        (Some(Image::Raster(old)), Image::Raster(new)) if Arc::ptr_eq(old, new)
+                    );
+                    if same_raster {
+                        self.current_request.borrow_mut().state = State::CompletelyAvailable;
+                    } else {
+                        self.abort_request(State::CompletelyAvailable, ImageRequestPhase::Current, cx);
+                    }
+                    self.cache_hit_pending.set(matches!(&image, Image::Raster(_)));
                     self.abort_request(State::Unavailable, ImageRequestPhase::Pending, cx);
 
                     // Step 7.4.3. Set the pending request to null.
@@ -1175,12 +1103,16 @@ impl HTMLImageElement {
                     // Step 7.4.7. Queue an element task on the DOM manipulation task source given
                     // the img element and the following steps:
                     let this = Trusted::new(self);
+                    let generation = self.generation_id();
 
                     self.owner_global()
                         .task_manager()
                         .dom_manipulation_task_source()
                         .queue(task!(image_load_event: move |cx| {
                             let this = this.root();
+                            if this.generation_id() != generation {
+                                return;
+                            }
 
                             // TODO Step 7.4.7.1. If restart animation is set, then restart the
                             // animation.
@@ -1197,6 +1129,17 @@ impl HTMLImageElement {
                             // equal to urlString, then fire an event named load at the img element.
                             // TODO: Add missing `maybe omit events` flag and previousURL.
                             this.upcast::<EventTarget>().fire_event(cx, atom!("load"));
+
+                            // A load listener can replace the request and start its own decodes.
+                            if this.generation_id() == generation &&
+                                this.cache_hit_pending.replace(false)
+                            {
+                                if this.owner_document().is_fully_active() {
+                                    this.resolve_image_decode_promises();
+                                } else {
+                                    this.reject_image_decode_promises();
+                                }
+                            }
                         }));
 
                     // Step 7.4.8. Abort the update the image data algorithm.
@@ -1205,6 +1148,9 @@ impl HTMLImageElement {
             }
         }
 
+        if was_cache_hit {
+            self.reject_image_decode_promises();
+        }
         // Step 8. Queue a microtask to perform the rest of this algorithm, allowing the task that
         // invoked this algorithm to continue.
         let task = ImageElementMicrotask::UpdateImageData {
@@ -1285,11 +1231,16 @@ impl HTMLImageElement {
         };
 
         // Step 13. Set the element's pending request to image request.
+        if self.has_lazy_load_resumption_steps() {
+            self.update_the_image_data(cx);
+            return;
+        }
         self.image_request.set(ImageRequestPhase::Pending);
         self.init_image_request(
             &mut self.pending_request.borrow_mut(),
             &image_url,
             &selected_source,
+            false,
             cx,
         );
 
@@ -1308,11 +1259,13 @@ impl HTMLImageElement {
         };
 
         match cache_result {
-            ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable { .. }) => {
-                self.finish_reacting_to_environment_change(
+            ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable { image, url }) => {
+                self.process_image_response_for_environment_change(
+                    ImageResponse::Loaded(image, url),
                     selected_source,
                     generation,
                     selected_pixel_density,
+                    cx,
                 );
             },
             ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(m, id)) => {
@@ -1502,7 +1455,9 @@ impl HTMLImageElement {
     ) -> HTMLImageElement {
         HTMLImageElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
+            loader_owner: Default::default(),
             image_request: Cell::new(ImageRequestPhase::Current),
+            lazy_load: DomRefCell::new(None),
             current_request: DomRefCell::new(ImageRequest {
                 state: State::Unavailable,
                 parsed_url: None,
@@ -1525,10 +1480,11 @@ impl HTMLImageElement {
             }),
             form_owner: Default::default(),
             generation: Default::default(),
-            source_set: DomRefCell::new(SourceSet::new()),
+            pending_source_error: Cell::new(false),
             dimension_attribute_source: Default::default(),
             last_selected_source: DomRefCell::new(None),
             image_decode_promises: DomRefCell::new(vec![]),
+            cache_hit_pending: Cell::new(false),
             line_number: creator.return_line_number(),
         }
     }
@@ -1555,7 +1511,42 @@ impl HTMLImageElement {
         image_element
     }
 
-    pub(crate) fn areas(&self) -> Option<Vec<DomRoot<HTMLAreaElement>>> {
+    pub(crate) fn new_for_owner(cx: &mut JSContext, owner: &Element) -> DomRoot<Self> {
+        let image = Self::new(
+            cx,
+            local_name!("img"),
+            None,
+            &owner.owner_document(),
+            None,
+            ElementCreator::ScriptCreated,
+        );
+        image.loader_owner.set(Some(owner));
+        image
+    }
+
+    pub(crate) fn detach_loader(&self, cx: &mut JSContext) {
+        self.loader_owner.set(None);
+        self.generation.set(self.generation.get() + 1);
+        self.abort_request(State::Unavailable, ImageRequestPhase::Current, cx);
+        self.abort_request(State::Unavailable, ImageRequestPhase::Pending, cx);
+    }
+
+    pub(crate) fn area_at(&self, point: Point2D<f32>) -> Option<DomRoot<HTMLAreaElement>> {
+        let mut fallback = None;
+        let map = self.image_map()?;
+        for element in map.get_area_elements() {
+            match element.get_shape_from_coords() {
+                Some(Area::Default) => {
+                    fallback.get_or_insert(element);
+                },
+                Some(shape) if shape.hit_test(&point) => return Some(element),
+                _ => {},
+            }
+        }
+        fallback
+    }
+
+    fn image_map(&self) -> Option<DomRoot<HTMLMapElement>> {
         let elem = self.upcast::<Element>();
         let value = elem.get_attribute_string_value(&local_name!("usemap"))?;
 
@@ -1569,8 +1560,7 @@ impl HTMLImageElement {
             return None;
         }
 
-        let useMapElements = self
-            .owner_document()
+        self.owner_document()
             .upcast::<Node>()
             .traverse_preorder(ShadowIncluding::No)
             .filter_map(DomRoot::downcast::<HTMLMapElement>)
@@ -1578,9 +1568,7 @@ impl HTMLImageElement {
                 n.upcast::<Element>()
                     .get_name()
                     .is_some_and(|n| *n == *last)
-            });
-
-        useMapElements.map(|mapElem| mapElem.get_area_elements())
+            })
     }
 
     pub(crate) fn same_origin(&self, origin: &MutableOrigin) -> bool {
@@ -1632,6 +1620,7 @@ pub(crate) enum ImageElementMicrotask {
     },
     Decode {
         elem: DomRoot<HTMLImageElement>,
+        generation: u32,
         #[conditional_malloc_size_of]
         promise: Rc<Promise>,
     },
@@ -1659,8 +1648,13 @@ impl MicrotaskRunnable for ImageElementMicrotask {
             },
             ImageElementMicrotask::Decode {
                 ref elem,
+                generation,
                 ref promise,
             } => {
+                if elem.loader_owner.get().is_some() && generation != elem.generation_id() {
+                    promise.reject_error(cx, Error::Encoding(None));
+                    return;
+                }
                 elem.react_to_decode_image_sync_steps(cx, promise.clone());
             },
         }
@@ -1790,8 +1784,8 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
     make_url_setter!(SetSrc, "src");
 
     // https://html.spec.whatwg.org/multipage/#dom-img-srcset
-    make_url_getter!(Srcset, "srcset");
-    // https://html.spec.whatwg.org/multipage/#dom-img-src
+    make_getter!(Srcset, "srcset", USVString);
+    // https://html.spec.whatwg.org/multipage/#dom-img-srcset
     make_url_setter!(SetSrcset, "srcset");
 
     // <https://html.spec.whatwg.org/multipage/#dom-img-sizes>
@@ -1823,8 +1817,10 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
     // <https://html.spec.whatwg.org/multipage/#dom-img-width>
     fn Width(&self) -> u32 {
         let node = self.upcast::<Node>();
-        node.content_box()
-            .map(|rect| rect.size.width.to_px() as u32)
+        if node.is_connected() && let Some(rect) = node.content_box() {
+            return rect.size.width.to_px() as u32;
+        }
+        self.dimension_attribute(&local_name!("width"))
             .unwrap_or_else(|| self.NaturalWidth())
     }
 
@@ -1834,13 +1830,25 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
     // <https://html.spec.whatwg.org/multipage/#dom-img-height>
     fn Height(&self) -> u32 {
         let node = self.upcast::<Node>();
-        node.content_box()
-            .map(|rect| rect.size.height.to_px() as u32)
+        if node.is_connected() && let Some(rect) = node.content_box() {
+            return rect.size.height.to_px() as u32;
+        }
+        self.dimension_attribute(&local_name!("height"))
             .unwrap_or_else(|| self.NaturalHeight())
     }
 
     // <https://html.spec.whatwg.org/multipage/#dom-img-height>
     make_dimension_uint_setter!(SetHeight, "height");
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-x>
+    fn X(&self) -> i32 {
+        self.border_origin().x
+    }
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-y>
+    fn Y(&self) -> i32 {
+        self.border_origin().y
+    }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-img-naturalwidth>
     fn NaturalWidth(&self) -> u32 {
@@ -1927,14 +1935,51 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
     // <https://html.spec.whatwg.org/multipage/#dom-img-referrerpolicy>
     make_setter!(SetReferrerPolicy, "referrerpolicy");
 
+    // <https://html.spec.whatwg.org/multipage/#dom-img-loading>
+    make_enumerated_getter!(
+        Loading,
+        "loading",
+        "lazy" | "eager",
+        missing => "eager",
+        invalid => "eager"
+    );
+    make_setter!(SetLoading, "loading");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-img-decoding>
+    make_enumerated_getter!(
+        Decoding,
+        "decoding",
+        "async" | "sync" | "auto",
+        missing => "auto",
+        invalid => "auto"
+    );
+    make_setter!(SetDecoding, "decoding");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-img-fetchpriority>
+    make_enumerated_getter!(
+        FetchPriority,
+        "fetchpriority",
+        "high" | "low" | "auto",
+        missing => "auto",
+        invalid => "auto"
+    );
+    make_setter!(SetFetchPriority, "fetchpriority");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-img-decode>
     fn Decode(&self, cx: &mut JSContext) -> Rc<Promise> {
         // Step 1. Let promise be a new promise.
         let promise = Promise::new(cx, &self.global());
 
+        // Bind to this cache hit before a synchronous replacement can supersede it.
+        if self.cache_hit_pending.get() && self.owner_document().is_fully_active() {
+            self.image_decode_promises.borrow_mut().push(promise.clone());
+            return promise;
+        }
+
         // Step 2. Queue a microtask to perform the following steps:
         let task = ImageElementMicrotask::Decode {
             elem: DomRoot::from_ref(self),
+            generation: self.generation_id(),
             promise: promise.clone(),
         };
 
@@ -1949,6 +1994,12 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
 
     // https://html.spec.whatwg.org/multipage/#dom-img-name
     make_atomic_setter!(SetName, "name");
+
+    // https://html.spec.whatwg.org/multipage/#dom-img-lowsrc
+    make_url_getter!(Lowsrc, "lowsrc");
+
+    // https://html.spec.whatwg.org/multipage/#dom-img-lowsrc
+    make_url_setter!(SetLowsrc, "lowsrc");
 
     // https://html.spec.whatwg.org/multipage/#dom-img-align
     make_getter!(Align, "align");
@@ -1988,6 +2039,7 @@ impl VirtualMethods for HTMLImageElement {
 
     fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {
         self.super_type().unwrap().adopting_steps(cx, old_doc);
+        self.cancel_lazy_load(old_doc);
         self.update_the_image_data(cx);
     }
 
@@ -2001,6 +2053,20 @@ impl VirtualMethods for HTMLImageElement {
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
         match attr.local_name() {
+            &local_name!("loading") => {
+                if self.has_lazy_load_resumption_steps() &&
+                    (mutation.is_removal() || !attr.value().eq_ignore_ascii_case("lazy"))
+                {
+                    self.owner_document().stop_intersection_observing_a_lazy_loading_element(self.upcast());
+                    self.resume_lazy_load(cx);
+                }
+            },
+            // A size hint on a new, sourceless image cannot select a resource.
+            // Leave any existing request or pending source removal to the normal path.
+            &local_name!("width") | &local_name!("sizes")
+                if self.generation.get() == 0 &&
+                    !self.upcast::<Element>().has_attribute(&local_name!("src")) &&
+                    !self.uses_srcset_or_picture() => {},
             &local_name!("src") |
             &local_name!("srcset") |
             &local_name!("width") |
@@ -2072,40 +2138,14 @@ impl VirtualMethods for HTMLImageElement {
     }
 
     fn handle_event(&self, cx: &mut js::context::JSContext, event: &Event) {
-        if event.type_() != atom!("click") {
-            return;
-        }
-
-        let area_elements = self.areas();
-        let elements = match area_elements {
-            Some(x) => x,
-            None => return,
-        };
-
-        // Fetch click coordinates
-        let mouse_event = match event.downcast::<MouseEvent>() {
-            Some(x) => x,
-            None => return,
-        };
-
-        let point = Point2D::new(
-            mouse_event.ClientX().to_f32().unwrap(),
-            mouse_event.ClientY().to_f32().unwrap(),
-        );
-        let bcr = self.upcast::<Element>().GetBoundingClientRect(cx);
-        let bcr_p = Point2D::new(bcr.X() as f32, bcr.Y() as f32);
-
-        // Walk HTMLAreaElements
-        for element in elements {
-            let shape = element.get_shape_from_coords();
-            let shp = match shape {
-                Some(x) => x.absolute_coords(bcr_p),
-                None => return,
-            };
-            if shp.hit_test(&point) {
-                element.activation_behavior(cx, event, self.upcast());
-                return;
+        let name = event.type_();
+        if (name == atom!("load") || name == atom!("error")) &&
+            let Some(owner) = self.loader_owner.get()
+        {
+            if owner.is::<crate::dom::input_element::HTMLInputElement>() {
+                owner.upcast::<Node>().dirty(NodeDamage::Other);
             }
+            owner.upcast::<EventTarget>().fire_event(cx, name);
         }
     }
 
@@ -2117,6 +2157,9 @@ impl VirtualMethods for HTMLImageElement {
         let document = self.owner_document();
         if context.tree_connected {
             document.register_responsive_image(self);
+            if self.has_lazy_load_resumption_steps() {
+                document.start_intersection_observing_a_lazy_loading_element(cx, self.upcast());
+            }
         }
 
         let parent = self.upcast::<Node>().GetParentNode().unwrap();
@@ -2124,6 +2167,50 @@ impl VirtualMethods for HTMLImageElement {
         // Step 1. If insertedNode's parent is a picture element, then, count this as a relevant
         // mutation for insertedNode.
         if parent.is::<HTMLPictureElement>() && std::ptr::eq(&*parent, context.parent) {
+            let plain_src = matches!(self.image_request.get(), ImageRequestPhase::Current) &&
+                !self.upcast::<Element>().has_attribute(&local_name!("srcset")) &&
+                !self.upcast::<Node>()
+                    .preceding_siblings()
+                    .any(|n| n.is::<HTMLSourceElement>());
+
+            // Keep the original selection ahead of decode() when a fresh src can join
+            // an existing load. A new generation would move selection behind decode().
+            if plain_src &&
+                matches!(self.current_request.borrow().state, State::Unavailable) &&
+                self.current_request.borrow().source_url.is_none() &&
+                !self.upcast::<Element>().will_lazy_load_element_steps() &&
+                let Some(source) = self.last_selected_source.borrow().as_ref() &&
+                let Ok(url) = document.base_url().join(source) &&
+                self.owner_window().image_cache().has_image_request(
+                    url,
+                    self.owner_window().origin().immutable().clone(),
+                    cors_setting_for_element(self.upcast()),
+                )
+            {
+                return;
+            }
+
+            if plain_src &&
+                matches!(self.current_request.borrow().state, State::CompletelyAvailable) &&
+                self.current_request.borrow().final_url.as_ref()
+                    .is_some_and(|url| url.as_str() == self.Src().0)
+            {
+                // A cache hit sets parsed_url in its queued load task. If that task
+                // has already run, the picture insertion needs its own load event.
+                if self.current_request.borrow().parsed_url.is_some() {
+                    let image = Trusted::new(self);
+                    let generation = self.generation_id();
+                    self.owner_global().task_manager().dom_manipulation_task_source().queue(
+                        task!(picture_load: move |cx| {
+                            let image = image.root();
+                            if generation == image.generation_id() {
+                                image.upcast::<EventTarget>().fire_event(cx, atom!("load"));
+                            }
+                        }),
+                    );
+                }
+                return;
+            }
             self.update_the_image_data(cx);
         }
     }
@@ -2133,6 +2220,9 @@ impl VirtualMethods for HTMLImageElement {
         self.super_type().unwrap().unbind_from_tree(cx, context);
         let document = self.owner_document();
         document.unregister_responsive_image(self);
+        if self.has_lazy_load_resumption_steps() {
+            document.stop_intersection_observing_a_lazy_loading_element(self.upcast());
+        }
 
         // Step 1. If oldParent is a picture element, then, count this as a relevant mutation for
         // removedNode.
@@ -2161,7 +2251,7 @@ impl FormControl for HTMLImageElement {
         self.form_owner.get()
     }
 
-    fn set_form_owner(&self, form: Option<&HTMLFormElement>) {
+    fn set_form_owner(&self, _: &mut JSContext, form: Option<&HTMLFormElement>) {
         self.form_owner.set(form);
     }
 
@@ -2197,6 +2287,60 @@ fn is_valid_floating_point_number_string(s: &str) -> bool {
         LazyLock::new(|| Regex::new(r"^-?(?:\d+\.\d+|\d+|\.\d+)(?:(e|E)(\+|\-)?\d+)?$").unwrap());
 
     RE.is_match(s)
+}
+
+/// <https://html.spec.whatwg.org/multipage/#create-a-source-set>
+pub(crate) fn create_source_set(
+    srcset: &str,
+    src: impl FnOnce() -> Option<String>,
+) -> Vec<ImageSource> {
+    let mut sources = parse_a_srcset_attribute(srcset);
+    // Step 4. Append the default last, so an implicit 1x candidate wins ties.
+    if sources.iter().all(|source| {
+        source.descriptor.density != Some(1.) && source.descriptor.width.is_none()
+    }) && let Some(src) = src()
+        && !src.is_empty()
+    {
+        sources.push(ImageSource {
+            url: src,
+            descriptor: Descriptor {
+                width: None,
+                density: None,
+            },
+        });
+    }
+    sources
+}
+
+/// The scanner lacks layout information. Defer if selection needs a source size.
+pub(crate) fn select_best_source(
+    sources: Vec<ImageSource>,
+    device_pixel_ratio: f64,
+    source_size: impl FnOnce() -> Option<f64>,
+) -> Option<(String, f64)> {
+    let size = LazyCell::new(source_size);
+    let mut best: Option<(String, f64)> = None;
+    for source in sources {
+        let density = match source.descriptor.width {
+            Some(width) => width as f64 / (*size)?,
+            None => source.descriptor.density.unwrap_or(1.),
+        };
+        // Prefer the smallest adequate density, otherwise the largest available.
+        // Strict comparisons keep the first URL at each density.
+        if best.as_ref().is_none_or(|&(_, previous)| {
+            if previous < device_pixel_ratio {
+                density > previous
+            } else {
+                density >= device_pixel_ratio && density < previous
+            }
+        }) {
+            best = Some((source.url, density));
+            if density == device_pixel_ratio {
+                break;
+            }
+        }
+    }
+    best
 }
 
 /// Parse an `srcset` attribute:
@@ -2240,9 +2384,6 @@ pub fn parse_a_srcset_attribute(input: &str) -> Vec<ImageSource> {
         // of the string to prase.
         current_index += url.len();
 
-        // 7. Let descriptors be a new empty list.
-        let mut descriptors = Vec::new();
-
         // > 8. If url ends with U+002C (,), then:
         // >    1. Remove all trailing U+002C COMMA characters from url. If this removed
         // >       more than one character, that is a parse error.
@@ -2258,105 +2399,23 @@ pub fn parse_a_srcset_attribute(input: &str) -> Vec<ImageSource> {
             continue;
         }
 
-        // Otherwise:
-        // > 8.1. Descriptor tokenizer: Skip ASCII whitespace within input given position.
-        let descriptors_string = &input[current_index..];
-        let (spaces, descriptors_string) =
-            collect_sequence_characters(descriptors_string, |character| {
-                character.is_ascii_whitespace()
-            });
-        current_index += spaces.len();
-
-        // > 8.2. Let current descriptor be the empty string.
-        let mut current_descriptor = String::new();
-
-        // > 8.3. Let state be "in descriptor".
-        let mut state = ParseState::InDescriptor;
-
-        // > 8.4. Let c be the character at position. Do the following depending on the value of
-        // > state. For the purpose of this step, "EOF" is a special character representing
-        // > that position is past the end of input.
-        let mut characters = descriptors_string.chars();
-        let mut character = characters.next();
-        if let Some(character) = character {
-            current_index += character.len_utf8();
-        }
-
-        loop {
-            match (state, character) {
-                (ParseState::InDescriptor, Some(character)) if character.is_ascii_whitespace() => {
-                    // > If current descriptor is not empty, append current descriptor to
-                    // > descriptors and let current descriptor be the empty string. Set
-                    // > state to after descriptor.
-                    if !current_descriptor.is_empty() {
-                        descriptors.push(current_descriptor);
-                        current_descriptor = String::new();
-                        state = ParseState::AfterDescriptor;
-                    }
-                },
-                (ParseState::InDescriptor, Some(',')) => {
-                    // > Advance position to the next character in input. If current descriptor
-                    // > is not empty, append current descriptor to descriptors. Jump to the
-                    // > step labeled descriptor parser.
-                    if !current_descriptor.is_empty() {
-                        descriptors.push(current_descriptor);
-                    }
-                    break;
-                },
-                (ParseState::InDescriptor, Some('(')) => {
-                    // > Append c to current descriptor. Set state to in parens.
-                    current_descriptor.push('(');
-                    state = ParseState::InParens;
-                },
-                (ParseState::InDescriptor, Some(character)) => {
-                    // > Append c to current descriptor.
-                    current_descriptor.push(character);
-                },
-                (ParseState::InDescriptor, None) => {
-                    // > If current descriptor is not empty, append current descriptor to
-                    // > descriptors. Jump to the step labeled descriptor parser.
-                    if !current_descriptor.is_empty() {
-                        descriptors.push(current_descriptor);
-                    }
-                    break;
-                },
-                (ParseState::InParens, Some(')')) => {
-                    // > Append c to current descriptor. Set state to in descriptor.
-                    current_descriptor.push(')');
-                    state = ParseState::InDescriptor;
-                },
-                (ParseState::InParens, Some(character)) => {
-                    // Append c to current descriptor.
-                    current_descriptor.push(character);
-                },
-                (ParseState::InParens, None) => {
-                    // > Append current descriptor to descriptors. Jump to the step
-                    // > labeled descriptor parser.
-                    descriptors.push(current_descriptor);
-                    break;
-                },
-                (ParseState::AfterDescriptor, Some(character))
-                    if character.is_ascii_whitespace() =>
-                {
-                    // > Stay in this state.
-                },
-                (ParseState::AfterDescriptor, Some(_)) => {
-                    // > Set state to in descriptor. Set position to the previous
-                    // > character in input.
-                    state = ParseState::InDescriptor;
-                    continue;
-                },
-                (ParseState::AfterDescriptor, None) => {
-                    // > Jump to the step labeled descriptor parser.
-                    break;
-                },
-            }
-
-            character = characters.next();
-            if let Some(character) = character {
-                current_index += character.len_utf8();
-            }
-        }
+        // Step 8. Parentheses invalidate a descriptor, but commas inside them
+        // still belong to this candidate. Only split after finding its boundary.
+        let remaining = &input[current_index..];
+        let mut in_parens = false;
+        let end = remaining.bytes().position(|byte| match byte {
+            b'(' => {
+                in_parens = true;
+                false
+            },
+            b')' => {
+                in_parens = false;
+                false
+            },
+            _ => byte == b',' && !in_parens,
+        });
+        let descriptors = &remaining[..end.unwrap_or(remaining.len())];
+        current_index += descriptors.len() + usize::from(end.is_some());
 
         // > 9. Descriptor parser: Let error be no.
         let mut error = false;
@@ -2369,7 +2428,7 @@ pub fn parse_a_srcset_attribute(input: &str) -> Vec<ImageSource> {
 
         // > 13. For each descriptor in descriptors, run the appropriate set of steps from
         // > the following list:
-        for descriptor in descriptors.into_iter() {
+        for descriptor in descriptors.split_ascii_whitespace() {
             let Some(last_character) = descriptor.chars().last() else {
                 break;
             };
@@ -2484,7 +2543,7 @@ enum ChangeType {
 }
 
 /// Returns true if the given image MIME type is supported.
-fn is_supported_image_mime_type(input: &str) -> bool {
+pub(crate) fn is_supported_image_mime_type(input: &str) -> bool {
     // Remove any leading and trailing HTTP whitespace from input.
     let mime_type = input.trim();
 

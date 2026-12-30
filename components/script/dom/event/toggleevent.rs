@@ -97,7 +97,7 @@ impl ToggleEventMethods<crate::DomTypeHolder> for ToggleEvent {
     ) -> Fallible<DomRoot<ToggleEvent>> {
         let bubbles = EventBubbles::from(init.parent.bubbles);
         let cancelable = EventCancelable::from(init.parent.cancelable);
-        Ok(ToggleEvent::new_with_proto(
+        let event = ToggleEvent::new_with_proto(
             cx,
             window,
             proto,
@@ -107,7 +107,9 @@ impl ToggleEventMethods<crate::DomTypeHolder> for ToggleEvent {
             init.oldState.clone(),
             init.newState.clone(),
             init.source.as_ref().map(|s| DomRoot::from_ref(&**s)),
-        ))
+        );
+        event.upcast::<Event>().set_composed(init.parent.composed);
+        Ok(event)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>

@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Named keyframes on a document timeline</title>
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<body>
+<script>
+test(() => {
+  const effect = new KeyframeEffect(null, [{offset:'cover 0%', opacity:0}, {offset:'cover 100%', opacity:1}]);
+  const frames = effect.getKeyframes();
+  assert_array_equals(frames.map(f => f.computedOffset), [null, null]);
+  assert_array_equals(frames.map(f => f.offset.rangeName), ['cover', 'cover']);
+  assert_true(frames.every(f => f.offset.offset instanceof CSSUnitValue));
+  assert_array_equals(frames.map(f => f.offset.offset.unit), ['percent', 'percent']);
+  assert_array_equals(frames.map(f => f.offset.offset.value), [0, 100]);
+  frames[0].offset.offset.value = 42;
+  assert_equals(effect.getKeyframes()[0].offset.offset.value, 0);
+}, 'Unreachable frames have null computed offsets and fresh typed percentages');
+
+test(t => {
+  const div = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => div.remove());
+  const a = div.animate([{opacity:0}, {offset:'entry -25%', opacity:1}, {opacity:0.5}], 1000);
+  a.pause();
+  a.currentTime = 500;
+  assert_array_equals(a.effect.getKeyframes().map(f => f.computedOffset), [0, null, 1]);
+  assert_equals(getComputedStyle(div).opacity, '0.25');
+  const copy = new KeyframeEffect(a.effect);
+  a.effect.setKeyframes({opacity:[0, 1], offset:['exit 125%', 'contain calc(20% + 30%)']});
+  assert_equals(copy.getKeyframes()[1].offset.offset.value, -25);
+  assert_array_equals(a.effect.getKeyframes().map(f => f.offset.offset.value), [125, 50]);
+  assert_equals(getComputedStyle(div).opacity, '1');
+}, 'Unreachable offsets preserve order and do not participate in spacing or sampling');
+
+test(() => {
+  const effect = new KeyframeEffect(null, [{offset:'50%'}]);
+  for (const offset of ['unknown 25%', 'cover 1px', 'entry 0.5', 'cover 50% extra', '110%']) {
+    assert_throws_js(TypeError, () => effect.setKeyframes([{offset}]), offset);
+    assert_equals(effect.getKeyframes()[0].computedOffset, 0.5);
+  }
+  assert_throws_js(TypeError, () => effect.setKeyframes([{offset:0.75}, {offset:'exit 25%'}, {offset:0.5}]));
+  assert_equals(effect.getKeyframes()[0].computedOffset, 0.5);
+}, 'Invalid input and decreasing numeric offsets leave the existing frames intact');
+</script>

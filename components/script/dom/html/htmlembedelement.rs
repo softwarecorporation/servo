@@ -6,7 +6,9 @@ use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix};
 use js::rust::HandleObject;
 
+use crate::dom::bindings::codegen::Bindings::HTMLEmbedElementBinding::HTMLEmbedElementMethods;
 use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::document::Document;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::Node;
@@ -14,6 +16,21 @@ use crate::dom::node::Node;
 #[dom_struct]
 pub(crate) struct HTMLEmbedElement {
     htmlelement: HTMLElement,
+}
+
+impl HTMLEmbedElementMethods<crate::DomTypeHolder> for HTMLEmbedElement {
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+    make_url_getter!(Src, "src");
+    make_url_setter!(SetSrc, "src");
+    make_getter!(Type, "type");
+    make_setter!(SetType, "type");
+    make_getter!(Width, "width");
+    make_setter!(SetWidth, "width");
+    make_getter!(Height, "height");
+    make_setter!(SetHeight, "height");
+    make_getter!(Name, "name");
+    make_atomic_setter!(SetName, "name");
 }
 
 impl HTMLEmbedElement {

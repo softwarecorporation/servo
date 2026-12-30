@@ -4,7 +4,6 @@
 
 use std::borrow::ToOwned;
 use std::collections::HashSet;
-use std::mem;
 
 use crate::Node;
 
@@ -47,14 +46,17 @@ impl<N: Node> NodeSet<N> {
         self.nodes.push(node);
     }
 
-    pub(crate) fn extend<I>(&mut self, iter: I)
-    where
-        I: IntoIterator<Item = N>,
-    {
-        self.nodes.extend(iter);
+    pub(crate) fn extend(&mut self, other: Self) {
+        if self.is_empty() {
+            *self = other;
+        } else if !other.is_empty() {
+            // Even individually ordered steps can overlap or interleave.
+            self.is_sorted = false;
+            self.nodes.extend(other.nodes);
+        }
     }
 
-    /// Whether this set is known to be sorted in tree order.
+    /// Whether this set is known to be in strict tree order, without duplicates.
     ///
     /// This method is pessimistic and will never look at the elements in the set.
     /// As such, it *may* return `false` even if the set happens to be sorted.
@@ -66,19 +68,19 @@ impl<N: Node> NodeSet<N> {
     pub(crate) fn assume_sorted(&mut self) {
         debug_assert!(
             self.nodes
-                .is_sorted_by(|a, b| a.compare_tree_order(b).is_le())
+                .is_sorted_by(|a, b| a.compare_tree_order(b).is_lt())
         );
         self.is_sorted = true;
     }
 
-    pub(crate) fn sort(&mut self) {
+    pub(crate) fn sort_and_deduplicate(&mut self) {
         if self.is_sorted() {
             return;
         }
 
-        // Using sort_unstable_by here is fine because duplicates won't appear in the final
-        // result anyways.
         self.nodes.sort_unstable_by(|a, b| a.compare_tree_order(b));
+        self.nodes.dedup_by_key(|node| node.to_opaque());
+        self.is_sorted = true;
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &N> {
@@ -96,17 +98,6 @@ impl<N: Node> NodeSet<N> {
         self.iter().min_by(|a, b| a.compare_tree_order(b)).cloned()
     }
 
-    pub(crate) fn deduplicate(&mut self) {
-        let mut seen = HashSet::new();
-        self.nodes = mem::take(&mut self.nodes)
-            .into_iter()
-            .filter_map(|node| {
-                let opaque = node.to_opaque();
-                seen.insert(opaque).then_some(node)
-            })
-            .collect();
-    }
-
     /// Retains only the elements specified by the predicate.
     ///
     /// In other words, remove all elements `e` for which `f(&e)` returns `false`.
@@ -120,7 +111,7 @@ impl<N: Node> NodeSet<N> {
     }
 
     pub(crate) fn reverse(&mut self) {
-        self.nodes = mem::take(&mut self.nodes).into_iter().rev().collect();
+        self.nodes.reverse();
     }
 }
 
@@ -154,46 +145,77 @@ pub(crate) fn parse_number_from_string(string: &str) -> f64 {
     string.trim_ascii().parse().unwrap_or(f64::NAN)
 }
 
-/// Helper for `PartialEq<Value>` implementations
-fn num_vals<N: Node>(nodes: &NodeSet<N>) -> Vec<f64> {
-    nodes
-        .iter()
-        .map(|node| parse_number_from_string(&node.text_content()))
-        .collect()
-}
-
 impl<N: Node> PartialEq<Value<N>> for Value<N> {
     fn eq(&self, other: &Value<N>) -> bool {
-        match (self, other) {
-            (Value::NodeSet(left_nodes), Value::NodeSet(right_nodes)) => {
-                let left_strings: HashSet<String> =
-                    left_nodes.iter().map(|node| node.text_content()).collect();
-                let right_strings: HashSet<String> =
-                    right_nodes.iter().map(|node| node.text_content()).collect();
-                !left_strings.is_disjoint(&right_strings)
-            },
-            (&Value::NodeSet(ref nodes), &Value::Number(val)) |
-            (&Value::Number(val), &Value::NodeSet(ref nodes)) => {
-                let numbers = num_vals(nodes);
-                numbers.contains(&val)
-            },
-            (&Value::NodeSet(ref nodes), &Value::String(ref string)) |
-            (&Value::String(ref string), &Value::NodeSet(ref nodes)) => nodes
-                .iter()
-                .map(|node| node.text_content())
-                .any(|text_content| &text_content == string),
-            (&Value::Boolean(_), _) | (_, &Value::Boolean(_)) => {
-                self.convert_to_boolean() == other.convert_to_boolean()
-            },
-            (&Value::Number(_), _) | (_, &Value::Number(_)) => {
-                self.convert_to_number() == other.convert_to_number()
-            },
-            _ => self.convert_to_string() == other.convert_to_string(),
-        }
+        self.compare_equality(other, true)
     }
 }
 
 impl<N: Node> Value<N> {
+    /// XPath `=` and `!=` each need a witnessing pair, so both can be true.
+    /// <https://www.w3.org/TR/1999/REC-xpath-19991116/#booleans>
+    pub(crate) fn compare_equality(&self, other: &Self, equal: bool) -> bool {
+        match (self, other) {
+            (Value::NodeSet(left), Value::NodeSet(right)) => {
+                if left.is_empty() || right.is_empty() {
+                    return false;
+                }
+                if !equal {
+                    // No unequal pair exists only if both sets share one constant value.
+                    let mut nodes = left.iter().chain(right.iter());
+                    let first = nodes.next().unwrap().text_content();
+                    return nodes.any(|node| node.text_content() != first);
+                }
+                let (small, large) = if left.len() <= right.len() {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                let strings: HashSet<_> = small.iter().map(Node::text_content).collect();
+                large
+                    .iter()
+                    .any(|node| strings.contains(&node.text_content()))
+            },
+            (&Value::NodeSet(ref nodes), &Value::Number(val))
+            | (&Value::Number(val), &Value::NodeSet(ref nodes)) => nodes
+                .iter()
+                .any(|node| (parse_number_from_string(&node.text_content()) == val) == equal),
+            (&Value::NodeSet(ref nodes), &Value::String(ref string))
+            | (&Value::String(ref string), &Value::NodeSet(ref nodes)) => nodes
+                .iter()
+                .any(|node| (&node.text_content() == string) == equal),
+            (&Value::Boolean(_), _) | (_, &Value::Boolean(_)) => {
+                (self.convert_to_boolean() == other.convert_to_boolean()) == equal
+            },
+            (&Value::Number(_), _) | (_, &Value::Number(_)) => {
+                (self.convert_to_number() == other.convert_to_number()) == equal
+            },
+            _ => (self.convert_to_string() == other.convert_to_string()) == equal,
+        }
+    }
+
+    // A pair satisfies < or <= iff the smallest left and largest right do.
+    // min/max ignore NaNs; an empty or entirely nonnumeric set stays NaN.
+    pub(crate) fn less_than(&self, other: &Self, inclusive: bool) -> bool {
+        let bound = |value: &Self, peer: &Self, reduce: fn(f64, f64) -> f64| match value {
+            Value::NodeSet(_) if matches!(peer, Value::Boolean(_)) => {
+                f64::from(value.convert_to_boolean())
+            },
+            Value::NodeSet(nodes) => nodes
+                .iter()
+                .map(|node| parse_number_from_string(&node.text_content()))
+                .fold(f64::NAN, reduce),
+            _ => value.convert_to_number(),
+        };
+        let left = bound(self, other, f64::min);
+        let right = bound(other, self, f64::max);
+        if inclusive {
+            left <= right
+        } else {
+            left < right
+        }
+    }
+
     /// <https://www.w3.org/TR/1999/REC-xpath-19991116/#function-boolean>
     pub fn convert_to_boolean(&self) -> bool {
         match self {

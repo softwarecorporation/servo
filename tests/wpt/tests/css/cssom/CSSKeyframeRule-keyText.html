@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSSKeyframeRule.keyText selector changes</title>
+<link rel="help" href="https://drafts.csswg.org/css-animations/#dom-csskeyframerule-keytext">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  @keyframes fade {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  #target { animation: fade 2s linear -1s paused; }
+</style>
+<div id="target"></div>
+<script>
+const frames = document.styleSheets[0].cssRules[0];
+
+test(t => {
+  const rule = frames.cssRules[0];
+  const style = rule.style;
+  assert_equals(rule.keyText, '0%');
+  t.add_cleanup(() => { rule.keyText = 'from'; });
+  rule.keyText = ' FROM,12.5%, To ';
+  assert_equals(rule.keyText, '0%, 12.5%, 100%');
+  assert_equals(rule.cssText, '0%, 12.5%, 100% { opacity: 0; }');
+  assert_equals(rule.style, style);
+  assert_equals(frames.findRule('from'), null);
+  assert_equals(frames.findRule('0%, 12.5%, to'), rule);
+}, 'keyText serializes the selector list and updates lookup without replacing style');
+
+test(() => {
+  const rule = frames.cssRules[1];
+  for (const value of ['', '50', '-1%', '101%', 'to,', 'from, bad', '25% junk']) {
+    assert_throws_dom('SyntaxError', () => { rule.keyText = value; }, value);
+    assert_equals(rule.keyText, '100%');
+  }
+}, 'Invalid keyText throws without changing the selector');
+
+test(() => {
+  const target = document.getElementById('target');
+  assert_equals(getComputedStyle(target).opacity, '0.5');
+  frames.cssRules[1].keyText = '50%';
+  assert_equals(getComputedStyle(target).opacity, '1');
+}, 'Changing keyText updates an existing paused animation');
+</script>

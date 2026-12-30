@@ -20,6 +20,8 @@ use crate::dom::html::htmlareaelement::HTMLAreaElement;
 use crate::dom::html::htmlformelement::HTMLFormElement;
 use crate::dom::html::htmllinkelement::HTMLLinkElement;
 use crate::dom::node::NodeTraits;
+use crate::dom::svg::svgaelement::SVGAElement;
+use crate::dom::svg::svganimatedstring::SVGAnimatedString;
 use crate::dom::types::Element;
 use crate::navigation::navigate;
 
@@ -203,7 +205,10 @@ impl LinkRelations {
 
         let allowed_relations = if element.is::<HTMLLinkElement>() {
             Self::ALLOWED_LINK_RELATIONS
-        } else if element.is::<HTMLAnchorElement>() || element.is::<HTMLAreaElement>() {
+        } else if element.is::<HTMLAnchorElement>() ||
+            element.is::<HTMLAreaElement>() ||
+            element.is::<SVGAElement>()
+        {
             Self::ALLOWED_ANCHOR_OR_AREA_RELATIONS
         } else if element.is::<HTMLFormElement>() {
             Self::ALLOWED_FORM_RELATIONS
@@ -343,7 +348,8 @@ pub(crate) fn get_element_target(
     assert!(
         subject.is::<HTMLAreaElement>() ||
             subject.is::<HTMLAnchorElement>() ||
-            subject.is::<HTMLFormElement>()
+            subject.is::<HTMLFormElement>() ||
+            subject.is::<SVGAElement>()
     );
 
     // Step 1. If target is null, then:
@@ -403,24 +409,39 @@ pub(crate) fn follow_hyperlink(
     // Also allow the user to open links in a new WebView by pressing either the meta or
     // control key (depending on the platform).
     let document = subject.owner_document();
-    let target_attribute_value =
-        if subject.is::<HTMLAreaElement>() || subject.is::<HTMLAnchorElement>() {
-            if document
-                .event_handler()
-                .alternate_action_keyboard_modifier_active()
-            {
-                Some("_blank".into())
-            } else {
-                get_element_target(subject, None)
-            }
+    let target_attribute_value = if subject.is::<HTMLAreaElement>() ||
+        subject.is::<HTMLAnchorElement>() ||
+        subject.is::<SVGAElement>()
+    {
+        if document
+            .event_handler()
+            .alternate_action_keyboard_modifier_active()
+        {
+            Some("_blank".into())
         } else {
-            None
-        };
+            get_element_target(subject, None)
+        }
+    } else {
+        None
+    };
 
     // Step 4: Let urlRecord be the result of encoding-parsing a URL given subject's href
     //         attribute value, relative to subject's node document.
     // Step 5: If urlRecord is failure, then return.
-    // TODO: Implement this.
+    let href = if subject.is::<SVGAElement>() {
+        SVGAnimatedString::href_value(subject)
+    } else {
+        subject.get_attribute_string_value(&local_name!("href"))
+    };
+    let Some(mut href) = href else {
+        return;
+    };
+    if let Some(suffix) = hyperlink_suffix {
+        href.push_str(&suffix);
+    }
+    let Ok(url) = document.encoding_parse_a_url(&href) else {
+        return;
+    };
 
     // Step 6: Let noopener be the result of getting an element's noopener with subject,
     //         urlRecord, and targetAttributeValue.
@@ -452,20 +473,6 @@ pub(crate) fn follow_hyperlink(
 
     if let Some(target_document) = chosen.document() {
         let target_window = target_document.window();
-        // Step 9: Let urlString be the result of applying the URL serializer to urlRecord.
-        // TODO: Implement this.
-
-        let mut href = subject
-            .get_attribute_string_value(&local_name!("href"))
-            .unwrap();
-
-        // Step 10: If hyperlinkSuffix is non-null, then append it to urlString.
-        if let Some(suffix) = hyperlink_suffix {
-            href.push_str(&suffix);
-        }
-        let Ok(url) = document.encoding_parse_a_url(&href) else {
-            return;
-        };
 
         // Step 11: Let referrerPolicy be the current state of subject's referrerpolicy content attribute.
         let referrer_policy = referrer_policy_for_element(subject);
@@ -475,13 +482,13 @@ pub(crate) fn follow_hyperlink(
         let referrer = if relations.contains(LinkRelations::NO_REFERRER) {
             Referrer::NoReferrer
         } else {
-            target_window.as_global_scope().get_referrer()
+            window.as_global_scope().get_referrer()
         };
 
         // Step 13: Navigate targetNavigable to urlString using subject's node document,
         //          with referrerPolicy set to referrerPolicy, userInvolvement set to
         //          userInvolvement, and sourceElement set to subject.
-        let secure = target_window.as_global_scope().is_secure_context();
+        let secure = window.as_global_scope().is_secure_context();
         let load_data = LoadData::new(
             LoadOrigin::Script(document.origin().snapshot()),
             url,

@@ -43,7 +43,7 @@ impl WebGLContextEventMethods<crate::DomTypeHolder> for WebGLContextEvent {
 
         let cancelable = EventCancelable::from(init.parent.cancelable);
 
-        Ok(WebGLContextEvent::new_with_proto(
+        let event = WebGLContextEvent::new_with_proto(
             cx,
             window,
             proto,
@@ -51,7 +51,9 @@ impl WebGLContextEventMethods<crate::DomTypeHolder> for WebGLContextEvent {
             bubbles,
             cancelable,
             status_message,
-        ))
+        );
+        event.upcast::<Event>().set_composed(init.parent.composed);
+        Ok(event)
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.15>

@@ -7,10 +7,13 @@ use std::f64::consts::PI;
 use dom_struct::dom_struct;
 use euclid::Point2D;
 use js::context::JSContext;
+use js::rust::HandleObject;
 use script_bindings::inheritance::Castable;
-use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
+use script_bindings::reflector::{
+    Reflector, reflect_dom_object_with_cx, reflect_dom_object_with_proto_and_cx,
+};
 
-use crate::dom::bindings::codegen::Bindings::TouchBinding::TouchMethods;
+use crate::dom::bindings::codegen::Bindings::TouchBinding::{TouchInit, TouchMethods};
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::{DomRoot, MutDom};
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
@@ -29,6 +32,10 @@ pub(crate) struct Touch {
     client_y: f64,
     page_x: f64,
     page_y: f64,
+    radius_x: Finite<f32>,
+    radius_y: Finite<f32>,
+    rotation_angle: Finite<f32>,
+    force: Finite<f32>,
 }
 
 impl Touch {
@@ -53,6 +60,10 @@ impl Touch {
             client_y: *client_y,
             page_x: *page_x,
             page_y: *page_y,
+            radius_x: Finite::default(),
+            radius_y: Finite::default(),
+            rotation_angle: Finite::default(),
+            force: Finite::default(),
         }
     }
 
@@ -183,6 +194,30 @@ impl Touch {
 }
 
 impl TouchMethods<crate::DomTypeHolder> for Touch {
+    /// <https://w3c.github.io/touch-events/#dom-touch-touch>
+    fn Constructor(
+        cx: &mut JSContext,
+        window: &Window,
+        proto: Option<HandleObject>,
+        init: &TouchInit,
+    ) -> DomRoot<Touch> {
+        let mut touch = Self::new_inherited(
+            init.identifier,
+            &init.target,
+            init.screenX,
+            init.screenY,
+            init.clientX,
+            init.clientY,
+            init.pageX,
+            init.pageY,
+        );
+        touch.radius_x = init.radiusX;
+        touch.radius_y = init.radiusY;
+        touch.rotation_angle = init.rotationAngle;
+        touch.force = init.force;
+        reflect_dom_object_with_proto_and_cx(Box::new(touch), window, proto, cx)
+    }
+
     /// <https://w3c.github.io/touch-events/#widl-Touch-identifier>
     fn Identifier(&self) -> i32 {
         self.identifier
@@ -221,5 +256,25 @@ impl TouchMethods<crate::DomTypeHolder> for Touch {
     /// <https://w3c.github.io/touch-events/#widl-Touch-clientY>
     fn PageY(&self) -> Finite<f64> {
         Finite::wrap(self.page_y)
+    }
+
+    /// <https://w3c.github.io/touch-events/#dom-touch-radiusx>
+    fn RadiusX(&self) -> Finite<f32> {
+        self.radius_x
+    }
+
+    /// <https://w3c.github.io/touch-events/#dom-touch-radiusy>
+    fn RadiusY(&self) -> Finite<f32> {
+        self.radius_y
+    }
+
+    /// <https://w3c.github.io/touch-events/#dom-touch-rotationangle>
+    fn RotationAngle(&self) -> Finite<f32> {
+        self.rotation_angle
+    }
+
+    /// <https://w3c.github.io/touch-events/#dom-touch-force>
+    fn Force(&self) -> Finite<f32> {
+        self.force
     }
 }

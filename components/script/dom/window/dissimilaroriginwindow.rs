@@ -82,6 +82,9 @@ impl DissimilarOriginWindow {
             pipeline_id: PipelineId::new(),
             origin: global_to_clone_from.origin(),
         });
+        // Creating the placeholder enters its V8 context. The parser must
+        // continue creating DOM objects in the actual document's realm.
+        let _caller = js::realm::AutoRealm::new((), js::v8_glue::current_global_object());
         DissimilarOriginWindowBinding::Wrap::<crate::DomTypeHolder>(cx, &win.origin(), win)
     }
 

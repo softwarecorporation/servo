@@ -1,0 +1,158 @@
+<!doctype html>
+<title>Keyframe sampling uses the live target font and intrinsic dimensions</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const parent = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => parent.remove());
+  parent.style.fontSize = '12px';
+  const target = parent.appendChild(document.createElement('div'));
+  target.style.cssText = 'font-size:20px;line-height:7px';
+  const a = target.animate({lineHeight: ['1', '150%']}, 1000);
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  const style = getComputedStyle(target);
+  a.currentTime = 499;
+  assert_equals(style.lineHeight, '20px');
+  a.currentTime = 500;
+  assert_equals(style.lineHeight, '30px');
+  target.style.fontSize = '28px';
+  assert_equals(style.lineHeight, '42px');
+  a.currentTime = 250;
+  assert_equals(style.lineHeight, '28px');
+  a.cancel();
+  assert_equals(style.lineHeight, '7px');
+}, 'Mixed line-height units switch discretely and follow target font changes');
+
+test(t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  target.textContent = 'three small words';
+  target.style.width = 'min-content';
+  const narrow = target.offsetWidth;
+  target.style.width = 'max-content';
+  const wide = target.offsetWidth;
+  assert_greater_than(wide, narrow);
+  const a = target.animate({width: ['min-content', 'max-content']}, 1000);
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  a.currentTime = 500;
+  assert_equals(target.offsetWidth, wide);
+  a.currentTime = 499;
+  assert_equals(target.offsetWidth, narrow);
+  a.cancel();
+  assert_equals(target.offsetWidth, wide);
+}, 'Intrinsic sizes switch at the midpoint when seeking backward');
+
+test(t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  target.style.filter = 'blur(2px)';
+  const a = target.animate({filter: 'blur(10px)'}, 1000);
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  a.currentTime = 500;
+  const style = getComputedStyle(target);
+  assert_equals(style.filter, 'blur(6px)');
+  target.style.filter = 'blur(6px)';
+  assert_equals(style.filter, 'blur(8px)');
+  a.effect.setKeyframes({filter: ['initial', 'blur(10px)']});
+  assert_equals(style.filter, 'blur(5px)');
+  a.cancel();
+  assert_equals(style.filter, 'blur(6px)');
+}, 'A neutral filter endpoint tracks inline changes while initial uses the identity');
+
+test(t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  target.style.cssText = 'font-size:20px; font-stretch:60%; pointer-events:none';
+  const a = target.animate([
+    {perspective: '1em', perspectiveOrigin: '1em 2em'},
+    {perspective: '60px', perspectiveOrigin: '50px 80px', fontStretch: '140%', pointerEvents: 'auto'}
+  ], 1000);
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  const style = getComputedStyle(target);
+  a.currentTime = 250;
+  assert_equals(style.perspective, '30px');
+  assert_equals(style.perspectiveOrigin, '27.5px 50px');
+  assert_equals(style.fontStretch, '80%');
+  assert_equals(style.pointerEvents, 'none');
+  target.style.fontSize = '32px';
+  a.currentTime = 500;
+  assert_equals(style.perspective, '46px');
+  assert_equals(style.perspectiveOrigin, '41px 72px');
+  assert_equals(style.pointerEvents, 'auto');
+  a.currentTime = 499;
+  assert_equals(style.pointerEvents, 'none');
+}, 'Perspective resolves against the target font and omitted endpoints use the underlying style');
+
+test(t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  target.style.order = '-1';
+  const a = target.animate({order: [-2, 2]}, {duration: 1000, composite: 'add'});
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  const style = getComputedStyle(target);
+  a.currentTime = 125;
+  assert_equals(style.order, '-2');
+  target.style.order = '7';
+  assert_equals(style.order, '6');
+  a.currentTime = 750;
+  assert_equals(style.order, '8');
+  a.cancel();
+  assert_equals(style.order, '7');
+}, 'Additive order rounds negative ties up and tracks the underlying integer');
+
+test(t => {
+  const parent = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => parent.remove());
+  const target = parent.appendChild(document.createElement('div'));
+  parent.style.cssText = 'list-style: inside circle; pointer-events: none; font-variant-caps: small-caps';
+  target.style.cssText = 'list-style: square; pointer-events: auto; font-variant-caps: normal';
+  const a = target.animate({
+    listStyle: ['unset', 'initial'], pointerEvents: ['inherit', 'auto'], fontVariantCaps: ['inherit', 'normal']
+  }, 1000);
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  a.currentTime = 499;
+  const style = getComputedStyle(target);
+  assert_equals(style.listStylePosition, 'inside');
+  assert_equals(style.listStyleType, 'circle');
+  assert_equals(style.pointerEvents, 'none');
+  assert_equals(style.fontVariantCaps, 'small-caps');
+  parent.style.listStyleType = 'decimal';
+  assert_equals(style.listStyleType, 'decimal');
+  a.currentTime = 500;
+  assert_equals(style.listStyleType, 'disc');
+}, 'A paused discrete effect follows the parent until list-style switches from unset to initial');
+
+test(t => {
+  const parent = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => parent.remove());
+  const target = parent.appendChild(document.createElement('div'));
+  const image = `url("${location.origin}/images/green.png")`;
+  parent.style.cssText = `background: ${image} fixed; border-image-source: ${image}; list-style-image: ${image}`;
+  target.style.cssText = 'background-image: url(/images/red.png); list-style-image: none';
+  const a = target.animate({
+    backgroundImage: ['inherit', 'unset'], backgroundAttachment: ['inherit', 'unset'],
+    borderImageSource: ['inherit', 'unset'], listStyleImage: ['initial', 'unset']
+  }, 1000);
+  t.add_cleanup(() => a.cancel());
+  a.pause();
+  const style = getComputedStyle(target);
+  a.currentTime = 499;
+  assert_equals(style.backgroundImage, image);
+  assert_equals(style.backgroundAttachment, 'fixed');
+  assert_equals(style.borderImageSource, image);
+  assert_equals(style.listStyleImage, 'none');
+  a.currentTime = 500;
+  assert_equals(style.backgroundImage, 'none');
+  assert_equals(style.backgroundAttachment, 'scroll');
+  assert_equals(style.borderImageSource, 'none');
+  assert_equals(style.listStyleImage, image);
+}, 'Unset inherits the list marker image but resets the background and border images');
+</script>

@@ -2,10 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, Ref, RefCell, RefMut};
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::default::Default;
-use std::ffi::CString;
 use std::mem;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
@@ -15,14 +14,10 @@ use deny_public_fields::DenyPublicFields;
 use devtools_traits::EventListenerInfo;
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::jsapi::{JS_GetFunctionObject, SupportUnscopables};
 use js::jsval::JSVal;
-use js::rust::wrappers2::CompileFunction;
-use js::rust::{CompileOptionsWrapper, HandleObject, transform_u16_to_source_text};
-use libc::c_char;
+use js::rust::HandleObject;
 use rustc_hash::{FxBuildHasher, FxHashSet};
 use script_bindings::cell::DomRefCell;
-use script_bindings::cformat;
 use script_bindings::reflector::{DomObject, Reflector, reflect_dom_object_with_proto_and_cx};
 use servo_constellation_traits::ConstellationInterest;
 use servo_url::ServoUrl;
@@ -61,7 +56,7 @@ use crate::dom::csp::{CspReporting, InlineCheckType};
 use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::errorevent::ErrorEvent;
-use crate::dom::event::{Event, EventBubbles, EventCancelable, EventComposed};
+use crate::dom::event::{Event, EventBubbles, EventCancelable, EventComposed, EventType};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlformelement::FormControlElementHelpers;
 use crate::dom::indexeddb::idbdatabase::IDBDatabase;
@@ -73,7 +68,6 @@ use crate::dom::shadowroot::ShadowRoot;
 use crate::dom::window::Window;
 use crate::dom::workerglobalscope::WorkerGlobalScope;
 use crate::realms::enter_auto_realm;
-use crate::script_runtime::IntroductionType;
 
 /// <https://html.spec.whatwg.org/multipage/#event-handler-content-attributes>
 /// Generated from WebIDL definitions of EventHandler attributes on interfaces
@@ -133,49 +127,35 @@ enum InlineEventListener {
 /// <https://html.spec.whatwg.org/multipage/#getting-the-current-value-of-the-event-handler>
 fn get_compiled_handler(
     cx: &mut JSContext,
-    inline_listener: &RefCell<InlineEventListener>,
+    entry: &RefCell<EventListenerEntry>,
     owner: &EventTarget,
     ty: &Atom,
 ) -> Option<CommonEventHandler> {
-    let listener = mem::replace(
-        &mut *inline_listener.borrow_mut(),
-        InlineEventListener::Null,
-    );
-    let compiled = match listener {
-        InlineEventListener::Null => None,
-        InlineEventListener::Uncompiled(handler) => {
-            owner.get_compiled_event_handler(cx, handler, ty)
-        },
-        InlineEventListener::Compiled(handler) => Some(handler),
+    // Reporting a syntax error can synchronously replace this listener. Mark
+    // it null first and release the entry borrow before entering the page.
+    let raw = {
+        let mut entry = entry.borrow_mut();
+        let EventListenerType::Inline(listener) = &mut entry.listener else {
+            unreachable!()
+        };
+        if let InlineEventListener::Compiled(handler) = listener {
+            return Some(handler.clone());
+        }
+        mem::replace(listener, InlineEventListener::Null)
     };
-    if let Some(ref compiled) = compiled {
-        *inline_listener.borrow_mut() = InlineEventListener::Compiled(compiled.clone());
-    }
-    compiled
+    let InlineEventListener::Uncompiled(raw) = raw else {
+        return None;
+    };
+    let compiled = owner.get_compiled_event_handler(cx, raw, ty)?;
+    entry.borrow_mut().listener =
+        EventListenerType::Inline(InlineEventListener::Compiled(compiled.clone()));
+    Some(compiled)
 }
 
 #[derive(Clone, JSTraceable, MallocSizeOf, PartialEq)]
 enum EventListenerType {
     Additive(#[conditional_malloc_size_of] Rc<EventListener>),
-    Inline(RefCell<InlineEventListener>),
-}
-
-impl EventListenerType {
-    fn get_compiled_listener(
-        &self,
-        cx: &mut JSContext,
-        owner: &EventTarget,
-        ty: &Atom,
-    ) -> Option<CompiledEventListener> {
-        match *self {
-            EventListenerType::Inline(ref inline) => {
-                get_compiled_handler(cx, inline, owner, ty).map(CompiledEventListener::Handler)
-            },
-            EventListenerType::Additive(ref listener) => {
-                Some(CompiledEventListener::Listener(listener.clone()))
-            },
-        }
-    }
+    Inline(InlineEventListener),
 }
 
 /// A representation of an EventListener/EventHandler object that has previously
@@ -348,12 +328,15 @@ impl EventListenerEntry {
 
     /// <https://html.spec.whatwg.org/multipage/#getting-the-current-value-of-the-event-handler>
     pub(crate) fn get_compiled_listener(
-        &self,
+        entry: &RefCell<Self>,
         cx: &mut JSContext,
         owner: &EventTarget,
         ty: &Atom,
     ) -> Option<CompiledEventListener> {
-        self.listener.get_compiled_listener(cx, owner, ty)
+        if let EventListenerType::Additive(listener) = &entry.borrow().listener {
+            return Some(CompiledEventListener::Listener(listener.clone()));
+        }
+        get_compiled_handler(cx, entry, owner, ty).map(CompiledEventListener::Handler)
     }
 }
 
@@ -383,41 +366,36 @@ impl DerefMut for EventListeners {
 }
 
 impl EventListeners {
-    /// <https://html.spec.whatwg.org/multipage/#getting-the-current-value-of-the-event-handler>
-    fn get_inline_listener(
-        &self,
-        cx: &mut JSContext,
-        owner: &EventTarget,
-        ty: &Atom,
-    ) -> Option<CommonEventHandler> {
-        for entry in &self.0 {
-            if let EventListenerType::Inline(ref inline) = entry.borrow().listener {
-                // Step 1.1-1.8 and Step 2
-                return get_compiled_handler(cx, inline, owner, ty);
-            }
-        }
-
-        // Step 2
-        None
-    }
-
     fn has_listeners(&self) -> bool {
         !self.0.is_empty()
     }
 }
 
+/// The set of event listeners registered on an [`EventTarget`], keyed by event type.
+type EventListenerMap = HashMapTracedValues<EventType, EventListeners, FxBuildHasher>;
+
 #[dom_struct]
 pub struct EventTarget {
     reflector_: Reflector,
-    handlers: DomRefCell<HashMapTracedValues<Atom, EventListeners, FxBuildHasher>>,
+    // Keep the borrow counter with the map, off nodes that have no listeners.
+    handlers: OnceCell<Box<DomRefCell<EventListenerMap>>>,
 }
 
 impl EventTarget {
     pub(crate) fn new_inherited() -> EventTarget {
         EventTarget {
             reflector_: Reflector::new(),
-            handlers: DomRefCell::new(Default::default()),
+            handlers: OnceCell::new(),
         }
+    }
+
+    fn handlers(&self) -> Option<Ref<'_, EventListenerMap>> {
+        self.handlers.get().map(|map| map.borrow())
+    }
+
+    /// Mutably borrow the listener map, allocating it if this target has none yet.
+    fn ensure_handlers(&self) -> RefMut<'_, EventListenerMap> {
+        self.handlers.get_or_init(Box::default).borrow_mut()
     }
 
     fn new(
@@ -460,29 +438,32 @@ impl EventTarget {
     /// Determine if there are any listeners for a given event type.
     /// See <https://github.com/whatwg/dom/issues/453>.
     pub(crate) fn has_listeners_for(&self, type_: &Atom) -> bool {
-        match self.handlers.borrow().get(type_) {
-            Some(listeners) => listeners.has_listeners(),
-            None => false,
-        }
+        self.handlers()
+            .as_ref()
+            .and_then(|handlers| handlers.get(&EventType::from(type_.clone())))
+            .is_some_and(EventListeners::has_listeners)
     }
 
-    pub(crate) fn get_listeners_for(&self, type_: &Atom) -> EventListeners {
-        self.handlers
-            .borrow()
-            .get(type_)
+    pub(crate) fn get_listeners_for(&self, type_: &EventType) -> EventListeners {
+        self.handlers()
+            .as_ref()
+            .and_then(|handlers| handlers.get(type_))
             .map_or(EventListeners(vec![]), |listeners| listeners.clone())
     }
 
     pub(crate) fn remove_all_listeners(&self) {
-        let mut handlers = self.handlers.borrow_mut();
+        // Take the whole map out first, so the listener-removed notifications
+        // below run without holding a borrow on `handlers`.
+        let Some(handlers) = self.handlers.get() else {
+            return;
+        };
+        let handlers = handlers.take();
         for (ty, entries) in handlers.iter() {
             entries
                 .iter()
                 .for_each(|entry| entry.borrow_mut().removed = true);
-            self.notify_listener_removed(ty);
+            self.notify_listener_removed(&ty.atom);
         }
-
-        *handlers = Default::default();
     }
 
     /// <https://dom.spec.whatwg.org/#default-passive-value>
@@ -523,10 +504,21 @@ impl EventTarget {
 
     /// <https://html.spec.whatwg.org/multipage/#event-handler-attributes:event-handlers-11>
     fn set_inline_event_listener(&self, ty: Atom, listener: Option<InlineEventListener>) {
-        let mut handlers = self.handlers.borrow_mut();
-        let entries = match handlers.entry(ty.clone()) {
-            Occupied(entry) => entry.into_mut(),
-            Vacant(entry) => entry.insert(EventListeners(vec![])),
+        let mut handlers;
+        let entries = if listener.is_some() {
+            handlers = self.ensure_handlers();
+            handlers
+                .entry(ty.clone().into())
+                .or_insert_with(|| EventListeners(vec![]))
+        } else {
+            let Some(map) = self.handlers.get() else {
+                return;
+            };
+            handlers = map.borrow_mut();
+            let Some(entries) = handlers.get_mut(&EventType::from(ty.clone())) else {
+                return;
+            };
+            entries
         };
 
         let idx = entries
@@ -538,7 +530,7 @@ impl EventTarget {
                 // Replace if there's something to replace with,
                 // but remove entirely if there isn't.
                 Some(listener) => {
-                    entries[idx].borrow_mut().listener = EventListenerType::Inline(listener.into());
+                    entries[idx].borrow_mut().listener = EventListenerType::Inline(listener);
                 },
                 None => {
                     entries.remove(idx).borrow_mut().removed = true;
@@ -549,7 +541,7 @@ impl EventTarget {
                 if let Some(listener) = listener {
                     entries.push(Rc::new(RefCell::new(EventListenerEntry {
                         phase: ListenerPhase::Bubbling,
-                        listener: EventListenerType::Inline(listener.into()),
+                        listener: EventListenerType::Inline(listener),
                         once: false,
                         passive: self.default_passive_value(&ty),
                         removed: false,
@@ -560,14 +552,13 @@ impl EventTarget {
         }
     }
 
-    pub(crate) fn remove_listener(&self, ty: &Atom, entry: &Rc<RefCell<EventListenerEntry>>) {
-        let mut handlers = self.handlers.borrow_mut();
-
-        if let Some(entries) = handlers.get_mut(ty) &&
-            let Some(position) = entries.iter().position(|e| *e == *entry)
+    pub(crate) fn remove_listener(&self, ty: &EventType, entry: &Rc<RefCell<EventListenerEntry>>) {
+        if let Some(map) = self.handlers.get() &&
+            let Some(entries) = map.borrow_mut().get_mut(ty) &&
+            let Some(position) = entries.iter().position(|e| Rc::ptr_eq(e, entry))
         {
             entries.remove(position).borrow_mut().removed = true;
-            self.notify_listener_removed(ty);
+            self.notify_listener_removed(&ty.atom);
         }
     }
 
@@ -578,7 +569,7 @@ impl EventTarget {
 
     /// Determines if there are any non-passive listeners for a given event type.
     pub(crate) fn has_non_passive_listener(&self, type_: &Atom) -> bool {
-        self.get_listeners_for(type_)
+        self.get_listeners_for(&type_.clone().into())
             .iter()
             .any(|listener| !self.is_passive(listener))
     }
@@ -588,10 +579,13 @@ impl EventTarget {
         cx: &mut JSContext,
         ty: &Atom,
     ) -> Option<CommonEventHandler> {
-        let handlers = self.handlers.borrow();
-        handlers
-            .get(ty)
-            .and_then(|entry| entry.get_inline_listener(cx, self, ty))
+        let entry = self
+            .handlers()?
+            .get(&EventType::from(ty.clone()))?
+            .iter()
+            .find(|entry| matches!(entry.borrow().listener, EventListenerType::Inline(_)))?
+            .clone();
+        get_compiled_handler(cx, &entry, self, ty)
     }
 
     /// Store the raw uncompiled event handler for on-demand compilation later.
@@ -599,33 +593,32 @@ impl EventTarget {
     pub(crate) fn set_event_handler_uncompiled(
         &self,
         cx: &mut JSContext,
-        url: ServoUrl,
+        element: &Element,
         line: usize,
         ty: &str,
         source: &str,
     ) {
-        if let Some(element) = self.downcast::<Element>() {
-            let doc = element.owner_document();
-            let global = &doc.global();
-            if global
-                .get_csp_list()
-                .should_elements_inline_type_behavior_be_blocked(
-                    cx,
-                    global,
-                    element.upcast(),
-                    InlineCheckType::ScriptAttribute,
-                    source,
-                    line as u32,
-                )
-            {
-                return;
-            }
-        };
+        // Forwarded handlers still belong to the source element for CSP checks.
+        let doc = element.owner_document();
+        let global = &doc.global();
+        if global
+            .get_csp_list()
+            .should_elements_inline_type_behavior_be_blocked(
+                cx,
+                global,
+                element.upcast(),
+                InlineCheckType::ScriptAttribute,
+                source,
+                line as u32,
+            )
+        {
+            return;
+        }
 
         let handler = InternalRawUncompiledHandler {
             source: DOMString::from(source),
             line,
-            url,
+            url: doc.window().get_url(),
         };
         self.set_inline_event_listener(
             Atom::from(ty),
@@ -654,11 +647,6 @@ impl EventTarget {
             return None;
         }
 
-        // Step 3.3
-        let body: Vec<u16> = handler.source.str().encode_utf16().collect();
-
-        // Step 3.4 is handler.line
-
         // Step 3.5
         let form_owner = element
             .and_then(|e| e.as_maybe_form_control())
@@ -666,72 +654,41 @@ impl EventTarget {
 
         // Step 3.6 TODO: settings objects not implemented
 
-        // Step 3.7 is written as though we call the parser separately
-        // from the compiler; since we just call CompileFunction with
-        // source text, we handle parse errors later
-
-        // Step 3.8 TODO: settings objects not implemented
         let window = document.window();
         let mut realm = enter_auto_realm(cx, window);
         let cx = &mut realm.current_realm();
 
-        // Step 3.9
-
-        let name = CString::new(format!("on{}", &**ty)).unwrap();
-
         // Step 3.9, subsection ParameterList
-        const ARG_NAMES: &[*const c_char] = &[c"event".as_ptr()];
-        const ERROR_ARG_NAMES: &[*const c_char] = &[
-            c"event".as_ptr(),
-            c"source".as_ptr(),
-            c"lineno".as_ptr(),
-            c"colno".as_ptr(),
-            c"error".as_ptr(),
-        ];
         let is_error = ty == &atom!("error") && self.is::<Window>();
-        let args = if is_error { ERROR_ARG_NAMES } else { ARG_NAMES };
-
-        let url = cformat!("{}", handler.url);
-        let mut options = CompileOptionsWrapper::new(cx, url, handler.line as u32);
-        options.set_introduction_type(IntroductionType::EVENT_HANDLER);
 
         // Step 3.9, subsection Scope steps 1-6
-        let mut scopechain =
-            js::rust::EnvironmentChain::new(&mut *cx, SupportUnscopables::Yes);
-
+        let mut scopechain = arrayvec::ArrayVec::<_, 3>::new();
         if let Some(element) = element {
-            scopechain.append(document.reflector().get_jsobject().get());
+            scopechain.push(document.reflector().get_jsobject().get());
             if let Some(form_owner) = form_owner {
-                scopechain.append(form_owner.reflector().get_jsobject().get());
+                scopechain.push(form_owner.reflector().get_jsobject().get());
             }
-            scopechain.append(element.reflector().get_jsobject().get());
+            scopechain.push(element.reflector().get_jsobject().get());
         }
 
-        rooted!(&in(cx) let mut handler = unsafe {
-            CompileFunction(
-                cx,
-                scopechain.get(),
-                options.ptr,
-                name.as_ptr(),
-                args.len() as u32,
-                args.as_ptr(),
-                &mut transform_u16_to_source_text(&body),
-            )
-        });
-        if handler.get().is_null() {
-            // Step 3.7
-            let mut realm = enter_auto_realm(cx, self);
-            report_pending_exception(&mut realm.current_realm());
+        let Some(funobj) = js::v8_glue::compile_event_handler(
+            &scopechain,
+            &format!("on{}", &**ty),
+            &handler.source.str(),
+            handler.url.as_str(),
+            handler.line,
+        ) else {
+            // Step 3.7. Report in the node document's realm. Adoption can
+            // leave the element's reflector in a different realm.
+            report_pending_exception(cx);
             return None;
-        }
+        };
 
         // Step 3.10 happens when we drop _ac
 
         // TODO Step 3.11
 
         // Step 3.12
-        let funobj = unsafe { JS_GetFunctionObject(handler.get()) };
-        assert!(!funobj.is_null());
         // Step 1.14
         if is_error {
             Some(CommonEventHandler::ErrorEventHandler(unsafe {
@@ -808,7 +765,8 @@ impl EventTarget {
     }
 
     pub(crate) fn has_handlers(&self) -> bool {
-        !self.handlers.borrow().is_empty()
+        self.handlers()
+            .is_some_and(|handlers| handlers.iter().any(|(_, entries)| entries.has_listeners()))
     }
 
     // https://dom.spec.whatwg.org/#concept-event-fire
@@ -885,28 +843,17 @@ impl EventTarget {
         listener: Option<Rc<EventListener>>,
         options: AddEventListenerOptions,
     ) {
-        if let Some(signal) = options.signal.as_ref() {
-            // Step 2. If listener’s signal is not null and is aborted, then return.
-            if signal.aborted() {
-                return;
-            }
-            // Step 6. If listener’s signal is not null, then add the following abort steps to it:
-            signal.add(&AbortAlgorithm::DomEventListener(
-                RemovableDomEventListener {
-                    event_target: Dom::from_ref(self),
-                    ty: ty.clone(),
-                    listener: listener.clone(),
-                    options: options.parent.clone(),
-                },
-            ));
+        // Step 2. If listener’s signal is not null and is aborted, then return.
+        if options.signal.as_ref().is_some_and(|signal| signal.aborted()) {
+            return;
         }
         // Step 3. If listener’s callback is null, then return.
         let listener = match listener {
             Some(l) => l,
             None => return,
         };
-        let ty = Atom::from(ty);
-        let mut handlers = self.handlers.borrow_mut();
+        let ty = EventType::from(ty);
+        let mut handlers = self.ensure_handlers();
         let entries = match handlers.entry(ty.clone()) {
             Occupied(entry) => entry.into_mut(),
             Vacant(entry) => entry.insert(EventListeners(vec![])),
@@ -922,16 +869,30 @@ impl EventTarget {
             phase,
             listener: EventListenerType::Additive(listener),
             once: options.once,
-            passive: options.passive.unwrap_or(self.default_passive_value(&ty)),
+            passive: options.passive.unwrap_or(self.default_passive_value(&ty.atom)),
             removed: false,
         }));
 
         // Step 5. If eventTarget’s event listener list does not contain
         // an event listener whose type is listener’s type, callback is listener’s callback,
         // and capture is listener’s capture, then append listener to eventTarget’s event listener list.
-        if !entries.contains(&new_entry) {
-            entries.push(new_entry);
-            self.notify_listener_added(&ty);
+        if entries.contains(&new_entry) {
+            return;
+        }
+        let abort = options.signal.as_ref().map(|signal| (signal, Rc::downgrade(&new_entry)));
+        entries.push(new_entry);
+        drop(handlers);
+        self.notify_listener_added(&ty.atom);
+
+        // Step 6. A later registration of the same callback is a different listener.
+        if let Some((signal, entry)) = abort {
+            signal.add(&AbortAlgorithm::DomEventListener(
+                RemovableDomEventListener {
+                    event_target: Dom::from_ref(self),
+                    ty,
+                    entry,
+                },
+            ));
         }
     }
 
@@ -946,9 +907,10 @@ impl EventTarget {
         let Some(listener) = listener else {
             return;
         };
-        let ty_atom = Atom::from(ty);
-        let mut handlers = self.handlers.borrow_mut();
-        if let Some(entries) = handlers.get_mut(&ty_atom) {
+        let name = EventType::from(ty);
+        if let Some(map) = self.handlers.get() &&
+            let Some(entries) = map.borrow_mut().get_mut(&name)
+        {
             let phase = if options.capture {
                 ListenerPhase::Capturing
             } else {
@@ -961,7 +923,7 @@ impl EventTarget {
             {
                 // Step 2. Set listener’s removed to true and remove listener from eventTarget’s event listener list.
                 entries.remove(position).borrow_mut().removed = true;
-                self.notify_listener_removed(&ty_atom);
+                self.notify_listener_removed(&name.atom);
             }
         }
     }
@@ -1059,13 +1021,15 @@ impl EventTarget {
     }
 
     pub(crate) fn summarize_event_listeners_for_devtools(&self) -> Vec<EventListenerInfo> {
-        let handlers = self.handlers.borrow();
+        let Some(handlers) = self.handlers() else {
+            return Vec::new();
+        };
         let mut listener_infos = Vec::with_capacity(handlers.0.len());
         for (event_type, event_listeners) in &handlers.0 {
             for event_listener in event_listeners.iter() {
                 let event_listener_entry = event_listener.borrow();
                 listener_infos.push(EventListenerInfo {
-                    event_type: event_type.to_string(),
+                    event_type: event_type.atom.to_string(),
                     capturing: event_listener_entry.phase() == ListenerPhase::Capturing,
                 });
             }

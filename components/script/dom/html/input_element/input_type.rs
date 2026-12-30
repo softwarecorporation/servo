@@ -339,23 +339,12 @@ pub(crate) trait SpecificInputType {
         "".into()
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#signal-a-type-change>
-    fn signal_type_change(&self, _cx: &mut js::context::JSContext, _input: &HTMLInputElement) {}
-
     fn legacy_pre_activation_behavior(
         &self,
         _cx: &mut JSContext,
         _input: &HTMLInputElement,
     ) -> Option<InputActivationState> {
         None
-    }
-
-    fn legacy_canceled_activation_behavior(
-        &self,
-        _cx: &mut JSContext,
-        _input: &HTMLInputElement,
-        _cache: InputActivationState,
-    ) {
     }
 
     fn show_the_picker_if_applicable(&self, _input: &HTMLInputElement) {}

@@ -17,6 +17,7 @@ use js::rust::{
     HandleObject as SafeHandleObject, HandleValue as SafeHandleValue,
     MutableHandleValue as SafeMutableHandleValue,
 };
+use js::v8_glue::promises::StreamResolver;
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::MessagePortBinding::MessagePortMethods;
@@ -25,9 +26,7 @@ use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx
 use servo_base::id::{MessagePortId, MessagePortIndex};
 use servo_constellation_traits::MessagePortImpl;
 
-use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::{
-    QueuingStrategy, QueuingStrategySize,
-};
+use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategy;
 use crate::dom::bindings::codegen::Bindings::UnderlyingSinkBinding::UnderlyingSink;
 use crate::dom::bindings::codegen::Bindings::WritableStreamBinding::WritableStreamMethods;
 use crate::dom::bindings::conversions::ConversionResult;
@@ -42,7 +41,9 @@ use crate::dom::messageport::MessagePort;
 use crate::dom::promise::Promise;
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::readablestream::{ReadableStream, get_type_and_value_from_message};
-use crate::dom::stream::countqueuingstrategy::{extract_high_water_mark, extract_size_algorithm};
+use crate::dom::stream::countqueuingstrategy::{
+    SizeAlgorithm, extract_high_water_mark, extract_size_algorithm,
+};
 use crate::dom::stream::writablestreamdefaultcontroller::{
     UnderlyingSinkType, WritableStreamDefaultController,
 };
@@ -144,8 +145,9 @@ pub struct WritableStream {
     detached: Cell<bool>,
 
     /// <https://streams.spec.whatwg.org/#writablestream-inflightwriterequest>
-    #[conditional_malloc_size_of]
-    in_flight_write_request: DomRefCell<Option<Rc<Promise>>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "V8 persistent handle"]
+    in_flight_write_request: DomRefCell<Option<Rc<StreamResolver>>>,
 
     /// <https://streams.spec.whatwg.org/#writablestream-inflightcloserequest>
     #[conditional_malloc_size_of]
@@ -165,8 +167,9 @@ pub struct WritableStream {
     writer: MutNullableDom<WritableStreamDefaultWriter>,
 
     /// <https://streams.spec.whatwg.org/#writablestream-writerequests>
-    #[conditional_malloc_size_of]
-    write_requests: DomRefCell<VecDeque<Rc<Promise>>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "V8 persistent handles"]
+    write_requests: DomRefCell<VecDeque<Rc<StreamResolver>>>,
 }
 
 impl WritableStream {
@@ -275,7 +278,7 @@ impl WritableStream {
         let write_requests = mem::take(&mut *self.write_requests.borrow_mut());
         for request in write_requests {
             // Reject writeRequest with storedError.
-            request.reject(cx, stored_error.handle());
+            assert!(request.settle_write(Err(stored_error.get())));
         }
 
         // Set stream.[[writeRequests]] to an empty list.
@@ -379,14 +382,14 @@ impl WritableStream {
     }
 
     /// <https://streams.spec.whatwg.org/#writable-stream-finish-in-flight-write>
-    pub(crate) fn finish_in_flight_write(&self, cx: &mut JSContext) {
+    pub(crate) fn finish_in_flight_write(&self) {
         let Some(in_flight_write_request) = self.in_flight_write_request.borrow_mut().take() else {
             // Assert: stream.[[inFlightWriteRequest]] is not undefined.
             unreachable!("Stream should have a write request");
         };
 
         // Resolve stream.[[inFlightWriteRequest]] with undefined.
-        in_flight_write_request.resolve_native(cx, &());
+        assert!(in_flight_write_request.settle_write(Ok(())));
 
         // Set stream.[[inFlightWriteRequest]] to undefined.
         // Done above with `take`.
@@ -590,7 +593,7 @@ impl WritableStream {
         };
 
         // Reject stream.[[inFlightWriteRequest]] with error.
-        in_flight_write_request.reject_native(cx, &error);
+        assert!(in_flight_write_request.settle_write(Err(error.get())));
 
         // Set stream.[[inFlightWriteRequest]] to undefined.
         // Done above with `take`.
@@ -630,21 +633,17 @@ impl WritableStream {
         &self,
         cx: &mut JSContext,
         global: &GlobalScope,
-    ) -> Rc<Promise> {
+    ) -> Rc<StreamResolver> {
         // Assert: ! IsWritableStreamLocked(stream) is true.
         assert!(self.is_locked());
 
         // Assert: stream.[[state]] is "writable".
         assert!(self.is_writable());
 
-        // Let promise be a new promise.
-        let promise = Promise::new(cx, global);
-
-        // Append promise to stream.[[writeRequests]].
-        self.write_requests.borrow_mut().push_back(promise.clone());
-
-        // Return promise.
-        promise
+        let _realm = enter_auto_realm(cx, global);
+        let resolver = Rc::new(StreamResolver::pending());
+        self.write_requests.borrow_mut().push_back(resolver.clone());
+        resolver
     }
 
     // Returns the rooted controller of the stream, if any.
@@ -840,8 +839,7 @@ impl WritableStream {
                 // and backpressure is not stream.[[backpressure]],
                 if backpressure {
                     // If backpressure is true, set writer.[[readyPromise]] to a new promise.
-                    let promise = Promise::new(cx, global);
-                    writer.set_ready_promise(promise);
+                    writer.reset_ready_promise(global);
                 } else {
                     // Otherwise,
                     // Assert: backpressure is false.
@@ -870,7 +868,7 @@ impl WritableStream {
 
         // Let sizeAlgorithm be an algorithm that returns 1.
         // Re-ordered because of the need to pass it to `new`.
-        let size_algorithm = extract_size_algorithm(cx, &QueuingStrategy::default());
+        let size_algorithm = SizeAlgorithm::Count;
 
         // Note: other algorithms defined in the controller at call site.
 
@@ -915,7 +913,7 @@ impl WritableStream {
         underlying_sink_obj: SafeHandleObject,
         underlying_sink: &UnderlyingSink,
         strategy_hwm: f64,
-        strategy_size: Rc<QueuingStrategySize>,
+        strategy_size: SizeAlgorithm,
     ) -> Result<(), Error> {
         // Let controller be a new WritableStreamDefaultController.
 
@@ -970,7 +968,7 @@ pub(crate) fn create_writable_stream(
     cx: &mut JSContext,
     global: &GlobalScope,
     writable_high_water_mark: f64,
-    writable_size_algorithm: Rc<QueuingStrategySize>,
+    writable_size_algorithm: SizeAlgorithm,
     underlying_sink_type: UnderlyingSinkType,
 ) -> Fallible<DomRoot<WritableStream>> {
     // Assert: ! IsNonNegativeNumber(highWaterMark) is true.
@@ -1035,7 +1033,7 @@ impl WritableStreamMethods<crate::DomTypeHolder> for WritableStream {
         let stream = WritableStream::new_with_proto(cx, global, proto);
 
         // Let sizeAlgorithm be ! ExtractSizeAlgorithm(strategy).
-        let size_algorithm = extract_size_algorithm(cx, strategy);
+        let size_algorithm = extract_size_algorithm(strategy);
 
         // Let highWaterMark be ? ExtractHighWaterMark(strategy, 1).
         let high_water_mark = extract_high_water_mark(strategy, 1.0)?;

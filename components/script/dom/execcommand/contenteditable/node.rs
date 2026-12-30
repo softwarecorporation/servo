@@ -5,11 +5,9 @@
 use std::cmp::Ordering;
 use std::ops::Deref;
 
-use cssparser::color::OPAQUE;
 use html5ever::local_name;
 use js::context::{JSContext, NoGC};
 use script_bindings::inheritance::Castable;
-use style::attr::parse_legacy_color;
 use style::values::specified::box_::DisplayOutside;
 
 use crate::dom::Document;
@@ -17,6 +15,7 @@ use crate::dom::abstractrange::bp_position;
 use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterDataMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLAnchorElementBinding::HTMLAnchorElementMethods;
+use crate::dom::bindings::codegen::Bindings::HTMLFontElementBinding::HTMLFontElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::NodeTypeId;
@@ -25,10 +24,11 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::element::Element;
 use crate::dom::execcommand::basecommand::{CommandName, CssPropertyName};
-use crate::dom::execcommand::commands::forecolor::serialize_to_simple_color;
+use crate::dom::execcommand::commands::color::simple_font_color;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::html::htmlelement::HTMLElement;
+use crate::dom::html::htmlfontelement::HTMLFontElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmllielement::HTMLLIElement;
 use crate::dom::iterators::ShadowIncluding;
@@ -157,88 +157,32 @@ where
         .active_range()
         .expect("Must always have an active range");
 
-    // Relevant only in the case where we have a single text node that is partially/fully selected.
-    // In that case, the spec algorithm would update the selection to the parent of the text node.
-    // However, this then breaks the algorithm to compute "effectively contained" nodes. To remedy
-    // that, we record the values here and reset them as part of step 2.
-    let end_offsets_if_previously_selected_single_text_node = if active_range.start_container() ==
-        active_range.end_container() &&
-        active_range.start_container().is::<Text>()
-    {
-        Some((
-            active_range.start_container(),
-            active_range.start_offset(),
-            active_range.end_offset(),
-        ))
-    } else {
-        None
-    };
+    // Removal collapses both sides of the moved node to the same offset. Save
+    // the original points before the DOM's live-range updates lose that distinction.
+    let start = (active_range.start_container(), active_range.start_offset());
+    let end = (active_range.end_container(), active_range.end_offset());
 
     if move_(cx).is_err() {
         unreachable!("Must always be able to move");
     }
 
-    // Step 2. If a boundary point's node is the same as or a descendant of node, leave it unchanged,
-    // so it moves to the new location.
-    //
-    // From the spec:
-    // > This is actually implicit, but I state it anyway for completeness.
-    //
-    // However, this is not actually implicit. The caveat here are text nodes that are
-    // partially/fully selected. In these cases, we shouldn't update the offsets to the new parent,
-    // but instead retain them on the original text node. Therefore, if that's the case,
-    // update them here and immediately return.
-    if let Some((selected_text_node, previous_start_offset, previous_end_offset)) =
-        end_offsets_if_previously_selected_single_text_node
-    {
-        active_range.set_start(&selected_text_node, previous_start_offset);
-        active_range.set_end(&selected_text_node, previous_end_offset);
-        return;
-    }
-
-    let new_parent = node.GetParentNode().expect("Must always have a new parent");
-    let new_index = node.index();
-
-    let mut start_node = active_range.start_container();
-    let mut start_offset = active_range.start_offset();
-    let mut end_node = active_range.end_container();
-    let mut end_offset = active_range.end_offset();
-
-    // Step 3. If a boundary point's node is new parent and its offset is greater than new index, add one to its offset.
-    if start_node == new_parent && start_offset > new_index {
-        start_offset += 1;
-    }
-    if end_node == new_parent && end_offset > new_index {
-        end_offset += 1;
-    }
-
-    if let Some(old_parent) = old_parent {
-        // Step 4. If a boundary point's node is old parent and its offset is old index or old index + 1,
-        // set its node to new parent and add new index − old index to its offset.
-        if start_node == old_parent && (start_offset == old_index || start_offset == old_index + 1)
-        {
-            start_node = new_parent.clone();
-            start_offset += new_index;
-            start_offset -= old_index;
+    // The DOM already adjusts unrelated offsets for insertion and removal.
+    // Only points inside or immediately beside the moved subtree follow it.
+    let moved_point = |(container, offset): (DomRoot<Node>, u32)| {
+        if node.is_inclusive_ancestor_of(&container) {
+            return Some((container, offset));
         }
-        if end_node == old_parent && (end_offset == old_index || end_offset == old_index + 1) {
-            end_node = new_parent;
-            end_offset += new_index;
-            end_offset -= old_index;
+        if old_parent.as_ref() == Some(&container) && (old_index..=old_index + 1).contains(&offset) {
+            return Some((node.GetParentNode()?, node.index() + (offset - old_index)));
         }
-
-        // Step 5. If a boundary point's node is old parent and its offset is greater than old index + 1,
-        // subtract one from its offset.
-        if start_node == old_parent && (start_offset > old_index + 1) {
-            start_offset -= 1;
-        }
-        if end_node == old_parent && (end_offset > old_index + 1) {
-            end_offset -= 1;
-        }
+        None
+    };
+    if let Some((container, offset)) = moved_point(start) {
+        active_range.set_start(&container, offset);
     }
-
-    active_range.set_start(&start_node, start_offset);
-    active_range.set_end(&end_node, end_offset);
+    if let Some((container, offset)) = moved_point(end) {
+        active_range.set_end(&container, offset);
+    }
 }
 
 /// <https://w3c.github.io/editing/docs/execCommand/#allowed-child>
@@ -476,7 +420,7 @@ pub(crate) fn split_the_parent<'a>(cx: &mut JSContext, node_list: &'a [&'a Node]
         return;
     }
     // Step 7. If the first child of original parent is not in node list:
-    if first_child_is_in_node_list {
+    if !first_child_is_in_node_list {
         // Step 7.1. Let cloned parent be the result of calling cloneNode(false) on original parent.
         let Ok(cloned_parent) = original_parent.CloneNode(cx, false) else {
             unreachable!("Must always be able to clone node");
@@ -926,8 +870,21 @@ impl HTMLBRElement {
         {
             return false;
         }
-        // TODO: Figure out what this actually makes it have no visual effect
-        !node.is_block_node()
+        // An empty formatting wrapper can carry a placeholder when its
+        // contents were deleted. Do not merge that wrapper into the next run.
+        if node.GetParentNode().is_some_and(|parent| {
+            parent.children_count() == 1 && parent.is_inline_node() && !parent.is_editing_host()
+        }) {
+            return true;
+        }
+        // A trailing break after inline content can be removed without
+        // changing the line count. A break starting a line occupies it, and
+        // a break before more inline content separates the two runs.
+        node.is_inline_node() &&
+            node.GetPreviousSibling().is_some_and(|previous| {
+                previous.is_inline_node() && !previous.is::<HTMLBRElement>()
+            }) &&
+            node.GetNextSibling().is_none_or(|next| next.is_block_node())
     }
 }
 
@@ -1272,18 +1229,15 @@ impl Node {
                 // Step 10.5. If command is "foreColor", and new value is fully opaque with
                 // red, green, and blue components in the range 0 to 255:
                 CommandName::ForeColor => {
-                    if let Ok(legacy_color) = parse_legacy_color(&new_value.str()) &&
-                        legacy_color.alpha() == Some(OPAQUE)
-                    {
+                    if let Some(color) = simple_font_color(&new_value.str()) {
                         // Step 10.5.1. Let new parent be the result of calling createElement("font") on the ownerDocument of node.
                         let new_font_element = document.create_element(cx, "font");
                         // Step 10.5.2. Set the color attribute of new parent to the result of applying the rules for
                         // serializing simple color values to new value (interpreted as a simple color).
-                        new_font_element.set_string_attribute(
-                            cx,
-                            &local_name!("color"),
-                            serialize_to_simple_color(legacy_color),
-                        );
+                        new_font_element
+                            .downcast::<HTMLFontElement>()
+                            .expect("Must always create a font")
+                            .SetColor(cx, color);
                         new_parent = Some(new_font_element);
                     }
                 },
@@ -1292,7 +1246,7 @@ impl Node {
                 // then set the face attribute of new parent to new value.
                 CommandName::FontName => {
                     let new_font_element = document.create_element(cx, "font");
-                    new_font_element.set_string_attribute(
+                    new_font_element.set_atomic_attribute(
                         cx,
                         &local_name!("face"),
                         new_value.clone(),
@@ -1904,6 +1858,17 @@ impl Node {
         if !self.is_editable_or_editing_host() {
             return;
         }
+        // A single interior ASCII space is already canonical in both collapsing
+        // and preserving styles. Avoid forcing layout to distinguish them.
+        if offset >= 2 && offset < self.len() && let Some(text) = self.downcast::<Text>() {
+            let data = text.upcast::<CharacterData>();
+            if data.code_unit_at(offset - 1) == Some(0x20) &&
+                !matches!(data.code_unit_at(offset - 2), Some(0x20 | 0xa0)) &&
+                !matches!(data.code_unit_at(offset), Some(0x20 | 0xa0))
+            {
+                return;
+            }
+        }
         // Step 2. Let start node equal node and let start offset equal offset.
         let mut start_node = DomRoot::from_ref(self);
         let mut start_offset = offset;
@@ -1931,6 +1896,7 @@ impl Node {
             {
                 start_offset = start_node.index();
                 start_node = parent;
+                continue;
             }
             // Step 3.3. Otherwise, if start node is a Text node and its parent's resolved
             // value for "white-space" is neither "pre" nor "pre-wrap" and start offset is not zero
@@ -1945,6 +1911,7 @@ impl Node {
                 })
             {
                 start_offset -= 1;
+                continue;
             }
             // Step 3.4. Otherwise, break from this loop.
             break;
@@ -1971,13 +1938,12 @@ impl Node {
             // and end node does not precede a line break
             // and end node's parent is in the same editing host,
             // set end offset to one plus end node's index, then set end node to its parent.
-            if end_offset == end_node.len() && !end_node.precedes_a_line_break(cx.no_gc()) {
-                if let Some(parent) = end_node.GetParentNode() &&
-                    parent.same_editing_host(&end_node)
-                {
-                    end_offset = 1 + end_node.index();
-                    end_node = parent;
-                }
+            if end_offset == end_node.len() && !end_node.precedes_a_line_break(cx.no_gc()) &&
+                let Some(parent) = end_node.GetParentNode() &&
+                parent.same_editing_host(&end_node)
+            {
+                end_offset = 1 + end_node.index();
+                end_node = parent;
                 continue;
             }
             // Step 7.3. Otherwise, if end node is a Text node and its parent's resolved value for "white-space"
@@ -1993,11 +1959,7 @@ impl Node {
                 // Step 7.3.1. If fix collapsed space is true, and collapse spaces is true,
                 // and the end offsetth code unit of end node's data is a space (0x0020):
                 // call deleteData(end offset, 1) on end node, then continue this loop from the beginning.
-                let has_space_at_offset = text
-                    .data()
-                    .chars()
-                    .nth(end_offset as usize)
-                    .is_some_and(|c| c == '\u{0020}');
+                let has_space_at_offset = text.upcast::<CharacterData>().code_unit_at(end_offset) == Some(0x20);
                 if fix_collapsed_space && collapse_spaces && has_space_at_offset {
                     if text
                         .upcast::<CharacterData>()
@@ -2010,11 +1972,7 @@ impl Node {
                 }
                 // Step 7.3.2. Set collapse spaces to true if the end offsetth code unit of
                 // end node's data is a space (0x0020), false otherwise.
-                collapse_spaces = text
-                    .data()
-                    .chars()
-                    .nth(end_offset as usize)
-                    .is_some_and(|c| c == '\u{0020}');
+                collapse_spaces = has_space_at_offset;
                 // Step 7.3.3. Add one to end offset.
                 end_offset += 1;
                 // Step 7.3.4. Add one to length.
@@ -2054,9 +2012,10 @@ impl Node {
                 // is neither "pre" nor "pre-wrap"
                 // and end offset is end node's length and the last code unit of end node's data
                 // is a space (0x0020) and end node precedes a line break:
-                if let Some(text) = end_node.downcast::<Text>() &&
+                if end_offset > 0 && end_offset == end_node.len() &&
+                    let Some(text) = end_node.downcast::<Text>() &&
                     text.has_whitespace_and_has_parent_with_whitespace_preserve(
-                        text.data().len() as u32,
+                        end_offset - 1,
                         &[&'\u{0020}'],
                     ) &&
                     end_node.precedes_a_line_break(cx.no_gc())
@@ -2113,8 +2072,8 @@ impl Node {
             // Step 10.3.1. Remove the first code unit from replacement whitespace, and let element be that code unit.
             if let Some(element) = replacement_whitespace_chars.next() {
                 // Step 10.3.2. If element is not the same as the start offsetth code unit of start node's data:
-                if start_node_as_text.data().chars().nth(start_offset as usize) != Some(element) {
-                    let character_data = start_node_as_text.upcast::<CharacterData>();
+                let character_data = start_node_as_text.upcast::<CharacterData>();
+                if character_data.code_unit_at(start_offset) != Some(element as u16) {
                     // Step 10.3.2.1. Call insertData(start offset, element) on start node.
                     if character_data
                         .InsertData(cx, start_offset, element.to_string().into())

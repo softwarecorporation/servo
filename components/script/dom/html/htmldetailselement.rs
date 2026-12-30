@@ -58,6 +58,7 @@ struct ShadowTree {
 pub(crate) struct HTMLDetailsElement {
     htmlelement: HTMLElement,
     toggle_counter: Cell<u32>,
+    pending_toggle_was_open: Cell<Option<bool>>,
 
     /// Represents the UA widget for the details element
     shadow_tree: DomRefCell<Option<ShadowTree>>,
@@ -137,6 +138,7 @@ impl HTMLDetailsElement {
         HTMLDetailsElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
             toggle_counter: Cell::new(0),
+            pending_toggle_was_open: Cell::new(None),
             shadow_tree: Default::default(),
         }
     }
@@ -160,6 +162,29 @@ impl HTMLDetailsElement {
 
     pub(crate) fn toggle(&self, cx: &mut JSContext) {
         self.SetOpen(cx, !self.Open());
+    }
+
+    /// The details portion of <https://html.spec.whatwg.org/multipage/#ancestor-revealing-algorithm>.
+    pub(crate) fn reveal_ancestors(cx: &mut JSContext, target: &Node) {
+        if !target.is_in_flat_tree() {
+            return;
+        }
+
+        // Only the second UA slot implements ::details-content. Snapshot the closed
+        // hosts inside out before changing open, which can close another group member.
+        let ancestors: Vec<_> = target
+            .inclusive_ancestors_in_flat_tree()
+            .filter(|node| node.implemented_pseudo_element() == Some(PseudoElement::DetailsContent))
+            .filter_map(|slot| slot.parent_in_flat_tree())
+            .filter_map(DomRoot::downcast::<HTMLDetailsElement>)
+            .filter(|details| !details.Open())
+            .collect();
+        for details in ancestors {
+            if !details.upcast::<Node>().is_connected() || details.Open() {
+                return;
+            }
+            details.SetOpen(cx, true);
+        }
     }
 
     fn shadow_tree(&self, cx: &mut JSContext) -> Ref<'_, ShadowTree> {
@@ -248,17 +273,14 @@ impl HTMLDetailsElement {
 
     fn update_shadow_tree_contents(&self, cx: &mut JSContext) {
         let shadow_tree = self.shadow_tree(cx);
-
-        if let Some(summary) = self.find_corresponding_summary_element() {
-            shadow_tree
-                .summary
-                .Assign(cx, vec![ElementOrText::Element(DomRoot::upcast(summary))]);
-        }
+        let summary = self
+            .find_corresponding_summary_element()
+            .map(DomRoot::upcast::<Element>);
 
         let mut slottable_children = vec![];
         for child in self.upcast::<Node>().children() {
             if let Some(element) = child.downcast::<Element>() {
-                if element.local_name() == &local_name!("summary") {
+                if summary.as_deref() == Some(element) {
                     continue;
                 }
 
@@ -269,6 +291,10 @@ impl HTMLDetailsElement {
                 slottable_children.push(ElementOrText::Text(DomRoot::from_ref(text)));
             }
         }
+        shadow_tree.summary.Assign(
+            cx,
+            summary.into_iter().map(ElementOrText::Element).collect(),
+        );
         shadow_tree.details_content.Assign(cx, slottable_children);
     }
 
@@ -447,15 +473,18 @@ impl VirtualMethods for HTMLDetailsElement {
         }
         // Step 3. If localName is open, then:
         else if attr.local_name() == &local_name!("open") {
+            let open = match mutation {
+                AttributeMutation::Set(Some(_), _) => return,
+                AttributeMutation::Set(None, _) => true,
+                AttributeMutation::Removed => false,
+            };
             self.update_shadow_tree_styles(cx);
 
             let counter = self.toggle_counter.get().wrapping_add(1);
             self.toggle_counter.set(counter);
-            let (old_state, new_state) = if self.Open() {
-                ("closed", "open")
-            } else {
-                ("open", "closed")
-            };
+            if self.pending_toggle_was_open.get().is_none() {
+                self.pending_toggle_was_open.set(Some(!open));
+            }
 
             let this = Trusted::new(self);
             self.owner_global()
@@ -464,6 +493,9 @@ impl VirtualMethods for HTMLDetailsElement {
                 .queue(task!(details_notification_task_steps: move |cx| {
                     let this = this.root();
                     if counter == this.toggle_counter.get() {
+                        let was_open = this.pending_toggle_was_open.take().unwrap();
+                        let old_state = if was_open { "open" } else { "closed" };
+                        let new_state = if open { "open" } else { "closed" };
                         let event = ToggleEvent::new(
                             cx,
                             this.global().as_window(),
@@ -482,11 +514,7 @@ impl VirtualMethods for HTMLDetailsElement {
 
             // Step 3.2. If oldValue is null and value is not null, then ensure details exclusivity
             // by closing other elements if needed given element.
-            let was_previously_closed = match mutation {
-                AttributeMutation::Set(old, _) => old.is_none(),
-                AttributeMutation::Removed => false,
-            };
-            if was_previously_closed && self.Open() {
+            if open {
                 self.ensure_details_exclusivity(
                     cx,
                     ExclusivityConflictResolution::CloseExistingOpenElement,
@@ -500,7 +528,13 @@ impl VirtualMethods for HTMLDetailsElement {
     fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
         self.super_type().unwrap().children_changed(cx, mutation);
 
-        self.update_shadow_tree_contents(cx);
+        // A text change does not change which children go into which slot.
+        if !matches!(
+            mutation,
+            ChildrenMutation::ChangeText | ChildrenMutation::UnchangedText
+        ) {
+            self.update_shadow_tree_contents(cx);
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-details-element:html-element-insertion-steps>

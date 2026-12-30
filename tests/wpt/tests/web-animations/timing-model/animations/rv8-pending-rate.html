@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Pending playback rate changes keep advancing after ready</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/web-animations/testcommon.js"></script>
+<body><script>
+for (const rate of [-1, 4]) {
+  promise_test(async t => {
+    const a = createDiv(t).animate(null, 100000);
+    await a.ready;
+    a.currentTime = 40000;
+    if (rate === -1) a.reverse();
+    else a.updatePlaybackRate(rate);
+    await a.ready;
+    assert_equals(a.playbackRate, rate);
+    const local = a.currentTime;
+    const clock = a.timeline.currentTime;
+    await waitForAnimationFrames(2);
+    const delta = a.timeline.currentTime - clock;
+    assert_greater_than(delta, 0);
+    const elapsed = (a.currentTime - local) / rate;
+    assert_greater_than(elapsed, 0, 'Playback advances in the requested direction');
+    // The timeline and animation clocks can be rounded independently.
+    assert_approx_equals(elapsed, delta, 1, 'Playback advances at the requested rate');
+  }, `Playback advances at ${rate}x after the pending change settles`);
+}
+</script>

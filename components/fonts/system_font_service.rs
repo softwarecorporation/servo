@@ -345,7 +345,19 @@ impl SystemFontService {
                 }
 
                 // Otherwise ask the platform for the default family for the generic font.
-                default_system_generic_font_family(*generic)
+                let family = default_system_generic_font_family(*generic);
+                // Some macOS installations omit Times from CoreText's family list.
+                // Keep generic serif text in a serif face before glyph fallback.
+                #[cfg(target_os = "macos")]
+                if matches!(generic, GenericFontFamily::None | GenericFontFamily::Serif) &&
+                    !self.local_families.families.contains_key(&family)
+                {
+                    let alternate = LowercaseFontFamilyName::from("Times New Roman");
+                    if self.local_families.families.contains_key(&alternate) {
+                        return alternate;
+                    }
+                }
+                family
             })
             .clone()
     }

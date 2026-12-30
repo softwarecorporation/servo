@@ -264,6 +264,7 @@ impl MessageEventMethods<crate::DomTypeHolder> for MessageEvent {
             init.lastEventId.clone(),
             init.ports.clone(),
         );
+        ev.upcast::<Event>().set_composed(init.parent.composed);
         Ok(ev)
     }
 

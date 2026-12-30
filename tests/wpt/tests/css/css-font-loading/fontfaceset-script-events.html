@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Font loading events preserve batch membership and face identity</title>
+<link rel="help" href="https://drafts.csswg.org/css-font-loading/#events">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+test(() => {
+  const face = new FontFace("Snapshot", "url(/fonts/Ahem.ttf)");
+  const faces = [face, face];
+  const event = new FontFaceSetLoadEvent("loadingdone", {fontfaces: faces});
+  faces.length = 0;
+  assert_equals(event.fontfaces, event.fontfaces);
+  assert_true(Object.isFrozen(event.fontfaces));
+  assert_array_equals(event.fontfaces, [face, face]);
+  assert_false(event.isTrusted);
+}, "The constructor takes a frozen snapshot, preserving duplicates");
+
+promise_test(async t => {
+  const set = document.fonts;
+  await set.ready;
+  const good = new FontFace("Good", "url(/fonts/Ahem.ttf?events)");
+  const bad = new FontFace("Bad", "url(/fonts/missing-event-font.ttf)");
+  set.add(good);
+  set.add(bad);
+  t.add_cleanup(() => {
+    set.onloading = set.onloadingdone = set.onloadingerror = null;
+    set.delete(good);
+    set.delete(bad);
+  });
+  const events = [];
+  const finished = new Promise(resolve => {
+    set.onloading = e => events.push(e);
+    // A previous batch's done task can still be queued after ready resolves.
+    set.onloadingdone = e => { if (events.length) events.push(e); };
+    set.onloadingerror = e => { events.push(e); resolve(); };
+  });
+  const oldReady = set.ready;
+  await Promise.all([good.load(), promise_rejects_dom(t, "NetworkError", bad.load())]);
+  assert_not_equals(oldReady, set.ready);
+  await Promise.all([set.ready, finished]);
+  assert_array_equals(events.map(e => e.type), ["loading", "loadingdone", "loadingerror"]);
+  for (const e of events) {
+    assert_true(e instanceof FontFaceSetLoadEvent);
+    assert_true(e.isTrusted);
+    assert_equals(e.target, set);
+  }
+  assert_array_equals(events[0].fontfaces, []);
+  assert_array_equals(events[1].fontfaces, [good]);
+  assert_array_equals(events[2].fontfaces, [bad]);
+}, "Overlapping loads share a batch and report successful and failed faces separately");
+</script>

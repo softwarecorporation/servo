@@ -244,8 +244,9 @@ impl BlockLevelBox {
             return false;
         }
 
-        let available_inline_size =
-            containing_block.size.inline - pbm.padding_border_sums.inline - margin.inline_sum();
+        let available_inline_size = Au::zero().max(
+            containing_block.size.inline - pbm.padding_border_sums.inline - margin.inline_sum(),
+        );
         let available_block_size = containing_block.size.block.to_definite().map(|block_size| {
             Au::zero().max(block_size - pbm.padding_border_sums.block - margin.block_sum())
         });
@@ -764,7 +765,7 @@ fn layout_block_level_children(
             &mut placement_state,
             ignore_block_margins_for_stretch,
         ),
-        None => layout_block_level_children_in_parallel(
+        None => layout_independent_block_level_children(
             layout_context,
             positioning_context,
             child_boxes,
@@ -793,7 +794,7 @@ fn layout_block_level_children(
     }
 }
 
-fn layout_block_level_children_in_parallel(
+fn layout_independent_block_level_children(
     layout_context: &LayoutContext,
     positioning_context: &mut PositioningContext,
     child_boxes: &[ArcRefCell<BlockLevelBox>],
@@ -803,22 +804,31 @@ fn layout_block_level_children_in_parallel(
     let mut layout_results: Vec<(Fragment, PositioningContext)> =
         Vec::with_capacity(child_boxes.len());
 
-    child_boxes
-        .par_iter()
-        .map(|child_box| {
-            let mut child_positioning_context = PositioningContext::default();
-            let fragment = child_box.borrow().layout(
-                layout_context,
-                &mut child_positioning_context,
-                placement_state.containing_block,
-                /* sequential_layout_state = */ None,
-                /* collapsible_with_parent_start_margin = */ None,
-                ignore_block_margins_for_stretch,
-                false, /* has_inline_parent */
-            );
-            (fragment, child_positioning_context)
-        })
-        .collect_into_vec(&mut layout_results);
+    let layout_child = |child_box: &ArcRefCell<BlockLevelBox>| {
+        let mut child_positioning_context = PositioningContext::default();
+        let fragment = child_box.borrow().layout(
+            layout_context,
+            &mut child_positioning_context,
+            placement_state.containing_block,
+            /* sequential_layout_state = */ None,
+            /* collapsible_with_parent_start_margin = */ None,
+            ignore_block_margins_for_stretch,
+            false, /* has_inline_parent */
+        );
+        (fragment, child_positioning_context)
+    };
+
+    // Avoid nesting Rayon jobs down narrow trees. The children still have
+    // independent positioning contexts and must be placed in document order.
+    if layout_context.should_parallelize(child_boxes.len()) &&
+        layout_context.should_parallelize_layout(child_boxes.iter().map(|b| b.borrow().subtree_size()))
+    {
+        child_boxes.par_iter().map(layout_child).collect_into_vec(&mut layout_results);
+    } else {
+        for child in child_boxes {
+            layout_results.push(layout_child(child));
+        }
+    }
 
     layout_results
         .into_iter()
@@ -1326,8 +1336,12 @@ impl IndependentFormattingContext {
             loop {
                 // First try to place the block using the minimum size as the object size.
                 placement_rect = placement.place();
+
+                // PlacementAmongFloats should guarantee that the inline size of the placement rect
+                // is big enough, but that may fail when dealing with huge sizes that need to be
+                // saturated to MAX_AU. So floor by zero, see #49235.
                 let available_inline_size =
-                    placement_rect.size.inline - pbm.padding_border_sums.inline;
+                    Au::zero().max(placement_rect.size.inline - pbm.padding_border_sums.inline);
                 let proposed_inline_size = compute_inline_size(&mut cache, available_inline_size);
 
                 // Now lay out the block using the inline size we calculated from the placement.
@@ -1951,9 +1965,9 @@ impl<'container> PlacementState<'container> {
                 let BlockLevelLayoutInfo {
                     clearance,
                     block_margins_collapsed_with_children: fragment_block_margins,
-                } = *fragment
+                } = fragment
                     .block_level_layout_info
-                    .clone()
+                    .as_deref()
                     .expect("A block-level fragment should have a BlockLevelLayoutInfo.");
                 let mut fragment_block_size = fragment
                     .border_rect()
@@ -1967,7 +1981,7 @@ impl<'container> PlacementState<'container> {
                 // > its margins collapse with the adjoining margins of following siblings but that
                 // > resulting margin does not collapse with the bottom margin of the parent block.
                 if let Some(clearance) = clearance {
-                    fragment_block_size += clearance;
+                    fragment_block_size += *clearance;
                     // Margins can't be adjoining if they are separated by clearance.
                     // Setting `next_in_flow_margin_collapses_with_parent_start_margin` to false
                     // prevents collapsing with the start margin of the parent, and will set

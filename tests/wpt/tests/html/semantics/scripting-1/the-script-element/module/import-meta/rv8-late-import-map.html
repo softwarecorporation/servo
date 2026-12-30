@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Late import maps only discard rules that could change an earlier resolution</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/webappapis.html#merge-existing-and-new-import-maps">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script type="importmap">
+{"imports": {"foo/bar": "./original"}}
+</script>
+<script type="module">
+const resolve = import.meta.resolve;
+const url = path => new URL(path, import.meta.url).href;
+const file = resolve('./pkg/long');
+const bare = resolve('foo/bar');
+
+const map = document.createElement('script');
+map.type = 'importmap';
+map.textContent = JSON.stringify({ imports: {
+  './pkg/l': './short',
+  './pkg/': './other/',
+  './pkg/long': './replacement',
+  './control': './added',
+  'foo': './foo',
+  'foo/': './new/'
+} });
+document.head.append(map);
+
+test(() => assert_equals(resolve('./control'), url('./added')),
+     'The later import map applies to unrelated names');
+test(() => assert_equals(resolve('./pkg/long'), file),
+     'A rule cannot remap an already resolved URL');
+test(() => assert_equals(resolve('./pkg/x'), url('./pkg/x')),
+     'A package rule matching an already resolved URL is dropped');
+test(() => assert_equals(resolve('./pkg/l'), url('./short')),
+     'A shorter URL key without a trailing slash is independent');
+test(() => assert_equals(resolve('foo'), url('./foo')),
+     'A shorter bare key without a trailing slash is independent');
+test(() => {
+  assert_equals(resolve('foo/bar'), bare);
+  assert_throws_js(TypeError, () => resolve('foo/x'));
+}, 'A package rule matching an already resolved bare specifier is dropped');
+</script>

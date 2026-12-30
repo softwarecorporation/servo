@@ -18,6 +18,12 @@ pub(crate) struct HTMLDocument {
     document: Document,
 }
 
+impl HTMLDocument {
+    pub(crate) fn from_document(document: Document) -> Self {
+        Self { document }
+    }
+}
+
 impl HTMLDocumentMethods<crate::DomTypeHolder> for HTMLDocument {
     /// <https://html.spec.whatwg.org/multipage/#dom-document-location>
     fn GetLocation(&self, cx: &mut JSContext) -> Option<DomRoot<Location>> {

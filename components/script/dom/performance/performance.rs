@@ -25,7 +25,6 @@ use super::performancemeasure::PerformanceMeasure;
 use super::performancenavigation::PerformanceNavigation;
 use super::performancenavigationtiming::PerformanceNavigationTiming;
 use super::performanceobserver::PerformanceObserver as DOMPerformanceObserver;
-use crate::dom::PERFORMANCE_TIMING_ATTRIBUTES;
 use crate::dom::bindings::codegen::Bindings::PerformanceBinding::{
     DOMHighResTimeStamp, PerformanceEntryList as DOMPerformanceEntryList, PerformanceMethods,
 };
@@ -67,7 +66,7 @@ impl PerformanceEntryList {
             .entries
             .iter()
             .filter(|e| {
-                name.as_ref().is_none_or(|name_| *e.name() == *name_) &&
+                name.as_ref().is_none_or(|name| e.has_name(name)) &&
                     entry_type
                         .as_ref()
                         .is_none_or(|type_| e.entry_type() == *type_)
@@ -92,19 +91,19 @@ impl PerformanceEntryList {
         entry_type: EntryType,
     ) {
         self.entries.retain(|e| {
-            e.entry_type() != entry_type || name.as_ref().is_some_and(|name_| e.name() != name_)
+            e.entry_type() != entry_type || name.as_ref().is_some_and(|name| !e.has_name(name))
         });
     }
 
     fn get_last_entry_start_time_with_name_and_type(
         &self,
-        name: DOMString,
+        name: &DOMString,
         entry_type: EntryType,
     ) -> Option<CrossProcessInstant> {
         self.entries
             .iter()
             .rev()
-            .find(|e| e.entry_type() == entry_type && *e.name() == name)
+            .find(|e| e.entry_type() == entry_type && e.has_name(name))
             .and_then(|entry| entry.start_time())
     }
 }
@@ -500,8 +499,8 @@ impl Performance {
                 // Step 1. If mark is a DOMString and it has the same name as a read only attribute in the
                 // PerformanceTiming interface, let end time be the value returned by running the convert
                 // a name to a timestamp algorithm with name set to the value of mark.
-                if PERFORMANCE_TIMING_ATTRIBUTES.contains(&&*name.str()) {
-                    self.convert_a_name_to_a_timestamp(&name.str())
+                if let Some(attribute) = PerformanceMark::timing_attribute(name) {
+                    self.convert_a_name_to_a_timestamp(attribute)
                 }
                 // Step 2. Otherwise, if mark is a DOMString, let end time be the value of the startTime
                 // attribute from the most recent occurrence of a PerformanceMark object in the performance entry
@@ -509,10 +508,10 @@ impl Performance {
                 else {
                     self.buffer
                         .borrow()
-                        .get_last_entry_start_time_with_name_and_type(name.clone(), EntryType::Mark)
-                        .ok_or(Error::Syntax(Some(format!(
-                            "No PerformanceMark named {name} exists"
-                        ))))
+                        .get_last_entry_start_time_with_name_and_type(name, EntryType::Mark)
+                        .ok_or_else(|| {
+                            Error::Syntax(Some(format!("No PerformanceMark named {name} exists")))
+                        })
                 }
             },
             // Step 3. Otherwise, if mark is a DOMHighResTimeStamp:

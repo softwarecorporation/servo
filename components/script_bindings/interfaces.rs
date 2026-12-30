@@ -50,6 +50,15 @@ pub trait DomHelpers<D: DomTypes> {
 
     fn interface_map() -> &'static phf::Map<&'static [u8], Interface>;
 
+    // The numeric subset on Window must not enable worklet APIs or vice versa.
+    fn css_style_value_enabled(_: &mut JSContext, global: HandleObject) -> bool {
+        if crate::interface::is_exposed_in(global, crate::codegen::Globals::Globals::WINDOW) {
+            servo_config::pref!(dom_web_animations_enabled)
+        } else {
+            servo_config::pref!(dom_worklet_enabled)
+        }
+    }
+
     fn push_new_element_queue();
     fn pop_current_element_queue(cx: &mut JSContext);
 

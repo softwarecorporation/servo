@@ -195,10 +195,8 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
         let rect = kurbo::Rect::from_origin_size(destination, source.size.cast());
         self.ctx.set_transform(kurbo::Affine::IDENTITY);
         self.ignore_clips(|self_| {
-            // Clipped blending does not work correctly:
-            // https://github.com/linebender/vello/issues/1119
-            // self_.push_layer(Some(rect.to_path(0.1)), Some(peniko::Compose::Copy.into()), None, None);
-
+            let previous = self_.ctx.blend_mode();
+            self_.ctx.set_blend_mode(peniko::Compose::Copy.into());
             self_.ctx.set_paint(vello_cpu::Image {
                 image: vello_cpu::ImageSource::Pixmap(surface),
                 sampler: peniko::ImageSampler {
@@ -208,9 +206,12 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
                     alpha: 1.0,
                 },
             });
+            self_
+                .ctx
+                .set_paint_transform(kurbo::Affine::translate(destination.to_vec2()));
             self_.ctx.fill_rect(&rect);
-
-            // self_.ctx.pop_layer();
+            self_.ctx.reset_paint_transform();
+            self_.ctx.set_blend_mode(previous);
         });
     }
 

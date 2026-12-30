@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::iter::FromIterator;
 use std::sync::Arc as StdArc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 use async_recursion::async_recursion;
@@ -63,7 +64,7 @@ use profile_traits::trace_span;
 use rustc_hash::FxHashMap;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::GenericSharedMemory;
-use servo_base::id::{BrowsingContextId, HistoryStateId, PipelineId};
+use servo_base::id::HistoryStateId;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::mpsc::{
     Receiver as TokioReceiver, Sender as TokioSender, UnboundedReceiver, UnboundedSender, channel,
@@ -80,9 +81,7 @@ use crate::connector::{
 use crate::cookie::ServoCookie;
 use crate::cookie_storage::CookieStorage;
 use crate::decoder::Decoder;
-use crate::devtools::{
-    prepare_devtools_request, send_request_to_devtools, send_response_values_to_devtools,
-};
+use crate::devtools::{DevtoolsTarget, prepare_devtools_request, send_request_to_devtools};
 use crate::embedder::NetToEmbedderMsg;
 use crate::fetch::cors_cache::CorsCache;
 use crate::fetch::fetch_params::FetchParams;
@@ -90,8 +89,8 @@ use crate::fetch::headers::{SecFetchDest, SecFetchMode, SecFetchSite, SecFetchUs
 use crate::fetch::methods::{Data, DoneChannel, FetchContext, Target, main_fetch};
 use crate::hsts::HstsList;
 use crate::http_cache::{
-    CacheKey, CachedResourcesOrGuard, HttpCache, construct_response, invalidate_cached_resources,
-    refresh,
+    CacheKey, CachedResourcesOrGuard, HttpCache, Revalidation, construct_response,
+    invalidate_cached_resources, refresh,
 };
 use crate::resource_thread::{AuthCache, AuthCacheEntry};
 use crate::websocket_loader::start_websocket;
@@ -509,17 +508,15 @@ async fn obtain_response(
     request_headers: &mut HeaderMap,
     body_sender: Option<StdArc<Mutex<Option<IpcSender<BodyChunkRequest>>>>>,
     source_is_null: bool,
-    pipeline_id: &Option<PipelineId>,
-    request_id: Option<&str>,
+    devtools: Option<&DevtoolsTarget>,
     destination: Destination,
     is_xhr: bool,
     context: &FetchContext,
     fetch_terminated: UnboundedSender<bool>,
-    browsing_context_id: Option<BrowsingContextId>,
 ) -> Result<(HyperResponse<Decoder>, Option<ChromeToDevtoolsControlMsg>), NetworkError> {
     let mut headers = request_headers.clone();
 
-    let devtools_bytes = StdArc::new(Mutex::new(vec![]));
+    let capture = devtools.map(|target| (target, StdArc::new(Mutex::new(vec![]))));
 
     // https://url.spec.whatwg.org/#percent-encoded-bytes
     let encoded_url = utf8_percent_encode(url.as_str(), FRAGMENT).to_string();
@@ -544,7 +541,7 @@ async fn obtain_response(
         };
 
         obtain_response_setup_router_callback(
-            devtools_bytes.clone(),
+            capture.as_ref().map(|(_, bytes)| bytes.clone()),
             chunk_requester,
             sink,
             fetch_terminated,
@@ -606,22 +603,18 @@ async fn obtain_response(
         Ok(request) => request,
         Err(error) => return Err(NetworkError::HttpError(error.to_string())),
     };
-    *request.headers_mut() = headers.clone();
+    let capture = capture.map(|(target, bytes)| (target, bytes, headers.clone()));
+    *request.headers_mut() = headers;
 
     let connect_end = CrossProcessInstant::now();
     context
         .timing
         .set_attribute(ResourceAttribute::ConnectEnd(connect_end));
 
-    let request_id = request_id.map(|v| v.to_owned());
-    let pipeline_id = *pipeline_id;
-    let closure_url = url.clone();
-    let method = method.clone();
     let send_start = CrossProcessInstant::now();
 
     let host = request.uri().host().unwrap_or("").to_owned();
     let override_manager = context.state.override_manager.clone();
-    let headers = headers.clone();
     let is_secure_scheme = url.is_secure_scheme();
 
     // Generally, we use a persistent connection, so we will also set other PerformanceResourceTiming
@@ -638,38 +631,22 @@ async fn obtain_response(
 
             // TODO(#21271) response_start: immediately after receiving first byte of response
 
-            let msg = if let Some(request_id) = request_id {
-                if let Some(pipeline_id) = pipeline_id {
-                    if let Some(browsing_context_id) = browsing_context_id {
-                        Some(prepare_devtools_request(
-                            request_id,
-                            closure_url,
-                            method.clone(),
-                            headers,
-                            Some(devtools_bytes.lock().clone()),
-                            pipeline_id,
-                            (connect_end - connect_start).unsigned_abs(),
-                            (send_end - send_start).unsigned_abs(),
-                            destination,
-                            is_xhr,
-                            browsing_context_id,
-                        ))
-                    } else {
-                        debug!("Not notifying devtools (no browsing_context_id)");
-                        None
-                    }
-                    // TODO: ^This is not right, connect_start is taken before contructing the
-                    // request and connect_end at the end of it. send_start is takend before the
-                    // connection too. I'm not sure it's currently possible to get the time at the
-                    // point between the connection and the start of a request.
-                } else {
-                    debug!("Not notifying devtools (no pipeline_id)");
-                    None
-                }
-            } else {
-                debug!("Not notifying devtools (no request_id)");
-                None
-            };
+            let msg = capture.map(|(target, bytes, headers)| {
+                // TODO: These timestamps include request construction and waiting for a response.
+                prepare_devtools_request(
+                    target.request_id.0.to_string(),
+                    url.clone(),
+                    method.clone(),
+                    headers,
+                    Some(bytes.lock().clone()),
+                    target.pipeline_id,
+                    (connect_end - connect_start).unsigned_abs(),
+                    (send_end - send_start).unsigned_abs(),
+                    destination,
+                    is_xhr,
+                    target.browsing_context_id,
+                )
+            });
 
             future::ready(Ok((
                 Decoder::detect(res.map(|r| r.boxed()), is_secure_scheme),
@@ -697,7 +674,7 @@ async fn obtain_response(
 
 /// Setup the callback mechanism to forward chunks from the request received to the `chunk_requester`.
 fn obtain_response_setup_router_callback(
-    devtools_bytes: StdArc<Mutex<Vec<u8>>>,
+    devtools_bytes: Option<StdArc<Mutex<Vec<u8>>>>,
     chunk_requester: StdArc<Mutex<Option<IpcSender<BodyChunkRequest>>>>,
     sink: BodySink,
     fetch_terminated: UnboundedSender<bool>,
@@ -767,7 +744,9 @@ fn obtain_response_setup_router_callback(
                 },
             };
 
-            devtools_bytes.lock().extend_from_slice(&bytes);
+            if let Some(buffer) = &devtools_bytes {
+                buffer.lock().extend_from_slice(&bytes);
+            }
 
             // Step 5.1.2.2, transmit chunk over the network,
             // currently implemented by sending the bytes to the fetch worker.
@@ -1246,7 +1225,7 @@ async fn http_network_or_cache_fetch(
     let mut response: Option<Response> = None;
 
     // Step 7. Let the revalidatingFlag be unset.
-    let mut revalidating_flag = false;
+    let mut revalidation = None;
 
     // TODO(#33616): Step 8. Run these steps, but abort when fetchParams is canceled:
     // Step 8.1. If request’s traversable for user prompts is "no-traversable"
@@ -1466,7 +1445,7 @@ async fn http_network_or_cache_fetch(
             context,
             http_request,
             done_chan,
-            &mut revalidating_flag,
+            &mut revalidation,
             &mut response,
         )
         .await;
@@ -1510,13 +1489,20 @@ async fn http_network_or_cache_fetch(
             }
 
             // Step 10.4 If the revalidatingFlag is set and forwardResponse’s status is 304, then:
-            if revalidating_flag && forward_response.status == StatusCode::NOT_MODIFIED {
+            if let Some(selected) = revalidation &&
+                forward_response.status == StatusCode::NOT_MODIFIED
+            {
                 // Ensure done_chan is None,
                 // since the network response will be replaced by the revalidated stored one.
                 *done_chan = None;
-                if let Some(guard) = cache_guard.try_as_mut() {
-                    response = refresh(http_request, forward_response.clone(), done_chan, guard);
-                }
+                let Some(resource) = cache_guard
+                    .try_as_mut()
+                    .and_then(|guard| selected.find(guard))
+                else {
+                    // The entry was evicted or aborted while the cache lock was released.
+                    return Response::network_error(NetworkError::CacheError);
+                };
+                response = refresh(http_request, forward_response.clone(), done_chan, resource);
 
                 if let Some(response) = &mut response {
                     response.cache_state = CacheState::Validated;
@@ -1708,7 +1694,7 @@ async fn block_for_cache_ready<'a>(
     context: &'a FetchContext,
     http_request: &mut Request,
     done_chan: &mut DoneChannel,
-    revalidating_flag: &mut bool,
+    revalidation: &mut Option<Revalidation>,
     response: &mut Option<Response>,
 ) -> CachedResourcesOrGuard<'a> {
     let entry_key = CacheKey::new(http_request);
@@ -1727,33 +1713,32 @@ async fn block_for_cache_ready<'a>(
             let stored_response = construct_response(http_request, done_chan, cached_resources);
             // Step 8.25.2 If storedResponse is non-null, then:
             if let Some(response_from_cache) = stored_response {
-                let response_headers = response_from_cache.response.headers.clone();
                 // Substep 1, 2, 3, 4
-                let (cached_response, needs_revalidation) =
+                let (cached_response, selected) =
                     match (http_request.cache_mode, &http_request.mode) {
-                        (CacheMode::ForceCache, _) => (Some(response_from_cache.response), false),
+                        (CacheMode::ForceCache, _) => (Some(response_from_cache.response), None),
                         (CacheMode::OnlyIfCached, &RequestMode::SameOrigin) => {
-                            (Some(response_from_cache.response), false)
+                            (Some(response_from_cache.response), None)
                         },
                         (CacheMode::OnlyIfCached, _) |
                         (CacheMode::NoStore, _) |
-                        (CacheMode::Reload, _) => (None, false),
+                        (CacheMode::Reload, _) => (None, None),
                         (_, _) => (
                             Some(response_from_cache.response),
-                            response_from_cache.needs_validation,
+                            response_from_cache.revalidation,
                         ),
                     };
 
-                if needs_revalidation {
-                    *revalidating_flag = true;
+                if let (Some(cached), Some(selected)) = (&cached_response, selected) {
+                    *revalidation = Some(selected);
                     // Substep 5
-                    if let Some(http_date) = response_headers.typed_get::<LastModified>() {
+                    if let Some(http_date) = cached.headers.typed_get::<LastModified>() {
                         let http_date: SystemTime = http_date.into();
                         http_request
                             .headers
                             .typed_insert(IfModifiedSince::from(http_date));
                     }
-                    if let Some(entity_tag) = response_headers.get(header::ETAG) {
+                    if let Some(entity_tag) = cached.headers.get(header::ETAG) {
                         http_request
                             .headers
                             .insert(header::IF_NONE_MATCH, entity_tag.clone());
@@ -1797,7 +1782,10 @@ async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut 
             }
         }
     }
-    // Set done_chan back to None, it's cache-related usefulness ends here.
+    // Failure can also race the cache lookup before it registers a waiter.
+    if let Some(cached) = response && cached.aborted.load(Ordering::Acquire) {
+        *cached = Response::network_error(NetworkError::LoadCancelled);
+    }
     *done_chan = None;
 }
 
@@ -1983,7 +1971,6 @@ async fn http_network_fetch(
 
     // Step 5
     let url = request.current_url();
-    let request_id = request.id.0.to_string();
     if log_enabled!(log::Level::Info) {
         info!("{:?} request for {}", request.method, url);
         for header in request.headers.iter() {
@@ -2009,7 +1996,7 @@ async fn http_network_fetch(
         let _ = fetch_terminated_sender.send(false);
     }
 
-    let browsing_context_id = request.target_webview_id.map(Into::into);
+    let devtools = DevtoolsTarget::new(request, context);
 
     let (res, msg) = match &request.mode {
         RequestMode::WebSocket {
@@ -2070,13 +2057,11 @@ async fn http_network_fetch(
                     .body
                     .as_ref()
                     .is_some_and(|body| body.source_is_null()),
-                &request.pipeline_id,
-                Some(&request_id),
+                devtools.as_ref(),
                 request.destination,
                 is_xhr,
                 context,
                 fetch_terminated_sender,
-                browsing_context_id,
             );
 
             // This will only get the headers, the body is read later
@@ -2168,7 +2153,6 @@ async fn http_network_fetch(
     let (done_sender, done_receiver) = unbounded_channel();
     *done_chan = Some((done_sender.clone(), done_receiver));
 
-    let devtools_sender = context.devtools_chan.clone();
     let cancellation_listener = context.cancellation_listener.clone();
     if cancellation_listener.cancelled() {
         return Response::network_error(NetworkError::LoadCancelled);
@@ -2177,34 +2161,31 @@ async fn http_network_fetch(
     *res_body.lock() = ResponseBody::Receiving(vec![]);
     let res_body2 = res_body.clone();
 
-    if let Some(ref sender) = devtools_sender &&
-        let Some(m) = msg
-    {
-        send_request_to_devtools(m, sender);
+    if let (Some(target), Some(m)) = (&devtools, msg) {
+        send_request_to_devtools(m, &target.sender);
     }
 
     let done_sender2 = done_sender.clone();
     let done_sender3 = done_sender.clone();
     let timing_ptr2 = context.timing.clone();
     let timing_ptr3 = context.timing.clone();
-    let devtools_request = request.clone();
-    let url1 = devtools_request.url();
-    let url2 = url1.clone();
+    let url1 = request.url();
+    let aborted = response.aborted.clone();
 
-    let status = response.status.clone();
-    let headers = response.headers.clone();
-    let devtools_chan = context.devtools_chan.clone();
+    let devtools =
+        devtools.map(|target| (target, response.status.clone(), response.headers.clone()));
 
     spawn_task(
         res.into_body()
+            .map_err(|error| {
+                Data::Error(match error.kind() {
+                    std::io::ErrorKind::InvalidData => NetworkError::DecompressionError,
+                    _ => NetworkError::HttpError(error.to_string()),
+                })
+            })
             .try_fold(res_body, move |res_body, chunk| {
                 if cancellation_listener.cancelled() {
-                    *res_body.lock() = ResponseBody::Done(vec![]);
-                    let _ = done_sender.send(Data::Cancelled);
-                    return future::ready(Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "Fetch aborted",
-                    )));
+                    return future::ready(Err(Data::Cancelled));
                 }
                 if let ResponseBody::Receiving(ref mut body) = *res_body.lock() {
                     let bytes = chunk;
@@ -2220,37 +2201,26 @@ async fn http_network_fetch(
                     ResponseBody::Receiving(ref mut body) => std::mem::take(body),
                     _ => vec![],
                 };
-                let devtools_response_body = completed_body.clone();
+                let devtools_response_body = devtools.as_ref().map(|_| completed_body.clone());
                 *body = ResponseBody::Done(completed_body);
-                send_response_values_to_devtools(
-                    Some(headers),
-                    status,
-                    Some(devtools_response_body),
-                    CacheState::None,
-                    &devtools_request,
-                    devtools_chan,
-                );
+                if let Some((target, status, headers)) = devtools {
+                    target.send_response(
+                        Some(headers),
+                        status,
+                        devtools_response_body,
+                        CacheState::None,
+                    );
+                }
                 timing_ptr2.set_attribute(ResourceAttribute::ResponseEnd);
                 let _ = done_sender2.send(Data::Done);
                 future::ready(Ok(()))
             })
-            .map_err(move |error| {
-                if let std::io::ErrorKind::InvalidData = error.kind() {
-                    debug!("Content decompression error for {:?}", url2);
-                    let _ = done_sender3.send(Data::Error(NetworkError::DecompressionError));
-                    let mut body = res_body2.lock();
-
-                    *body = ResponseBody::Done(vec![]);
-                }
-                debug!("finished response for {:?}", url2);
-                let mut body = res_body2.lock();
-                let completed_body = match *body {
-                    ResponseBody::Receiving(ref mut body) => std::mem::take(body),
-                    _ => vec![],
-                };
-                *body = ResponseBody::Done(completed_body);
+            .map_err(move |terminal| {
+                // The cache shares both fields. Invalidate before exposing an empty body.
+                aborted.store(true, Ordering::Release);
+                *res_body2.lock() = ResponseBody::Empty;
                 timing_ptr3.set_attribute(ResourceAttribute::ResponseEnd);
-                let _ = done_sender3.send(Data::Done);
+                let _ = done_sender3.send(terminal);
             }),
     );
 

@@ -62,6 +62,11 @@ impl BaseRefreshDriver {
     }
 
     pub(crate) fn notify_will_paint(&self, painter: &mut Painter) {
+        // An embedder can force a paint between refreshes. Do not advance
+        // observers or arm another timer until the requested frame arrives.
+        if self.waiting_for_frame.load(Ordering::Relaxed) {
+            return;
+        }
         // Limit the borrow of `self.observers` to the minimum here.
         let still_has_observers = {
             let mut observers = self.observers.borrow_mut();
@@ -128,25 +133,12 @@ impl AnimationRefreshDriverObserver {
         &self,
         webview_renderer: &WebViewRenderer,
     ) -> bool {
-        if !webview_renderer.animating() {
-            // If no other WebView is animating we will officially stop animating once the
-            // next frame has been painted.
+        if !webview_renderer.animating() || self.animating.get() {
             return false;
         }
 
-        if let Err(error) =
-            self.constellation_sender
-                .send(EmbedderToConstellationMessage::TickAnimation(vec![
-                    webview_renderer.id,
-                ]))
-        {
-            warn!("Sending tick to constellation failed ({error:?}).");
-        }
-
-        if self.animating.get() {
-            return false;
-        }
-
+        // The first tick, like subsequent ones, belongs to a refresh. A
+        // script-side rendering opportunity may already be in progress.
         self.animating.set(true);
         true
     }

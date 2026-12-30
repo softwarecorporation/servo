@@ -86,6 +86,8 @@ http = { workspace = true }
 httparse = { workspace = true }
 hyper_serde = { workspace = true }
 icu_locid = { workspace = true }
+icu_properties = { workspace = true, features = ["compiled_data"] }
+icu_segmenter = { workspace = true }
 indexmap = { workspace = true }
 ipc-channel = { workspace = true }
 itertools = { workspace = true }
@@ -173,6 +175,7 @@ webxr-api = { workspace = true, optional = true }
 wgpu-core = { workspace = true, optional = true }
 wgpu-types = { workspace = true, optional = true }
 x25519-dalek = { workspace = true }
+xml = { workspace = true }
 xml5ever = { workspace = true }
 xpath = { workspace = true }
 zeroize = { workspace = true }

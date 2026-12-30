@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::jsapi::{Heap, JSObject};
+use js::jsapi::JSObject;
 use js::jsval::{JSVal, UndefinedValue};
 use js::realm::CurrentRealm;
 use js::rust::wrappers2::JS_GetPendingException;
@@ -19,17 +19,15 @@ use script_bindings::conversions::SafeToJSValConvertible;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 
 use crate::dom::bindings::buffer_source::create_buffer_source;
-use crate::dom::bindings::callback::ExceptionHandling;
-use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategySize;
 use crate::dom::bindings::codegen::Bindings::ReadableStreamDefaultControllerBinding::ReadableStreamDefaultControllerMethods;
 use crate::dom::bindings::codegen::UnionTypes::ReadableStreamDefaultControllerOrReadableByteStreamController as Controller;
 use crate::dom::bindings::error::{Error, ErrorToJsval, Fallible, throw_dom_exception};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
-use crate::dom::bindings::trace::RootedTraceableBox;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
+use crate::dom::stream::countqueuingstrategy::SizeAlgorithm;
 use crate::dom::stream::readablestream::ReadableStream;
 use crate::dom::stream::readablestreamdefaultreader::ReadRequest;
 use crate::dom::stream::underlyingsourcecontainer::{
@@ -122,8 +120,8 @@ impl Callback for StartAlgorithmRejectionHandler {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct ValueWithSize {
     /// <https://streams.spec.whatwg.org/#value-with-size-value>
-    #[ignore_malloc_size_of = "Heap is measured by mozjs"]
-    pub(crate) value: Box<Heap<JSVal>>,
+    #[ignore_malloc_size_of = "Inline value; V8 owns any referenced object"]
+    pub(crate) value: JSVal,
     /// <https://streams.spec.whatwg.org/#value-with-size-size>
     pub(crate) size: f64,
 }
@@ -157,7 +155,7 @@ impl EnqueuedValue {
                 rooted!(&in(cx) let mut array_buffer_ptr = ptr::null_mut::<JSObject>());
                 create_buffer_source::<Uint8>(cx, chunk, array_buffer_ptr.handle_mut())
                     .expect("failed to create buffer source for native chunk.");
-                array_buffer_ptr.safe_to_jsval(cx, rval, ());
+                array_buffer_ptr.safe_to_jsval(cx, rval);
             },
             EnqueuedValue::Js(value_with_size) => value_with_size.value.safe_to_jsval(cx, rval),
             EnqueuedValue::CloseSentinel => {
@@ -314,7 +312,7 @@ pub(crate) struct ReadableStreamDefaultController {
 
     /// <https://streams.spec.whatwg.org/#readablestreamdefaultcontroller-strategysizealgorithm>
     #[ignore_malloc_size_of = "mozjs"]
-    strategy_size: RefCell<Option<Rc<QueuingStrategySize>>>,
+    strategy_size: RefCell<Option<SizeAlgorithm>>,
 
     /// <https://streams.spec.whatwg.org/#readablestreamdefaultcontroller-closerequested>
     close_requested: Cell<bool>,
@@ -332,7 +330,7 @@ pub(crate) struct ReadableStreamDefaultController {
 impl ReadableStreamDefaultController {
     fn new_inherited(
         strategy_hwm: f64,
-        strategy_size: Rc<QueuingStrategySize>,
+        strategy_size: SizeAlgorithm,
         underlying_source: &UnderlyingSourceContainer,
     ) -> ReadableStreamDefaultController {
         ReadableStreamDefaultController {
@@ -354,7 +352,7 @@ impl ReadableStreamDefaultController {
         global: &GlobalScope,
         underlying_source: UnderlyingSourceType,
         strategy_hwm: f64,
-        strategy_size: Rc<QueuingStrategySize>,
+        strategy_size: SizeAlgorithm,
     ) -> DomRoot<ReadableStreamDefaultController> {
         let underlying_source = UnderlyingSourceContainer::new(cx, global, underlying_source);
         reflect_dom_object_with_cx(
@@ -587,9 +585,7 @@ impl ReadableStreamDefaultController {
         // if queue contains bytes, perform chunk steps.
         if !self.queue.is_empty() {
             rooted!(&in(cx) let mut rval = UndefinedValue());
-            let result = RootedTraceableBox::new(Heap::default());
             self.dequeue_value(cx, rval.handle_mut());
-            result.set(*rval);
 
             // If this.[[closeRequested]] is true and this.[[queue]] is empty
             if self.close_requested.get() && self.queue.is_empty() {
@@ -603,7 +599,7 @@ impl ReadableStreamDefaultController {
                 self.call_pull_if_needed(cx);
             }
             // Perform readRequest’s chunk steps, given chunk.
-            read_request.chunk_steps(cx, result, &self.global());
+            read_request.chunk_steps(cx, rval.handle(), &self.global());
         } else {
             // Perform ! ReadableStreamAddReadRequest(stream, readRequest).
             stream.add_read_request(read_request);
@@ -649,7 +645,7 @@ impl ReadableStreamDefaultController {
             let size = if let Some(strategy_size) = strategy_size {
                 // Note: the Rethrow exception handling is necessary,
                 // otherwise returning JSFailed will panic because no exception is pending.
-                let result = strategy_size.Call__(cx, chunk, ExceptionHandling::Rethrow);
+                let result = strategy_size.run(cx, chunk);
                 match result {
                     // Let chunkSize be result.[[Value]].
                     Ok(size) => size,
@@ -675,7 +671,7 @@ impl ReadableStreamDefaultController {
                 let res = self
                     .queue
                     .enqueue_value_with_size(EnqueuedValue::Js(ValueWithSize {
-                        value: Heap::boxed(chunk.get()),
+                        value: chunk.get(),
                         size,
                     }));
                 if let Err(error) = res {

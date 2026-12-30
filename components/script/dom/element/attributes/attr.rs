@@ -102,8 +102,8 @@ impl AttrMethods<crate::DomTypeHolder> for Attr {
 
     /// <https://dom.spec.whatwg.org/#dom-attr-value>
     fn Value(&self) -> DOMString {
-        // FIXME(ajeffrey): convert directly from AttrValue to DOMString
-        DOMString::from(&**self.value())
+        self.original_units()
+            .map_or_else(|| DOMString::from(&**self.value()), |value| *value)
     }
 
     /// <https://dom.spec.whatwg.org/#set-an-existing-attribute-value>
@@ -125,8 +125,9 @@ impl AttrMethods<crate::DomTypeHolder> for Attr {
             )?;
             if let Some(owner) = self.owner() {
                 // Step 2.4. Change attribute to verifiedValue.
+                let units = Self::unpaired_units(&value);
                 let value = owner.parse_attribute(self.namespace(), self.local_name(), value);
-                owner.change_attribute(cx, self, value);
+                owner.change_attribute(cx, self, value, units);
             } else {
                 // Step 2.3. If attribute’s element is null, then set attribute’s value to verifiedValue, and return.
                 self.set_value(value);
@@ -170,6 +171,27 @@ impl AttrMethods<crate::DomTypeHolder> for Attr {
 }
 
 impl Attr {
+    /// Layout and selectors still consume the parsed, scalar-only AttrValue.
+    /// Never retain a borrowed callback string or an interner handle here.
+    pub(crate) fn unpaired_units(value: &DOMString) -> Option<Box<DOMString>> {
+        let units = value.wide_units()?;
+        char::decode_utf16(units.iter().copied())
+            .any(|unit| unit.is_err())
+            .then(|| Box::new(DOMString::from_code_units(&units)))
+    }
+
+    pub(crate) fn original_units(&self) -> Option<Box<DOMString>> {
+        self.node_.get_rare_data().borrow().as_ref()?.attr_units.clone()
+    }
+
+    pub(crate) fn replace_units(&self, units: Option<Box<DOMString>>) -> Option<Box<DOMString>> {
+        if let Some(units) = units {
+            self.node_.ensure_rare_data().attr_units.replace(units)
+        } else {
+            self.node_.get_rare_data().borrow_mut().as_mut()?.attr_units.take()
+        }
+    }
+
     /// Used to swap the attribute's value without triggering mutation events
     pub(crate) fn swap_value(&self, value: &mut AttrValue) {
         mem::swap(&mut *self.value.borrow_mut(), value);
@@ -184,6 +206,7 @@ impl Attr {
     }
 
     fn set_value(&self, value: DOMString) {
+        self.replace_units(Self::unpaired_units(&value));
         *self.value.borrow_mut() = AttrValue::String(value.into());
     }
 

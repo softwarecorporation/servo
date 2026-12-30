@@ -1,0 +1,40 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Reselecting a cached picture source restores its image data</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/images.html#reacting-to-environment-changes">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+promise_test(async t => {
+  const frame = document.createElement('iframe');
+  t.add_cleanup(() => frame.remove());
+  frame.width = 200;
+  frame.srcdoc = `<!doctype html><picture>
+    <source media="(min-width: 300px)" srcset="/images/blue.png">
+    <img src="/images/green.png">
+  </picture>`;
+  const ready = new Promise(resolve => frame.onload = resolve);
+  document.body.appendChild(frame);
+  await ready;
+
+  const img = frame.contentDocument.querySelector('img');
+  function check(stage, path, width) {
+    assert_equals(img.currentSrc, new URL(path, location.href).href, `${stage}: selected source`);
+    assert_equals(img.naturalWidth, width, `${stage}: natural width of ${path}`);
+  }
+  function resize(width) {
+    return new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = reject;
+      frame.width = width;
+    });
+  }
+
+  check('Initial', '/images/green.png', 100);
+  await resize(400);
+  check('Wide', '/images/blue.png', 133);
+  await resize(200);
+  check('Narrow again', '/images/green.png', 100);
+}, 'A picture source selected again after a viewport resize retains its natural width');
+</script>

@@ -62,6 +62,18 @@
      test(function() {
         assert_equals(document.getElementById("input_with_datalist_first").list, document.querySelector("datalist#datalist_first"));
      }, "getting .list of input must return the datalist with that id even if a later non-datalist also has the id");
+     test(() => {
+       const input = document.getElementById('input_with_list');
+       const source = document.getElementById('thelist');
+       for (const type of ['hidden', 'password', 'checkbox', 'radio', 'file', 'submit', 'image', 'reset', 'button']) {
+         input.type = type;
+         assert_equals(input.list, null, type);
+         input.type = 'number';
+         assert_equals(input.list, source, 'number after ' + type);
+       }
+       input.type = 'unknown';
+       assert_equals(input.list, source, 'invalid type defaults to text');
+     }, 'The list getter follows type changes without changing the list attribute');
   </script>
  </body>
 </html>

@@ -1,0 +1,31 @@
+<!doctype html>
+<title>Media query listeners can change while reporting a resize</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#evaluate-media-queries-and-report-changes">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="resources/matchMedia.js"></script>
+<body>
+<script>
+promise_test(async t => {
+    const first = await createMQL(t);
+    const win = getWindow(first);
+    const late = win.matchMedia(first.media);
+    const removed = win.matchMedia(first.media);
+    const calls = [];
+    const listener = () => calls.push('removed');
+    removed.addListener(listener);
+    first.onchange = t.step_func(() => {
+        calls.push('first');
+        assert_false(late.matches);
+        late.addEventListener('change', t.step_func(event => {
+            assert_equals(event.target, late);
+            assert_false(event.matches);
+            calls.push('late');
+        }));
+        removed.removeListener(listener);
+    });
+    triggerMQLEvent(first);
+    await waitForChangesReported();
+    assert_array_equals(calls, ['first', 'late']);
+}, 'Listener registration is checked when each changed list dispatches its event');
+</script>

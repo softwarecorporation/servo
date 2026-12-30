@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Selection.containsNode at ancestor and sibling boundaries</title>
+<link rel="help" href="https://w3c.github.io/selection-api/#dom-selection-containsnode">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="box"><span>hello</span><!--middle--><i></i><b>world</b></div>
+<script>
+const selection = getSelection();
+const box = document.querySelector('#box');
+const [first, comment, empty, last] = box.childNodes;
+
+test(t => {
+  t.add_cleanup(() => selection.removeAllRanges());
+  selection.collapse(first.firstChild, 2);
+  assert_true(selection.containsNode(first, true));
+  assert_true(selection.containsNode(box, true));
+  assert_false(selection.containsNode(first));
+  assert_false(selection.containsNode(last, true));
+}, 'A caret inside text intersects its ancestors without containing them');
+
+test(t => {
+  t.add_cleanup(() => selection.removeAllRanges());
+  selection.setBaseAndExtent(last.firstChild, 2, first.firstChild, 1);
+  for (const edge of [first, last, box]) {
+    assert_true(selection.containsNode(edge, true));
+    assert_false(selection.containsNode(edge));
+  }
+  assert_true(selection.containsNode(comment));
+  assert_true(selection.containsNode(empty));
+}, 'A backward selection contains only the nodes between the partial subtrees');
+
+test(t => {
+  t.add_cleanup(() => selection.removeAllRanges());
+  selection.setBaseAndExtent(box, 3, last.firstChild, 2);
+  assert_false(selection.containsNode(first.firstChild, true));
+  assert_false(selection.containsNode(comment, true));
+  assert_false(selection.containsNode(empty, true));
+  assert_true(selection.containsNode(last, true));
+  assert_false(selection.containsNode(last));
+  selection.selectAllChildren(box);
+  assert_true(selection.containsNode(first.firstChild));
+  assert_true(selection.containsNode(comment));
+  assert_true(selection.containsNode(empty));
+  assert_false(selection.containsNode(box));
+}, 'Parent offsets include only the selected children');
+</script>

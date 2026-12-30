@@ -1,0 +1,156 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Range rectangles respect element boundaries and adjacent text nodes</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-range-getclientrects">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="boxes"><div style="height:29px"></div><div style="height:13px"></div><div style="height:31px"></div></div>
+<div id="row" style="font:20px monospace;white-space:pre">abcdef</div>
+<script>
+const boxes = document.getElementById('boxes');
+const row = document.getElementById('row');
+
+test(() => {
+  const range = document.createRange();
+  range.setStart(boxes, 1);
+  range.collapse(true);
+  assert_equals(range.getClientRects().length, 0);
+  assert_equals(range.getBoundingClientRect().height, 0);
+  range.setEnd(boxes, 2);
+  assert_equals(range.getClientRects().length, 1);
+  assert_equals(range.getBoundingClientRect().height, 13);
+  range.setEnd(boxes.lastChild, 0);
+  assert_equals(range.getClientRects().length, 1);
+  assert_equals(range.getBoundingClientRect().height, 13);
+}, 'A collapsed element boundary has no box and an unselected sibling adds no rectangles');
+
+test(() => {
+  const range = document.createRange();
+  range.setStart(row.firstChild, 2);
+  range.collapse(true);
+  const caret = range.getBoundingClientRect();
+  assert_equals(caret.width, 0);
+  assert_greater_than(caret.height, 0);
+  assert_greater_than(caret.left, row.getBoundingClientRect().left);
+}, 'A collapsed text boundary retains the position and height of the caret');
+
+test(() => {
+  const range = document.createRange();
+  range.setStart(row.firstChild, 1);
+  range.setEnd(row.firstChild, 5);
+  const before = range.getBoundingClientRect();
+  assert_greater_than(before.width, 0);
+  row.firstChild.splitText(3);
+  const rects = range.getClientRects();
+  assert_equals(rects.length, 2);
+  assert_approx_equals(rects[0].left, before.left, 1);
+  assert_approx_equals(rects[1].right, before.right, 1);
+  assert_approx_equals(rects[0].right, rects[1].left, 1);
+}, 'Splitting a selected text node preserves the bounds and returns both selected portions');
+
+test(t => {
+  const line = document.createElement('div');
+  line.style.cssText = 'font:20px monospace;white-space:nowrap;text-transform:uppercase';
+  const first = document.createTextNode('a');
+  const middle = document.createTextNode('b   ß');
+  const last = document.createTextNode('c');
+  line.append(first, middle, last);
+  document.body.appendChild(line);
+  t.add_cleanup(() => line.remove());
+
+  const range = document.createRange();
+  function bounds(node) {
+    range.selectNodeContents(node);
+    return range.getBoundingClientRect();
+  }
+  const unit = bounds(first).width;
+  assert_greater_than(unit, 0);
+  function check(prefix, width) {
+    const rect = bounds(middle);
+    assert_approx_equals(rect.left, line.getBoundingClientRect().left + prefix * unit, 1);
+    assert_approx_equals(rect.width, width * unit, 1);
+    assert_approx_equals(rect.right, bounds(last).left, 1);
+  }
+  check(1, 4); // B SS
+  first.data = 'aaa';
+  check(3, 4);
+  middle.data = 'ß   bb';
+  check(3, 5); // SS BB
+  range.setStart(middle, 1);
+  range.setEnd(middle, middle.length);
+  assert_approx_equals(range.getBoundingClientRect().width, 3 * unit, 1);
+
+  for (const display of ['inline-block', 'flow-root']) {
+    line.style.display = display;
+    check(3, 5);
+    first.data = 'aa';
+    check(2, 5);
+    first.data = 'aaa';
+    check(3, 5);
+  }
+}, 'Adjacent text ranges track mutations after space collapse and uppercase expansion');
+
+test(t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  host.style.cssText = 'position:absolute;top:8px;width:100px';
+  host.innerHTML = '<div></div><div style="display:contents"><div style="height:30px"></div><div style="height:30px"></div></div><div></div>';
+  const [before, contents, after] = host.children;
+  const range = document.createRange();
+  range.selectNodeContents(contents);
+  for (const height of [18.1, 18.15, 18.4, 18.65]) {
+    before.style.height = height + 'px';
+    const gap = after.getBoundingClientRect().top - before.getBoundingClientRect().bottom;
+    assert_equals(gap, 60, `gap after ${height}px`);
+    assert_equals(range.getBoundingClientRect().height, gap);
+    assert_equals(range.getClientRects()[0].top, before.getClientRects()[0].bottom);
+  }
+}, 'Fractional spacer heights preserve shared edges and integral Range sizes');
+
+test(t => {
+  const line = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => line.remove());
+  line.style.cssText = 'font:20px monospace;white-space:pre';
+  const range = document.createRange();
+  for (const suffix of ['xyz', 'x😀z', 'xe\u0301z']) {
+    line.textContent = 'a'.repeat(128) + suffix;
+    const node = line.firstChild;
+    range.selectNodeContents(node);
+    const full = range.getBoundingClientRect();
+    range.setStart(node, 129);
+    range.setEnd(node, node.length - 1);
+    const middle = range.getBoundingClientRect();
+    assert_greater_than(middle.width, 0);
+    range.setStart(node, 0);
+    range.setEnd(node, 129);
+    assert_approx_equals(middle.left, range.getBoundingClientRect().right, 0.1);
+    range.setStart(node, node.length - 1);
+    range.setEnd(node, node.length);
+    const last = range.getBoundingClientRect();
+    assert_approx_equals(middle.right, last.left, 0.1);
+    assert_approx_equals(last.right, full.right, 0.1);
+  }
+}, 'Short selections near a line end include complete clusters and share edges');
+
+test(t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  host.innerHTML = '<section style="height:7px"><i></i><!--skip--><div><b>one</b><br><em>second</em></div></section><aside style="height:31px"></aside><footer>excluded</footer>';
+  const [section, aside] = host.children;
+  const range = document.createRange();
+  range.setStart(host, 0);
+  range.setEnd(host, 2);
+  const text = document.createRange();
+  const rects = range.getClientRects();
+  assert_equals(rects.length, 4);
+  assert_equals(rects[0].height, 7);
+  for (const [index, tag] of ['b', 'em'].entries()) {
+    text.selectNodeContents(section.querySelector(tag).firstChild);
+    const expected = text.getBoundingClientRect();
+    assert_greater_than(expected.width, 0);
+    assert_equals(rects[index + 1].top, expected.top);
+    assert_equals(rects[index + 1].width, expected.width);
+  }
+  assert_equals(rects[3].height, aside.getBoundingClientRect().height);
+}, 'A selected box contributes nested text in order before the next selected sibling');
+</script>

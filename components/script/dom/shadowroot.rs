@@ -34,7 +34,6 @@ use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
 use crate::dom::bindings::codegen::UnionTypes::{
     TrustedHTMLOrNullIsEmptyString, TrustedHTMLOrString,
 };
-use crate::dom::bindings::frozenarray::CachedFrozenArray;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
@@ -108,14 +107,6 @@ pub(crate) struct ShadowRoot {
     /// <https://dom.spec.whatwg.org/#shadowroot-delegates-focus>
     delegates_focus: Cell<bool>,
 
-    /// The constructed stylesheet that is adopted by this [ShadowRoot].
-    /// <https://drafts.csswg.org/cssom/#dom-documentorshadowroot-adoptedstylesheets>
-    adopted_stylesheets: DomRefCell<Vec<Dom<CSSStyleSheet>>>,
-
-    /// Cached frozen array of [`Self::adopted_stylesheets`]
-    #[ignore_malloc_size_of = "mozjs"]
-    adopted_stylesheets_frozen_types: CachedFrozenArray,
-
     details_name_groups: DomRefCell<Option<DetailsNameGroups>>,
 }
 
@@ -153,8 +144,6 @@ impl ShadowRoot {
             declarative: Cell::new(false),
             serializable: Cell::new(false),
             delegates_focus: Cell::new(false),
-            adopted_stylesheets: Default::default(),
-            adopted_stylesheets_frozen_types: CachedFrozenArray::new(),
             details_name_groups: Default::default(),
         }
     }
@@ -182,8 +171,8 @@ impl ShadowRoot {
         )
     }
 
-    pub(crate) fn owner_doc(&self) -> &Document {
-        &self.document
+    pub(crate) fn document_or_shadow_root(&self) -> &DocumentOrShadowRoot {
+        &self.document_or_shadow_root
     }
 
     pub(crate) fn stylesheet_count(&self) -> usize {
@@ -252,8 +241,6 @@ impl ShadowRoot {
         let stylesheets = &mut self.author_styles.borrow_mut().stylesheets;
         let sheet = cssom_stylesheet.style_stylesheet().clone();
 
-        let insertion_point = stylesheets.iter().last().cloned();
-
         if self.document.has_browsing_context() {
             self.document.load_web_fonts_from_stylesheet(cx, &sheet);
         }
@@ -262,7 +249,7 @@ impl ShadowRoot {
             StylesheetSource::Constructed(Dom::from_ref(cssom_stylesheet)),
             StylesheetSetRef::Author(stylesheets),
             sheet,
-            insertion_point,
+            None,
             self.document.style_shared_author_lock(),
         );
     }
@@ -291,13 +278,15 @@ impl ShadowRoot {
 
     /// Remove any existing association between the provided id and any elements
     /// in this shadow tree.
-    pub(crate) fn unregister_element_id(&self, id: &Atom) {
+    pub(crate) fn unregister_element_id(&self, cx: &mut JSContext, id: &Atom) {
         self.document_fragment.id_map().remove(id);
+        self.document.reset_form_owner_for_listeners(cx, id, Some(self));
     }
 
     /// Associate an element present in this shadow tree with the provided id.
-    pub(crate) fn register_element_id(&self, element: &Element, id: &Atom, _can_gc: CanGc) {
-        self.document_fragment.id_map().add(id, element)
+    pub(crate) fn register_element_id(&self, cx: &mut JSContext, element: &Element, id: &Atom) {
+        self.document_fragment.id_map().add(id, element);
+        self.document.reset_form_owner_for_listeners(cx, id, Some(self));
     }
 
     pub(crate) fn register_slot(&self, slot: &HTMLSlotElement) {
@@ -319,6 +308,9 @@ impl ShadowRoot {
             panic!("slot is not registered");
         };
         entry.get_mut().retain(|s| slot != &**s);
+        if entry.get().is_empty() {
+            entry.remove();
+        }
     }
 
     /// Find the first slot with the given name among this root's descendants in tree order
@@ -385,6 +377,10 @@ impl ShadowRoot {
 }
 
 impl ShadowRootMethods<crate::DomTypeHolder> for ShadowRoot {
+    fn GetAnimations(&self) -> Vec<DomRoot<crate::dom::types::Animation>> {
+        Element::animations_in_tree(self.upcast(), true, None)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-document-activeelement>
     fn GetActiveElement(&self) -> Option<DomRoot<Element>> {
         self.document_or_shadow_root.active_element(self.upcast())
@@ -520,7 +516,7 @@ impl ShadowRootMethods<crate::DomTypeHolder> for ShadowRoot {
         //
         // NOTE: The spec doesn't strictly tell us to bail out here, but
         // we can't continue if parsing failed
-        let frag = context.parse_fragment(value, cx)?;
+        let frag = context.parse_fragment_for(value, cx, self.upcast(), false)?;
 
         // Step 4. Replace all with fragment within this.
         Node::replace_all(cx, Some(frag.upcast()), self.upcast());
@@ -583,36 +579,17 @@ impl ShadowRootMethods<crate::DomTypeHolder> for ShadowRoot {
     event_handler!(slotchange, GetOnslotchange, SetOnslotchange);
 
     /// <https://drafts.csswg.org/cssom/#dom-documentorshadowroot-adoptedstylesheets>
-    fn AdoptedStyleSheets(&self, cx: &mut JSContext, retval: MutableHandleValue) {
-        self.adopted_stylesheets_frozen_types.get_or_init(
-            cx,
-            || {
-                self.adopted_stylesheets
-                    .borrow()
-                    .clone()
-                    .iter()
-                    .map(|sheet| sheet.as_rooted())
-                    .collect()
-            },
-            retval,
-        );
+    fn AdoptedStyleSheets(&self, _cx: &mut JSContext, mut retval: MutableHandleValue) {
+        retval.set(self.document_or_shadow_root.adopted_stylesheets(self));
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-documentorshadowroot-adoptedstylesheets>
     fn SetAdoptedStyleSheets(&self, cx: &mut JSContext, val: HandleValue) -> ErrorResult {
-        let result = DocumentOrShadowRoot::set_adopted_stylesheet_from_jsval(
+        self.document_or_shadow_root.assign_adopted_stylesheets(
             cx,
-            self.adopted_stylesheets.borrow_mut().as_mut(),
             val,
             &StyleSheetListOwner::ShadowRoot(Dom::from_ref(self)),
-        );
-
-        // If update is successful, clear the FrozenArray cache.
-        if result.is_ok() {
-            self.adopted_stylesheets_frozen_types.clear();
-        }
-
-        result
+        )
     }
 
     /// <https://fullscreen.spec.whatwg.org/#dom-document-fullscreenelement>
@@ -629,13 +606,19 @@ impl VirtualMethods for ShadowRoot {
         Some(self.upcast::<DocumentFragment>() as &dyn VirtualMethods)
     }
 
+    fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {
+        self.super_type().unwrap().adopting_steps(cx, old_doc);
+        let document = self.owner_document();
+        if !document.owns_template_contents(old_doc) && !old_doc.owns_template_contents(&document) {
+            self.document_or_shadow_root.clear_adopted_stylesheets(cx, self);
+        }
+    }
+
     fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
         if let Some(s) = self.super_type() {
             s.bind_to_tree(cx, context);
         }
 
-        // TODO(stevennovaryo): Handle adoptedStylesheet to deal with different
-        //                      constructor document.
         if context.tree_connected {
             let document = self.owner_document();
             document.register_shadow_root(self);

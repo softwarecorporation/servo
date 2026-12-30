@@ -47,18 +47,16 @@ impl Expression {
 
                 let value = match binary_operator {
                     BinaryOperator::Equal => (left_value == right_value).into(),
-                    BinaryOperator::NotEqual => (left_value != right_value).into(),
-                    BinaryOperator::LessThan => {
-                        (left_value.convert_to_number() < right_value.convert_to_number()).into()
+                    BinaryOperator::NotEqual => {
+                        left_value.compare_equality(&right_value, false).into()
                     },
-                    BinaryOperator::GreaterThan => {
-                        (left_value.convert_to_number() > right_value.convert_to_number()).into()
-                    },
+                    BinaryOperator::LessThan => left_value.less_than(&right_value, false).into(),
+                    BinaryOperator::GreaterThan => right_value.less_than(&left_value, false).into(),
                     BinaryOperator::LessThanOrEqual => {
-                        (left_value.convert_to_number() <= right_value.convert_to_number()).into()
+                        left_value.less_than(&right_value, true).into()
                     },
                     BinaryOperator::GreaterThanOrEqual => {
-                        (left_value.convert_to_number() >= right_value.convert_to_number()).into()
+                        right_value.less_than(&left_value, true).into()
                     },
                     BinaryOperator::Add => {
                         (left_value.convert_to_number() + right_value.convert_to_number()).into()
@@ -76,14 +74,9 @@ impl Expression {
                         (left_value.convert_to_number() % right_value.convert_to_number()).into()
                     },
                     BinaryOperator::Union => {
-                        let as_nodes = |cx: &mut D::Context, e: &Expression| {
-                            e.evaluate(cx, context).and_then(try_extract_nodeset)
-                        };
-                        let mut left_nodes = as_nodes(cx, left)?;
-                        let right_nodes = as_nodes(cx, right)?;
-
-                        left_nodes.extend(right_nodes);
-                        left_nodes.sort();
+                        let mut left_nodes = try_extract_nodeset(left_value)?;
+                        left_nodes.extend(try_extract_nodeset(right_value)?);
+                        left_nodes.sort_and_deduplicate();
                         Value::NodeSet(left_nodes)
                     },
                     _ => unreachable!("And/Or were handled above"),
@@ -162,6 +155,9 @@ impl PathExpression {
                     },
                 }
             }
+            // Axis predicates run per context node. A following step or grouped
+            // predicate must see the union of those results, not a concatenation.
+            next_nodes.sort_and_deduplicate();
             current_nodes = next_nodes;
         }
 
@@ -199,8 +195,8 @@ pub(crate) fn element_name_test(
     expected_name.local == actual_name.local
 }
 
-fn apply_node_test<D: Dom>(test: &NodeTest, node: &D::Node) -> Result<bool, Error> {
-    let result = match test {
+fn apply_node_test<D: Dom>(test: &NodeTest, node: &D::Node) -> bool {
+    match test {
         NodeTest::Name(expected_name) => {
             if let Some(element) = node.as_element() {
                 let comparison_mode = if element.is_html_element_in_html_document() {
@@ -210,15 +206,6 @@ fn apply_node_test<D: Dom>(test: &NodeTest, node: &D::Node) -> Result<bool, Erro
                 };
                 let actual_name =
                     QualName::new(element.prefix(), element.namespace(), element.local_name());
-                element_name_test(expected_name, actual_name, comparison_mode)
-            } else if let Some(attribute) = node.as_attribute() {
-                let actual_name = QualName::new(
-                    attribute.prefix(),
-                    attribute.namespace(),
-                    attribute.local_name(),
-                );
-                // attributes are always compared with strict namespace matching
-                let comparison_mode = NameTestComparisonMode::XHtml;
                 element_name_test(expected_name, actual_name, comparison_mode)
             } else {
                 false
@@ -245,8 +232,7 @@ fn apply_node_test<D: Dom>(test: &NodeTest, node: &D::Node) -> Result<bool, Erro
             KindTest::Text => node.is_text(),
             KindTest::Node => true,
         },
-    };
-    Ok(result)
+    }
 }
 
 impl LocationStepExpression {
@@ -255,7 +241,7 @@ impl LocationStepExpression {
         cx: &mut D::Context,
         context: &EvaluationCtx<D>,
     ) -> Result<Value<D::Node>, Error> {
-        let nodes: NodeSet<D::Node> = match self.axis {
+        let mut filtered_nodes: NodeSet<D::Node> = match self.axis {
             Axis::Child => context.context_node.children().collect(),
             Axis::Descendant => context.context_node.traverse_preorder().skip(1).collect(),
             Axis::Parent => vec![context.context_node.parent()]
@@ -269,8 +255,33 @@ impl LocationStepExpression {
             Axis::PrecedingSibling => context.context_node.preceding_siblings().collect(),
             Axis::Attribute => {
                 if let Some(element) = context.context_node.as_element() {
+                    // Only this axis has attributes as its principal node type. Match
+                    // before converting attributes to nodes, while the owner is known.
+                    let name = match &self.node_test {
+                        NodeTest::Name(name) => {
+                            let local = if name.prefix.is_none() &&
+                                element.is_html_element_in_html_document()
+                            {
+                                name.local.to_ascii_lowercase()
+                            } else {
+                                name.local.clone()
+                            };
+                            Some((&name.ns, local))
+                        },
+                        NodeTest::Wildcard | NodeTest::Kind(KindTest::Node) => None,
+                        NodeTest::Kind(_) => return Ok(Value::NodeSet(NodeSet::default())),
+                    };
                     element
                         .attributes(cx)
+                        .filter(|attribute| {
+                            // Namespace declarations belong to the namespace axis.
+                            let namespace = attribute.namespace();
+                            namespace != ns!(xmlns) &&
+                                name.as_ref().is_none_or(|&(ns, ref local)| {
+                                    namespace == *ns &&
+                                        (*local == local_name!("*") || attribute.local_name() == *local)
+                                })
+                        })
                         .map(|attribute| attribute.as_node())
                         .collect()
                 } else {
@@ -283,24 +294,12 @@ impl LocationStepExpression {
             Axis::Namespace => Default::default(), // Namespace axis is not commonly implemented
         };
 
-        // Filter nodes according to the step's node_test. Will error out if any NodeTest
-        // application errors out.
-        // FIXME: Invent something like try_retain and use it here
-        let filtered_nodes: NodeSet<D::Node> = nodes
-            .into_iter()
-            .filter_map(|node| match apply_node_test::<D>(&self.node_test, &node) {
-                Ok(false) => None,
-                Ok(true) => Some(Ok(node)),
-                Err(error) => Some(Err(error)),
-            })
-            .collect::<Result<NodeSet<_>, _>>()?;
-
-        let mut filtered_nodes = if self.predicate_list.predicates.is_empty() {
-            filtered_nodes
-        } else {
-            // Apply predicates
-            self.predicate_list.apply::<D>(cx, filtered_nodes)
-        };
+        if self.axis != Axis::Attribute {
+            filtered_nodes.retain(|node| apply_node_test::<D>(&self.node_test, node));
+        }
+        if !self.predicate_list.predicates.is_empty() {
+            filtered_nodes = self.predicate_list.apply::<D>(cx, filtered_nodes);
+        }
 
         // Enforce tree order between nodes in the list
         if matches!(

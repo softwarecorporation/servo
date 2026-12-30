@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG style sheet creation during incremental HTML parsing</title>
+<link rel="help" href="https://svgwg.org/svg2-draft/styling.html#StyleElement">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inforeign">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="target"></div>
+<script>
+const target = document.getElementById('target');
+document.write('<svg><style id="split">#target { color: green }</sty');
+const split = document.getElementById('split');
+test(() => {
+  assert_equals(split.namespaceURI, 'http://www.w3.org/2000/svg');
+  assert_equals(split.sheet, null);
+}, 'A complete CSS rule does not create a sheet while the SVG end tag is incomplete');
+
+document.write('le>');
+test(() => {
+  assert_equals(split.sheet.ownerNode, split);
+  assert_equals(split.sheet.cssRules.length, 1);
+  assert_equals(getComputedStyle(target).color, 'rgb(0, 128, 0)');
+}, 'Completing the style end tag applies the sheet before the enclosing SVG closes');
+document.write('</svg>');
+</script>
+<svg><style id="empty"/></svg>
+<script>
+test(() => {
+  const empty = document.getElementById('empty');
+  assert_equals(empty.sheet.ownerNode, empty);
+  assert_equals(empty.sheet.cssRules.length, 0);
+}, 'A self-closing SVG style has an empty sheet by the next parser-blocking script');
+
+async_test(t => {
+  document.addEventListener('DOMContentLoaded', t.step_func_done(() => {
+    const last = document.getElementById('last');
+    assert_equals(last.sheet.ownerNode, last);
+    assert_equals(getComputedStyle(target).color, 'rgb(0, 0, 255)');
+  }));
+}, 'EOF finishes an unclosed SVG style before DOMContentLoaded');
+</script>
+<svg><style id="last">#target { color: blue }

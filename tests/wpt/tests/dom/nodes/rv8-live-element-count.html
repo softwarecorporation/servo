@@ -1,0 +1,132 @@
+<!doctype html>
+<title>Live element counts during moves and fragment insertion</title>
+<link rel="help" href="https://dom.spec.whatwg.org/#dom-parentnode-childelementcount">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const root = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => root.remove());
+  root.innerHTML = '<div>text<i></i><!-- comment --></div><div>text</div>';
+  const left = root.firstChild;
+  const right = root.lastChild;
+  const counts = () => [left.childElementCount, right.childElementCount];
+  const children = left.children;
+  assert_equals(children.length, 1);
+  assert_equals(children[0], left.lastElementChild);
+  assert_array_equals(counts(), [1, 0]);
+  right.moveBefore(children[0], null);
+  assert_equals(children.length, 0);
+  assert_equals(children.item(0), null);
+  assert_array_equals(counts(), [0, 1]);
+  right.moveBefore(right.lastChild, right.firstChild);
+  assert_array_equals(counts(), [0, 1]);
+  left.appendChild(right.firstChild);
+  assert_array_equals(counts(), [1, 0]);
+  const fragment = document.createDocumentFragment();
+  fragment.append('text', document.createElement('b'), document.createElement('i'));
+  assert_equals(fragment.childElementCount, 2);
+  left.replaceChildren(fragment);
+  assert_array_equals(counts(), [2, 0]);
+  assert_equals(fragment.childElementCount, 0);
+  fragment.append('text');
+  assert_equals(fragment.childElementCount, 0);
+  fragment.appendChild(left.firstElementChild);
+  assert_equals(fragment.childElementCount, 1);
+  assert_array_equals(counts(), [1, 0]);
+}, 'Moving elements updates both parents and draining a fragment clears its count');
+
+test(t => {
+  const root = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => root.remove());
+  root.innerHTML = '<section><div></div></section><section><div></div></section>';
+  const [left, right] = root.children;
+  const lists = [left, right].flatMap(section => [
+    section.getElementsByTagName('moving-child'), section.getElementsByClassName('row')
+  ]);
+  const lengths = () => lists.map(list => list.length);
+  let duringMove;
+  customElements.define('moving-child', class extends HTMLElement {
+    connectedMoveCallback() { duringMove = lengths(); }
+  });
+  const child = document.createElement('moving-child');
+  child.className = 'row';
+  left.firstChild.append(child);
+  assert_array_equals(lengths(), [1, 1, 0, 0]);
+  right.firstChild.moveBefore(child, null);
+  assert_array_equals(duringMove, [0, 0, 1, 1]);
+  assert_array_equals(lengths(), [0, 0, 1, 1]);
+}, 'Both ancestor collections are live during connectedMoveCallback');
+
+test(t => {
+  const connected = document.body.appendChild(document.createElement('span'));
+  t.add_cleanup(() => connected.remove());
+  connected.id = 'move-duplicate';
+  connected.setAttribute('name', 'move-duplicate');
+  const matches = document.getElementsByName(connected.id);
+  const root = document.createElement('div');
+  const parent = root.appendChild(document.createElement('div'));
+  const duplicate = parent.appendChild(connected.cloneNode());
+  assert_equals(document.getElementById(connected.id), connected);
+  assert_array_equals([...matches], [connected]);
+  root.moveBefore(duplicate, null);
+  assert_equals(document.getElementById(connected.id), connected);
+  assert_array_equals([...matches], [connected]);
+
+  const shadow = root.attachShadow({mode: 'open'});
+  shadow.moveBefore(duplicate, null);
+  assert_equals(shadow.getElementById(connected.id), duplicate);
+  root.moveBefore(duplicate, null);
+  assert_equals(shadow.getElementById(connected.id), null);
+  assert_equals(document.getElementById(connected.id), connected);
+}, 'Detached moves preserve document lookups and clear the old shadow index');
+
+for (const method of ['moveBefore', 'replaceChild']) {
+  test(() => {
+    const parent = document.createElement('section');
+    const host = parent.appendChild(document.createElement('div'));
+    const sibling = parent.appendChild(document.createElement('span'));
+    const outer = host.attachShadow({mode: 'closed'});
+    const inner = outer.appendChild(document.createElement('div')).attachShadow({mode: 'open'});
+    // A foreign reference distinguishes the two validation steps without
+    // risking a cycle if the host ancestry check regresses.
+    const reference = document.createElement('i');
+    for (const target of [outer, inner]) {
+      assert_throws_dom('HierarchyRequestError', () => target[method](host, reference));
+      assert_throws_dom('NotFoundError', () => target[method](sibling, reference));
+    }
+    assert_array_equals([...parent.children], [host, sibling]);
+    assert_equals(outer.childElementCount, 1);
+    assert_equals(inner.childElementCount, 0);
+  }, `${method} checks shadow hosts before the reference child and leaves both trees unchanged`);
+}
+
+for (const [kind, make] of [
+  ['Element', () => document.createElement('div')],
+  ['Document', () => document.implementation.createDocument(null, '')],
+  ['DocumentFragment', () => document.createDocumentFragment()],
+  ['ShadowRoot', () => document.createElement('div').attachShadow({mode: 'open'})],
+]) {
+  test(() => {
+    const parent = make();
+    const children = parent.children;
+    assert_not_equals(make().children, children);
+    const child = parent.appendChild(document.createElement('i'));
+    child.id = 'first';
+    assert_equals(parent.children, children);
+    assert_equals(children.namedItem('first'), child);
+    if (kind !== 'Document') {
+      const other = document.implementation.createHTMLDocument();
+      other.adoptNode(kind === 'ShadowRoot' ? parent.host : parent);
+      assert_equals(parent.ownerDocument, other);
+    }
+    child.id = 'second';
+    assert_equals(parent.children, children);
+    assert_equals(children.namedItem('first'), null);
+    assert_equals(children.namedItem('second'), child);
+    child.remove();
+    assert_equals(children.length, 0);
+  }, `${kind}.children preserves identity and live named access across mutations`);
+}
+</script>

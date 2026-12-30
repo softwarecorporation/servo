@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Simultaneous updates to two positioned boxes refresh their shared overflow</title>
+<link rel=help href="https://drafts.csswg.org/css-overflow-3/#scrollable">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  main { position: relative; overflow: auto; width: 200px; height: 100px }
+  section { position: absolute; left: 10px; top: 0; width: 120px }
+  section + section { left: 30px; top: 40px; width: 80px }
+  section > div { width: 50%; height: 6px }
+</style>
+<main><section></section><section></section></main>
+<script>
+test(() => {
+  const scroller = document.querySelector('main');
+  const [first, second] = scroller.children;
+  for (const box of [first, second]) {
+    box.innerHTML = ('<div>' + '<span></span>'.repeat(16) + '</div>').repeat(4);
+  }
+  assert_equals(scroller.scrollWidth, 200, 'prime the overflow cache');
+
+  // Change both boxes before the next layout. Each takes a turn defining the right edge.
+  for (const [a, b, edge] of [[314, 146, 324], [126, 242, 272], [158, 94, 200]]) {
+    first.style.width = a + 'px';
+    second.style.width = b + 'px';
+    assert_equals(scroller.scrollWidth, edge, `shared overflow at ${a}, ${b}`);
+    assert_equals(first.lastElementChild.offsetWidth, a / 2, 'first descendant');
+    assert_equals(second.lastElementChild.offsetWidth, b / 2, 'second descendant');
+  }
+}, 'Resizing independent absolute boxes grows and shrinks the same scrolling area');
+</script>

@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Rendered text across disclosure changes</title>
+<link rel=help href="https://html.spec.whatwg.org/multipage/dom.html#get-the-text-steps">
+<link rel=help href="https://html.spec.whatwg.org/multipage/rendering.html#the-details-and-summary-elements">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function fixture(t, markup) {
+  const root = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => root.remove());
+  root.innerHTML = markup;
+  return root;
+}
+
+function check(node, text) {
+  assert_equals(node.innerText, text, 'innerText');
+  assert_equals(node.outerText, text, 'outerText');
+}
+
+test(t => {
+  const root = fixture(t, '<details open><summary>Outer</summary>A<details><summary>Inner</summary>B</details>C</details>');
+  const [outer, inner] = root.querySelectorAll('details');
+  check(root, 'Outer\nA\nInner\nC');
+  inner.open = true;
+  check(outer, 'Outer\nA\nInner\nB\nC');
+  outer.open = false;
+  check(root, 'Outer');
+  outer.open = true;
+  check(inner, 'Inner\nB');
+}, 'Nested disclosures keep independent open states across closing and reopening');
+
+test(t => {
+  const root = fixture(t, '<details>before<summary>A</summary>after<summary>B</summary></details>');
+  const details = root.firstElementChild;
+  check(details, 'A');
+  details.appendChild(details.firstElementChild);
+  check(details, 'B');
+  details.firstElementChild.remove();
+  check(root, 'A');
+}, 'Moving the first summary changes which child contributes to closed disclosure text');
+
+test(t => {
+  const root = fixture(t, '<details style="visibility:hidden"><summary style="visibility:visible">A</summary>B<span style="visibility:visible">C</span></details>');
+  check(root, 'A');
+  root.firstElementChild.open = true;
+  check(root, 'A\nC');
+}, 'Visibility overrides expose a summary but cannot expose collapsed body content');
+
+test(t => {
+  const root = fixture(t, '<details open><summary style="display:inline">A</summary>B</details>');
+  check(root, 'AB');
+  root.firstElementChild.open = false;
+  check(root, 'A');
+}, 'An inline summary does not insert a block break');
+</script>

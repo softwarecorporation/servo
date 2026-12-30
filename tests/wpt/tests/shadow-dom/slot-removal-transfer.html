@@ -1,0 +1,228 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Removing slots transfers named assignments without clearing new backpointers</title>
+<link rel="help" href="https://dom.spec.whatwg.org/#concept-node-remove">
+<link rel="help" href="https://dom.spec.whatwg.org/#assign-slotables">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function fixture(t, mode = 'open', slotAssignment = 'named') {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  const root = host.attachShadow({mode, slotAssignment});
+  return {host, root};
+}
+
+function makeSlot(parent, name = '') {
+  const slot = document.createElement('slot');
+  if (name !== '') slot.name = name;
+  return parent.appendChild(slot);
+}
+
+function makeElement(parent, name = '') {
+  const element = document.createElement('span');
+  if (name !== '') element.slot = name;
+  return parent.appendChild(element);
+}
+
+function checkAssignment(slot, nodes, mode = 'open') {
+  assert_array_equals(slot.assignedNodes(), nodes, 'assigned nodes and their order');
+  for (const node of nodes)
+    assert_equals(node.assignedSlot, mode === 'open' ? slot : null,
+                  'assignedSlot backpointer respects the shadow root mode');
+}
+
+for (const mode of ['open', 'closed']) {
+  promise_test(async t => {
+    const {host, root} = fixture(t, mode);
+    const first = makeSlot(root, 'x');
+    const unrelated = makeSlot(root, 'other');
+    const successor = makeSlot(root, 'x');
+    const duplicate = makeSlot(root, 'x');
+    first.id = 'removed';
+    unrelated.id = 'unrelated';
+    successor.id = 'successor';
+    duplicate.id = 'later-duplicate';
+    const a = makeElement(host, 'x');
+    const other = makeElement(host, 'other');
+    const b = makeElement(host, 'x');
+    const unmatched = makeElement(host, 'absent');
+    checkAssignment(first, [a, b], mode);
+    checkAssignment(successor, [], mode);
+    checkAssignment(duplicate, [], mode);
+    checkAssignment(unrelated, [other], mode);
+    await Promise.resolve();
+    const events = [];
+    for (const slot of [first, unrelated, successor, duplicate])
+      slot.addEventListener('slotchange', () => events.push(slot));
+
+    first.remove();
+    assert_equals(first.parentNode, null);
+    checkAssignment(first, [], mode);
+    checkAssignment(successor, [a, b], mode);
+    checkAssignment(duplicate, [], mode);
+    checkAssignment(unrelated, [other], mode);
+    assert_equals(unmatched.assignedSlot, null);
+    assert_array_equals(Array.from(host.childNodes), [a, other, b, unmatched]);
+    assert_array_equals(events, [], 'slotchange is not synchronous');
+    await Promise.resolve();
+    assert_array_equals(events, [successor, first],
+                        'remaining-tree assignment precedes detached-slot clearing');
+    events.length = 0;
+    await Promise.resolve();
+    assert_array_equals(events, [], 'each changed slot is signaled only once');
+  }, `Removing the first named leaf slot transfers to the next duplicate (${mode} root)`);
+}
+
+promise_test(async t => {
+  const {host, root} = fixture(t);
+  const first = makeSlot(root);
+  const successor = makeSlot(root);
+  successor.setAttribute('name', '');
+  const text = host.appendChild(document.createTextNode('text'));
+  const absent = makeElement(host);
+  const empty = makeElement(host);
+  empty.setAttribute('slot', '');
+  const comment = host.appendChild(document.createComment('not slottable'));
+  const named = makeElement(host, 'absent');
+  checkAssignment(first, [text, absent, empty]);
+  checkAssignment(successor, []);
+  first.remove();
+  checkAssignment(first, []);
+  checkAssignment(successor, [text, absent, empty]);
+  assert_equals(named.assignedSlot, null);
+  assert_false(successor.assignedNodes().includes(comment));
+}, 'Default-slot removal treats missing and empty names alike and transfers text but not comments');
+
+promise_test(async t => {
+  const {host, root} = fixture(t);
+  const first = makeSlot(root, 'x');
+  const duplicate = makeSlot(root, 'x');
+  const third = makeSlot(root, 'x');
+  const child = makeElement(host, 'x');
+  await Promise.resolve();
+  const events = [];
+  for (const slot of [first, duplicate, third])
+    slot.addEventListener('slotchange', () => events.push(slot));
+  duplicate.remove();
+  checkAssignment(first, [child]);
+  checkAssignment(duplicate, []);
+  checkAssignment(third, []);
+  await Promise.resolve();
+  assert_array_equals(events, [], 'removing a non-first duplicate changes no assigned list');
+}, 'Removing a non-first leaf slot preserves the first assignment without slotchange');
+
+promise_test(async t => {
+  const {host, root} = fixture(t);
+  const only = makeSlot(root, 'x');
+  const unrelated = makeSlot(root, 'other');
+  const child = makeElement(host, 'x');
+  const other = makeElement(host, 'other');
+  await Promise.resolve();
+  const events = [];
+  for (const slot of [only, unrelated])
+    slot.addEventListener('slotchange', () => events.push(slot));
+  only.remove();
+  checkAssignment(only, []);
+  assert_equals(child.assignedSlot, null);
+  checkAssignment(unrelated, [other]);
+  await Promise.resolve();
+  assert_array_equals(events, [only]);
+}, 'Removing the only slot of a name clears both assignments and backpointers');
+
+promise_test(async t => {
+  const {host, root} = fixture(t);
+  const parent = makeSlot(root, 'no-host-child');
+  const first = makeSlot(parent, 'x');
+  const successor = makeSlot(root, 'x');
+  parent.id = 'fallback-parent';
+  first.id = 'removed';
+  successor.id = 'successor';
+  const child = makeElement(host, 'x');
+  checkAssignment(parent, []);
+  checkAssignment(first, [child]);
+  await Promise.resolve();
+  const events = [];
+  for (const slot of [parent, first, successor])
+    slot.addEventListener('slotchange', event => {
+      if (event.target === slot) events.push(slot);
+    });
+  first.remove();
+  checkAssignment(parent, []);
+  checkAssignment(first, []);
+  checkAssignment(successor, [child]);
+  await Promise.resolve();
+  assert_array_equals(events, [parent, successor, first]);
+}, 'Removing a leaf slot from unassigned fallback content still signals its parent slot first');
+
+test(t => {
+  const {host, root} = fixture(t);
+  const first = makeSlot(root, 'x');
+  const successor = makeSlot(root, 'x');
+  const fallback = successor.appendChild(document.createTextNode('fallback'));
+  const child = makeElement(host, 'x');
+  checkAssignment(successor, []);
+  assert_array_equals(successor.assignedNodes({flatten: true}), [fallback]);
+  first.remove();
+  checkAssignment(first, []);
+  checkAssignment(successor, [child]);
+  assert_array_equals(successor.assignedNodes({flatten: true}), [child]);
+}, 'A successor with fallback content projects transferred assignments instead of fallback');
+
+test(t => {
+  const {host, root} = fixture(t);
+  const container = root.appendChild(document.createElement('div'));
+  const outer = makeSlot(container, 'x');
+  const inner = makeSlot(outer, 'y');
+  const nextX = makeSlot(root, 'x');
+  const nextY = makeSlot(root, 'y');
+  const x = makeElement(host, 'x');
+  const y = makeElement(host, 'y');
+  checkAssignment(outer, [x]);
+  checkAssignment(inner, [y]);
+  container.remove();
+  checkAssignment(outer, []);
+  checkAssignment(inner, []);
+  checkAssignment(nextX, [x]);
+  checkAssignment(nextY, [y]);
+}, 'Removing a container with nested slots still reconciles all removed names');
+
+test(t => {
+  const {host, root} = fixture(t, 'open', 'manual');
+  const first = makeSlot(root, 'x');
+  const successor = makeSlot(root, 'x');
+  const unrelated = makeSlot(root, 'other');
+  const child = makeElement(host, 'x');
+  const text = host.appendChild(document.createTextNode('text'));
+  const other = makeElement(host, 'other');
+  first.assign(child, text);
+  unrelated.assign(other);
+  checkAssignment(first, [child, text]);
+  first.remove();
+  checkAssignment(first, []);
+  checkAssignment(successor, []);
+  checkAssignment(unrelated, [other]);
+  assert_equals(child.assignedSlot, null, 'removed manual slot must not remain the element backpointer');
+  assert_equals(text.assignedSlot, null, 'removed manual slot must not remain the text backpointer');
+  root.insertBefore(first, successor);
+  checkAssignment(first, [child, text]);
+  checkAssignment(successor, []);
+}, 'Manual slot removal does not transfer by name and preserves manual assignments on reinsertion');
+
+test(t => {
+  const {host, root} = fixture(t);
+  const first = makeSlot(root, 'x');
+  const successor = makeSlot(root, 'x');
+  const child = makeElement(host, 'x');
+  first.remove();
+  checkAssignment(first, []);
+  checkAssignment(successor, [child]);
+  root.insertBefore(first, successor);
+  checkAssignment(first, [child]);
+  checkAssignment(successor, []);
+  host.remove();
+  checkAssignment(first, [child]);
+  checkAssignment(successor, []);
+}, 'Reinsertion restores the first slot and disconnecting the host preserves its shadow assignments');
+</script>

@@ -68,7 +68,7 @@ pub(crate) fn is_valid_element_local_name(name: &str) -> bool {
     }
     // Step 3. If name’s 0th code point is not U+003A (:), U+005F (_),
     // or in the range U+0080 to U+10FFFF, inclusive, then return false.
-    else if matches!(c0, '\u{003A}' | '\u{005F}' | '\u{0080}'..='\u{10FFF}') {
+    else if matches!(c0, '\u{003A}' | '\u{005F}' | '\u{0080}'..='\u{10FFFF}') {
         for c in iter {
             // Step 4. If name’s subsequent code points,
             // if any, are not ASCII alphas, ASCII digits,
@@ -78,7 +78,7 @@ pub(crate) fn is_valid_element_local_name(name: &str) -> bool {
             if !c.is_ascii_alphanumeric() &&
                 !matches!(
                     c,
-                    '\u{002D}' | '\u{002E}' | '\u{003A}' | '\u{005F}' | '\u{0080}'..='\u{10FFF}'
+                    '\u{002D}' | '\u{002E}' | '\u{003A}' | '\u{005F}' | '\u{0080}'..='\u{10FFFF}'
                 )
             {
                 return false;
@@ -149,8 +149,8 @@ pub(crate) fn validate_and_extract(
     let mut local_name = qualified_name.as_str();
     // Step 4. If qualifiedName contains a U+003A (:):
     if let Some(idx) = qualified_name.find(':') {
-        //     Step 4.1. Let splitResult be the result of running
-        //          strictly split given qualifiedName and U+003A (:).
+        //     Step 4.1. Let splitResult be the result of splitting
+        //          qualifiedName at the first U+003A (:).
         let p = &qualified_name[..idx];
 
         // Step 5. If prefix is not a valid namespace prefix,
@@ -164,11 +164,7 @@ pub(crate) fn validate_and_extract(
         prefix = Some(p);
 
         //     Step 4.3. Set localName to splitResult[1].
-        let remaining = &qualified_name.as_str()[(idx + 1).min(qualified_name.len())..];
-        match remaining.find(':') {
-            Some(end) => local_name = &remaining[..end],
-            None => local_name = remaining,
-        };
+        local_name = &qualified_name[idx + 1..];
     }
 
     if let Some(p) = prefix {

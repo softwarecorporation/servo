@@ -63,6 +63,47 @@ const MAX_SVG_PIXMAP_DIMENSION: u32 = 5000;
 // Helper functions.
 // ======================================================================
 
+// usvg defaults a missing dimension to the corresponding viewBox length. Resolve
+// it before conversion so both the rasterization viewport and metadata agree.
+fn svg_with_intrinsic_size(root: usvg::roxmltree::Node<'_, '_>) -> Option<String> {
+    let (length, missing) = match (root.attribute("width"), root.attribute("height")) {
+        (Some(width), None) => (width, "height"),
+        (None, Some(height)) => (height, "width"),
+        _ => return None,
+    };
+    let view_box = root.attribute_node("viewBox")?;
+    let mut values = view_box
+        .value()
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<f32>().ok().filter(|v| v.is_finite()));
+    let _x = values.next()??;
+    let _y = values.next()??;
+    let width = values.next()??;
+    let height = values.next()??;
+    if values.next().is_some() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+
+    let length = length.trim();
+    let number = length
+        .strip_suffix("px")
+        .unwrap_or(length)
+        .parse::<f32>()
+        .ok()?;
+    let size = if missing == "height" {
+        number * (height / width)
+    } else {
+        number * (width / height)
+    };
+    if !size.is_finite() || size <= 0.0 {
+        return None;
+    }
+    let mut svg = root.document().input_text().to_owned();
+    svg.insert_str(view_box.range().start, &format!("{missing}=\"{size}\" "));
+    Some(svg)
+}
+
 fn parse_svg_document_in_memory(
     bytes: &[u8],
     fontdb: Arc<fontdb::Database>,
@@ -81,7 +122,27 @@ fn parse_svg_document_in_memory(
         ..usvg::Options::default()
     };
 
-    usvg::Tree::from_data(bytes, &opt)
+    let parse = || {
+        let decompressed;
+        let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
+            decompressed = usvg::decompress_svgz(bytes)?;
+            &decompressed[..]
+        } else {
+            bytes
+        };
+        let text = std::str::from_utf8(bytes).map_err(|_| usvg::Error::NotAnUtf8Str)?;
+        let options = usvg::roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        };
+        let doc = usvg::roxmltree::Document::parse_with_options(text, options)
+            .map_err(usvg::Error::ParsingFailed)?;
+        if let Some(svg) = svg_with_intrinsic_size(doc.root_element()) {
+            return usvg::Tree::from_str(&svg, &opt);
+        }
+        usvg::Tree::from_xmltree(&doc, &opt)
+    };
+    parse()
         .inspect_err(|error| {
             warn!("Error when parsing SVG data: {error}");
         })
@@ -90,7 +151,7 @@ fn parse_svg_document_in_memory(
 
 fn decode_bytes_sync(
     key: LoadKey,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     cors: CorsStatus,
     content_type: Option<Mime>,
     fontdb: Arc<fontdb::Database>,
@@ -104,7 +165,7 @@ fn decode_bytes_sync(
     });
 
     let image = if is_svg_document {
-        parse_svg_document_in_memory(bytes, fontdb)
+        parse_svg_document_in_memory(&bytes, fontdb)
             .ok()
             .map(|svg_tree| {
                 DecodedImage::Vector(VectorImageData {
@@ -113,7 +174,7 @@ fn decode_bytes_sync(
                 })
             })
     } else {
-        load_from_memory(bytes, cors).map(DecodedImage::Raster)
+        pixels::load_from_bytes(bytes.into(), cors).map(DecodedImage::Raster)
     };
 
     DecoderMsg { key, image }
@@ -130,7 +191,14 @@ fn set_webrender_image_key(
 
     let (descriptor, ipc_shared_memory, should_be_cached) =
         image.webrender_image_descriptor_and_data_for_frame(0);
-    let data = SerializableImageData::Raw(ipc_shared_memory);
+    let data = match &image.animation {
+        Some(animation) => SerializableImageData::Animation {
+            poster: ipc_shared_memory,
+            source: animation.to_shared(),
+            frame_count: image.frames.len(),
+        },
+        None => SerializableImageData::Raw(ipc_shared_memory),
+    };
 
     paint_api.add_image(image_key, descriptor, data, should_be_cached);
     image.id = Some(image_key);
@@ -267,34 +335,29 @@ struct DecoderMsg {
 #[derive(MallocSizeOf)]
 enum ImageBytes {
     InProgress(Vec<u8>),
-    Complete(#[conditional_malloc_size_of] Arc<Vec<u8>>),
+    Complete,
 }
 
 impl ImageBytes {
-    fn extend_from_slice(&mut self, data: &[u8]) {
+    fn push_chunk(&mut self, data: Vec<u8>) -> &[u8] {
         match *self {
-            ImageBytes::InProgress(ref mut bytes) => bytes.extend_from_slice(data),
-            ImageBytes::Complete(_) => panic!("attempted modification of complete image bytes"),
+            ImageBytes::InProgress(ref mut bytes) => {
+                // Reuse the first chunk without retaining spare network buffer capacity.
+                if bytes.is_empty() && data.len() == data.capacity() {
+                    *bytes = data;
+                } else {
+                    bytes.extend_from_slice(&data);
+                }
+                bytes
+            },
+            ImageBytes::Complete => panic!("attempted modification of complete image bytes"),
         }
     }
 
-    fn mark_complete(&mut self) -> Arc<Vec<u8>> {
-        let bytes = {
-            let own_bytes = match *self {
-                ImageBytes::InProgress(ref mut bytes) => bytes,
-                ImageBytes::Complete(_) => panic!("attempted modification of complete image bytes"),
-            };
-            mem::take(own_bytes)
-        };
-        let bytes = Arc::new(bytes);
-        *self = ImageBytes::Complete(bytes.clone());
-        bytes
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        match *self {
-            ImageBytes::InProgress(ref bytes) => bytes,
-            ImageBytes::Complete(ref bytes) => bytes,
+    fn mark_complete(&mut self) -> Vec<u8> {
+        match mem::replace(self, ImageBytes::Complete) {
+            ImageBytes::InProgress(bytes) => bytes,
+            ImageBytes::Complete => panic!("attempted modification of complete image bytes"),
         }
     }
 }
@@ -328,8 +391,7 @@ enum LoadResult {
 /// by the resource thread, or decoded by a worker thread.
 #[derive(MallocSizeOf)]
 struct PendingLoad {
-    /// The bytes loaded so far. Reset to an empty vector once loading
-    /// is complete and the buffer has been transmitted to the decoder.
+    /// The decoder takes ownership of the buffer at EOF.
     bytes: ImageBytes,
 
     /// Image metadata, if available.
@@ -390,7 +452,8 @@ impl PendingLoad {
 struct RasterizationTask {
     #[ignore_malloc_size_of = "Fn is difficult to measure"]
     listeners: Vec<(PipelineId, ImageCacheResponseCallback)>,
-    result: Option<RasterImage>,
+    #[conditional_malloc_size_of]
+    result: Option<Arc<RasterImage>>,
 }
 
 /// Used for storing images that do not have a `WebRenderImageKey` yet.
@@ -627,7 +690,7 @@ impl ImageCacheStore {
             self.rasterized_vector_images
                 .get_mut(&(pending_image_id, requested_size))
                 .map(|task| {
-                    task.result = Some(rasterized_image);
+                    task.result = Some(Arc::new(rasterized_image));
                     std::mem::take(&mut task.listeners)
                 })
                 .unwrap_or_default()
@@ -894,6 +957,20 @@ impl ImageCache for ImageCacheImpl {
         }
     }
 
+    fn has_image_request(
+        &self,
+        url: ServoUrl,
+        origin: ImmutableOrigin,
+        cors_setting: Option<CorsSettings>,
+    ) -> bool {
+        let store = self.store.lock();
+        let key = (url, origin, cors_setting);
+        store.pending_loads.url_to_load_key.contains_key(&key) ||
+            store.completed_loads.get(&key).is_some_and(|load| {
+                matches!(load.image_response, ImageResponse::Loaded(..))
+            })
+    }
+
     fn get_cached_image_status(
         &self,
         url: ServoUrl,
@@ -988,7 +1065,7 @@ impl ImageCache for ImageCacheImpl {
         image_id: PendingImageId,
         requested_size: DeviceIntSize,
         svg_id: Option<String>,
-    ) -> Option<RasterImage> {
+    ) -> Option<Arc<RasterImage>> {
         let mut store = self.store.lock();
         let Some(vector_image) = store.vector_images.get(&image_id).cloned() else {
             warn!("Unknown image id {image_id:?} requested for rasterization");
@@ -1070,6 +1147,7 @@ impl ImageCache for ImageCacheImpl {
                 format: PixelFormat::RGBA8,
                 frames: vec![frame],
                 bytes: Arc::new(bytes),
+                animation: None,
                 id: None,
                 cors_status: vector_image.cors_status,
                 is_opaque: false,
@@ -1160,11 +1238,11 @@ impl ImageCache for ImageCacheImpl {
                 debug!("Got some data for {:?}", id);
                 let mut store = self.store.lock();
                 if let Some(pending_load) = store.pending_loads.get_by_key_mut(&id) {
-                    pending_load.bytes.extend_from_slice(&data);
+                    let bytes = pending_load.bytes.push_chunk(data.0);
 
                     // jmr0 TODO: possibly move to another task?
                     if pending_load.metadata.is_none() {
-                        let mut reader = std::io::Cursor::new(pending_load.bytes.as_slice());
+                        let mut reader = std::io::Cursor::new(bytes);
                         if let Ok(info) = imsz_from_reader(&mut reader) {
                             let img_metadata = ImageMetadata {
                                 width: info.width as u32,
@@ -1204,7 +1282,7 @@ impl ImageCache for ImageCacheImpl {
                         let fontdb = self.fontdb.clone();
                         self.thread_pool.spawn(move || {
                             let msg =
-                                decode_bytes_sync(key, &bytes, cors_status, content_type, fontdb);
+                                decode_bytes_sync(key, bytes, cors_status, content_type, fontdb);
                             local_store.lock().handle_decoder(msg);
                         });
                     },

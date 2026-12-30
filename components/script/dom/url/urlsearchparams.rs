@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
+
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::rust::HandleObject;
@@ -15,7 +17,6 @@ use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::iterable::Iterable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::{DOMString, USVString};
-use crate::dom::bindings::weakref::MutableWeakRef;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::url::URL;
 
@@ -25,8 +26,11 @@ pub(crate) struct URLSearchParams {
     reflector_: Reflector,
     /// <https://url.spec.whatwg.org/#concept-urlsearchparams-list>
     list: DomRefCell<Vec<(String, String)>>,
-    /// <https://url.spec.whatwg.org/#concept-urlsearchparams-url-object>
-    url: MutableWeakRef<URL>,
+    query_dirty: Cell<bool>,
+    // Raw queries still need a first sort to normalize them, even if already ordered.
+    sorted: Cell<bool>,
+    // Only pairs serialized by this list are reusable. Raw queries may use %20 instead of +.
+    encoded_prefix: Cell<usize>,
 }
 
 impl URLSearchParams {
@@ -34,7 +38,9 @@ impl URLSearchParams {
         URLSearchParams {
             reflector_: Reflector::new(),
             list: DomRefCell::new(url.map_or(Vec::new(), |url| url.query_pairs())),
-            url: MutableWeakRef::new(url),
+            query_dirty: Cell::new(false),
+            sorted: Cell::new(false),
+            encoded_prefix: Cell::new(0),
         }
     }
 
@@ -62,6 +68,29 @@ impl URLSearchParams {
 
     pub(crate) fn set_list(&self, list: Vec<(String, String)>) {
         *self.list.borrow_mut() = list;
+        self.sorted.set(false);
+        self.query_dirty.set(false);
+        self.encoded_prefix.set(0);
+    }
+
+    pub(crate) fn query_dirty(&self) -> bool {
+        self.query_dirty.get()
+    }
+
+    pub(crate) fn write_query(&self, url: &mut url::Url) {
+        let list = self.list.borrow();
+        let prefix = self.encoded_prefix.get();
+        if list.is_empty() {
+            url.set_query(None);
+        } else {
+            let mut query = url.query_pairs_mut();
+            if prefix == 0 {
+                query.clear();
+            }
+            query.extend_pairs(&list[prefix..]);
+        }
+        self.encoded_prefix.set(list.len());
+        self.query_dirty.set(false);
     }
 }
 
@@ -120,10 +149,9 @@ impl URLSearchParamsMethods<crate::DomTypeHolder> for URLSearchParams {
 
     /// <https://url.spec.whatwg.org/#dom-urlsearchparams-append>
     fn Append(&self, name: USVString, value: USVString) {
-        // Step 1.
         self.list.borrow_mut().push((name.0, value.0));
-        // Step 2.
-        self.update_steps();
+        self.sorted.set(false);
+        self.query_dirty.set(true);
     }
 
     /// <https://url.spec.whatwg.org/#dom-urlsearchparams-delete>
@@ -189,7 +217,10 @@ impl URLSearchParamsMethods<crate::DomTypeHolder> for URLSearchParams {
             });
             match index {
                 Some(index) => list[index].1 = value.0,
-                None => list.push((name.0, value.0)), // Step 2.
+                None => {
+                    list.push((name.0, value.0));
+                    self.sorted.set(false);
+                },
             };
         } // Un-borrow self.list
         // Step 3.
@@ -198,10 +229,14 @@ impl URLSearchParamsMethods<crate::DomTypeHolder> for URLSearchParams {
 
     /// <https://url.spec.whatwg.org/#dom-urlsearchparams-sort>
     fn Sort(&self) {
+        if self.sorted.get() {
+            return;
+        }
         // Step 1.
         self.list
             .borrow_mut()
             .sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+        self.sorted.set(true);
 
         // Step 2.
         self.update_steps();
@@ -224,9 +259,8 @@ impl URLSearchParams {
 
     /// <https://url.spec.whatwg.org/#concept-urlsearchparams-update>
     fn update_steps(&self) {
-        if let Some(url) = self.url.root() {
-            url.set_query_pairs(&self.list.borrow())
-        }
+        self.encoded_prefix.set(0);
+        self.query_dirty.set(true);
     }
 }
 

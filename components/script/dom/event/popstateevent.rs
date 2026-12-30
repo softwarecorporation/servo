@@ -90,7 +90,7 @@ impl PopStateEventMethods<crate::DomTypeHolder> for PopStateEvent {
         type_: DOMString,
         init: RootedTraceableBox<PopStateEventBinding::PopStateEventInit>,
     ) -> Fallible<DomRoot<PopStateEvent>> {
-        Ok(PopStateEvent::new(
+        let event = PopStateEvent::new(
             cx,
             window,
             proto,
@@ -98,7 +98,9 @@ impl PopStateEventMethods<crate::DomTypeHolder> for PopStateEvent {
             init.parent.bubbles,
             init.parent.cancelable,
             init.state.handle(),
-        ))
+        );
+        event.upcast::<Event>().set_composed(init.parent.composed);
+        Ok(event)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-popstateevent-state>

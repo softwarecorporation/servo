@@ -1,0 +1,145 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ElementInternals ARIA element reference storage and frozen arrays</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/custom-elements.html#elementinternals">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+"use strict";
+
+customElements.define("aria-reference-test", class extends HTMLElement {
+  constructor() {
+    super();
+    this.internals = this.attachInternals();
+  }
+});
+
+const arrayProperties = [
+  "ariaControlsElements", "ariaDescribedByElements", "ariaDetailsElements",
+  "ariaErrorMessageElements", "ariaFlowToElements", "ariaLabelledByElements",
+  "ariaOwnsElements"
+];
+const make = () => document.createElement("aria-reference-test");
+
+test(() => {
+  const host = make();
+  const i = host.internals;
+  const element = document.createElement("div");
+  assert_equals(i.ariaActiveDescendantElement, null);
+  i.ariaActiveDescendantElement = element;
+  assert_equals(i.ariaActiveDescendantElement, element);
+  for (const invalid of [1, "div", {}, document.createTextNode("text")]) {
+    assert_throws_js(TypeError, () => { i.ariaActiveDescendantElement = invalid; });
+    assert_equals(i.ariaActiveDescendantElement, element);
+  }
+  i.ariaActiveDescendantElement = undefined;
+  assert_equals(i.ariaActiveDescendantElement, null);
+  i.ariaActiveDescendantElement = element;
+  i.ariaActiveDescendantElement = null;
+  assert_equals(i.ariaActiveDescendantElement, null);
+  assert_equals(host.attributes.length, 0);
+}, "The single reference is nullable, validated and independent of host attributes");
+
+for (const property of arrayProperties) {
+  test(() => {
+    const host = make();
+    const i = host.internals;
+    const a = document.createElement("div");
+    const b = document.createElement("span");
+    assert_equals(i[property], null);
+    const input = [a, b, a];
+    i[property] = input;
+    const first = i[property];
+    assert_array_equals(first, [a, b, a]);
+    assert_not_equals(first, input);
+    assert_equals(i[property], first);
+    assert_true(Array.isArray(first));
+    assert_true(Object.isFrozen(first));
+    input.splice(0);
+    assert_array_equals(first, [a, b, a]);
+    assert_throws_js(TypeError, () => { first[0] = b; });
+    assert_throws_js(TypeError, () => { first.length = 0; });
+    assert_throws_js(TypeError, () => first.push(a));
+    i[property] = [a, b, a];
+    assert_equals(i[property], first, "Equal element lists preserve identity");
+    i[property] = [b];
+    i[property] = [a, b, a];
+    assert_equals(i[property], first, "Unobserved intermediate assignments preserve identity");
+    i[property] = null;
+    i[property] = [a, b, a];
+    assert_equals(i[property], first, "An unobserved null assignment preserves identity");
+    i[property] = [b, a];
+    assert_not_equals(i[property], first);
+    assert_array_equals(first, [a, b, a], "Old snapshots do not change");
+    i[property] = [];
+    const empty = i[property];
+    assert_array_equals(empty, []);
+    assert_true(Object.isFrozen(empty));
+    assert_equals(i[property], empty);
+    i[property] = undefined;
+    assert_equals(i[property], null);
+    i[property] = [];
+    assert_not_equals(i[property], empty, "Clearing discards the previous cache");
+    i[property] = null;
+    assert_equals(i[property], null);
+    assert_equals(host.attributes.length, 0);
+  }, `${property}: snapshots, freezing, identity, duplicates, empty and null`);
+
+  test(() => {
+    const i = make().internals;
+    const a = document.createElement("div");
+    const b = document.createElement("span");
+    i[property] = new Set([a, b]);
+    const previous = i[property];
+    assert_array_equals(previous, [a, b]);
+    for (const invalid of [1, "abc", {}, {length: 0}, [a, null],
+                           [a, {}], [document.createTextNode("text")]]) {
+      assert_throws_js(TypeError, () => { i[property] = invalid; });
+      assert_equals(i[property], previous, "Failed conversion preserves the cache");
+    }
+    const sentinel = {};
+    assert_throws_exactly(sentinel, () => {
+      i[property] = (function* () { yield a; throw sentinel; })();
+    });
+    assert_equals(i[property], previous);
+    i[property] = {
+      *[Symbol.iterator]() {
+        i[property] = [b];
+        yield a;
+      }
+    };
+    assert_array_equals(i[property], [a], "Outer assignment commits after iteration");
+  }, `${property}: iterable conversion, validation, exceptions and reentrancy`);
+
+  test(() => {
+    const first = make().internals;
+    const second = make().internals;
+    first[property] = [];
+    second[property] = [];
+    assert_not_equals(first[property], second[property]);
+    for (const other of arrayProperties.filter(name => name !== property)) {
+      first[other] = [];
+      assert_not_equals(first[property], first[other]);
+    }
+  }, `${property}: caches are per internals and per property`);
+}
+
+test(() => {
+  const oldFreeze = Object.freeze;
+  const oldArray = window.Array;
+  const i = make().internals;
+  const snapshots = [];
+  try {
+    Object.freeze = () => { throw new Error("Page Object.freeze called"); };
+    window.Array = () => { throw new Error("Page Array called"); };
+    for (const property of arrayProperties) {
+      i[property] = [];
+      snapshots.push(i[property]);
+    }
+  } finally {
+    Object.freeze = oldFreeze;
+    window.Array = oldArray;
+  }
+  for (const snapshot of snapshots) assert_true(Object.isFrozen(snapshot));
+}, "Array creation and freezing do not consult page-replaceable functions");
+</script>

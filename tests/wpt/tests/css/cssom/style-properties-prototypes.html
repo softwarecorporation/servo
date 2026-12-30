@@ -1,0 +1,67 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Style properties and font descriptors inherit the shared declaration API</title>
+<link rel="help" href="https://drafts.csswg.org/cssom/#the-cssstyleproperties-interface">
+<link rel="help" href="https://drafts.csswg.org/css-fonts-5/#cssfontfacedescriptors">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style id="rules">
+  .sample { color: red }
+  @keyframes move { from { left: 1px } }
+  @font-face { font-family: Example; src: local(Example) }
+</style>
+<div id="box" style="color: red"></div>
+<svg id="graphic" style="color: red"></svg>
+<math id="formula" style="color: red"></math>
+<script>
+const sheet = document.getElementById('rules').sheet;
+const target = document.getElementById('box');
+test(() => {
+  assert_equals(Object.getPrototypeOf(CSSStyleProperties.prototype), CSSStyleDeclaration.prototype);
+  assert_own_property(CSSStyleDeclaration.prototype, 'cssText');
+  for (const name of ['cssFloat', 'color', 'marginTop']) {
+    assert_own_property(CSSStyleProperties.prototype, name);
+    assert_false(name in CSSStyleDeclaration.prototype);
+  }
+  assert_throws_js(TypeError, () => new CSSStyleProperties());
+}, 'Property accessors live on CSSStyleProperties');
+
+for (const [name, getStyle] of [
+  ['HTML', () => target.style],
+  ['SVG', () => document.getElementById('graphic').style],
+  ['MathML', () => document.getElementById('formula').style],
+  ['style rule', () => sheet.cssRules[0].style],
+  ['keyframe', () => sheet.cssRules[1].cssRules[0].style],
+]) {
+  test(() => {
+    const style = getStyle();
+    assert_equals(Object.getPrototypeOf(style), CSSStyleProperties.prototype);
+    assert_true(style instanceof CSSStyleDeclaration);
+    assert_equals(getStyle(), style);
+    assert_equals(style.length, 1);
+    assert_equals(style[0], style.item(0));
+    style.cssFloat = 'left';
+    assert_equals(style.getPropertyValue('float'), 'left');
+    style.cssFloat = null;
+    assert_equals(style.cssFloat, '');
+  }, `${name} returns live indexed CSSStyleProperties`);
+}
+
+test(() => {
+  const style = getComputedStyle(target);
+  assert_equals(Object.getPrototypeOf(style), CSSStyleProperties.prototype);
+  assert_equals(style[0], style.item(0));
+  assert_throws_dom('NoModificationAllowedError', () => { style.color = 'green'; });
+}, 'Computed CSSStyleProperties remain read-only');
+
+test(() => {
+  const descriptors = sheet.cssRules[2].style;
+  assert_true(descriptors instanceof CSSStyleDeclaration);
+  assert_false(descriptors instanceof CSSStyleProperties);
+  assert_false('color' in descriptors);
+  assert_false('cssFloat' in descriptors);
+  descriptors.fontWeight = '700';
+  assert_equals(descriptors['font-weight'], '700');
+  assert_equals(descriptors.getPropertyValue('font-weight'), '700');
+}, 'Font descriptors expose descriptor accessors without ordinary CSS properties');
+</script>

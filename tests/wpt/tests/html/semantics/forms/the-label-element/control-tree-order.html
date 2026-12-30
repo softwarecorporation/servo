@@ -1,0 +1,97 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Label associations follow the first ID in tree order</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/forms.html#the-label-element">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const shadow of [false, true]) {
+  test(t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    const root = shadow ? host.attachShadow({mode: 'open'}) : host;
+    root.innerHTML = '<label><input></label><input type=checkbox><input type=checkbox>';
+    const [label, first, second] = root.children;
+    assert_equals(label.control, label.firstChild);
+    label.htmlFor = '';
+    assert_equals(label.control, null);
+    first.id = 'target\ufffd';
+    second.id = 'target\ud800';
+    label.htmlFor = second.id;
+    assert_equals(label.control, second);
+    assert_array_equals(first.labels, []);
+    assert_array_equals(second.labels, [label]);
+    label.click();
+    assert_true(second.checked);
+    assert_false(first.checked);
+    label.htmlFor = first.id;
+    assert_equals(label.control, first);
+  }, `Label targets use exact code units in the ${shadow ? 'shadow' : 'document'} tree`);
+
+  test(t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    const root = shadow ? host.attachShadow({mode: 'open'}) : host;
+    root.innerHTML = '<label for="target"></label><svg id="target"></svg><input id="target">';
+    const [label, svg, input] = root.children;
+    const labels = input.labels;
+    assert_equals(label.control, null);
+    assert_equals(labels.length, 0);
+    root.append(svg);
+    assert_equals(label.control, input);
+    assert_array_equals(labels, [label]);
+    root.prepend(svg);
+    assert_equals(label.control, null);
+    assert_equals(labels.length, 0);
+    svg.removeAttribute('id');
+    assert_equals(label.control, input);
+    assert_array_equals(labels, [label]);
+  }, `A foreign element can mask a control in the ${shadow ? 'shadow' : 'document'} tree`);
+}
+
+test(t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  const external = host.appendChild(document.createElement('label'));
+  external.htmlFor = 'control';
+  const outer = host.appendChild(document.createElement('label'));
+  const inner = outer.appendChild(document.createElement('label'));
+  const input = inner.appendChild(document.createElement('input'));
+  const labels = input.labels;
+  assert_array_equals(labels, [outer, inner]);
+  input.id = 'control';
+  assert_array_equals(labels, [external, outer, inner]);
+  input.id = '';
+  assert_array_equals(labels, [outer, inner]);
+  outer.prepend(document.createElement('button'));
+  assert_array_equals(labels, [inner]);
+  host.append(input);
+  assert_array_equals(labels, []);
+}, 'Nested labels stay in tree order as explicit associations appear and disappear');
+
+test(t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  const input = host.appendChild(document.createElement('input'));
+  input.id = 'ordered-label-target';
+  const labels = input.labels;
+  assert_array_equals(labels, []);
+  const wrapper = document.createElement('div');
+  const first = wrapper.appendChild(document.createElement('label'));
+  first.htmlFor = input.id;
+  host.append(wrapper);
+  assert_array_equals(labels, [first]);
+  const second = host.appendChild(document.createElement('label'));
+  second.htmlFor = input.id;
+  assert_array_equals(labels, [first, second]);
+  host.append(wrapper);
+  assert_array_equals(labels, [second, first]);
+  second.htmlFor = 'other';
+  assert_array_equals(labels, [first]);
+  wrapper.remove();
+  assert_array_equals(labels, []);
+  input.id = 'other';
+  assert_array_equals(labels, [second]);
+}, 'Retained labels track subtree moves and reassociation without moving the control');
+</script>

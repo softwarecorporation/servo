@@ -1,0 +1,34 @@
+<!doctype html>
+<title>Renaming the first slot transfers both sets of assigned nodes</title>
+<link rel="help" href="https://dom.spec.whatwg.org/#assign-slotables-for-a-tree">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+promise_test(async t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  host.innerHTML = 'text<!--ignored--><span slot="x"></span><b></b>';
+  const root = host.attachShadow({mode: 'closed'});
+  root.innerHTML = '<slot></slot><slot name="x"></slot><slot></slot><slot name="x"></slot>';
+  const [moving, named, fallback, duplicate] = root.children;
+  await Promise.resolve();
+  const events = [];
+  root.addEventListener('slotchange', e => events.push(e.target));
+  moving.name = 'x';
+  assert_array_equals(moving.assignedNodes(), [host.firstElementChild]);
+  assert_array_equals(named.assignedNodes(), []);
+  assert_array_equals(fallback.assignedNodes(), [host.firstChild, host.lastChild]);
+  assert_array_equals(duplicate.assignedNodes(), []);
+  await Promise.resolve();
+  assert_array_equals(events, [moving, named, fallback]);
+  events.length = 0;
+  moving.removeAttribute('name');
+  duplicate.name = '';
+  assert_array_equals(moving.assignedNodes(), [host.firstChild, host.lastChild]);
+  assert_array_equals(named.assignedNodes(), [host.firstElementChild]);
+  assert_array_equals(fallback.assignedNodes(), []);
+  await Promise.resolve();
+  assert_array_equals(events, [moving, named, fallback]);
+}, 'Renaming updates the old and new first slots in tree order, excluding duplicates');
+</script>

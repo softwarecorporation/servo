@@ -13,7 +13,7 @@ use crate::dom::input_element::HTMLInputElement;
 use crate::dom::input_element::input_type::{SpecificInputActivationType, SpecificInputType};
 use crate::dom::node::NodeTraits;
 
-const DEFAULT_SUBMIT_VALUE: &str = "Submit";
+pub(super) const DEFAULT_SUBMIT_VALUE: &str = "Submit";
 
 #[derive(Default, JSTraceable, MallocSizeOf, PartialEq)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]

@@ -86,7 +86,7 @@ impl CloseEventMethods<crate::DomTypeHolder> for CloseEvent {
     ) -> Fallible<DomRoot<CloseEvent>> {
         let bubbles = EventBubbles::from(init.parent.bubbles);
         let cancelable = EventCancelable::from(init.parent.cancelable);
-        Ok(CloseEvent::new_with_proto(
+        let event = CloseEvent::new_with_proto(
             cx,
             global,
             proto,
@@ -96,7 +96,9 @@ impl CloseEventMethods<crate::DomTypeHolder> for CloseEvent {
             init.wasClean,
             init.code,
             init.reason.clone(),
-        ))
+        );
+        event.upcast::<Event>().set_composed(init.parent.composed);
+        Ok(event)
     }
 
     /// <https://websockets.spec.whatwg.org/#dom-closeevent-wasclean>

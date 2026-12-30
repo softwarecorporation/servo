@@ -123,7 +123,13 @@ impl StyleSheetList {
 impl StyleSheetListMethods<crate::DomTypeHolder> for StyleSheetList {
     /// <https://drafts.csswg.org/cssom/#dom-stylesheetlist-length>
     fn Length(&self) -> u32 {
-        self.document_or_shadow_root.stylesheet_count() as u32
+        // The cascade includes one entry per distinct adopted sheet, after all
+        // element-owned sheets. Only the latter appear in styleSheets.
+        let root = match &self.document_or_shadow_root {
+            StyleSheetListOwner::Document(doc) => doc.document_or_shadow_root(),
+            StyleSheetListOwner::ShadowRoot(root) => root.document_or_shadow_root(),
+        };
+        (self.document_or_shadow_root.stylesheet_count() - root.distinct_adopted_sheets.get()) as u32
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-stylesheetlist-item>
@@ -132,6 +138,7 @@ impl StyleSheetListMethods<crate::DomTypeHolder> for StyleSheetList {
         // cors vulnerability
         self.document_or_shadow_root
             .stylesheet_at(index as usize)
+            .filter(|sheet| !sheet.is_constructed())
             .map(DomRoot::upcast)
     }
 

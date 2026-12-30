@@ -13,7 +13,7 @@ use js::rust::HandleObject;
 use layout_api::{HTMLMediaData, MediaMetadata};
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::image_cache::{
-    ImageCache, ImageCacheResult, ImageLoadListener, ImageOrMetadataAvailable, ImageResponse,
+    ImageCache, ImageCacheResult, ImageOrMetadataAvailable, ImageResponse,
     PendingImageId,
 };
 use net_traits::request::{CredentialsMode, Destination, RequestBuilder, RequestId};
@@ -213,7 +213,7 @@ impl HTMLVideoElement {
 
         let trusted_node = Trusted::new(self);
         let generation = self.generation_id();
-        let callback = window.register_image_cache_listener(id, move |response, cx| {
+        window.register_image_cache_listener(id, move |response, cx| {
             let element = trusted_node.root();
 
             // Ignore any image response for a previous request that has been discarded.
@@ -222,8 +222,6 @@ impl HTMLVideoElement {
             }
             element.process_image_response(response.response, cx);
         });
-
-        image_cache.add_listener(ImageLoadListener::new(callback, window.pipeline_id(), id));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#poster-frame>
@@ -350,6 +348,14 @@ impl HTMLVideoElementMethods<crate::DomTypeHolder> for HTMLVideoElement {
 
     // https://html.spec.whatwg.org/multipage/#dom-video-poster
     make_url_setter!(SetPoster, "poster");
+
+    fn PlaysInline(&self) -> bool {
+        self.upcast::<Element>().has_attribute(&LocalName::from("playsinline"))
+    }
+
+    fn SetPlaysInline(&self, cx: &mut JSContext, value: bool) {
+        self.upcast::<Element>().set_bool_attribute(cx, &LocalName::from("playsinline"), value);
+    }
 
     // For testing purposes only. This is not an event from
     // https://html.spec.whatwg.org/multipage/#dom-video-poster

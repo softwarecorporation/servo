@@ -1,0 +1,54 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Local regression fixture: canceled form reset and dirty state (not upstream WPT)</title>
+<link rel=help href="https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#resetting-a-form">
+<link rel=help href="https://html.spec.whatwg.org/multipage/input.html#concept-input-value-dirty-flag">
+<link rel=help href="https://html.spec.whatwg.org/multipage/form-elements.html#the-textarea-element">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const [kind, markup, live, initial, dirty, changed] of [
+  ['text', '<input type=text value=seed>', 'value', 'seed', 'edited', 'later'],
+  ['checkbox', '<input type=checkbox checked>', 'checked', true, false, true],
+  ['textarea', '<textarea>seed</textarea>', 'value', 'seed', 'edited', 'later']
+]) {
+  for (const trigger of ['reset()', 'button', 'input']) {
+    test(t => {
+      const host = document.body.appendChild(document.createElement('div'));
+      t.add_cleanup(() => host.remove());
+      host.innerHTML = `<form>${markup}<button type=reset></button><input type=reset></form>`;
+      const form = host.firstElementChild;
+      const control = form.firstElementChild;
+      const defaultKey = live === 'checked' ? 'defaultChecked' : 'defaultValue';
+      const reset = () => trigger === 'reset()' ? form.reset() : form.querySelector(trigger + '[type=reset]').click();
+      assert_equals(control[live], initial, 'initial');
+      control[live] = dirty;
+      assert_equals(control[live], dirty, 'dirty precondition');
+      const trace = [];
+      let cancel = true;
+      const record = (phase, e) => trace.push(phase, e.defaultPrevented, control[live]);
+      host.addEventListener('reset', e => record('capture', e), true);
+      form.addEventListener('reset', e => {
+        record('target', e);
+        if (cancel) e.preventDefault();
+      });
+      host.addEventListener('reset', e => record('bubble', e));
+      reset();
+      assert_array_equals(trace, ['capture', false, dirty, 'target', false, dirty, 'bubble', true, dirty], 'canceled dispatch');
+      assert_equals(control[live], dirty, 'after cancellation');
+      // Toggle the boolean twice so the last write would expose a cleared dirty flag.
+      control[defaultKey] = dirty;
+      control[defaultKey] = changed;
+      assert_equals(control[live], dirty, 'default changes must not overwrite dirty state');
+      trace.length = 0;
+      cancel = false;
+      reset();
+      assert_array_equals(trace, ['capture', false, dirty, 'target', false, dirty, 'bubble', false, dirty], 'uncanceled dispatch');
+      assert_equals(control[live], changed, 'restore latest default before return');
+      control[defaultKey] = dirty;
+      assert_equals(control[live], dirty, 'successful reset clears dirty flag');
+    }, `${kind} via ${trigger}: cancellation preserves dirty state; restoration follows bubbling`);
+  }
+}
+</script>

@@ -10,7 +10,7 @@ REPO = "https://github.com/abarth/http-state.git"
 TEST_FILE = "cookie_http_state.rs"
 DOMAIN = "http://home.example.org:8888"
 RUST_FN = """
-#[test]{should_panic}
+#[test]
 fn test_{name}() {{
     let r = run("{set_location}",
                 {set_cookies},
@@ -19,21 +19,6 @@ fn test_{name}() {{
 }}
 """
 SET_COOKIES_INDENT = 18
-SHOULD_PANIC = "\n#[should_panic] // Look at cookie_http_state_utils.py if this test fails"
-
-# Those tests should PASS. But until fixes land in servo, keep them failing
-FAILING_TESTS = [
-    "0003",           # Waiting for a way to clean expired cookies
-    "0006",           # Waiting for a way to clean expired cookies
-    "mozilla0001",    # Waiting for a way to clean expired cookies
-    "mozilla0002",    # Waiting for a way to clean expired cookies
-    "mozilla0003",    # Waiting for a way to clean expired cookies
-    "mozilla0005",    # Waiting for a way to clean expired cookies
-    "mozilla0007",    # Waiting for a way to clean expired cookies
-    "mozilla0009",    # Waiting for a way to clean expired cookies
-    "mozilla0010",    # Waiting for a way to clean expired cookies
-    "mozilla0013",    # Waiting for a way to clean expired cookies
-]
 
 
 def list_tests(dir):
@@ -73,7 +58,7 @@ def escape(s):
         if o >= 128:
             res += "\\u{" + hex(o)[2:] + "}"
         else:
-            res += c.encode("unicode_escape")
+            res += c.encode("unicode_escape").decode("ascii")
     return res
 
 
@@ -87,11 +72,6 @@ def format_slice_cookies(cookies):
 
 
 def generate_code_for_test(test_dir, name):
-    if name in FAILING_TESTS:
-        should_panic = SHOULD_PANIC
-    else:
-        should_panic = ""
-
     test_file = os.path.join(test_dir, name + "-test")
     expect_file = os.path.join(test_dir, name + "-expected")
 
@@ -100,21 +80,24 @@ def generate_code_for_test(test_dir, name):
     expect = ""
     location = DOMAIN + "/cookie-parser-result?" + name
 
-    with open(test_file) as fo:
+    with open(test_file, encoding="utf-8") as fo:
         for line in fo:
-            line = line.decode("utf-8").rstrip()
+            line = line.rstrip()
             prefix = "Set-Cookie: "
             if line.startswith(prefix):
-                set_cookies.append(line[len(prefix):])
+                # Keep http-state's future dates in the future, without changing
+                # the comma variants or the deliberately expired 2007 cookie.
+                cookie = line[len(prefix):].replace("07 Aug 2027", "07 Aug 2099")
+                set_cookies.append(cookie.replace("07 Aug 2019", "07 Aug 2099"))
             prefix = "Location: "
             if line.startswith(prefix):
                 location = line[len(prefix):]
                 if location.startswith("/"):
                     location = DOMAIN + location
 
-    with open(expect_file) as fo:
+    with open(expect_file, encoding="utf-8") as fo:
         for line in fo:
-            line = line.decode("utf-8").rstrip()
+            line = line.rstrip()
             prefix = "Cookie: "
             if line.startswith(prefix):
                 expect = line[len(prefix):]
@@ -122,7 +105,6 @@ def generate_code_for_test(test_dir, name):
     return RUST_FN.format(name=name.replace('-', '_'),
                           set_location=escape(set_location),
                           set_cookies=format_slice_cookies(set_cookies),
-                          should_panic=should_panic,
                           location=escape(location),
                           expect=escape(expect))
 
@@ -155,8 +137,7 @@ def update_test_file(cachedir):
         while True:
             line = fo.readline()
             if line.strip() == "// Test listing":
-                fo.truncate()
-                fo.flush()
+                fo.truncate(fo.tell())
                 break
             if line == "":
                 print("Failed to find listing delimiter on unit test file")
@@ -166,7 +147,7 @@ def update_test_file(cachedir):
     tests_dir = os.path.join(repo_dir, "tests", "data", "parser")
     with open(test_file, "a") as fo:
         for test in list_tests(tests_dir):
-            fo.write(generate_code_for_test(tests_dir, test).encode("utf-8"))
+            fo.write(generate_code_for_test(tests_dir, test))
 
     return 0
 

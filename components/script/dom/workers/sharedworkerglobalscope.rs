@@ -520,6 +520,7 @@ impl SharedWorkerGlobalScope {
                 // Keep cleanup guard alive for the remainder of worker execution.
                 // It is intentionally unused because its Drop unregisters the worker.
                 let _registration_cleanup = SharedWorkerRegistrationCleanup { registration_id };
+                let foreground = WorkerGlobalScope::register_v8_tasks(event_loop_sender.clone());
 
                 let fetch_client = ModuleFetchClient {
                     insecure_requests_policy,
@@ -577,6 +578,7 @@ impl SharedWorkerGlobalScope {
                         CommonScriptMsg::CollectReports,
                     );
 
+                drop(foreground);
                 scope.clear_js_runtime();
             })
     }

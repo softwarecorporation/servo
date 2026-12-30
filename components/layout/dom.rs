@@ -3,17 +3,19 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::marker::PhantomData;
+use std::ops::Range;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use layout_api::{
-    GenericLayoutDataTrait, LayoutDataTrait, LayoutElement, LayoutElementType, LayoutNode,
-    LayoutNodeType as ScriptLayoutNodeType, NodeRenderingType, SVGElementData,
+    GenericLayoutDataTrait, LayoutDamage, LayoutDataTrait, LayoutElement, LayoutElementType,
+    LayoutNode, LayoutNodeType as ScriptLayoutNodeType, NodeRenderingType, SVGElementData,
 };
 use malloc_size_of_derive::MallocSizeOf;
 use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
 use smallvec::SmallVec;
 use style::context::SharedStyleContext;
+use style::dom::NodeInfo;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 use style::values::specified::box_::DisplayOutside as StyloDisplayOutside;
@@ -25,13 +27,14 @@ use crate::dom_traversal::{Contents, NodeAndStyleInfo};
 use crate::flexbox::FlexLevelBox;
 use crate::flow::inline::text_run::TextRun;
 use crate::flow::inline::{InlineItem, SharedInlineStyles, WeakInlineItem};
-use crate::flow::{BlockLevelBox, BlockLevelCreator};
+use crate::flow::{BlockContainer, BlockLevelBox, BlockLevelCreator};
 use crate::fragment_tree::{Fragment, FragmentFlags};
 use crate::geom::PhysicalSize;
 use crate::layout_box_base::LayoutBoxBase;
 use crate::replaced::{CanvasInfo, IFrameInfo, ImageInfo, VideoInfo};
 use crate::style_ext::{
-    ComputedValuesExt, Display, DisplayGeneratingBox, DisplayLayoutInternal, DisplayOutside,
+    ComputedValuesExt, Display, DisplayGeneratingBox, DisplayInside, DisplayLayoutInternal,
+    DisplayOutside,
 };
 use crate::table::{TableLevelBox, WeakTableLevelBox};
 use crate::taffy::TaffyItemBox;
@@ -74,17 +77,32 @@ impl InnerDOMLayoutData {
         data
     }
 
-    fn fragments(&self) -> Vec<Fragment> {
+    fn query_fragments<T: Default>(&self, query: impl FnOnce(&[Fragment]) -> T) -> T {
         self.self_box
             .borrow()
             .as_ref()
-            .and_then(|layout_box| layout_box.with_base(|base| base.fragments().clone()))
+            .and_then(|layout_box| layout_box.with_base(|base| query(&base.fragments())))
             .unwrap_or_default()
     }
 
-    fn repair_style(&self, node: &ServoLayoutNode, context: &SharedStyleContext) {
+    fn repair_style(
+        &self,
+        node: &ServoLayoutNode,
+        context: &SharedStyleContext,
+        damage: &mut LayoutDamage,
+    ) {
         if let Some(layout_object) = &*self.self_box.borrow() {
-            layout_object.repair_style(context, node, &node.style(context));
+            let style = node.style(context);
+            // Both paint and hit testing use clip geometry stored in the stacking
+            // context tree. Repairing the retained fragment style cannot update it.
+            if !damage.contains(LayoutDamage::RebuildStackingContextTree) &&
+                layout_object
+                    .with_base(|base| base.style.get_svg().clip_path != style.get_svg().clip_path)
+                    .unwrap_or(false)
+            {
+                damage.insert(LayoutDamage::RebuildStackingContextTree);
+            }
+            layout_object.repair_style(context, node, &style);
         }
 
         for pseudo_layout_data in self.pseudo_boxes.iter() {
@@ -94,7 +112,7 @@ impl InnerDOMLayoutData {
             pseudo_layout_data
                 .data
                 .borrow()
-                .repair_style(&node_with_pseudo, context);
+                .repair_style(&node_with_pseudo, context, damage);
         }
     }
 
@@ -124,7 +142,9 @@ pub(super) enum LayoutBox {
     FlexLevel(ArcRefCell<FlexLevelBox>),
     TableLevelBox(TableLevelBox),
     TaffyItemBox(ArcRefCell<TaffyItemBox>),
-    Text(ArcRefCell<TextRun>),
+    /// Adjacent nodes can share a run. Keep each node's IFC scalar range and
+    /// initial whitespace and capitalization state inline in its existing slot.
+    Text(ArcRefCell<TextRun>, Range<usize>, bool, bool),
 }
 
 impl LayoutBox {
@@ -230,7 +250,9 @@ impl LayoutBox {
             Self::TaffyItemBox(taffy_item_box) => {
                 WeakLayoutBox::TaffyItemBox(taffy_item_box.downgrade())
             },
-            Self::Text(text_run) => WeakLayoutBox::Text(text_run.downgrade()),
+            Self::Text(run, range, trim, boundary) => {
+                WeakLayoutBox::Text(run.downgrade(), range.clone(), *trim, *boundary)
+            },
         }
     }
 }
@@ -243,7 +265,7 @@ pub(super) enum WeakLayoutBox {
     FlexLevel(WeakRefCell<FlexLevelBox>),
     TableLevelBox(WeakTableLevelBox),
     TaffyItemBox(WeakRefCell<TaffyItemBox>),
-    Text(WeakRefCell<TextRun>),
+    Text(WeakRefCell<TextRun>, Range<usize>, bool, bool),
 }
 
 impl WeakLayoutBox {
@@ -261,7 +283,9 @@ impl WeakLayoutBox {
             Self::TaffyItemBox(taffy_item_box) => {
                 LayoutBox::TaffyItemBox(taffy_item_box.upgrade()?)
             },
-            Self::Text(text_run) => LayoutBox::Text(text_run.upgrade()?),
+            Self::Text(run, range, trim, boundary) => {
+                LayoutBox::Text(run.upgrade()?, range.clone(), *trim, *boundary)
+            },
         })
     }
 }
@@ -310,7 +334,7 @@ impl BoxSlot<'_> {
     /// the [`BoxSlot`].
     pub(crate) fn take_layout_box_as_text_run(&self) -> Option<ArcRefCell<TextRun>> {
         match self.take_layout_box()? {
-            LayoutBox::Text(old_text_run) => Some(old_text_run),
+            LayoutBox::Text(old_text_run, ..) => Some(old_text_run),
             _ => None,
         }
     }
@@ -346,11 +370,16 @@ pub(crate) trait NodeExt<'dom> {
     /// based on whether it has a [`LayoutBox`] and what kind.
     fn rendering_type(&self) -> NodeRenderingType;
 
-    fn fragments_for_pseudo(&self, pseudo_element: Option<PseudoElement>) -> Vec<Fragment>;
+    /// Borrow the fragments only for the query, without copying every line of an inline.
+    fn query_fragments<T: Default>(
+        &self,
+        pseudo: Option<PseudoElement>,
+        query: impl FnOnce(&[Fragment]) -> T,
+    ) -> T;
     fn with_layout_box_base(&self, callback: impl FnMut(&LayoutBoxBase));
     fn with_layout_box_base_including_pseudos(&self, callback: impl FnMut(&LayoutBoxBase));
 
-    fn repair_style(&self, context: &SharedStyleContext);
+    fn repair_style(&self, context: &SharedStyleContext, damage: &mut LayoutDamage);
 
     /// Whether or not this node isolates downward flowing box tree rebuild damage and
     /// fragment tree layout cache damage. Roughly, this corresponds to independent
@@ -370,9 +399,10 @@ pub(crate) trait NodeExt<'dom> {
     /// that no ancestors have box damage.
     ///
     /// Returns `true` if box tree reconstruction was sucessful and `false` otherwise.
-    fn rebuild_box_tree_from_independent_formatting_context(
+    fn try_rebuild_box_tree(
         &self,
         layout_context: &LayoutContext,
+        local_content_damage: bool,
     ) -> bool;
 
     /// Whether or not the style of this node indicates that it should be absolutely
@@ -556,22 +586,26 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         }
     }
 
-    fn fragments_for_pseudo(&self, pseudo_element: Option<PseudoElement>) -> Vec<Fragment> {
+    fn query_fragments<T: Default>(
+        &self,
+        pseudo: Option<PseudoElement>,
+        query: impl FnOnce(&[Fragment]) -> T,
+    ) -> T {
         let Some(layout_data) = self.inner_layout_data() else {
-            return vec![];
+            return T::default();
         };
-        match pseudo_element {
+        match pseudo {
             Some(pseudo_element) => layout_data
                 .pseudo_layout_data(pseudo_element)
-                .map(|pseudo_layout_data| pseudo_layout_data.borrow().fragments())
+                .map(|data| data.borrow().query_fragments(query))
                 .unwrap_or_default(),
-            None => layout_data.fragments(),
+            None => layout_data.query_fragments(query),
         }
     }
 
-    fn repair_style(&self, context: &SharedStyleContext) {
+    fn repair_style(&self, context: &SharedStyleContext, damage: &mut LayoutDamage) {
         if let Some(layout_data) = self.inner_layout_data() {
-            layout_data.repair_style(self, context);
+            layout_data.repair_style(self, context, damage);
         }
     }
 
@@ -615,9 +649,10 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         }
     }
 
-    fn rebuild_box_tree_from_independent_formatting_context(
+    fn try_rebuild_box_tree(
         &self,
         layout_context: &LayoutContext,
+        local_content_damage: bool,
     ) -> bool {
         // Do not run incremental box tree layout at the `<body>` or root element as there
         // is some special processing that must happen for these elements and it currently
@@ -651,14 +686,69 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                 self.pseudo_element_chain().is_empty(),
                 "Shouldn't try to rebuild box tree from a pseudo-element"
             );
-            Contents::for_element(info.node, layout_context)
+            Contents::for_element(&info, layout_context)
         };
-        match layout_box {
+        let rebuilt = match layout_box {
             LayoutBox::DisplayContents(..) => false,
             LayoutBox::BlockLevel(block_level) => {
                 let mut block_level = block_level.borrow_mut();
                 match &mut *block_level {
+                    BlockLevelBox::SameFormattingContextBlock(block) if local_content_damage => {
+                        // Keep the parent's block sequence and float summary unchanged. A
+                        // restyle can allocate fresh computed values even for a text edit.
+                        if !matches!(display, DisplayGeneratingBox::OutsideInside {
+                            outside: DisplayOutside::Block,
+                            inside: DisplayInside::Flow { is_list_item: false },
+                        }) || block.contains_floats ||
+                            box_style.float.is_floating() ||
+                            info.style.clone_position().is_absolutely_positioned() ||
+                            info.style.establishes_block_formatting_context(FragmentFlags::empty()) ||
+                            !matches!(&block.contents, BlockContainer::InlineFormattingContext(inline)
+                                if inline.is_single_text_run())
+                        {
+                            return false;
+                        }
+                        // Adjacent text nodes can share one run. A dirty node has no
+                        // layout data, so rebuilding the run discards its old shaping.
+                        let mut has_dirty_text = false;
+                        for text in self.flat_tree_children() {
+                            if !text.is_text_node() || text.text_content().trim().is_empty() {
+                                return false;
+                            }
+                            has_dirty_text |= text.layout_data().is_none();
+                        }
+                        if !has_dirty_text ||
+                            [PseudoElement::Before, PseudoElement::After, PseudoElement::FirstLetter]
+                                .into_iter()
+                                .any(|pseudo| info.with_pseudo_element(layout_context, pseudo).is_some())
+                        {
+                            return false;
+                        }
+                        let Contents::NonReplaced(contents) = contents() else {
+                            return false;
+                        };
+                        // No descendant tables can consume propagated column constraints.
+                        // Rebuild all text and layout state; retain only the parent link.
+                        let contents = BlockContainer::construct(
+                            layout_context,
+                            &info,
+                            contents,
+                            Default::default(),
+                            false,
+                        );
+                        let mut base = LayoutBoxBase::new((&info).into(), info.style.clone());
+                        base.set_subtree_size(contents.subtree_size() + 1);
+                        base.parent_box = block.base.parent_box.take();
+                        block.base = base;
+                        block.contents = contents;
+                        true
+                    },
                     BlockLevelBox::Independent(independent_formatting_context) => {
+                        if box_style.position.is_absolutely_positioned() ||
+                            box_style.float.is_floating()
+                        {
+                            return false;
+                        }
                         let DisplayGeneratingBox::OutsideInside {
                             outside: DisplayOutside::Block,
                             inside: display_inside,
@@ -758,7 +848,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
             },
             LayoutBox::TableLevelBox(table_level_box) => match table_level_box {
                 TableLevelBox::Caption(caption) => {
-                    if display !=
+                    if display.used_value_for_contents(&contents()) !=
                         DisplayGeneratingBox::LayoutInternal(DisplayLayoutInternal::TableCaption)
                     {
                         return false;
@@ -767,7 +857,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                     true
                 },
                 TableLevelBox::Cell(table_cell) => {
-                    if display !=
+                    if display.used_value_for_contents(&contents()) !=
                         DisplayGeneratingBox::LayoutInternal(DisplayLayoutInternal::TableCell)
                     {
                         return false;
@@ -782,7 +872,13 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
             },
             LayoutBox::TaffyItemBox(..) => false,
             LayoutBox::Text(..) => unreachable!("An element should never be a text node"),
+        };
+        if rebuilt {
+            // Rebuilding replaces children without resetting this node's box slot,
+            // so reconnect their parent links as BoxSlot::set does on construction.
+            layout_box.attached_to_tree(layout_box.downgrade());
         }
+        rebuilt
     }
 
     fn is_absolutely_positioned(&self) -> bool {

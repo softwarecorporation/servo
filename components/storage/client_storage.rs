@@ -68,12 +68,12 @@ impl SqliteEngine {
         })
     }
 
-    fn memory() -> rusqlite::Result<Self> {
+    fn memory(base_dir: PathBuf) -> rusqlite::Result<Self> {
         let connection = Connection::open_in_memory()?;
         Self::init(&connection)?;
         Ok(SqliteEngine {
             connection,
-            base_dir: PathBuf::new(),
+            base_dir,
         })
     }
 
@@ -690,13 +690,14 @@ impl ClientStorageThreadFactory for ClientStorageThreadHandle {
         thread::Builder::new()
             .name("ClientStorageThread".to_owned())
             .spawn(move || {
-                // Keep temp_dir alive while the thread runs.
-                let _ = temp_dir;
                 let engine = SqliteEngine::new(storage_dir).unwrap_or_else(|error| {
                     warn!("Failed to initialize ClientStorage engine into storage dir: {error:?}");
-                    SqliteEngine::memory().unwrap()
+                    // Only the registry is in memory; IndexedDB still needs a directory.
+                    let fallback = temp_dir.insert(tempfile::tempdir().unwrap());
+                    SqliteEngine::memory(fallback.path().to_path_buf()).unwrap()
                 });
                 ClientStorageThread::new(sender_clone, generic_receiver, engine).start();
+                drop(temp_dir);
             })
             .expect("Thread spawning failed");
 

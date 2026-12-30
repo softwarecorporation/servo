@@ -9,11 +9,9 @@ use std::{f32, str};
 use cssparser::match_ignore_ascii_case;
 use dom_struct::dom_struct;
 use euclid::default::Point2D;
-use html5ever::{LocalName, Prefix, local_name};
+use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::JSContext;
 use js::rust::HandleObject;
-use script_bindings::cell::DomRefCell;
-use servo_url::ServoUrl;
 use style::attr::AttrValue;
 use stylo_atoms::Atom;
 use stylo_dom::ElementState;
@@ -30,13 +28,14 @@ use crate::dom::element::{AttributeMutation, Element, reflect_referrer_policy_at
 use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmlelement::HTMLElement;
-use crate::dom::html::htmlhyperlinkelementutils::{HyperlinkElement, HyperlinkElementTraits};
+use crate::dom::html::htmlhyperlinkelementutils::{HyperlinkElement, HyperlinkElementTraits, HyperlinkUrl};
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::links::{LinkRelations, follow_hyperlink};
 
 #[derive(Debug, PartialEq)]
 pub enum Area {
+    Default,
     Circle {
         left: f32,
         top: f32,
@@ -192,6 +191,7 @@ impl Area {
 
     pub fn hit_test(&self, p: &Point2D<f32>) -> bool {
         match *self {
+            Area::Default => true,
             Area::Circle { left, top, radius } => {
                 (p.x - left) * (p.x - left) + (p.y - top) * (p.y - top) - radius * radius <= 0.0
             },
@@ -230,36 +230,6 @@ impl Area {
             },
         }
     }
-
-    pub(crate) fn absolute_coords(&self, p: Point2D<f32>) -> Area {
-        match *self {
-            Area::Rectangle {
-                top_left,
-                bottom_right,
-            } => Area::Rectangle {
-                top_left: (top_left.0 + p.x, top_left.1 + p.y),
-                bottom_right: (bottom_right.0 + p.x, bottom_right.1 + p.y),
-            },
-            Area::Circle { left, top, radius } => Area::Circle {
-                left: (left + p.x),
-                top: (top + p.y),
-                radius,
-            },
-            Area::Polygon { ref points } => {
-                //                let new_points = Vec::new();
-                let iter = points
-                    .iter()
-                    .enumerate()
-                    .map(|(index, point)| match index % 2 {
-                        0 => point + p.x,
-                        _ => point + p.y,
-                    });
-                Area::Polygon {
-                    points: iter.collect::<Vec<_>>(),
-                }
-            },
-        }
-    }
 }
 
 #[dom_struct]
@@ -269,7 +239,7 @@ pub(crate) struct HTMLAreaElement {
     #[no_trace]
     relations: Cell<LinkRelations>,
     #[no_trace]
-    url: DomRefCell<Option<ServoUrl>>,
+    url: HyperlinkUrl,
 }
 
 impl HTMLAreaElement {
@@ -282,7 +252,7 @@ impl HTMLAreaElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
             rel_list: Default::default(),
             relations: Cell::new(LinkRelations::empty()),
-            url: DomRefCell::new(None),
+            url: HyperlinkUrl::default(),
         }
     }
 
@@ -307,11 +277,10 @@ impl HTMLAreaElement {
         let shp: Shape = match_ignore_ascii_case! { &*shape.str(),
            "circle" => Shape::Circle,
            "circ" => Shape::Circle,
-           "rectangle" => Shape::Rectangle,
-           "rect" => Shape::Rectangle,
-           "polygon" => Shape::Rectangle,
+           "default" => return Some(Area::Default),
+           "polygon" => Shape::Polygon,
            "poly" => Shape::Polygon,
-           _ => return None,
+           _ => Shape::Rectangle,
         };
         if elem.has_attribute(&"coords".into()) {
             let attribute = elem.get_string_attribute(&"coords".into());
@@ -323,7 +292,7 @@ impl HTMLAreaElement {
 }
 
 impl HyperlinkElement for HTMLAreaElement {
-    fn get_url(&self) -> &DomRefCell<Option<ServoUrl>> {
+    fn hyperlink_url(&self) -> &HyperlinkUrl {
         &self.url
     }
 }
@@ -354,9 +323,11 @@ impl VirtualMethods for HTMLAreaElement {
             .attribute_mutated(cx, attr, mutation);
 
         match *attr.local_name() {
-            local_name!("href") => self
-                .upcast::<Element>()
-                .set_state(ElementState::UNVISITED, !mutation.is_removal()),
+            local_name!("href") if *attr.namespace() == ns!() => {
+                self.url.invalidate();
+                self.upcast::<Element>()
+                    .set_state(ElementState::UNVISITED, !mutation.is_removal());
+            },
             local_name!("rel") | local_name!("rev") => {
                 self.relations
                     .set(LinkRelations::for_element(self.upcast()));
@@ -367,6 +338,22 @@ impl VirtualMethods for HTMLAreaElement {
 }
 
 impl HTMLAreaElementMethods<crate::DomTypeHolder> for HTMLAreaElement {
+    make_getter!(Alt, "alt");
+    make_setter!(SetAlt, "alt");
+    make_getter!(Coords, "coords");
+    make_setter!(SetCoords, "coords");
+    make_getter!(Shape, "shape");
+    make_setter!(SetShape, "shape");
+    make_getter!(Download, "download");
+    make_setter!(SetDownload, "download");
+    make_getter!(Hreflang, "hreflang");
+    make_setter!(SetHreflang, "hreflang");
+    make_getter!(Type, "type");
+    make_setter!(SetType, "type");
+
+    make_getter!(Ping, "ping", USVString);
+    make_url_setter!(SetPing, "ping");
+
     // https://html.spec.whatwg.org/multipage/#attr-hyperlink-target
     make_getter!(Target, "target");
 

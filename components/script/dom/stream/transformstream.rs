@@ -8,10 +8,10 @@ use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::jsapi::{Heap, IsPromiseObject, JSObject};
+use js::jsapi::{Heap, JSObject};
 use js::jsval::{JSVal, ObjectValue, UndefinedValue};
 use js::realm::CurrentRealm;
-use js::rust::{HandleObject as SafeHandleObject, HandleValue as SafeHandleValue, IntoHandle};
+use js::rust::{HandleObject as SafeHandleObject, HandleValue as SafeHandleValue};
 use rustc_hash::FxHashMap;
 use script_bindings::callback::ExceptionHandling;
 use script_bindings::cell::DomRefCell;
@@ -21,9 +21,7 @@ use servo_constellation_traits::TransformStreamData;
 
 use super::readablestream::CrossRealmTransformReadable;
 use super::writablestream::CrossRealmTransformWritable;
-use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::{
-    QueuingStrategy, QueuingStrategySize,
-};
+use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategy;
 use crate::dom::bindings::codegen::Bindings::TransformStreamBinding::TransformStreamMethods;
 use crate::dom::bindings::codegen::Bindings::TransformerBinding::Transformer;
 use crate::dom::bindings::conversions::ConversionResult;
@@ -37,7 +35,9 @@ use crate::dom::messageport::MessagePort;
 use crate::dom::promise::Promise;
 use crate::dom::promisenativehandler::Callback;
 use crate::dom::readablestream::{ReadableStream, create_readable_stream};
-use crate::dom::stream::countqueuingstrategy::{extract_high_water_mark, extract_size_algorithm};
+use crate::dom::stream::countqueuingstrategy::{
+    SizeAlgorithm, extract_high_water_mark, extract_size_algorithm,
+};
 use crate::dom::stream::transformstreamdefaultcontroller::TransformerType;
 use crate::dom::stream::underlyingsourcecontainer::UnderlyingSourceType;
 use crate::dom::stream::writablestream::create_writable_stream;
@@ -445,13 +445,13 @@ impl TransformStream {
         let writable_high_water_mark = 1.0;
 
         // Step 2. Let writableSizeAlgorithm be an algorithm that returns 1.
-        let writable_size_algorithm = extract_size_algorithm(cx, &Default::default());
+        let writable_size_algorithm = SizeAlgorithm::Count;
 
         // Step 3. Let readableHighWaterMark be 0.
         let readable_high_water_mark = 0.0;
 
         // Step 4. Let readableSizeAlgorithm be an algorithm that returns 1.
-        let readable_size_algorithm = extract_size_algorithm(cx, &Default::default());
+        let readable_size_algorithm = SizeAlgorithm::Count;
 
         // Step 5. Let transformAlgorithmWrapper be an algorithm that runs these steps given a value chunk:
         // Step 6. Let flushAlgorithmWrapper be an algorithm that runs these steps:
@@ -509,9 +509,9 @@ impl TransformStream {
         global: &GlobalScope,
         start_promise: Rc<Promise>,
         writable_high_water_mark: f64,
-        writable_size_algorithm: Rc<QueuingStrategySize>,
+        writable_size_algorithm: SizeAlgorithm,
         readable_high_water_mark: f64,
-        readable_size_algorithm: Rc<QueuingStrategySize>,
+        readable_size_algorithm: SizeAlgorithm,
     ) -> Fallible<()> {
         // Let startAlgorithm be an algorithm that returns startPromise.
         // Let writeAlgorithm be the following steps, taking a chunk argument:
@@ -548,7 +548,7 @@ impl TransformStream {
             cx,
             global,
             UnderlyingSourceType::Transform(self, start_promise),
-            Some(readable_size_algorithm),
+            readable_size_algorithm,
             Some(readable_high_water_mark),
         );
         self.readable.set(Some(&readable));
@@ -936,7 +936,6 @@ impl TransformStream {
 
 impl TransformStreamMethods<crate::DomTypeHolder> for TransformStream {
     /// <https://streams.spec.whatwg.org/#ts-constructor>
-    #[expect(unsafe_code)]
     fn Constructor(
         cx: &mut JSContext,
         global: &GlobalScope,
@@ -979,13 +978,13 @@ impl TransformStreamMethods<crate::DomTypeHolder> for TransformStream {
         let readable_high_water_mark = extract_high_water_mark(readable_strategy, 0.0)?;
 
         // Let readableSizeAlgorithm be ! ExtractSizeAlgorithm(readableStrategy).
-        let readable_size_algorithm = extract_size_algorithm(cx, readable_strategy);
+        let readable_size_algorithm = extract_size_algorithm(readable_strategy);
 
         // Let writableHighWaterMark be ? ExtractHighWaterMark(writableStrategy, 1).
         let writable_high_water_mark = extract_high_water_mark(writable_strategy, 1.0)?;
 
         // Let writableSizeAlgorithm be ! ExtractSizeAlgorithm(writableStrategy).
-        let writable_size_algorithm = extract_size_algorithm(cx, writable_strategy);
+        let writable_size_algorithm = extract_size_algorithm(writable_strategy);
 
         // Let startPromise be a new promise.
         let start_promise = Promise::new(cx, global);
@@ -1015,7 +1014,6 @@ impl TransformStreamMethods<crate::DomTypeHolder> for TransformStream {
         // result of invoking transformerDict["start"]
         // with argument list « this.[[controller]] » and callback this value transformer.
         if let Some(start) = &transformer_dict.start {
-            rooted!(&in(cx) let mut result_object = ptr::null_mut::<JSObject>());
             rooted!(&in(cx) let mut result: JSVal);
             rooted!(&in(cx) let this_object = transformer_obj.get());
             start.Call_(
@@ -1025,20 +1023,7 @@ impl TransformStreamMethods<crate::DomTypeHolder> for TransformStream {
                 result.handle_mut(),
                 ExceptionHandling::Rethrow,
             )?;
-            let is_promise = unsafe {
-                if result.is_object() {
-                    result_object.set(result.to_object());
-                    IsPromiseObject(result_object.handle().into_handle())
-                } else {
-                    false
-                }
-            };
-            let promise = if is_promise {
-                Promise::new_with_js_promise(cx, result_object.handle())
-            } else {
-                Promise::new_resolved(cx, global, result.get())
-            };
-            start_promise.resolve_native(cx, &promise);
+            start_promise.resolve(cx, result.handle());
         } else {
             // Otherwise, resolve startPromise with undefined.
             start_promise.resolve_native(cx, &());

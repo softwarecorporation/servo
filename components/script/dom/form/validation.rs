@@ -10,8 +10,10 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::element::Element;
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmldatalistelement::HTMLDataListElement;
 use crate::dom::html::htmlelement::HTMLElement;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::Node;
 use crate::dom::validitystate::{ValidationFlags, ValidityState};
 
@@ -100,8 +102,9 @@ pub(crate) trait Validatable {
 
 /// <https://html.spec.whatwg.org/multipage/#the-datalist-element%3Abarred-from-constraint-validation>
 pub(crate) fn is_barred_by_datalist_ancestor(elem: &Node) -> bool {
-    elem.upcast::<Node>()
-        .ancestors()
+    let cx = GlobalScope::get_cx();
+    elem.inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No)
+        .skip(1)
         .any(|node| node.is::<HTMLDataListElement>())
 }
 

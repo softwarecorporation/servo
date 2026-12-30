@@ -5,8 +5,7 @@
 
 // https://html.spec.whatwg.org/multipage/#htmldocument
 
-[LegacyOverrideBuiltIns,
- Exposed=Window]
+[Exposed=Window]
 interface HTMLDocument : Document {
   // DOM tree accessors
   getter NamedPropertyValue (DOMString name);

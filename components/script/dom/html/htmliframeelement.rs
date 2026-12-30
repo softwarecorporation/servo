@@ -26,6 +26,7 @@ use servo_constellation_traits::{
 use servo_url::ServoUrl;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 use stylo_atoms::Atom;
+use url::Position;
 
 use crate::document_loader::{LoadBlocker, LoadType};
 use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
@@ -115,6 +116,27 @@ pub(crate) struct HTMLIFrameElement {
 }
 
 impl HTMLIFrameElement {
+    /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
+    pub(crate) fn has_lazy_load_resumption_steps(&self) -> bool {
+        !matches!(
+            self.lazy_load_resumption_steps.get(),
+            LazyLoadResumptionSteps::None
+        )
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
+    pub(crate) fn resume_lazy_load(&self, cx: &mut JSContext) {
+        match self
+            .lazy_load_resumption_steps
+            .replace(LazyLoadResumptionSteps::None)
+        {
+            LazyLoadResumptionSteps::None => (),
+            LazyLoadResumptionSteps::SrcDoc => {
+                self.navigate_to_the_srcdoc_resource(ProcessingMode::NotFirstTime, cx);
+            },
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#shared-attribute-processing-steps-for-iframe-and-frame-elements>,
     fn shared_attribute_processing_steps_for_iframe_and_frame_elements(
         &self,
@@ -163,6 +185,14 @@ impl HTMLIFrameElement {
         // about blank), we should always set this to false, regardless
         // of whether we synchronously fired a load in the same microtask.
         self.already_fired_synchronous_load_event.set(false);
+
+        // <https://html.spec.whatwg.org/multipage/#navigate> Step 11.
+        if self.upcast::<Element>().will_lazy_load_element_steps() {
+            self.owner_document()
+                .stop_intersection_observing_a_lazy_loading_element(self.upcast::<Element>());
+            self.lazy_load_resumption_steps
+                .set(LazyLoadResumptionSteps::None);
+        }
 
         self.start_new_pipeline(
             cx,
@@ -307,6 +337,7 @@ impl HTMLIFrameElement {
                     load_data,
                     viewport_details,
                     user_content_manager_id: None,
+                    webview_hidden: self.owner_document().webview_hidden(),
                     theme: window.theme(),
                     target_snapshot_params,
                 };
@@ -379,17 +410,6 @@ impl HTMLIFrameElement {
         );
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#will-lazy-load-element-steps>
-    fn will_lazy_load_element_steps(&self) -> bool {
-        // Step 1. If scripting is disabled for element, then return false.
-        if !self.owner_document().scripting_enabled() {
-            return false;
-        }
-        // Step 2. If element's lazy loading attribute is in the Lazy state, then return true.
-        // Step 3. Return false.
-        self.Loading() == "lazy"
-    }
-
     /// Step 1.3. of <https://html.spec.whatwg.org/multipage/#process-the-iframe-attributes>
     fn navigate_to_the_srcdoc_resource(&self, mode: ProcessingMode, cx: &mut JSContext) {
         // Step 1.3. Navigate to the srcdoc resource: Navigate an iframe or frame given element,
@@ -439,7 +459,7 @@ impl HTMLIFrameElement {
             // Step 1.1. Set element's current navigation was lazy loaded boolean to false.
             self.current_navigation_was_lazy_loaded.set(false);
             // Step 1.2. If the will lazy load element steps given element return true, then:
-            if self.will_lazy_load_element_steps() {
+            if element.will_lazy_load_element_steps() {
                 // Step 1.2.1. Set element's lazy load resumption steps to the rest of this algorithm
                 // starting with the step labeled navigate to the srcdoc resource.
                 self.lazy_load_resumption_steps
@@ -447,7 +467,8 @@ impl HTMLIFrameElement {
                 // Step 1.2.2. Set element's current navigation was lazy loaded boolean to true.
                 self.mark_navigation_as_lazy_loaded(cx);
                 // Step 1.2.3. Start intersection-observing a lazy loading element for element.
-                // TODO
+                self.owner_document()
+                    .start_intersection_observing_a_lazy_loading_element(cx, element);
                 // Step 1.2.4. Return.
                 return;
             }
@@ -554,6 +575,23 @@ impl HTMLIFrameElement {
         }
 
         let pipeline_id = self.pipeline_id();
+        // Attribute navigations bypass navigation::navigate's unload check.
+        if mode == ProcessingMode::NotFirstTime &&
+            load_data.url.scheme() != "javascript" &&
+            let Some(child) = self.GetContentDocument()
+        {
+            let pending = self.pending_pipeline_id.get();
+            let fragment_navigation = load_data.url.fragment().is_some() &&
+                load_data.url.as_url()[..Position::AfterQuery] ==
+                    child.url().as_url()[..Position::AfterQuery];
+            if child.is_prompting_or_unloading() ||
+                (!fragment_navigation && !child.check_if_unloading_is_cancelled(cx, false)) ||
+                self.pipeline_id() != pipeline_id ||
+                self.pending_pipeline_id.get() != pending
+            {
+                return;
+            }
+        }
         // If the initial `about:blank` page is the current page, load with replacement enabled,
         // see https://html.spec.whatwg.org/multipage/#the-iframe-element:about:blank-3
         let is_about_blank =
@@ -576,12 +614,7 @@ impl HTMLIFrameElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#create-a-new-child-navigable>
-    /// Synchronously create a new browsing context(This is not a navigation).
-    /// The pipeline started here should remain unnoticeable to script, but this is not easy
-    /// to refactor because it appears other features have come to rely on the current behavior.
-    /// For now only the iframe load event steps are skipped in some cases for this initial document,
-    /// and we still fire load and pageshow events as part of `maybe_queue_document_completion`.
-    /// Also, some controversy spec-wise remains: <https://github.com/whatwg/html/issues/4965>
+    /// Synchronously create a browsing context before processing iframe attributes.
     fn create_nested_browsing_context(&self, cx: &mut JSContext) {
         let url = ServoUrl::parse("about:blank").unwrap();
         let document = self.owner_document();
@@ -637,17 +670,25 @@ impl HTMLIFrameElement {
         reason: UpdatePipelineIdReason,
         cx: &mut JSContext,
     ) -> bool {
+        match reason {
+            UpdatePipelineIdReason::StartTraversalReload => {
+                self.pending_pipeline_id.set(Some(new_pipeline_id));
+                return false;
+            },
+            UpdatePipelineIdReason::Traversal => {
+                self.pending_pipeline_id.set(Some(new_pipeline_id));
+            },
+            UpdatePipelineIdReason::Navigation if !self.is_pending_pipeline(new_pipeline_id) => {
+                return false;
+            },
+            UpdatePipelineIdReason::Navigation => {},
+        }
         // For all updates except the one for the initial blank document,
         // we need to set the flag back to false because the navigation is complete,
         // because the goal is to, when a navigation is pending, to skip the async load
         // steps of the initial blank document.
         if !self.is_initial_blank_document() {
             self.pending_navigation.set(false);
-        }
-        if self.pending_pipeline_id.get() != Some(new_pipeline_id) &&
-            reason == UpdatePipelineIdReason::Navigation
-        {
-            return false;
         }
 
         self.pipeline_id.set(Some(new_pipeline_id));
@@ -709,6 +750,10 @@ impl HTMLIFrameElement {
         self.pipeline_id.get()
     }
 
+    pub(crate) fn is_pending_pipeline(&self, id: PipelineId) -> bool {
+        self.pending_pipeline_id.get() == Some(id)
+    }
+
     #[inline]
     pub(crate) fn browsing_context_id(&self) -> Option<BrowsingContextId> {
         self.browsing_context_id.get()
@@ -743,7 +788,7 @@ impl HTMLIFrameElement {
     pub(crate) fn iframe_load_event_steps(&self, loaded_pipeline: PipelineId, cx: &mut JSContext) {
         // TODO(#9592): assert that the load blocker is present at all times when we
         //              can guarantee that it's created for the case of iframe.reload().
-        if Some(loaded_pipeline) != self.pending_pipeline_id.get() {
+        if !self.is_pending_pipeline(loaded_pipeline) {
             return;
         }
 
@@ -904,7 +949,26 @@ impl HTMLIFrameElement {
             return;
         };
         if let Some(exited_document) = ScriptThread::find_document(pipeline_id) {
-            exited_document.destroy_document_and_its_descendants(cx);
+            // Unbinding runs under the parent's script/layout blocker. Run before
+            // removal returns, but only once the tree and iframe list are stable.
+            // A handler can reinsert this element with an entirely new document.
+            self.owner_document().add_delayed_task(
+                task!(UnloadRemovedFrame: |cx, exited_document: DomRoot<Document>| {
+                    let window = exited_document.window();
+                    let live = || window.is_alive() && window.undiscarded_window_proxy().is_some();
+                    if !live() {
+                        return;
+                    }
+                    if exited_document.is_fully_active() &&
+                        !exited_document.is_prompting_or_unloading()
+                    {
+                        exited_document.unload(cx);
+                    }
+                    if live() {
+                        exited_document.destroy_document_and_its_descendants(cx);
+                    }
+                }),
+            );
         }
 
         // Step 6. Let parentDocState be container's node navigable's active session history entry's document state.
@@ -953,6 +1017,15 @@ impl LayoutDom<'_, HTMLIFrameElement> {
 }
 
 impl HTMLIFrameElementMethods<crate::DomTypeHolder> for HTMLIFrameElement {
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+    make_getter!(Scrolling, "scrolling");
+    make_setter!(SetScrolling, "scrolling");
+    make_getter!(MarginHeight, "marginheight");
+    make_setter!(SetMarginHeight, "marginheight");
+    make_getter!(MarginWidth, "marginwidth");
+    make_setter!(SetMarginWidth, "marginwidth");
+
     // https://html.spec.whatwg.org/multipage/#dom-iframe-src
     make_url_getter!(Src, "src");
 
@@ -1165,22 +1238,14 @@ impl VirtualMethods for HTMLIFrameElement {
             local_name!("loading") => {
                 // https://html.spec.whatwg.org/multipage/#attr-iframe-loading
                 // > When the loading attribute's state is changed to the Eager state, the user agent must run these steps:
-                if !mutation.is_removal() && &**attr.value() == "lazy" {
+                if !mutation.is_removal() && attr.value().eq_ignore_ascii_case("lazy") {
                     return;
                 }
 
-                // Step 1. Let resumptionSteps be the iframe element's lazy load resumption steps.
-                // Step 3. Set the iframe's lazy load resumption steps to null.
-                let previous_resumption_steps = self
-                    .lazy_load_resumption_steps
-                    .replace(LazyLoadResumptionSteps::None);
-                match previous_resumption_steps {
-                    // Step 2. If resumptionSteps is null, then return.
-                    LazyLoadResumptionSteps::None => (),
-                    LazyLoadResumptionSteps::SrcDoc => {
-                        // Step 4. Invoke resumptionSteps.
-                        self.navigate_to_the_srcdoc_resource(ProcessingMode::NotFirstTime, cx);
-                    },
+                if self.has_lazy_load_resumption_steps() {
+                    self.owner_document()
+                        .stop_intersection_observing_a_lazy_loading_element(self.upcast::<Element>());
+                    self.resume_lazy_load(cx);
                 }
             },
             _ => {},

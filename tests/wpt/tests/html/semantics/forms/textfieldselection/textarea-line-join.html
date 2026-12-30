@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Native editing of textarea values containing isolated code units</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/resources/testdriver.js"></script>
+<script src="/resources/testdriver-vendor.js"></script>
+<textarea></textarea>
+<script>
+promise_test(async () => {
+  const area = document.querySelector('textarea');
+  area.value = 'a\ud83d\n\ude80z';
+  area.focus();
+  area.setSelectionRange(3, 3);
+  await test_driver.send_keys(area, '\uE003');
+  assert_equals(area.value, 'a🚀z');
+  assert_equals(area.selectionStart, 2);
+  assert_equals(area.selectionEnd, 2);
+  await test_driver.send_keys(area, 'K');
+  assert_equals(area.value, 'a\ud83dK\ude80z');
+}, 'Deleting a line break keeps the caret at the join for the next keystroke');
+
+promise_test(async () => {
+  const area = document.querySelector('textarea');
+  area.value = 'a\n\udc01z';
+  area.maxLength = 5;
+  area.focus();
+  area.setSelectionRange(2, 2);
+  const values = [];
+  area.oninput = () => values.push(area.value);
+  await test_driver.send_keys(area, 'XY');
+  assert_equals(area.value, 'a\nX\udc01z');
+  assert_array_equals(values, ['a\nX\udc01z']);
+}, 'Typing at maxlength preserves untouched units and sends no input event for a rejected key');
+</script>

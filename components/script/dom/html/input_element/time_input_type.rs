@@ -36,7 +36,8 @@ impl SpecificInputType for TimeInputType {
 
     /// <https://html.spec.whatwg.org/multipage/#time-state-(type=time):concept-input-value-string-number>
     fn convert_number_to_string(&self, input: f64) -> Option<DOMString> {
-        OffsetDateTime::from_unix_timestamp_nanos((input * 1e6) as i128)
+        let milliseconds = input.floor().rem_euclid(86_400_000.0) as i128;
+        OffsetDateTime::from_unix_timestamp_nanos(milliseconds * 1_000_000)
             .ok()
             .map(|value| value.to_time_string().into())
     }

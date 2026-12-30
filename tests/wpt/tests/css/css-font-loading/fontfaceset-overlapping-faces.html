@@ -1,0 +1,46 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Overlapping font faces use reverse declaration order regardless of load order</title>
+<link rel="help" href="https://drafts.csswg.org/css-fonts/#composite-fonts">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const kind of ['CSS', 'script']) {
+  for (const preload of ['none', 'first', 'both', 'reverse']) {
+    promise_test(async t => {
+      const family = kind + preload;
+      const sources = ['resources/GenR102.woff2', '/fonts/Ahem.ttf'].map(
+        path => `url(${path}?order=${family})`);
+      const fonts = document.fonts;
+      if (kind === 'CSS') {
+        const style = document.createElement('style');
+        style.textContent = sources.map(src =>
+          `@font-face { font-family: ${family}; src: ${src} }`).join('');
+        document.head.append(style);
+        t.add_cleanup(() => style.remove());
+      } else {
+        for (const src of sources) {
+          const face = new FontFace(family, src);
+          fonts.add(face);
+          t.add_cleanup(() => { fonts.delete(face); });
+        }
+      }
+      const [first, last] = [...fonts].filter(face => face.family === family);
+      if (preload === 'reverse') await last.load();
+      if (preload !== 'none') await first.load();
+      if (preload === 'both') await last.load();
+      const span = document.createElement('span');
+      span.textContent = 'iiii';
+      span.style.font = `40px ${family}, monospace`;
+      document.body.append(span);
+      t.add_cleanup(() => span.remove());
+      span.offsetWidth;
+      await fonts.ready;
+      assert_equals(span.offsetWidth, 160, 'The last face supplies all four glyphs');
+      assert_equals(last.status, 'loaded');
+      assert_equals(first.status, preload === 'none' ? 'unloaded' : 'loaded');
+    }, `${kind} faces with overlapping ranges, preload: ${preload}`);
+  }
+}
+</script>

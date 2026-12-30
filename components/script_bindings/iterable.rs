@@ -6,26 +6,21 @@
 
 use std::cell::Cell;
 use std::marker::PhantomData;
-use std::ptr;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::conversions::ToJSValConvertible;
-use js::jsapi::Heap;
 use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
-use js::rust::wrappers2::JS_NewObject;
-use js::rust::{HandleObject, HandleValue, MutableHandleObject};
+use js::rust::{HandleObject, MutableHandleObject};
+use js::v8_glue::iterator::webidl_result;
 
-use crate::codegen::GenericBindings::IterableIteratorBinding::{
-    IterableKeyAndValueResult, IterableKeyOrValueResult,
-};
 use crate::conversions::IDLInterface;
 use crate::error::Fallible;
 use crate::interfaces::{DomHelpers, GlobalScopeHelpers};
 use crate::reflector::{DomGlobalGeneric, DomObjectIteratorWrap, DomObjectWrap, Reflector};
 use crate::root::{Dom, DomRoot, Root};
-use crate::trace::{NoTrace, RootedTraceableBox};
+use crate::trace::NoTrace;
 use crate::utils::DOMClass;
 use crate::{DomTypes, JSTraceable};
 
@@ -112,39 +107,29 @@ impl<D: DomTypes, T: DomObjectIteratorWrap<D> + JSTraceable + Iterable + DomGlob
 
     /// Return the next value from the iterable object.
     #[expect(non_snake_case)]
-    pub fn Next(&self, cx: &mut JSContext, return_value: MutableHandleObject) -> Fallible<()> {
+    pub fn Next(&self, cx: &mut JSContext, mut return_value: MutableHandleObject) -> Fallible<()> {
         let index = self.index.get();
-        rooted!(&in(cx) let mut value = UndefinedValue());
         let result = if index >= self.iterable.get_iterable_length() {
-            dict_return(cx, return_value, true, value.handle())
+            webidl_result(cx, true, None, &UndefinedValue())
         } else {
+            self.index.set(index + 1);
             match self.type_ {
                 IteratorType::Keys => {
-                    self.iterable
-                        .get_key_at_index(index)
-                        .safe_to_jsval(cx, value.handle_mut());
-                    dict_return(cx, return_value, false, value.handle())
+                    webidl_result(cx, false, None, &self.iterable.get_key_at_index(index))
                 },
                 IteratorType::Values => {
-                    self.iterable
-                        .get_value_at_index(index)
-                        .safe_to_jsval(cx, value.handle_mut());
-                    dict_return(cx, return_value, false, value.handle())
+                    webidl_result(cx, false, None, &self.iterable.get_value_at_index(index))
                 },
-                IteratorType::Entries => {
-                    rooted!(&in(cx) let mut key = UndefinedValue());
-                    self.iterable
-                        .get_key_at_index(index)
-                        .safe_to_jsval(cx, key.handle_mut());
-                    self.iterable
-                        .get_value_at_index(index)
-                        .safe_to_jsval(cx, value.handle_mut());
-                    key_and_value_return(cx, return_value, key.handle(), value.handle())
-                },
+                IteratorType::Entries => webidl_result(
+                    cx,
+                    false,
+                    Some(&self.iterable.get_key_at_index(index)),
+                    &self.iterable.get_value_at_index(index),
+                ),
             }
         };
-        self.index.set(index + 1);
-        result
+        return_value.set(result);
+        Ok(())
     }
 }
 
@@ -157,39 +142,4 @@ impl<D: DomTypes, T: DomObjectIteratorWrap<D> + JSTraceable + Iterable + DomGlob
         Option<HandleObject>,
         Box<Self>,
     ) -> Root<Dom<Self>> = T::ITER_WRAP;
-}
-
-fn dict_return(
-    cx: &mut JSContext,
-    mut result: MutableHandleObject,
-    done: bool,
-    value: HandleValue,
-) -> Fallible<()> {
-    let mut dict = IterableKeyOrValueResult::empty();
-    dict.done = done;
-    dict.value.set(value.get());
-
-    unsafe { result.set(JS_NewObject(cx, ptr::null())) };
-    dict.to_jsobject(cx, result);
-    Ok(())
-}
-
-fn key_and_value_return(
-    cx: &mut JSContext,
-    mut result: MutableHandleObject,
-    key: HandleValue,
-    value: HandleValue,
-) -> Fallible<()> {
-    let mut dict = IterableKeyAndValueResult::empty();
-    dict.done = false;
-    dict.value = Some(
-        vec![key, value]
-            .into_iter()
-            .map(|handle| RootedTraceableBox::from_box(Heap::boxed(handle.get())))
-            .collect(),
-    );
-
-    unsafe { result.set(JS_NewObject(cx, ptr::null())) };
-    dict.to_jsobject(cx, result);
-    Ok(())
 }

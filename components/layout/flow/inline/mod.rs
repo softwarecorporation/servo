@@ -1052,7 +1052,19 @@ impl InlineFormattingContextLayout<'_> {
             .line_items
             .push(LineItem::InlineEndBoxPaddingBorderMargin(
                 inline_box_state.identifier,
-            ))
+            ));
+
+        // Keep the opportunity out of the text stream: it must not consume a character
+        // offset or interrupt whitespace collapsing. An empty box doesn't propagate its
+        // wrap mode, so consult the element itself (including the UA rule for nobr wbr).
+        if inline_box_state
+            .base_fragment_info
+            .flags
+            .contains(FragmentFlags::IS_WBR_ELEMENT)
+        {
+            let text_style = inline_box_state.base.style.get_inherited_text();
+            self.process_soft_wrap_opportunity_with_mode(text_style.text_wrap_mode);
+        }
     }
 
     fn finish_last_line(&mut self) {
@@ -1568,6 +1580,7 @@ impl InlineFormattingContextLayout<'_> {
         glyph_store: Arc<ShapedTextSlice>,
         text_run: &TextRun,
         info: &Arc<FontAndScriptInfo>,
+        character_start: usize,
         offsets: Option<TextRunOffsets>,
     ) {
         let inline_advance = glyph_store.total_advance();
@@ -1618,6 +1631,7 @@ impl InlineFormattingContextLayout<'_> {
         if let Some(LineItem::TextRun(inline_box_identifier, line_item)) =
             self.current_line_segment.line_items.last_mut() &&
             *inline_box_identifier == current_inline_box_identifier &&
+            line_item.base_fragment_info.tag == text_run.base_fragment_info.tag &&
             line_item.merge_if_possible(info, &glyph_store, &offsets, &text_run.inline_styles)
         {
             return;
@@ -1630,6 +1644,7 @@ impl InlineFormattingContextLayout<'_> {
                 base_fragment_info: text_run.base_fragment_info,
                 inline_styles: text_run.inline_styles.clone(),
                 info: info.clone(),
+                character_start,
                 offsets: offsets.map(Box::new),
                 is_empty_for_text_cursor: false,
             },
@@ -1672,6 +1687,7 @@ impl InlineFormattingContextLayout<'_> {
                 base_fragment_info: BaseFragmentInfo::anonymous(),
                 inline_styles: self.ifc.shared_inline_styles.clone(),
                 info: Arc::new(FontAndScriptInfo::simple_for_font(font)),
+                character_start: line_start_offset,
                 offsets: Some(Box::new(offsets)),
                 is_empty_for_text_cursor: true,
             },
@@ -1743,14 +1759,15 @@ impl InlineFormattingContextLayout<'_> {
         )
     }
 
-    /// Process a soft wrap opportunity. This will either commit the current unbreakble
+    /// Process a soft wrap opportunity. This will either commit the current unbreakable
     /// segment to the current line, if it fits within the containing block and float
     /// placement boundaries, or do a line break and then commit the segment.
     fn process_soft_wrap_opportunity(&mut self) {
-        if self.current_line_segment.line_items.is_empty() {
-            return;
-        }
-        if self.text_wrap_mode == TextWrapMode::Nowrap {
+        self.process_soft_wrap_opportunity_with_mode(self.text_wrap_mode);
+    }
+
+    fn process_soft_wrap_opportunity_with_mode(&mut self, mode: TextWrapMode) {
+        if self.current_line_segment.line_items.is_empty() || mode == TextWrapMode::Nowrap {
             return;
         }
         if !self.unbreakable_segment_fits_on_line() {
@@ -1759,7 +1776,7 @@ impl InlineFormattingContextLayout<'_> {
         self.commit_current_segment_to_line();
     }
 
-    /// Commit the current unbrekable segment to the current line. In addition, this will
+    /// Commit the current unbreakable segment to the current line. In addition, this will
     /// place all floats in the unbreakable segment and expand the line dimensions.
     fn commit_current_segment_to_line(&mut self) {
         // The line segments might have no items and have content after processing a forced
@@ -1801,9 +1818,15 @@ impl InlineFormattingContextLayout<'_> {
                 block: self.current_line_segment.max_block_size.resolve(),
             });
             assert!(!will_break);
+            // The first unbreakable segment can span the entire line. Reuse its buffer.
+            self.current_line.line_items = segment_items;
+        } else {
+            debug_assert!(self.current_line_segment.line_items.is_empty());
+            self.current_line.line_items.append(&mut segment_items);
+            // Keep the emptied allocation for the next unbreakable segment.
+            self.current_line_segment.line_items = segment_items;
         }
 
-        self.current_line.line_items.extend(segment_items);
         self.current_line.has_content |= self.current_line_segment.has_content;
         self.current_line.has_inline_pbm |= self.current_line_segment.has_inline_pbm;
 
@@ -1866,8 +1889,7 @@ impl InlineFormattingContext {
         is_single_line_text_input: bool,
         starting_bidi_level: Level,
     ) -> Self {
-        // This is to prevent a double borrow.
-        let text_content: String = builder.text_segments.into_iter().collect();
+        let text_content = builder.text_content;
 
         let bidi_levels = BidiLevels {
             info: builder
@@ -2097,6 +2119,10 @@ impl InlineFormattingContext {
             content_inline_size_for_table: None,
             specific_layout_info: None,
         }
+    }
+
+    pub(crate) fn is_single_text_run(&self) -> bool {
+        matches!(self.inline_items.as_slice(), [InlineItem::TextRun(_)])
     }
 
     pub(crate) fn subtree_size(&self) -> usize {
@@ -2782,6 +2808,8 @@ struct ContentSizesComputation<'layout_data> {
     /// Stack of ending padding, margin, and border to add to the length
     /// when an inline box finishes.
     ending_inline_pbm_stack: Vec<Au>,
+    /// Stack of [`TextWrapMode`] of ongoing inline boxes.
+    text_wrap_mode_stack: Vec<TextWrapMode>,
     /// Whether the inline content size depends on block constraints.
     depends_on_block_constraints: bool,
 }
@@ -2813,10 +2841,18 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
     ) {
         match inline_item {
             InlineItem::StartInlineBox(inline_box) => {
+                let inline_box = inline_box.borrow();
+                let flags = inline_box.base.base_fragment_info.flags;
+                if flags.contains(FragmentFlags::IS_WBR_ELEMENT) &&
+                    inline_box.base.style.get_inherited_text().text_wrap_mode ==
+                        TextWrapMode::Wrap
+                {
+                    self.line_break_opportunity();
+                }
+
                 // For margins and paddings, a cyclic percentage is resolved against zero
                 // for determining intrinsic size contributions.
                 // https://drafts.csswg.org/css-sizing-3/#min-percentage-contribution
-                let inline_box = inline_box.borrow();
                 let zero = Au::zero();
                 let writing_mode = self.constraint_space.style.writing_mode;
                 let layout_style = inline_box.layout_style();
@@ -2834,10 +2870,14 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
                 let pbm = margin + padding + border;
                 self.add_inline_size(pbm.inline_start);
                 self.ending_inline_pbm_stack.push(pbm.inline_end);
+
+                self.text_wrap_mode_stack
+                    .push(layout_style.style().clone_text_wrap_mode());
             },
             InlineItem::EndInlineBox => {
                 let length = self.ending_inline_pbm_stack.pop().unwrap_or_else(Au::zero);
                 self.add_inline_size(length);
+                self.text_wrap_mode_stack.pop();
             },
             InlineItem::TextRun(text_run) => {
                 let text_run = &*text_run.borrow();
@@ -2859,8 +2899,9 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
                 }
             },
             InlineItem::Atomic(atomic, offset_in_text, _level) => {
-                // TODO: need to handle TextWrapMode::Nowrap.
-                if self.had_content_yet_for_min_content &&
+                let can_wrap = self.text_wrap_mode() == TextWrapMode::Wrap;
+                if can_wrap &&
+                    self.had_content_yet_for_min_content &&
                     !inline_formatting_context
                         .previous_character_prevents_soft_wrap_opportunity(*offset_in_text)
                 {
@@ -2871,9 +2912,9 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
                 let outer = self.outer_inline_content_sizes_of_float_or_atomic(&atomic.borrow());
                 self.current_line += outer;
 
-                // TODO: need to handle TextWrapMode::Nowrap.
-                if !inline_formatting_context
-                    .next_character_prevents_soft_wrap_opportunity(*offset_in_text)
+                if can_wrap &&
+                    !inline_formatting_context
+                        .next_character_prevents_soft_wrap_opportunity(*offset_in_text)
                 {
                     self.line_break_opportunity();
                 }
@@ -3060,6 +3101,13 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
         self.paragraph.union_assign(&end_floats);
     }
 
+    fn text_wrap_mode(&self) -> TextWrapMode {
+        self.text_wrap_mode_stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| self.constraint_space.style.clone_text_wrap_mode())
+    }
+
     /// Compute the [`ContentSizes`] of the given [`InlineFormattingContext`].
     fn compute(
         inline_formatting_context: &InlineFormattingContext,
@@ -3077,6 +3125,7 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
             had_content_yet_for_min_content: false,
             had_content_yet_for_max_content: false,
             ending_inline_pbm_stack: Vec::new(),
+            text_wrap_mode_stack: Vec::new(),
             depends_on_block_constraints: false,
         }
         .traverse(inline_formatting_context)
@@ -3095,7 +3144,7 @@ impl BidiLevels<'_> {
     }
 }
 
-/// Whether or not this character will rpevent a soft wrap opportunity when it
+/// Whether or not this character will prevent a soft wrap opportunity when it
 /// comes before or after an atomic inline element.
 ///
 /// From <https://www.w3.org/TR/css-text-3/#line-break-details>:

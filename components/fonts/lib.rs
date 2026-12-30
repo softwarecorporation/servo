@@ -36,7 +36,7 @@ use unicode_properties::{EmojiStatus, UnicodeEmoji, emoji};
 
 /// Whether or not font fallback selection prefers the emoji or text representation
 /// of a character. If `None` then either presentation is acceptable.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, malloc_size_of_derive::MallocSizeOf, PartialEq)]
 pub(crate) enum EmojiPresentationPreference {
     None,
     Text,
@@ -69,6 +69,11 @@ impl FallbackFontSelectionOptions {
             Some(next_character) if emoji::is_text_presentation_selector(next_character) => {
                 EmojiPresentationPreference::Text
             },
+            // Only keycap bases have the Emoji property in ASCII. Explicit
+            // presentation selectors above still take precedence.
+            _ if character.is_ascii_digit() || matches!(character, '#' | '*') =>
+                EmojiPresentationPreference::Text,
+            _ if character.is_ascii() => EmojiPresentationPreference::None,
             // We don't want to select emoji prsentation for any possible character that might be an emoji, because
             // that includes characters such as '0' that are also used outside of emoji clusters. Instead, only
             // select the emoji font for characters that explicitly have an emoji presentation (in the absence

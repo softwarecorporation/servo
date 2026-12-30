@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Static positions at the logical edges of an RTL line</title>
+<link rel=help href="https://drafts.csswg.org/css-position-3/#static-position">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  main { position: relative; width: 280px; line-height: 24px; text-indent: 11px }
+  b { display: inline-block; vertical-align: top; width: 19px; height: 12px }
+  i { position: absolute; width: 7px; height: 13px }
+</style>
+<main dir=rtl></main>
+<script>
+const line = document.querySelector('main');
+for (const wrap of [false, true]) {
+  test(() => {
+    line.innerHTML = (wrap ? '<b></b><br>' : '') + '<i></i><b></b><i></i>';
+    const [start, end] = line.querySelectorAll('i');
+    const right = line.getBoundingClientRect().right;
+    const indent = wrap ? 0 : 11;
+    assert_equals(right - start.getBoundingClientRect().right, indent, 'leading edge');
+    assert_equals(right - end.getBoundingClientRect().right, indent + 19, 'trailing edge');
+  }, `Absolute boxes stay on opposite sides of an inline-block ${wrap ? 'after a break' : 'on the first line'}`);
+}
+</script>

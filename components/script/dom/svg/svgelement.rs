@@ -15,25 +15,28 @@ use crate::dom::bindings::codegen::Bindings::HTMLOrSVGElementBinding::FocusOptio
 use crate::dom::bindings::codegen::Bindings::SVGElementBinding::SVGElementMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
-use crate::dom::css::cssstyledeclaration::{
-    CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner,
-};
+use crate::dom::css::cssstyledeclaration::{CSSModificationAccess, CSSStyleOwner};
+use crate::dom::css::cssstyleproperties::CSSStyleProperties;
 use crate::dom::document::Document;
 use crate::dom::document::focus::FocusableArea;
-use crate::dom::element::attributes::storage::AttrRef;
-use crate::dom::element::{AttributeMutation, Element};
+use crate::dom::domstringmap::DOMStringMap;
+use crate::dom::element::Element;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::scrolling_box::{ScrollAxisState, ScrollRequirement};
+use crate::dom::svg::svganimatedstring::SVGAnimatedString;
+use crate::dom::svg::svgsvgelement::SVGSVGElement;
 
 #[dom_struct]
 pub(crate) struct SVGElement {
     element: Element,
-    style_decl: MutNullableDom<CSSStyleDeclaration>,
+    class_name: MutNullableDom<SVGAnimatedString>,
+    style_decl: MutNullableDom<CSSStyleProperties>,
+    dataset: MutNullableDom<DOMStringMap>,
 }
 
 impl SVGElement {
-    fn new_inherited(
+    pub(super) fn new_inherited(
         tag_name: LocalName,
         prefix: Option<Prefix>,
         document: &Document,
@@ -49,7 +52,9 @@ impl SVGElement {
     ) -> SVGElement {
         SVGElement {
             element: Element::new_inherited_with_state(state, tag_name, ns!(svg), prefix, document),
+            class_name: Default::default(),
             style_decl: Default::default(),
+            dataset: Default::default(),
         }
     }
 
@@ -77,37 +82,40 @@ impl VirtualMethods for SVGElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.as_element() as &dyn VirtualMethods)
     }
-
-    fn attribute_mutated(
-        &self,
-        cx: &mut js::context::JSContext,
-        attr: AttrRef<'_>,
-        mutation: AttributeMutation,
-    ) {
-        self.super_type()
-            .unwrap()
-            .attribute_mutated(cx, attr, mutation);
-        let element = self.as_element();
-        if let (&local_name!("nonce"), mutation) = (attr.local_name(), mutation) {
-            match mutation {
-                AttributeMutation::Set(..) => {
-                    let nonce = &**attr.value();
-                    element.update_nonce_internal_slot(nonce.to_owned());
-                },
-                AttributeMutation::Removed => {
-                    element.update_nonce_internal_slot(String::new());
-                },
-            }
-        }
-    }
 }
 
 impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__className>
+    fn ClassName(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedString> {
+        self.class_name
+            .or_init(|| SVGAnimatedString::for_attribute(cx, &self.element, local_name!("class")))
+    }
+
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__ownerSVGElement>
+    fn GetOwnerSVGElement(&self) -> Option<DomRoot<SVGSVGElement>> {
+        for ancestor in self.upcast::<Node>().ancestors() {
+            let svg = ancestor.downcast::<SVGElement>()?;
+            if let Some(root) = svg.downcast::<SVGSVGElement>() {
+                return Some(DomRoot::from_ref(root));
+            }
+            if svg.as_element().local_name() == &local_name!("foreignObject") {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-dataset>
+    fn Dataset(&self, cx: &mut JSContext) -> DomRoot<DOMStringMap> {
+        self.dataset
+            .or_init(|| DOMStringMap::new(cx, &self.element))
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
-    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleDeclaration> {
+    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleProperties> {
         self.style_decl.or_init(|| {
             let global = self.owner_window();
-            CSSStyleDeclaration::new(
+            CSSStyleProperties::new(
                 cx,
                 &global,
                 CSSStyleOwner::Element(Dom::from_ref(self.upcast())),
@@ -149,8 +157,7 @@ impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
 
         // 2. Run the focusing steps for this.
         if !self.upcast::<Node>().run_the_focusing_steps(cx, None) {
-            // The specification seems to imply we should scroll into view even if this element
-            // is not a focusable area. No browser does this, so we return early in that case.
+            // Don't scroll a non-focusable target or undo a user's scroll on repeated focus.
             // See https://github.com/whatwg/html/issues/12231.
             return;
         }

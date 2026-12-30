@@ -301,7 +301,6 @@ class Descriptor(DescriptorProvider):
         self.outerObjectHook = desc.get('outerObjectHook', 'None')
         self.proxy = False
         self.weakReferenceable = desc.get('weakReferenceable', False)
-        self.useSystemCompartment = desc.get('useSystemCompartment', False)
         self.allowDropImpl = desc.get('allowDropImpl', False)
 
         # If we're concrete, we need to crawl our ancestor interfaces and mark

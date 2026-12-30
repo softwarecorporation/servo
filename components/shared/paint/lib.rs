@@ -125,6 +125,8 @@ pub enum PaintMessage {
         pipeline_id: PipelineId,
         /// The new [`Epoch`] value.
         epoch: Epoch,
+        /// Direct child pipelines whose embedding elements are inert for hit testing.
+        inert_children: Vec<PipelineId>,
     },
     /// Inform WebRender of a new display list for the given pipeline.
     SendDisplayList {
@@ -318,11 +320,18 @@ impl CrossProcessPaintApi {
 
     /// Inform the renderer that the rendering epoch has advanced. This typically happens after
     /// a new display list is sent and/or canvas and animated images are updated.
-    pub fn update_epoch(&self, webview_id: WebViewId, pipeline_id: PipelineId, epoch: Epoch) {
+    pub fn update_epoch(
+        &self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        epoch: Epoch,
+        inert_children: Vec<PipelineId>,
+    ) {
         if let Err(error) = self.0.send(PaintMessage::UpdateEpoch {
             webview_id,
             pipeline_id,
             epoch,
+            inert_children,
         }) {
             warn!("Error updating epoch for pipeline: {error:?}");
         }
@@ -742,8 +751,8 @@ pub enum ImageUpdate {
         SerializableImageData,
         Option<Epoch>,
     ),
-    /// Update an [`ImageDescriptor`] for an existing image. This is used primarily
-    /// to modify the data offset for image animations.
+    /// The descriptor offset is a frame index for deferred animations, or a
+    /// byte offset for raw images. Only byte offsets reach WebRender.
     UpdateImageForAnimation(ImageKey, ImageDescriptor),
 }
 
@@ -781,14 +790,22 @@ pub enum SerializableImageData {
     /// An image owned by the embedding, and referenced by WebRender. This may
     /// take the form of a texture or a heap-allocated buffer.
     External(ExternalImageData),
+    /// Sent once on registration. Subsequent animation updates carry no pixels.
+    Animation {
+        poster: GenericSharedMemory,
+        source: GenericSharedMemory,
+        frame_count: usize,
+    },
 }
 
 impl From<SerializableImageData> for ImageData {
     fn from(value: SerializableImageData) -> Self {
         match value {
-            SerializableImageData::Raw(shared_memory) => {
-                ImageData::Raw(shared_memory.into_arc_vec())
-            },
+            SerializableImageData::Raw(shared_memory)
+            | SerializableImageData::Animation {
+                poster: shared_memory,
+                ..
+            } => ImageData::Raw(shared_memory.into_arc_vec()),
             SerializableImageData::External(image) => ImageData::External(image),
         }
     }

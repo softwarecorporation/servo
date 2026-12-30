@@ -15,6 +15,15 @@ use crate::dom::document::focus::FocusableAreaKind;
 use crate::dom::types::{Element, HTMLElement};
 
 impl Element {
+    /// A child viewport can retain focus even if its rendered host is inert.
+    pub(crate) fn is_rendered_for_focus(&self) -> bool {
+        // <https://www.w3.org/TR/css-display-4/#visibility>
+        self.is_connected() &&
+            self.has_css_layout_box() &&
+            self.style()
+                .is_none_or(|style| style.get_inherited_box().visibility == Visibility::Visible)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#focusable-area>
     ///
     /// The list of focusable areas at this point in the specification is both incomplete and leaves
@@ -26,18 +35,9 @@ impl Element {
     /// both "Is this element a focusable area?" and "Is this element click (or sequentially)
     /// focusable."
     pub(crate) fn focusable_area_kind(&self) -> FocusableAreaKind {
-        // Do not allow unrendered, disconnected, or disabled nodes to be focusable areas ever.
+        // This also covers scrollable regions and sequential navigation.
         let node: &Node = self.upcast();
-        if !node.is_connected() || !self.has_css_layout_box() || self.is_actually_disabled() {
-            return Default::default();
-        }
-
-        // <https://www.w3.org/TR/css-display-4/#visibility>
-        // Invisible elements are removed from navigation.
-        if self
-            .style()
-            .is_some_and(|style| style.get_inherited_box().visibility != Visibility::Visible)
-        {
+        if !self.is_rendered_for_focus() || self.is_actually_disabled() || node.is_inert() {
             return Default::default();
         }
 
@@ -54,9 +54,7 @@ impl Element {
         // > the element is either not a shadow host, or has a shadow root whose delegates focus is false;
         // Note: Checked above
         // > the element is not actually disabled;
-        // Note: Checked above
         // > the element is not inert;
-        // TODO: Handle this.
         // > the element is either being rendered, delegating its rendering to its children, or
         // > being used as relevant canvas fallback content.
         // Note: Checked above
@@ -120,8 +118,6 @@ impl Element {
         // > The scrollable regions of elements that are being rendered and are not inert.
         //
         // Note that these kind of focusable areas are only focusable via the keyboard.
-        //
-        // TODO: Handle inert.
         if self
             .upcast::<Node>()
             .effective_overflow()

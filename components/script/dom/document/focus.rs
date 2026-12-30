@@ -20,11 +20,14 @@ use servo_constellation_traits::{
     RemoteFocusOperation, ScriptToConstellationMessage, SequentialFocusDirection,
 };
 
+use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::focusevent::FocusEventType;
+use crate::dom::input_element::radio_input_type::RadioTabStops;
 use crate::dom::node::focus::FocusNavigationScopeOwner;
 use crate::dom::types::{
-    Element, EventTarget, FocusEvent, HTMLElement, HTMLIFrameElement, KeyboardEvent, Window,
+    Element, EventTarget, FocusEvent, HTMLElement, HTMLIFrameElement, HTMLInputElement,
+    HTMLTextAreaElement, KeyboardEvent, Window,
 };
 use crate::dom::{Document, Event, EventBubbles, EventCancelable, Node, NodeTraits};
 use crate::realms::enter_auto_realm;
@@ -132,6 +135,14 @@ impl FocusableArea {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, MallocSizeOf)]
+enum AnchorPosition {
+    #[default]
+    AtNode,
+    BeforeChildren,
+    AfterSubtree,
+}
+
 /// The [`DocumentFocusHandler`] is a structure responsible for handling and storing data related to
 /// focus for the `Document`. It exists to decrease the size of the `Document`.
 /// structure.
@@ -153,6 +164,8 @@ pub(crate) struct DocumentFocusHandler {
     has_focus: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#sequential-focus-navigation-starting-point>
     sequential_focus_navigation_starting_point: MutNullableDom<Node>,
+    #[no_trace]
+    anchor_position: Cell<AnchorPosition>,
 }
 
 impl DocumentFocusHandler {
@@ -163,6 +176,7 @@ impl DocumentFocusHandler {
             focus_sequence: Cell::new(FocusSequenceNumber::default()),
             has_focus: Cell::new(has_focus),
             sequential_focus_navigation_starting_point: Default::default(),
+            anchor_position: Cell::default(),
         }
     }
 
@@ -212,6 +226,7 @@ impl DocumentFocusHandler {
             recursively_set_focus_status(previously_focused_element, false);
         }
         if let Some(newly_focused_element) = new_focusable_area.element() {
+            self.set_sequential_focus_navigation_starting_point(newly_focused_element.upcast());
             recursively_set_focus_status(newly_focused_element, true);
         }
 
@@ -255,10 +270,22 @@ impl DocumentFocusHandler {
 
     /// Reassign the focus context to the element that last requested focus during this
     /// transaction, or the document if no elements requested it.
-    pub(crate) fn focus(&self, cx: &mut JSContext, new_focus_target: FocusableArea) {
-        let old_focus_chain = self.current_focus_chain();
-        let new_focus_chain = new_focus_target.focus_chain();
-        self.focus_update_steps(cx, new_focus_chain, old_focus_chain, &new_focus_target);
+    /// Return false only for a node that already had focus all the way to the top level.
+    pub(crate) fn focus(&self, cx: &mut JSContext, new_focus_target: FocusableArea) -> bool {
+        // Identical chains fire no events. Still advertise the sequence below so that
+        // an older focus notification cannot overwrite this request.
+        let mut repeated = self.has_focus() &&
+            *self.focused_area() == new_focus_target &&
+            matches!(&new_focus_target, FocusableArea::Node { node, .. }
+                if node.is_connected() && node.owner_doc() == self.window.Document());
+        if !repeated {
+            self.focus_update_steps(
+                cx,
+                new_focus_target.focus_chain(),
+                self.current_focus_chain(),
+                &new_focus_target,
+            );
+        }
 
         // Advertise the change in the focus chain.
         // <https://html.spec.whatwg.org/multipage/#focus-chain>
@@ -284,11 +311,41 @@ impl DocumentFocusHandler {
         // >     active document.
         let child_browsing_context_id = match new_focus_target {
             FocusableArea::IFrameViewport { iframe_element, .. } => {
+                // A focus handler may have redirected focus or removed the frame.
+                if self.focused_area().element() != Some(iframe_element.upcast::<Element>()) {
+                    return true;
+                }
                 iframe_element.browsing_context_id()
             },
             _ => None,
         };
         let sequence = self.increment_fetch_focus_sequence();
+
+        // A local parent that already focused this frame is also an initiator.
+        // Advance only the uninterrupted, still-current part of the local chain.
+        let mut local_ancestors = Vec::new();
+        let mut child = self.window.Document();
+        repeated = repeated && child.is_fully_active();
+        while let Some(proxy) = child.window().undiscarded_window_proxy() &&
+            let Some(frame) = proxy.frame_element() &&
+            let Some(iframe) = frame.downcast::<HTMLIFrameElement>() &&
+            iframe.GetContentDocument().as_deref() == Some(&*child)
+        {
+            let parent = frame.owner_document();
+            let handler = parent.focus_handler();
+            if !handler.has_focus() || handler.focused_area().element() != Some(frame) {
+                break;
+            }
+            repeated = repeated &&
+                parent.is_fully_active() &&
+                frame.upcast::<Node>().is_connected() &&
+                matches!(
+                    *handler.focused_area(),
+                    FocusableArea::IFrameViewport { .. }
+                );
+            local_ancestors.push((parent.pipeline_id(), handler.increment_fetch_focus_sequence()));
+            child = parent;
+        }
 
         debug!(
             "Advertising the focus request to the constellation \
@@ -299,8 +356,14 @@ impl DocumentFocusHandler {
             ScriptToConstellationMessage::FocusAncestorBrowsingContextsForFocusingSteps(
                 child_browsing_context_id,
                 sequence,
+                local_ancestors,
             ),
         );
+
+        // A remote or interrupted chain cannot establish top-level focus.
+        !repeated ||
+            !child.window().is_top_level() ||
+            child.window().undiscarded_window_proxy().is_none()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#focus-update-steps>
@@ -352,9 +415,20 @@ impl DocumentFocusHandler {
             // changed the element's value or its list of selected files while the control was
             // focused without committing that change (such that it is different to what it was
             // when the control was first focused), then:
-            // Step 2.1.1: Set entry's user validity to true.
-            // Step 2.1.2: Fire an event named change at the element, with the bubbles attribute initialized to true.
-            // TODO: Implement this.
+            if let Some(element) = entry.element() {
+                let changed = if let Some(input) = element.downcast::<HTMLInputElement>() {
+                    input.take_user_change()
+                } else {
+                    element.downcast::<HTMLTextAreaElement>()
+                        .and_then(HTMLTextAreaElement::take_user_change)
+                };
+                if let Some(changed) = changed {
+                    element.set_user_validity(cx, true);
+                    if changed {
+                        element.upcast::<EventTarget>().fire_bubbling_event(cx, atom!("change"));
+                    }
+                }
+            }
 
             // Step 2.2:
             // - If entry is an element, let blur event target be entry.
@@ -428,6 +502,16 @@ impl DocumentFocusHandler {
                 // Step 4.1.1: Set document's relevant global object's navigation API's focus
                 // changed during ongoing navigation to true.
                 // TODO: Implement this.
+
+                // A blur or window focus listener can remove the pending frame
+                // or focus another element. Do not replace that choice.
+                if let FocusableArea::IFrameViewport { iframe_element, .. } = entry &&
+                    (!iframe_element.upcast::<Node>().is_connected() ||
+                        iframe_element.browsing_context_id().is_none() ||
+                        self.focused_area().element().is_some())
+                {
+                    return;
+                }
 
                 // Step 4.1.2: Designate entry as the focused area of the document.
                 self.set_focused_area(entry.clone());
@@ -514,20 +598,63 @@ impl DocumentFocusHandler {
     ///
     /// TODO: Handle the "focus changed during ongoing navigation" flag.
     pub(crate) fn perform_focus_fixup_rule(&self, cx: &mut JSContext) {
-        if self
-            .focused_area
-            .borrow()
-            .element()
-            .is_none_or(|focused| focused.is_focusable_area())
-        {
-            return;
+        if !self.focused_area_is_valid() {
+            self.focus(cx, FocusableArea::Viewport);
         }
-        self.focus(cx, FocusableArea::Viewport);
+    }
+
+    pub(crate) fn focused_area_is_valid(&self) -> bool {
+        // Inertness prevents entry via the host. It does not extend into the
+        // child document when that document focuses its own controls.
+        match &*self.focused_area.borrow() {
+            FocusableArea::IFrameViewport { iframe_element, .. } => {
+                iframe_element.browsing_context_id().is_some() &&
+                    iframe_element.upcast::<Element>().is_rendered_for_focus()
+            },
+            area => area.element().is_none_or(Element::is_focusable_area),
+        }
     }
 
     pub(crate) fn set_sequential_focus_navigation_starting_point(&self, node: &Node) {
+        self.anchor_position.set(AnchorPosition::AtNode);
         self.sequential_focus_navigation_starting_point
             .set(Some(node));
+    }
+
+    pub(crate) fn adjust_anchor_before_removal(&self, node: &Node, moving: bool) {
+        if !node.is_connected() {
+            return;
+        }
+        let Some(anchor) = self.sequential_focus_navigation_starting_point.get() else {
+            return;
+        };
+        // A state-preserving move carries a live target, but not a gap after it.
+        if moving {
+            if self.anchor_position.get() != AnchorPosition::AfterSubtree || &*anchor != node {
+                return;
+            }
+        } else if !node.is_shadow_including_inclusive_ancestor_of(&anchor) {
+            return;
+        }
+
+        // Keep the gap in focus scope order, before slot assignment is updated.
+        let (previous, parent) = if let Some(slot) = node.assigned_slot() {
+            let assigned = slot.assigned_nodes();
+            let previous = assigned
+                .windows(2)
+                .find(|pair| pair[1].node() == node)
+                .map(|pair| DomRoot::from_ref(pair[0].node()));
+            (previous, Some(DomRoot::from_ref(slot.upcast::<Node>())))
+        } else {
+            (node.GetPreviousSibling(), node.GetParentNode())
+        };
+        self.anchor_position.set(if previous.is_some() {
+            AnchorPosition::AfterSubtree
+        } else {
+            AnchorPosition::BeforeChildren
+        });
+        self.sequential_focus_navigation_starting_point
+            .set(previous.or(parent).as_deref());
     }
 
     fn sequential_focus_navigation_starting_point(&self) -> Option<DomRoot<Node>> {
@@ -572,6 +699,7 @@ impl DocumentFocusHandler {
         // > 2. If there is a sequential focus navigation starting point defined and it is inside
         // > starting point, then let starting point be the sequential focus navigation starting point
         // > instead.
+        let mut position = AnchorPosition::AtNode;
         if let Some(sequential_focus_navigation_starting_point) =
             self.sequential_focus_navigation_starting_point() &&
             starting_point.as_ref().is_none_or(|starting_point| {
@@ -579,6 +707,7 @@ impl DocumentFocusHandler {
             })
         {
             starting_point = Some(sequential_focus_navigation_starting_point);
+            position = self.anchor_position.get();
         }
 
         // > 3. Let direction be "forward" if the user requested the next control, and "backward" if
@@ -589,6 +718,7 @@ impl DocumentFocusHandler {
             cx,
             starting_point,
             direction,
+            position,
             false, /* allow_focusing_viewport */
         );
     }
@@ -600,17 +730,21 @@ impl DocumentFocusHandler {
         cx: &mut JSContext,
         starting_point: Option<DomRoot<Node>>,
         direction: SequentialFocusDirection,
+        position: AnchorPosition,
         allow_focusing_viewport: bool,
     ) {
         // > 4. Loop: Let selection mechanism be "sequential" if starting point is a navigable or if
         // > starting point is in its Document's sequential focus navigation order.
         // > Otherwise, starting point is not in its Document's sequential focus navigation order;
         // > let selection mechanism be "DOM".
-        let starting_point_is_navigable = starting_point
-            .as_ref()
-            .is_none_or(|starting_point| starting_point.is::<HTMLIFrameElement>());
+        // Leaving an inert iframe resumes at its DOM position. Restarting at
+        // the first/last candidate would jump back across the frame.
+        let starting_point_is_navigable = starting_point.as_ref().is_none_or(|node| {
+            node.is::<HTMLIFrameElement>() && !node.is_inert()
+        });
         let selection_mechanism = starting_point
             .as_ref()
+            .filter(|_| position == AnchorPosition::AtNode)
             .and_then(|node| node.downcast::<Element>())
             .filter(|element| element.is_sequentially_focusable())
             .map(|element| {
@@ -619,7 +753,7 @@ impl DocumentFocusHandler {
                 )
             })
             .unwrap_or_else(|| {
-                if starting_point_is_navigable {
+                if position == AnchorPosition::AtNode && starting_point_is_navigable {
                     SequentialFocusNavigationMechanism::FirstOrLast
                 } else {
                     SequentialFocusNavigationMechanism::Dom
@@ -636,8 +770,9 @@ impl DocumentFocusHandler {
             direction,
             selection_mechanism,
             starting_point,
+            &mut RadioTabStops::default(),
         )
-        .search();
+        .search(position);
 
         // > 6. If candidate is not null, then run the focusing steps for candidate and return.
         if let Some(candidate) = candidate {
@@ -649,11 +784,15 @@ impl DocumentFocusHandler {
             //  2. When focus shifts to a child navigable (iframe) we have special behavior to reach
             //     across document boundaries to focus the first focusable element in the iframe.
             match candidate.downcast::<HTMLIFrameElement>() {
-                Some(iframe_element) => self.sequentially_focus_child_iframe_local_or_remote(
-                    cx,
-                    iframe_element,
-                    direction,
-                ),
+                Some(iframe_element) => {
+                    if self.focused_area().element() == Some(&*candidate) {
+                        self.sequentially_focus_child_iframe_local_or_remote(
+                            cx,
+                            iframe_element,
+                            direction,
+                        );
+                    }
+                },
                 None => event_handler.focus_and_scroll_to_element_for_key_event(cx, &candidate),
             }
             return;
@@ -760,6 +899,7 @@ impl DocumentFocusHandler {
             cx,
             starting_point,
             direction,
+            AnchorPosition::AtNode,
             true, /* allow focusing viewport */
         );
     }
@@ -831,7 +971,8 @@ pub(crate) enum SequentialFocusNavigationSearchContext {
 ///
 /// [flattened tabindex-ordered focus navigation scope]: https://html.spec.whatwg.org/multipage/#flattened-tabindex-ordered-focus-navigation-scope
 /// [tabindex-ordered focus navigation scope]: https://html.spec.whatwg.org/multipage/#tabindex-ordered-focus-navigation-scope
-pub(crate) struct SequentialFocusNavigationSearch {
+pub(crate) struct SequentialFocusNavigationSearch<'a> {
+    radio_tab_stops: &'a mut RadioTabStops,
     focus_navigation_scope_owner: FocusNavigationScopeOwner,
     direction: SequentialFocusDirection,
     mechanism: SequentialFocusNavigationMechanism,
@@ -841,17 +982,19 @@ pub(crate) struct SequentialFocusNavigationSearch {
     search_context: SequentialFocusNavigationSearchContext,
 }
 
-impl SequentialFocusNavigationSearch {
+impl<'a> SequentialFocusNavigationSearch<'a> {
     pub(crate) fn new(
         focus_navigation_scope_owner: FocusNavigationScopeOwner,
         direction: SequentialFocusDirection,
         mechanism: SequentialFocusNavigationMechanism,
         starting_point: Option<DomRoot<Node>>,
+        radio_tab_stops: &'a mut RadioTabStops,
     ) -> Self {
         // If there's no starting point, the starting point is actually the root element, which
         // we always have passed.
         let passed_starting_point = starting_point.is_none();
         Self {
+            radio_tab_stops,
             focus_navigation_scope_owner,
             direction,
             mechanism,
@@ -862,9 +1005,18 @@ impl SequentialFocusNavigationSearch {
         }
     }
 
-    pub(crate) fn search(mut self) -> Option<DomRoot<Element>> {
+    fn search(mut self, position: AnchorPosition) -> Option<DomRoot<Element>> {
+        // Resolve the previous subtree's end at Tab time, since it may have gained children.
+        if position == AnchorPosition::AfterSubtree {
+            while let Some(node) = self.starting_point.as_ref() &&
+                node.as_focus_navigation_scope_owner().is_none() &&
+                let Some(child) = node.GetLastChild()
+            {
+                self.starting_point = Some(child);
+            }
+        }
         for node in self.focus_navigation_scope_owner.iterator() {
-            if self.process_node(&node) == Continue::No {
+            if self.process_node(&node, position) == Continue::No {
                 break;
             }
         }
@@ -882,7 +1034,7 @@ impl SequentialFocusNavigationSearch {
         None
     }
 
-    fn maybe_search_in_containing_focus_navigation_scope(&self) -> Option<DomRoot<Element>> {
+    fn maybe_search_in_containing_focus_navigation_scope(self) -> Option<DomRoot<Element>> {
         let containing_node = self.focus_navigation_scope_owner.node();
         let containing_focus_navigation_scope_owner =
             containing_node.containing_focus_navigation_scope_owner()?;
@@ -913,6 +1065,7 @@ impl SequentialFocusNavigationSearch {
         }
 
         Self {
+            radio_tab_stops: self.radio_tab_stops,
             focus_navigation_scope_owner: containing_focus_navigation_scope_owner,
             direction: self.direction,
             mechanism,
@@ -921,17 +1074,24 @@ impl SequentialFocusNavigationSearch {
             passed_starting_point: false,
             search_context: SequentialFocusNavigationSearchContext::Containing,
         }
-        .search()
+        .search(AnchorPosition::AtNode)
     }
 
-    fn process_node(&mut self, node: &Node) -> Continue {
-        if Some(node) == self.starting_point.as_deref() {
-            self.passed_starting_point = true;
-        } else if self.process_node_as_sequentially_focusable_node(node) == Continue::No {
+    fn process_node(&mut self, node: &Node, position: AnchorPosition) -> Continue {
+        let at_start = Some(node) == self.starting_point.as_deref();
+        if (!at_start || position != AnchorPosition::AtNode) &&
+            self.process_node_as_sequentially_focusable_node(node) == Continue::No
+        {
             return Continue::No;
         }
-
-        self.process_node_as_focus_scope_owner(node)
+        if at_start && position != AnchorPosition::AfterSubtree {
+            self.passed_starting_point = true;
+        }
+        let result = self.process_node_as_focus_scope_owner(node);
+        if at_start {
+            self.passed_starting_point = true;
+        }
+        result
     }
 
     /// If this node is sequentially focusable, consider whether or not to accept it
@@ -941,6 +1101,11 @@ impl SequentialFocusNavigationSearch {
             return Continue::Yes;
         };
         if !element.is_sequentially_focusable() {
+            return Continue::Yes;
+        }
+        if let Some(input) = element.downcast::<HTMLInputElement>() &&
+            self.radio_tab_stops.should_skip(input)
+        {
             return Continue::Yes;
         }
 
@@ -996,7 +1161,8 @@ impl SequentialFocusNavigationSearch {
             _ => SequentialFocusNavigationMechanism::FirstOrLast,
         };
 
-        let element = Self {
+        let element = SequentialFocusNavigationSearch {
+            radio_tab_stops: self.radio_tab_stops,
             focus_navigation_scope_owner,
             direction: self.direction,
             mechanism,
@@ -1005,7 +1171,7 @@ impl SequentialFocusNavigationSearch {
             passed_starting_point: self.passed_starting_point,
             search_context: SequentialFocusNavigationSearchContext::Nested,
         }
-        .search();
+        .search(AnchorPosition::AtNode);
 
         let Some(element) = element else {
             return Continue::Yes;

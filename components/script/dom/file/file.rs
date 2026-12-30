@@ -123,10 +123,6 @@ impl File {
         )
     }
 
-    pub(crate) fn file_bytes(&self) -> Result<Vec<u8>, ()> {
-        self.blob.get_bytes()
-    }
-
     pub(crate) fn name(&self) -> &DOMString {
         &self.name
     }

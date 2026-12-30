@@ -10,6 +10,7 @@ extern crate servo_media_traits;
 extern crate servo_media_webrtc;
 
 use std::any::Any;
+use std::cell::Cell;
 use std::ops::Range;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -85,13 +86,16 @@ impl Backend for DummyBackend {
     fn create_player(
         &self,
         _id: &ClientContextId,
-        _: StreamType,
-        _: GenericCallback<PlayerEvent>,
+        stream_type: StreamType,
+        observer: GenericCallback<PlayerEvent>,
         _: Option<Arc<Mutex<dyn video::VideoFrameRenderer>>>,
         _: Option<Arc<Mutex<dyn audio::AudioRenderer>>>,
         _: Box<dyn PlayerGLContext>,
     ) -> Arc<Mutex<dyn Player>> {
-        Arc::new(Mutex::new(DummyPlayer))
+        if matches!(stream_type, StreamType::Seekable) {
+            let _ = observer.send(PlayerEvent::NeedData);
+        }
+        Arc::new(Mutex::new(DummyPlayer(Cell::new(Some(observer)))))
     }
 
     fn create_audio_context(
@@ -139,7 +143,7 @@ impl AudioBackend for DummyBackend {
     }
 }
 
-pub struct DummyPlayer;
+pub struct DummyPlayer(Cell<Option<GenericCallback<PlayerEvent>>>);
 
 pub struct DummyStreamReader;
 
@@ -206,7 +210,12 @@ impl Player for DummyPlayer {
     }
 
     fn push_data(&self, _: Vec<u8>) -> Result<(), PlayerError> {
-        Ok(())
+        // Player creation can precede a deferred fetch. Fail only once the
+        // resource actually supplies bytes, before more chunks accumulate.
+        if let Some(observer) = self.0.take() {
+            let _ = observer.send(PlayerEvent::Error("No media decoder available".into()));
+        }
+        Err(PlayerError::BufferPushFailed)
     }
     fn end_of_stream(&self) -> Result<(), PlayerError> {
         Ok(())

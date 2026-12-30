@@ -1,0 +1,108 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Repeated selectedIndex reads follow selectedness and option order</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-selectedindex">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function fixture() {
+  const form = document.createElement('form');
+  form.innerHTML = '<select multiple><optgroup><option>A<option>B</optgroup>' +
+                   '<optgroup><option>C<option selected>D</optgroup></select>';
+  return form.firstChild;
+}
+
+function check(select, index) {
+  assert_equals(select.selectedIndex, index, 'first read');
+  assert_equals(select.selectedIndex, index, 'repeat read');
+}
+
+test(() => {
+  const s = fixture();
+  const [a, b, c, d] = s.options;
+  const observer = new MutationObserver(() => {});
+  observer.observe(s, {subtree: true, childList: true, attributes: true, characterData: true});
+  check(s, 3);
+  d.selected = false;
+  check(s, -1);
+  c.selected = true;
+  check(s, 2);
+  a.selected = true;
+  check(s, 0);
+  a.selected = false;
+  check(s, 2);
+  s.value = 'B';
+  check(s, 1);
+  s.selectedIndex = -1;
+  check(s, -1);
+  assert_equals(observer.takeRecords().length, 0);
+  observer.disconnect();
+}, 'Selectedness changes without any light DOM mutation or selectedOptions access');
+
+test(t => {
+  const s = fixture();
+  const form = document.body.appendChild(s.parentNode);
+  t.add_cleanup(() => form.remove());
+  s.selectedIndex = 1;
+  check(s, 1);
+  form.reset();
+  check(s, 3);
+  s.selectedIndex = -1;
+  check(s, -1);
+  form.reset();
+  check(s, 3);
+}, 'Form reset restores defaults after selection and clearing');
+
+test(() => {
+  const s = fixture();
+  s.selectedIndex = 1;
+  check(s, 1);
+  const copy = s.cloneNode(true);
+  check(copy, 3);
+  copy.options[0].selected = true;
+  check(copy, 0);
+  check(s, 1);
+  s.selectedIndex = -1;
+  check(s, -1);
+  check(copy, 0);
+}, 'A deep clone starts from the default, independent of the original’s current selection');
+
+test(() => {
+  const s = fixture();
+  const [left, right] = s.children;
+  const [a, b, c, d] = s.options;
+  check(s, 3);
+  right.insertBefore(d, c);
+  check(s, 2);
+  left.insertBefore(d, b);
+  check(s, 1);
+  right.appendChild(a);
+  check(s, 0);
+  s.insertBefore(right, left);
+  check(s, 2);
+  assert_equals(s.options[2], d);
+}, 'Moving selected and unselected options within and across optgroups changes the index');
+
+test(() => {
+  const s = fixture();
+  const live = s.selectedOptions;
+  const [a, b, c, d] = s.options;
+  b.selected = true;
+  check(s, 1);
+  assert_array_equals(Array.from(live), [b, d]);
+  s.multiple = false;
+  check(s, 1);
+  assert_array_equals(Array.from(live), [b]);
+  s.multiple = true;
+  a.selected = true;
+  check(s, 0);
+  assert_array_equals(Array.from(live), [a, b]);
+  s.selectedIndex = -1;
+  check(s, -1);
+  s.multiple = false;
+  check(s, 0);
+  s.multiple = true;
+  check(s, 0);
+}, 'Disabling and re-enabling multiple preserves the first selection or picks a fallback');
+</script>

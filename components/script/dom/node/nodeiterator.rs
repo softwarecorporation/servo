@@ -9,16 +9,34 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 
-use crate::dom::bindings::callback::ExceptionHandling::Rethrow;
+use crate::dom::bindings::callback::{CallbackContainer, ExceptionHandling::Rethrow};
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::NodeFilterBinding::{NodeFilter, NodeFilterConstants};
 use crate::dom::bindings::codegen::Bindings::NodeIteratorBinding::NodeIteratorMethods;
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, Fallible};
-use crate::dom::bindings::root::{Dom, DomRoot, MutDom};
+use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::root::{Dom, DomRoot, MutDom, MutNullableDom};
+use crate::dom::bindings::weakref::DOMTracker;
 use crate::dom::document::Document;
+use crate::dom::globalscope::GlobalScope;
 use crate::dom::iterators::ShadowIncluding;
-use crate::dom::node::Node;
+use crate::dom::node::{Node, NodeFlags};
+use crate::dom::window::Window;
 use crate::script_runtime::CanGc;
+
+#[expect(unsafe_code)]
+pub(super) fn check_filter_realm(filter: &NodeFilter) -> Fallible<()> {
+    // The callback holds its object rooted. Its realm can differ from both
+    // the iterator's realm and the document containing the traversed nodes.
+    let global = unsafe { GlobalScope::from_object(filter.callback()) };
+    if let Some(window) = global.downcast::<Window>() &&
+        window.Document().browsing_context().is_none()
+    {
+        return Err(Error::InvalidState(None));
+    }
+    Ok(())
+}
 
 #[dom_struct]
 pub(crate) struct NodeIterator {
@@ -29,7 +47,9 @@ pub(crate) struct NodeIterator {
     pointer_before_reference_node: Cell<bool>,
     what_to_show: u32,
     filter: Filter,
-    active: Cell<bool>,
+    candidate: MutNullableDom<Node>,
+    candidate_before: Cell<bool>,
+    tracked: Cell<bool>,
 }
 
 impl NodeIterator {
@@ -41,7 +61,9 @@ impl NodeIterator {
             pointer_before_reference_node: Cell::new(true),
             what_to_show,
             filter,
-            active: Cell::new(false),
+            candidate: Default::default(),
+            candidate_before: Cell::new(false),
+            tracked: Cell::new(false),
         }
     }
 
@@ -57,6 +79,63 @@ impl NodeIterator {
             document.window(),
             can_gc,
         )
+    }
+
+    fn track_position(&self, node: &Node) {
+        // Removing descendants cannot move a cursor at the root. Register
+        // before invoking a filter, which may remove its own candidate.
+        if self.tracked.get() || self.root_node == node {
+            return;
+        }
+        self.root_node
+            .ensure_rare_data()
+            .node_iterators
+            .get_or_insert_with(|| Box::new(DOMTracker::new()))
+            .track(self);
+        self.root_node
+            .owner_doc()
+            .upcast::<Node>()
+            .set_flag(NodeFlags::HAS_NODE_ITERATORS, true);
+        self.tracked.set(true);
+    }
+
+    /// <https://dom.spec.whatwg.org/#nodeiterator-pre-removing-steps>
+    pub(super) fn pre_remove(&self, node: &Node) -> bool {
+        let reference = self.reference_node.get();
+        let at_root = if let Some(next) =
+            self.adjust(node, &reference, &self.pointer_before_reference_node)
+        {
+            self.reference_node.set(&next);
+            self.root_node == &*next
+        } else {
+            self.root_node == &*reference
+        };
+        if let Some(candidate) = self.candidate.get() {
+            if let Some(next) = self.adjust(node, &candidate, &self.candidate_before) {
+                self.candidate.set(Some(&next));
+            }
+        } else if at_root {
+            self.tracked.set(false);
+            return false;
+        }
+        true
+    }
+
+    fn adjust(&self, node: &Node, position: &Node, before: &Cell<bool>) -> Option<DomRoot<Node>> {
+        if !node.is_inclusive_ancestor_of(position) {
+            return None;
+        }
+        if before.get() {
+            if let Some(next) = node
+                .following_nodes(&self.root_node, ShadowIncluding::No)
+                .next_skipping_children()
+            {
+                return Some(next);
+            }
+            before.set(false);
+        }
+        // The removed node is strictly below this iterator's root.
+        node.preceding_nodes(&self.root_node).next()
     }
 
     pub(crate) fn new(
@@ -105,90 +184,12 @@ impl NodeIteratorMethods<crate::DomTypeHolder> for NodeIterator {
 
     /// <https://dom.spec.whatwg.org/#dom-nodeiterator-nextnode>
     fn NextNode(&self, cx: &mut JSContext) -> Fallible<Option<DomRoot<Node>>> {
-        // https://dom.spec.whatwg.org/#concept-NodeIterator-traverse
-        // Step 1.
-        let node = self.reference_node.get();
-
-        // Step 2.
-        let mut before_node = self.pointer_before_reference_node.get();
-
-        // Step 3-1.
-        if before_node {
-            before_node = false;
-
-            // Step 3-2.
-            let result = self.accept_node(cx, &node)?;
-
-            // Step 3-3.
-            if result == NodeFilterConstants::FILTER_ACCEPT {
-                // Step 4.
-                self.reference_node.set(&node);
-                self.pointer_before_reference_node.set(before_node);
-
-                return Ok(Some(node));
-            }
-        }
-
-        // Step 3-1.
-        for following_node in node.following_nodes(&self.root_node, ShadowIncluding::No) {
-            // Step 3-2.
-            let result = self.accept_node(cx, &following_node)?;
-
-            // Step 3-3.
-            if result == NodeFilterConstants::FILTER_ACCEPT {
-                // Step 4.
-                self.reference_node.set(&following_node);
-                self.pointer_before_reference_node.set(before_node);
-
-                return Ok(Some(following_node));
-            }
-        }
-
-        Ok(None)
+        self.traverse(cx, true)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-nodeiterator-previousnode>
     fn PreviousNode(&self, cx: &mut JSContext) -> Fallible<Option<DomRoot<Node>>> {
-        // https://dom.spec.whatwg.org/#concept-NodeIterator-traverse
-        // Step 1.
-        let node = self.reference_node.get();
-
-        // Step 2.
-        let mut before_node = self.pointer_before_reference_node.get();
-
-        // Step 3-1.
-        if !before_node {
-            before_node = true;
-
-            // Step 3-2.
-            let result = self.accept_node(cx, &node)?;
-
-            // Step 3-3.
-            if result == NodeFilterConstants::FILTER_ACCEPT {
-                // Step 4.
-                self.reference_node.set(&node);
-                self.pointer_before_reference_node.set(before_node);
-
-                return Ok(Some(node));
-            }
-        }
-
-        // Step 3-1.
-        for preceding_node in node.preceding_nodes(&self.root_node) {
-            // Step 3-2.
-            let result = self.accept_node(cx, &preceding_node)?;
-
-            // Step 3-3.
-            if result == NodeFilterConstants::FILTER_ACCEPT {
-                // Step 4.
-                self.reference_node.set(&preceding_node);
-                self.pointer_before_reference_node.set(before_node);
-
-                return Ok(Some(preceding_node));
-            }
-        }
-
-        Ok(None)
+        self.traverse(cx, false)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-nodeiterator-detach>
@@ -198,32 +199,51 @@ impl NodeIteratorMethods<crate::DomTypeHolder> for NodeIterator {
 }
 
 impl NodeIterator {
-    /// <https://dom.spec.whatwg.org/#concept-node-filter>
-    fn accept_node(&self, cx: &mut JSContext, node: &Node) -> Fallible<u16> {
-        // Step 1.
-        if self.active.get() {
+    /// <https://dom.spec.whatwg.org/#concept-nodeiterator-traverse>
+    fn traverse(&self, cx: &mut JSContext, forward: bool) -> Fallible<Option<DomRoot<Node>>> {
+        if self.candidate.get().is_some() {
             return Err(Error::InvalidState(None));
         }
-        // Step 2.
-        let n = node.NodeType() - 1;
-        // Step 3.
-        if (self.what_to_show & (1 << n)) == 0 {
-            return Ok(NodeFilterConstants::FILTER_SKIP);
-        }
-
-        match self.filter {
-            // Step 4.
-            Filter::None => Ok(NodeFilterConstants::FILTER_ACCEPT),
-            Filter::Callback(ref callback) => {
-                // Step 5.
-                self.active.set(true);
-                // Step 6.
-                let result = callback.AcceptNode_(cx, self, node, Rethrow);
-                // Step 7.
-                self.active.set(false);
-                // Step 8.
-                result
-            },
+        let mut node = self.reference_node.get();
+        let mut before = self.pointer_before_reference_node.get();
+        let visible = |node: &Node| {
+            self.what_to_show == NodeFilterConstants::SHOW_ALL ||
+                self.what_to_show & (1 << (node.NodeType() - 1)) != 0
+        };
+        loop {
+            if before != forward || !visible(&node) {
+                // Only nodes selected by the mask can enter a script callback.
+                let next = if forward {
+                    node.following_nodes_unrooted(cx.no_gc(), &self.root_node, ShadowIncluding::No)
+                        .find(|candidate| visible(candidate))
+                } else {
+                    node.preceding_nodes_unrooted(cx.no_gc(), &self.root_node)
+                        .find(|candidate| visible(candidate))
+                };
+                let Some(next) = next else { return Ok(None) };
+                node = next.as_rooted();
+            }
+            before = !forward;
+            self.track_position(&node);
+            if let Filter::Callback(callback) = &self.filter {
+                check_filter_realm(callback)?;
+                // Script can remove the candidate. Return the node the filter saw,
+                // but resume from its adjusted position, even when skipped.
+                self.candidate.set(Some(&node));
+                self.candidate_before.set(before);
+                let result = callback.AcceptNode__(cx, &node, Rethrow);
+                let position = self.candidate.take().unwrap();
+                before = self.candidate_before.get();
+                if result? != NodeFilterConstants::FILTER_ACCEPT {
+                    node = position;
+                    continue;
+                }
+                self.reference_node.set(&position);
+            } else {
+                self.reference_node.set(&node);
+            }
+            self.pointer_before_reference_node.set(before);
+            return Ok(Some(node));
         }
     }
 }

@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>AnimationPlaybackEvent initialization and inheritance</title>
+<link rel="help" href="https://drafts.csswg.org/web-animations-1/#dom-animationplaybackevent-animationplaybackevent">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+'use strict';
+
+test(() => {
+  for (const flag of ['bubbles', 'cancelable', 'composed']) {
+    const event = new AnimationPlaybackEvent('finish', { [flag]: true });
+    assert_equals(event.bubbles, flag === 'bubbles');
+    assert_equals(event.cancelable, flag === 'cancelable');
+    assert_equals(event.composed, flag === 'composed');
+    assert_false(event.isTrusted);
+    event.preventDefault();
+    assert_equals(event.defaultPrevented, flag === 'cancelable');
+  }
+}, 'EventInit flags are independent and constructed events are untrusted');
+
+test(() => {
+  for (const [currentTime, timelineTime] of [[null, 0], [0, null]]) {
+    const event = new AnimationPlaybackEvent('cancel', { currentTime, timelineTime });
+    assert_equals(event.currentTime, currentTime);
+    assert_equals(event.timelineTime, timelineTime);
+  }
+}, 'Each time distinguishes an explicit null from zero');
+
+for (const member of ['currentTime', 'timelineTime']) {
+  test(() => {
+    for (const value of [NaN, Infinity, -Infinity]) {
+      assert_throws_js(TypeError, () => {
+        new AnimationPlaybackEvent('finish', { [member]: value });
+      }, String(value));
+    }
+  }, `${member} rejects non-finite numbers`);
+}
+
+test(() => {
+  class Derived extends AnimationPlaybackEvent {}
+  const event = new Derived('remove', { currentTime: -0.5 });
+  assert_equals(Object.getPrototypeOf(event), Derived.prototype);
+  assert_true(event instanceof AnimationPlaybackEvent);
+  assert_true(event instanceof Event);
+  assert_equals(event.type, 'remove');
+  assert_equals(event.currentTime, -0.5);
+  assert_equals(event.timelineTime, null);
+}, 'Subclass construction preserves the derived prototype and native event state');
+</script>

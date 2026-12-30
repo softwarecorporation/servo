@@ -820,6 +820,11 @@ impl<'a> LazySize<'a> {
         }
     }
 
+    /// The block size already available without measuring the contents.
+    pub(crate) fn resolved(&self) -> Option<Au> {
+        self.result.get().copied()
+    }
+
     /// Resolves the [`LazySize`] into [`Au`], caching the result.
     /// The argument is a callback that computes the intrinsic size lazily.
     ///

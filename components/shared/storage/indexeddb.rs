@@ -269,21 +269,39 @@ pub struct IndexedDBIndex {
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct IndexedDBObjectStore {
-    pub name: String,
     pub key_path: Option<KeyPath>,
     pub has_key_generator: bool,
-    pub key_generator_current_number: Option<i64>,
     pub indexes: Vec<IndexedDBIndex>,
 }
+
+/// The last generated key is valid; the next counter value must stay an integer.
+/// <https://w3c.github.io/IndexedDB/#generate-a-key>
+pub const MAX_GENERATED_KEY: i64 = 1 << 53;
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
 pub enum PutItemResult {
     Key(IndexedDBKeyType),
     CannotOverwrite,
+    KeyGeneratorExhausted,
 }
 
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
 pub enum AsyncReadOnlyOperation {
+    IndexCount {
+        callback: GenericCallback<BackendResult<u64>>,
+        name: String,
+        range: IndexedDBKeyRange,
+    },
+    IndexGet {
+        callback: GenericCallback<BackendResult<Option<Vec<u8>>>>,
+        name: String,
+        range: IndexedDBKeyRange,
+    },
+    IndexGetKey {
+        callback: GenericCallback<BackendResult<Option<IndexedDBKeyType>>>,
+        name: String,
+        range: IndexedDBKeyRange,
+    },
     /// Gets the value associated with the given key in the associated idb data
     GetKey {
         callback: GenericCallback<BackendResult<Option<IndexedDBKeyType>>>,
@@ -295,37 +313,89 @@ pub enum AsyncReadOnlyOperation {
     },
 
     GetAllKeys {
+        index: Option<String>,
+        unique: bool,
         callback: GenericCallback<BackendResult<Vec<IndexedDBKeyType>>>,
         key_range: IndexedDBKeyRange,
         count: Option<u32>,
+        reverse: bool,
     },
     GetAllItems {
+        index: Option<String>,
+        unique: bool,
         callback: GenericCallback<BackendResult<Vec<Vec<u8>>>>,
         key_range: IndexedDBKeyRange,
         count: Option<u32>,
+        reverse: bool,
+    },
+    GetAllRecords {
+        index: Option<String>,
+        unique: bool,
+        callback: GenericCallback<BackendResult<Vec<IndexedDBRecord>>>,
+        key_range: IndexedDBKeyRange,
+        count: Option<u32>,
+        reverse: bool,
     },
 
     Count {
         callback: GenericCallback<BackendResult<u64>>,
         key_range: IndexedDBKeyRange,
     },
+    IndexIterate {
+        callback: GenericCallback<BackendResult<Option<IndexedDBRecord>>>,
+        name: String,
+        range: IndexedDBKeyRange,
+        reverse: bool,
+        unique: bool,
+        key_only: bool,
+        offset: u32,
+        // When present, the starting bound applies to the full (index, primary) key.
+        primary_bound: Option<IndexedDBKeyType>,
+    },
     Iterate {
-        callback: GenericCallback<BackendResult<Vec<IndexedDBRecord>>>,
+        callback: GenericCallback<BackendResult<Option<IndexedDBRecord>>>,
         key_range: IndexedDBKeyRange,
+        reverse: bool,
+        key_only: bool,
+        offset: u32,
     },
 }
 
 impl AsyncReadOnlyOperation {
     fn notify_error(&self, error: BackendError) {
         let _ = match self {
-            Self::GetKey { callback, .. } => callback.send(Err(error)),
-            Self::GetItem { callback, .. } => callback.send(Err(error)),
+            Self::IndexGetKey { callback, .. } | Self::GetKey { callback, .. } => {
+                callback.send(Err(error))
+            },
+            Self::IndexGet { callback, .. } | Self::GetItem { callback, .. } => {
+                callback.send(Err(error))
+            },
             Self::GetAllKeys { callback, .. } => callback.send(Err(error)),
             Self::GetAllItems { callback, .. } => callback.send(Err(error)),
-            Self::Count { callback, .. } => callback.send(Err(error)),
-            Self::Iterate { callback, .. } => callback.send(Err(error)),
+            Self::GetAllRecords { callback, .. } => callback.send(Err(error)),
+            Self::IndexCount { callback, .. } | Self::Count { callback, .. } => {
+                callback.send(Err(error))
+            },
+            Self::IndexIterate { callback, .. } | Self::Iterate { callback, .. } => {
+                callback.send(Err(error))
+            },
         };
     }
+}
+
+#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct IndexUpdate {
+    pub name: String,
+    pub keys: Vec<IndexKey>,
+}
+
+/// The scheduled writer fills in the primary key after earlier writers finish.
+#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
+pub enum IndexKey {
+    Key(IndexedDBKeyType),
+    Generated,
+    /// Missing parts refer to the generated inline primary key.
+    Compound(Vec<Option<IndexedDBKeyType>>),
 }
 
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -335,9 +405,8 @@ pub enum AsyncReadWriteOperation {
         callback: GenericCallback<BackendResult<PutItemResult>>,
         key: Option<IndexedDBKeyType>,
         value: Vec<u8>,
+        indexes: Vec<IndexUpdate>,
         should_overwrite: bool,
-        /// New object store key generator current number to persist if the put succeeds.
-        key_generator_current_number: Option<i64>,
     },
 
     /// Removes the key/value pair for the given key in the associated idb data
@@ -383,6 +452,12 @@ pub enum CreateObjectResult {
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub enum DeleteDatabaseMsg {
+    Blocked { old_version: u64 },
+    Finished(BackendResult<u64>),
+}
+
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 /// Messaging used in the context of connection lifecycle management.
 pub enum ConnectionMsg {
     /// Error if a DB is opened for a version lower than the current db version.
@@ -417,7 +492,7 @@ pub enum ConnectionMsg {
         id: Uuid,
         /// The name of the connection.
         name: String,
-        version: u64,
+        version: Option<u64>,
         old_version: u64,
     },
     /// A `blocked` event should be fired for a connection.
@@ -509,7 +584,7 @@ pub enum SyncOperation {
         request_id: u64,
     },
     CreateTransaction {
-        sender: GenericSender<BackendResult<u64>>,
+        txn: u64,
         origin: ImmutableOrigin,
         db_name: String,
         mode: IndexedDBTxnMode,
@@ -526,30 +601,58 @@ pub enum SyncOperation {
         db_name: String,
         txn: u64,
     },
+    /// The owning global has stopped processing callbacks. Unlike a normal
+    /// connection close, no TransactionFinished messages will follow.
+    AbandonTransactions {
+        origin: ImmutableOrigin,
+        db_name: String,
+        txns: Vec<u64>,
+    },
 
     /// Creates a new index for the database
     CreateIndex(
         ImmutableOrigin,
         String,  // Database
+        u64,     // Upgrade transaction
         String,  // Store
         String,  // Index name
         KeyPath, // key path
         bool,    // unique flag
         bool,    // multientry flag
     ),
+    PopulateIndex {
+        sender: GenericSender<BackendResult<Option<Vec<(IndexedDBKeyType, Vec<u8>)>>>>,
+        origin: ImmutableOrigin,
+        db_name: String,
+        txn: u64,
+        store_name: String,
+        index_name: String,
+        entries: Vec<(IndexedDBKeyType, Vec<IndexKey>)>,
+    },
     /// Delete an index
     DeleteIndex(
         ImmutableOrigin,
         String, // Database
+        u64,    // Upgrade transaction
         String, // Store
         String, // Index name
     ),
+    RenameIndex {
+        sender: GenericSender<BackendResult<()>>,
+        origin: ImmutableOrigin,
+        db_name: String,
+        txn: u64,
+        store_name: String,
+        old_name: String,
+        new_name: String,
+    },
 
     /// Creates a new store for the database
     CreateObjectStore(
         GenericSender<BackendResult<CreateObjectResult>>,
         ImmutableOrigin,
         String,          // Database
+        u64,             // Upgrade transaction
         String,          // Store
         Option<KeyPath>, // Key Path
         bool,
@@ -559,8 +662,18 @@ pub enum SyncOperation {
         GenericSender<BackendResult<()>>,
         ImmutableOrigin,
         String, // Database
+        u64,    // Upgrade transaction
         String, // Store
     ),
+
+    RenameObjectStore {
+        sender: GenericSender<BackendResult<()>>,
+        origin: ImmutableOrigin,
+        db_name: String,
+        txn: u64,
+        old_name: String,
+        new_name: String,
+    },
 
     CloseDatabase(
         ImmutableOrigin,
@@ -585,7 +698,7 @@ pub enum SyncOperation {
 
     /// Deletes the database
     DeleteDatabase(
-        GenericCallback<BackendResult<u64>>,
+        GenericCallback<DeleteDatabaseMsg>,
         ImmutableOrigin,
         // Database name.
         String,
@@ -635,6 +748,12 @@ pub enum IndexedDBThreadMsg {
         origin: ImmutableOrigin,
         db_name: String,
         txn: u64,
+    },
+    DeleteDatabaseComplete {
+        origin: ImmutableOrigin,
+        db_name: String,
+        id: Uuid,
+        result: BackendResult<u64>,
     },
 
     /// Measure memory used by this thread and send the report over the provided channel.

@@ -1,0 +1,54 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>DOMTokenList UTF-16 membership, ordering and attribute updates</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+const high = '\ud800', low = '\udc00', scalar = '\ufffd', pair = high + low;
+const raw = ` ${high}\ta\na\f${scalar}\r${low} ${pair} `;
+const normalized = [high, 'a', scalar, low, pair].join(' ');
+for (const [tag, property, attr = property] of [
+  ...['a','area','form','link','svg:a'].map(tag => [tag,'relList','rel']),
+  ['output','htmlFor','for'], ['div','part'], ['iframe','sandbox'], ['link','sizes'],
+  ['link','blocking'], ['script','blocking'], ['style','blocking'], ['div','classList','class']
+]) {
+  function check(label, before, method, args, result, after = before, writes = 0) {
+    test(t => {
+      const el = tag === 'svg:a' ? document.createElementNS('http://www.w3.org/2000/svg','a') : document.createElement(tag);
+      const list = el[property];
+      if (before !== null) el.setAttribute(attr, before);
+      const observer = new MutationObserver(() => {});
+      t.add_cleanup(() => observer.disconnect());
+      observer.observe(el, {attributes:true, attributeOldValue:true});
+      const actual = list[method](...args);
+      const records = observer.takeRecords();
+      assert_equals(records.length, writes, 'record count');
+      for (const record of records) {
+        assert_equals(record.target, el);
+        assert_equals(record.attributeName, attr);
+        assert_equals(record.oldValue, before, 'oldValue');
+      }
+      assert_equals(actual, result, 'return');
+      assert_equals(el.getAttribute(attr), after, 'attribute');
+      const expected = [...new Set((after || '').split(/[\t\n\f\r ]+/).filter(Boolean))];
+      assert_equals(list.length, expected.length);
+      expected.forEach((token,i) => assert_equals(list.item(i), token, `item ${i}`));
+    }, `${tag}.${property}: ${label}`);
+  }
+  check('scalar misses lone', scalar, 'contains', [high], false);
+  check('lone misses scalar', high, 'replace', [scalar,'x'], false);
+  check('pair misses low', pair, 'toggle', [low,false], false);
+  check('forced absent', scalar, 'toggle', [high,false], false);
+  check('forced present preserves spacing', raw, 'toggle', [high,true], true);
+  check('missing replace preserves spacing', raw, 'replace', ['z',high], false);
+  check('absent attribute', null, 'remove', [high], undefined);
+  check('same-value remove', scalar, 'remove', [high], undefined, scalar, 1);
+  check('same-value replace', high, 'replace', [high,high], true, high, 1);
+  check('normalize missing remove', raw, 'remove', ['z'], undefined, normalized, 1);
+  check('normalize self replace', raw, 'replace', [high,high], true, normalized, 1);
+  check('earlier replacement', raw, 'replace', [scalar,high], true, [high,'a',low,pair].join(' '), 1);
+  check('later replacement', raw, 'replace', [high,scalar], true, [scalar,'a',low,pair].join(' '), 1);
+  check('scalar to lone', 'a b', 'replace', ['b',high], true, 'a '+high, 1);
+  check('forced append', scalar, 'toggle', [high,true], true, scalar+' '+high, 1);
+}
+</script>

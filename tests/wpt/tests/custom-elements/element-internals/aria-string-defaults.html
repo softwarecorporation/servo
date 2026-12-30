@@ -1,0 +1,186 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ElementInternals ARIA string defaults do not reflect host attributes</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/custom-elements.html#the-elementinternals-interface">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+"use strict";
+
+const properties = [
+  ["role", "role"],
+  ["ariaAtomic", "aria-atomic"],
+  ["ariaAutoComplete", "aria-autocomplete"],
+  ["ariaBrailleLabel", "aria-braillelabel"],
+  ["ariaBrailleRoleDescription", "aria-brailleroledescription"],
+  ["ariaBusy", "aria-busy"],
+  ["ariaChecked", "aria-checked"],
+  ["ariaColCount", "aria-colcount"],
+  ["ariaColIndex", "aria-colindex"],
+  ["ariaColIndexText", "aria-colindextext"],
+  ["ariaColSpan", "aria-colspan"],
+  ["ariaCurrent", "aria-current"],
+  ["ariaDescription", "aria-description"],
+  ["ariaDisabled", "aria-disabled"],
+  ["ariaExpanded", "aria-expanded"],
+  ["ariaHasPopup", "aria-haspopup"],
+  ["ariaHidden", "aria-hidden"],
+  ["ariaInvalid", "aria-invalid"],
+  ["ariaKeyShortcuts", "aria-keyshortcuts"],
+  ["ariaLabel", "aria-label"],
+  ["ariaLevel", "aria-level"],
+  ["ariaLive", "aria-live"],
+  ["ariaModal", "aria-modal"],
+  ["ariaMultiLine", "aria-multiline"],
+  ["ariaMultiSelectable", "aria-multiselectable"],
+  ["ariaOrientation", "aria-orientation"],
+  ["ariaPlaceholder", "aria-placeholder"],
+  ["ariaPosInSet", "aria-posinset"],
+  ["ariaPressed", "aria-pressed"],
+  ["ariaReadOnly", "aria-readonly"],
+  ["ariaRelevant", "aria-relevant"],
+  ["ariaRequired", "aria-required"],
+  ["ariaRoleDescription", "aria-roledescription"],
+  ["ariaRowCount", "aria-rowcount"],
+  ["ariaRowIndex", "aria-rowindex"],
+  ["ariaRowIndexText", "aria-rowindextext"],
+  ["ariaRowSpan", "aria-rowspan"],
+  ["ariaSelected", "aria-selected"],
+  ["ariaSetSize", "aria-setsize"],
+  ["ariaSort", "aria-sort"],
+  ["ariaValueMax", "aria-valuemax"],
+  ["ariaValueMin", "aria-valuemin"],
+  ["ariaValueNow", "aria-valuenow"],
+  ["ariaValueText", "aria-valuetext"],
+];
+
+class AriaStringDefaultsElement extends HTMLElement {
+  static get observedAttributes() {
+    return properties.map(([, attribute]) => attribute);
+  }
+
+  constructor() {
+    super();
+    this.internals = this.attachInternals();
+    this.attributeChanges = [];
+  }
+
+  attributeChangedCallback(name, oldValue, newValue) {
+    this.attributeChanges.push([name, oldValue, newValue]);
+  }
+}
+customElements.define("aria-string-defaults-element", AriaStringDefaultsElement);
+
+function createElement() {
+  return document.createElement("aria-string-defaults-element");
+}
+
+for (const [property, attribute] of properties) {
+  test(() => {
+    const host = createElement();
+    assert_own_property(ElementInternals.prototype, property);
+    const descriptor = Object.getOwnPropertyDescriptor(ElementInternals.prototype, property);
+    assert_equals(typeof descriptor.get, "function");
+    assert_equals(typeof descriptor.set, "function");
+    assert_equals(host.internals[property], null);
+    host.internals[property] = null;
+    assert_equals(host.internals[property], null);
+    assert_false(Object.prototype.hasOwnProperty.call(host.internals, property));
+    assert_false(host.hasAttribute(attribute));
+  }, `${property}: native accessor starts null on a non-form-associated custom element`);
+
+  test(() => {
+    const host = createElement();
+    for (const [input, expected] of [["", ""], [" Mixed Case ", " Mixed Case "],
+                                    [0, "0"], [false, "false"], ["\u2603", "\u2603"]]) {
+      host.internals[property] = input;
+      assert_equals(host.internals[property], expected);
+      assert_false(host.hasAttribute(attribute));
+    }
+    let conversions = 0;
+    host.internals[property] = {toString() { ++conversions; return "converted"; }};
+    assert_equals(conversions, 1);
+    assert_equals(host.internals[property], "converted");
+    for (const value of [null, undefined]) {
+      host.internals[property] = value;
+      assert_equals(host.internals[property], null);
+      host.internals[property] = "restored";
+      assert_equals(host.internals[property], "restored");
+    }
+    const failure = new Error("conversion failed");
+    assert_throws_exactly(failure, () => {
+      host.internals[property] = {toString() { throw failure; }};
+    });
+    assert_equals(host.internals[property], "restored");
+    assert_throws_js(TypeError, () => { host.internals[property] = Symbol(); });
+    assert_equals(host.internals[property], "restored");
+    assert_false(host.hasAttribute(attribute));
+    assert_array_equals(host.attributeChanges, []);
+  }, `${property}: nullable DOMString conversion, clearing and failed assignment`);
+
+  test(() => {
+    const host = createElement();
+    const other = createElement();
+    host.setAttribute(attribute, "author");
+    assert_equals(host.internals[property], null);
+    host.internals[property] = "default";
+    other.internals[property] = "other default";
+    assert_equals(host.getAttribute(attribute), "author");
+    assert_equals(host[property], "author");
+    assert_equals(host.internals[property], "default");
+    host[property] = "changed author";
+    assert_equals(host.internals[property], "default");
+    host.removeAttribute(attribute);
+    assert_equals(host[property], null);
+    assert_equals(host.internals[property], "default");
+    host.internals[property] = null;
+    assert_equals(host.internals[property], null);
+    assert_equals(other.internals[property], "other default");
+    assert_false(other.hasAttribute(attribute));
+  }, `${property}: defaults are isolated from host attributes and other instances`);
+
+  test(t => {
+    const host = createElement();
+    document.body.append(host);
+    t.add_cleanup(() => host.remove());
+    host.setAttribute(attribute, "author");
+    host.attributeChanges.length = 0;
+    const observer = new MutationObserver(() => {});
+    t.add_cleanup(() => observer.disconnect());
+    observer.observe(host, {attributes: true});
+    host.internals[property] = "default";
+    host.internals[property] = "";
+    host.internals[property] = null;
+    host.internals[property] = undefined;
+    assert_equals(host.getAttribute(attribute), "author");
+    assert_array_equals(host.attributeChanges, []);
+    assert_equals(observer.takeRecords().length, 0);
+  }, `${property}: setters cause no host mutations or attribute reactions`);
+}
+
+test(() => {
+  const host = createElement();
+  for (const [property] of properties) {
+    host.internals[property] = property;
+  }
+  for (const [property] of properties) {
+    assert_equals(host.internals[property], property);
+  }
+  host.internals.role = null;
+  assert_equals(host.internals.role, null);
+  for (const [property] of properties.slice(1)) {
+    assert_equals(host.internals[property], property);
+  }
+  for (const [property] of properties) {
+    host.internals[property] = null;
+  }
+  for (const [property] of properties) {
+    assert_equals(host.internals[property], null);
+  }
+  host.internals.role = "button";
+  assert_equals(host.internals.role, "button");
+  assert_equals(host.internals.ariaLabel, null);
+  assert_equals(host.attributes.length, 0);
+}, "All ARIA string defaults have independent keys and can be cleared and reused");
+</script>

@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Live pair iteration and callback identity</title>
+<link rel="help" href="https://webidl.spec.whatwg.org/#es-forEach">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+for (const Interface of [FormData, URLSearchParams, Headers]) {
+  test(() => {
+    const pairs = new Interface();
+    const receiver = {};
+    const replacement = Interface === FormData ? new File(['new'], 'new.txt') : 'new';
+    pairs.append('a', 'first');
+    pairs.append('b', 'old');
+    const seen = [];
+    pairs.forEach(function(value, key, owner) {
+      assert_equals(this, receiver);
+      assert_equals(arguments.length, 3);
+      assert_equals(owner, pairs);
+      seen.push(key, value);
+      if (key === 'a') owner.set('b', replacement);
+    }, receiver);
+    assert_array_equals(seen, ['a', 'first', 'b', replacement]);
+  }, `${Interface.name}: forEach preserves callback identity and visits the replacement`);
+}
+</script>

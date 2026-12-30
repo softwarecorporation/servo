@@ -1,0 +1,95 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Single-line edits preserve UTF-16 code units</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setrangetext">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+test(() => {
+  const input = document.createElement('input');
+  for (const text of ['\ud800', '\ufffd', '\udc01', '\ud800']) {
+    input.value = text;
+    assert_equals(input.value, text);
+  }
+  input.value = '\ud83d\r\n\ude80\udc01';
+  assert_equals(input.value, '🚀\udc01');
+}, 'Sanitizing the value strips line breaks without replacing isolated code units');
+
+test(() => {
+  const input = document.createElement('input');
+  input.value = 'a🚀b';
+  input.setSelectionRange(2, 2);
+  assert_equals(input.selectionStart, 2);
+  input.setRangeText('!');
+  assert_equals(input.value, 'a\ud83d!\ude80b');
+  input.setRangeText('', 2, 3, 'end');
+  assert_equals(input.value, 'a🚀b');
+  assert_equals(input.selectionStart, 2);
+  assert_equals(input.selectionEnd, 2);
+}, 'setRangeText can split a surrogate pair and join it again');
+
+test(() => {
+  const input = document.createElement('input');
+  input.maxLength = 3;
+  input.value = 'a\udc01b';
+  input.setRangeText('A\r\nB', 1, 1, 'start');
+  assert_equals(input.value, 'aAB\udc01b');
+  assert_equals(input.selectionStart, 1);
+  assert_equals(input.selectionEnd, 1);
+}, 'Script replacement ignores maxlength and strips line breaks from the inserted text');
+
+test(() => {
+  const form = document.createElement('form');
+  const input = document.createElement('input');
+  input.name = 'key';
+  form.append(input);
+  input.defaultValue = 'a\ud801\rb';
+  assert_equals(input.value, 'a\ud801b');
+  input.value = '\udc01';
+  input.defaultValue = 'b\ud801';
+  assert_equals(input.value, '\udc01');
+  form.reset();
+  assert_equals(input.value, 'b\ud801');
+  assert_equals(new FormData(form).get('key'), 'b\ufffd');
+  assert_equals(input.value, 'b\ud801');
+}, 'Only form submission converts isolated units in a reset value to scalar values');
+
+test(() => {
+  const input = document.createElement('input');
+  for (const type of ['hidden', 'checkbox']) {
+    input.type = type;
+    input.value = 'a\udc01';
+    assert_equals(input.value, 'a\udc01');
+    input.type = 'text';
+    assert_equals(input.value, 'a\udc01');
+  }
+}, 'Default and default/on value modes retain isolated units across type changes');
+
+test(() => {
+  const input = document.createElement('input');
+  for (const type of ['url', 'email']) {
+    input.type = type;
+    input.value = ' \t\udc01\r\n\ud801\f ';
+    assert_equals(input.value, '\udc01\ud801');
+  }
+  input.multiple = true;
+  input.value = ' \t\udc01,  , \ud801\n, ';
+  assert_equals(input.value, '\udc01,,\ud801,');
+}, 'Trimming ASCII whitespace from a URL or email address preserves UTF-16 units');
+
+test(() => {
+  const input = document.createElement('input');
+  input.type = 'email';
+  input.multiple = true;
+  for (const value of [',', ',a@example.org', 'a@example.org,,b@example.org', 'a@example.org,']) {
+    input.value = value;
+    assert_equals(input.value, value);
+    assert_true(input.validity.typeMismatch);
+  }
+  input.value = ' a@example.org , b@example.org ';
+  assert_equals(input.value, 'a@example.org,b@example.org');
+  assert_false(input.validity.typeMismatch);
+  input.value = '';
+  assert_false(input.validity.typeMismatch);
+}, 'Empty entries make an email list invalid even when the other addresses are valid');
+</script>

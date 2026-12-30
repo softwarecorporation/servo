@@ -1063,6 +1063,22 @@ def getJSToNativeConversionInfo(type: IDLType, descriptorProvider: DescriptorPro
 
         typeName = type.unroll().name  # unroll because it may be nullable
 
+        conversion = "from"
+        if typeName == "Uint8Array" and type.hasAllowShared():
+            typeName = "AllowSharedUint8Array"
+        elif typeName in ("ArrayBuffer", "ArrayBufferView"):
+            conversion = "from_allow_shared" if type.hasAllowShared() else "from_webidl"
+            if isMember == "Union":
+                # Once the buffer brand matches, invalid storage must throw instead
+                # of falling through to a string member such as BodyInit's USVString.
+                brand = "is_array_buffer_view" if typeName == "ArrayBufferView" else "is_array_buffer"
+                unwrapFailureCode = (
+                    f'if js::v8_glue::{brand}(${{val}}.get().to_object()) {{\n'
+                    f'    js::error::throw_type_error(cx.raw_cx(), c"Invalid {typeName} backing store.");\n'
+                    f'    {exceptionCode}\n'
+                    f'}}\n{unwrapFailureCode}'
+                )
+
         # For safety, we want to return types that are already rooted so callers
         # don't have to think about it.
         require_heap_root = (isMember in ["Union", "Dictionary"] or sourceDescription == "return value")
@@ -1075,7 +1091,7 @@ def getJSToNativeConversionInfo(type: IDLType, descriptorProvider: DescriptorPro
 
         templateBody = fill(
             f"""
-            match typedarray::${{ty}}::from($${{val}}.get().to_object()){map_call} {{
+            match typedarray::${{ty}}::{conversion}($${{val}}.get().to_object()){map_call} {{
                 Ok(val) => val,
                 Err(()) => {{
                     $*{{failureCode}}
@@ -1568,7 +1584,7 @@ def outparamTypeFromReturnType(type: IDLType, isInnerType: bool = False) -> str:
     elif type.isSequence():
         assert isinstance(type, IDLSequenceType)
         inner_typename = outparamTypeFromReturnType(type.inner, isInnerType=True)
-        return f"&mut RootedVec<Box<Heap<{inner_typename}>>>"
+        return f"&mut js::gc::RootedVec<Box<Heap<{inner_typename}>>>"
     else:
         raise TypeError(f"Don't know how to handle {type} as an outparam")
 
@@ -2039,10 +2055,12 @@ class MethodDefiner(PropertyDefiner):
 
     @staticmethod
     def methodData(m: IDLMethod, descriptor: Descriptor, crossorigin: bool) -> dict[str, Any]:
+        # WebIDL gives async iterator return() length 1 even though value is optional.
+        iterator_return = descriptor.interface.isAsyncIteratorInterface() and m.identifier.name == "return"
         return {
             "name": m.identifier.name,
             "methodInfo": not m.isStatic(),
-            "length": methodLength(m),
+            "length": 1 if iterator_return else methodLength(m),
             "flags": "JSPROP_READONLY" if crossorigin else "JSPROP_ENUMERATE",
             "condition": PropertyDefiner.getControllingCondition(m, descriptor),
             "allowCrossOriginThis": m.getExtendedAttribute("CrossOriginCallable") is not None,
@@ -2133,6 +2151,12 @@ class MethodDefiner(PropertyDefiner):
                 condition, specData)
 
 
+def hasSetter(attr: IDLAttribute) -> bool:
+    return not attr.readonly or any(attr.getExtendedAttribute(name) for name in (
+        "PutForwards", "Replaceable", "LegacyLenientSetter"
+    ))
+
+
 class AttrDefiner(PropertyDefiner):
     def __init__(self, descriptor: Descriptor, name: str, static: bool, unforgeable: bool, crossorigin: bool = False) -> None:
         assert not (static and unforgeable)
@@ -2163,9 +2187,9 @@ class AttrDefiner(PropertyDefiner):
         self.unforgeable = unforgeable
         self.crossorigin = crossorigin
 
-        if not static and not unforgeable and not crossorigin and not (
-                descriptor.interface.isNamespace() or descriptor.interface.isCallback()
-        ):
+        # A namespace owns its tag directly; an interface puts it on the prototype.
+        if (not unforgeable and not crossorigin and not descriptor.interface.isCallback()
+                and static == descriptor.interface.isNamespace()):
             self.regular.append({
                 "name": "@@toStringTag",
                 "attr": None,
@@ -2216,9 +2240,7 @@ class AttrDefiner(PropertyDefiner):
             attr = attr['attr']
 
             if ((self.crossorigin and not attr.getExtendedAttribute("CrossOriginWritable"))
-                or (attr.readonly
-                    and not attr.getExtendedAttribute("PutForwards")
-                    and not attr.getExtendedAttribute("Replaceable"))):
+                or not hasSetter(attr)):
                 return "JSNativeWrapper { op: None, info: ptr::null() }"
 
             if self.static:
@@ -2593,22 +2615,6 @@ class CGNamespace(CGWrapper):
         return CGNamespace(namespaces[0], inner, public=public)
 
 
-def DOMClassTypeId(desc: Descriptor) -> str:
-    protochain = desc.prototypeChain
-    inner = ""
-    if desc.hasDescendants():
-        if desc.interface.getExtendedAttribute("Abstract"):
-            return "crate::codegen::InheritTypes::TopTypeId { abstract_: () }"
-        name = desc.interface.identifier.name
-        inner = f"(crate::codegen::InheritTypes::{name}TypeId::{name})"
-    elif len(protochain) == 1:
-        return "crate::codegen::InheritTypes::TopTypeId { alone: () }"
-    reversed_protochain = list(reversed(protochain))
-    for (child, parent) in zip(reversed_protochain, reversed_protochain[1:]):
-        inner = f"(crate::codegen::InheritTypes::{parent}TypeId::{child}{inner})"
-    return f"crate::codegen::InheritTypes::TopTypeId {{ {protochain[0].lower()}: {inner} }}"
-
-
 def DOMClass(descriptor: Descriptor) -> str:
     protoList = [f'PrototypeList::ID::{proto}' for proto in descriptor.prototypeChain]
     # Pad out the list to the right length with ID::Last so we
@@ -2626,7 +2632,6 @@ def DOMClass(descriptor: Descriptor) -> str:
 DOMClass {{
     interface_chain: [ {prototypeChainString} ],
     depth: {descriptor.prototypeDepth},
-    type_id: {DOMClassTypeId(descriptor)},
     malloc_size_of: {mallocSizeOf} as unsafe fn(&mut _, _) -> _,
     global: Globals::{globals_},
 }}"""
@@ -3384,6 +3389,9 @@ class CGWrapMethod(CGAbstractMethod):
             proxy_handler = "None"
         prototype_id = f"PrototypeList::ID::{self.descriptor.name}"
         proto_object_fn = "GetProtoObject::<D>"
+        exception_message = "None"
+        if "DOMException" in self.descriptor.prototypeChain:
+            exception_message = "Some(crate::codegen::GenericBindings::DOMExceptionBinding::DOMExceptionMethods::<D>::Message(object.upcast::<D::DOMException>()).into())"
         if self.descriptor.proxy:
             c = "None"
         else:
@@ -3391,6 +3399,7 @@ class CGWrapMethod(CGAbstractMethod):
 
         return CGGeneric(f"""
                 let init = crate::wrap::WrapConfig {{
+                    exception_message: {exception_message},
                     is_maybe_cross_origin_object: {cross_origin},
                     is_proxy: {is_proxy},
                     weak_referenceable: {weak_referenceable},
@@ -3441,12 +3450,11 @@ unsafe {{
     rooted!(&in(cx) let mut obj = ptr::null_mut::<JSObject>());
     create_global_object::<D>(
         cx,
-        &Class.get().base,
+        Class.get(),
         raw.as_ptr() as *const libc::c_void,
-        {TRACE_HOOK_NAME}::<D>,
         obj.handle_mut(),
         origin,
-        {"true" if self.descriptor.useSystemCompartment else "false"});
+        {"true" if name in ("DedicatedWorkerGlobalScope", "SharedWorkerGlobalScope") else "false"});
     assert!(!obj.is_null());
 
     let root = raw.reflect_with(obj.get());
@@ -3781,6 +3789,8 @@ class CGCreateInterfaceObjectsMethod(CGAbstractMethod):
                 protoGetter = "InitType::RealmErrorPrototype"
             elif self.descriptor.interface.isIteratorInterface():
                 protoGetter = "InitType::RealmIteratorPrototype"
+            elif self.descriptor.interface.isAsyncIteratorInterface():
+                protoGetter = "InitType::RealmAsyncIteratorPrototype"
             else:
                 protoGetter = "InitType::RealmObjectPrototype"
         else:
@@ -3867,6 +3877,7 @@ create_noncallback_interface_object::<D>(cx,
                                     prototype.handle(),
                                     {properties['name']},
                                     {properties['length']},
+                                    {str(self.descriptor.hasHTMLConstructor()).lower()},
                                     {properties['legacyWindowAliases']},
                                     interface.handle_mut());
 assert!(!interface.is_null());"""))
@@ -3882,35 +3893,13 @@ assert!((*cache)[PrototypeList::Constructor::{properties['id']} as usize].is_nul
         aliasedMembers = [m for m in self.descriptor.interface.members if m.isMethod() and m.aliases]
         if aliasedMembers:
             def defineAlias(alias: str) -> CGThing:
-                if alias == "@@iterator":
-                    symbolJSID = "RUST_SYMBOL_TO_JSID(GetWellKnownSymbol(cx, SymbolCode::iterator), iteratorId.handle_mut())"
-                    getSymbolJSID: CGThing | None = CGGeneric(fill("rooted!(&in(cx) let mut iteratorId: jsid);\n${symbolJSID};\n",
-                                                   symbolJSID=symbolJSID))
-                    defineFn = "JS_DefinePropertyById2"
-                    prop = "iteratorId.handle()"
-                    enumFlags = "0"  # Not enumerable, per spec.
-                elif alias.startswith("@@"):
-                    raise TypeError("Can't handle any well-known Symbol other than @@iterator")
-                else:
-                    getSymbolJSID = None
-                    defineFn = "JS_DefineProperty"
-                    prop = f'"{alias}"'
-                    enumFlags = "JSPROP_ENUMERATE"
-                if enumFlags != "0":
-                    enumFlags = f"{enumFlags} as u32"
-                return CGList([
-                    getSymbolJSID,
-                    # XXX If we ever create non-enumerable properties that can
-                    #     be aliased, we should consider making the aliases
-                    #     match the enumerability of the property being aliased.
-                    CGGeneric(fill(
-                        """
-                        assert!(${defineFn}(cx, prototype.handle(), ${prop}, aliasedVal.handle(), ${enumFlags}));
-                        """,
-                        defineFn=defineFn,
-                        prop=prop,
-                        enumFlags=enumFlags))
-                ], "\n")
+                if alias in ("@@iterator", "@@asyncIterator"):
+                    asynchronous = toStringBool(alias == "@@asyncIterator")
+                    return CGGeneric(f"assert!(js::v8_glue::define_iterator_alias(prototype.get(), aliasedVal.get(), {asynchronous}));\n")
+                if alias.startswith("@@"):
+                    raise TypeError(f"Unsupported well-known symbol alias: {alias}")
+                return CGGeneric(f'assert!(JS_DefineProperty(cx, prototype.handle(), "{alias}", '
+                                 'aliasedVal.handle(), JSPROP_ENUMERATE as u32));\n')
 
             def defineAliasesFor(m: IDLMethod) -> CGThing:
                 return CGList([
@@ -4037,6 +4026,9 @@ class CGDefineProxyHandler(CGAbstractMethod):
     """
     def __init__(self, descriptor: Descriptor) -> None:
         assert descriptor.proxy
+        self.check_supported_name = (bool(descriptor.operations['IndexedSetter']) and
+                                     descriptor.supportsNamedProperties() and
+                                     not descriptor.operations['NamedSetter'])
         CGAbstractMethod.__init__(self, descriptor, 'DefineProxyHandler',
                                   '*const libc::c_void', [],
                                   pub=True, unsafe=True, templateArgs=["D: DomTypes"])
@@ -4078,10 +4070,20 @@ class CGDefineProxyHandler(CGAbstractMethod):
            self.descriptor.isMaybeCrossOriginObject():
             getOwnEnumerablePropertyKeys = "getOwnEnumerablePropertyKeys::<D>"
 
+        def property_kind(kind: str) -> str:
+            if not self.descriptor.operations[kind + 'Getter']:
+                return 'None'
+            return 'Some(true)' if self.descriptor.operations[kind + 'Setter'] else 'Some(false)'
+
         return CGGeneric(f"""
 init_proxy_handler_dom_class::<D>();
 
 let traps = ProxyTraps {{
+    indexed: {property_kind('Indexed')},
+    named: {property_kind('Named')},
+    supports_name: {'Some(supports_name::<D>)' if self.check_supported_name else 'None'},
+    named_deleter: {str(bool(self.descriptor.operations['NamedDeleter'])).lower()},
+    override_builtins: {str(bool(self.descriptor.interface.getExtendedAttribute('LegacyOverrideBuiltIns'))).lower()},
     enter: None,
     getOwnPropertyDescriptor: Some(getOwnPropertyDescriptor::<D>),
     defineProperty: Some({customDefineProperty}),
@@ -4097,7 +4099,7 @@ let traps = ProxyTraps {{
     has: None,
     get: Some(get::<D>),
     set: {customSet},
-    call: None,
+    call: {"Some(item::<D>)" if self.descriptor.name == "HTMLAllCollection" else "None"},
     construct: None,
     hasOwn: Some(hasOwn::<D>),
     getOwnEnumerablePropertyKeys: Some({getOwnEnumerablePropertyKeys}),
@@ -4347,7 +4349,8 @@ class CGPerSignatureCall(CGThing):
         if self.isFallible():
             errorResult = " false"
 
-        if isinstance(idlNode, IDLMethod) and idlNode.isMethod() and idlNode.isMaplikeOrSetlikeOrIterableMethod():
+        if (isinstance(idlNode, IDLMethod) and idlNode.isMaplikeOrSetlikeOrIterableMethod()
+                and not descriptor.interface.isAsyncIterable()):
             assert idlNode.maplikeOrSetlikeOrIterable is not None
             if idlNode.maplikeOrSetlikeOrIterable.isMaplike() or \
                idlNode.maplikeOrSetlikeOrIterable.isSetlike():
@@ -4359,7 +4362,8 @@ class CGPerSignatureCall(CGThing):
                                                           idlNode.maplikeOrSetlikeOrIterable,
                                                           idlNode.identifier.name))
         else:
-            hasCEReactions = idlNode.getExtendedAttribute("CEReactions") or False
+            # Match Servo #50893: attribute reads do not open a reaction queue.
+            hasCEReactions = not getter and bool(idlNode.getExtendedAttribute("CEReactions"))
             is_event_listener = isinstance(idlNode, IDLAttribute) and isEventHandlerCallback(idlNode)
             is_implicit_cx_attribute = is_event_listener or descriptor.implicitCxSetters and idlNode.isAttr() and nativeMethodName.startswith('Set')
             cgThings.append(CGCallGenerator(
@@ -4383,6 +4387,33 @@ class CGPerSignatureCall(CGThing):
         return 'infallible' not in self.extendedAttributes
 
     def wrap_return_value(self) -> str:
+        if (self.returnType and not self.returnType.nullable() and self.returnType.isSequence()
+                and not self.returnType.inner.nullable() and self.returnType.inner.isPrimitive()
+                and self.returnType.inner.tag() == IDLType.Tags.unrestricted_double):
+            return ("let rval = MutableHandleValue::from_raw(args.rval());\n"
+                    "if !js::v8_glue::try_return_doubles(rval, &result) {\n"
+                    "    result.to_jsval(cx.raw_cx(), rval);\n"
+                    "}\nreturn true;")
+        if (self.returnType and not self.returnType.nullable() and self.returnType.isSequence()
+                and not self.returnType.inner.nullable() and self.returnType.inner.isUSVString()):
+            return ("js::v8_glue::set_sequence(MutableHandleValue::from_raw(args.rval()), result.into_iter(), |item, slot| {\n"
+                    "    js::v8_glue::set_string(MutableHandleValue::from_raw(&raw mut *slot), item.0);\n"
+                    "});\n"
+                    "return true;")
+        if (self.returnType and not self.returnType.nullable() and self.returnType.isSequence()
+                and not self.returnType.inner.nullable() and self.returnType.inner.isDOMString()):
+            return ("let raw_cx = cx.raw_cx();\n"
+                    "js::v8_glue::set_sequence(MutableHandleValue::from_raw(args.rval()), result.into_iter(), |item, slot| {\n"
+                    "    item.into_jsval(raw_cx, MutableHandleValue::from_raw(&raw mut *slot));\n"
+                    "});\n"
+                    "return true;")
+        if self.returnType and self.returnType.isDOMString() and self.returnType.nullable():
+            return ("let mut rval = MutableHandleValue::from_raw(args.rval());\n"
+                    "match result {\n"
+                    "    Some(value) => value.into_jsval(cx.raw_cx(), rval),\n"
+                    "    None => rval.set(NullValue()),\n"
+                    "}\n"
+                    "return true;")
         resultName = "result"
         # Maplike methods have `any` return values in WebIDL, but our internal bindings
         # use stronger types so we need to exclude them from being handled like other
@@ -4456,6 +4487,12 @@ class CGGetterCall(CGPerSignatureCall):
         CGPerSignatureCall.__init__(self, returnType, argsPre, [],
                                     nativeMethodName, attr.isStatic(), descriptor,
                                     attr, getter=True)
+
+    def wrap_return_value(self) -> str:
+        if self.returnType and self.returnType.isDOMString() and not self.returnType.nullable():
+            return ("result.into_jsval(cx.raw_cx(), MutableHandleValue::from_raw(args.rval()));\n"
+                    "return true;")
+        return super().wrap_return_value()
 
 
 class FakeArgument():
@@ -4601,7 +4638,7 @@ class CGMethodPromiseWrapper(CGAbstractExternMethod):
             let cx = &mut cx;
             return exception_to_promise(cx, (*args).rval());
             """,
-            methodName=self.method.identifier.name,
+            methodName=CGDictionary.makeMemberName(self.method.identifier.name),
             args=", ".join(arg.name for arg in self.args),
         ))
 
@@ -4857,6 +4894,12 @@ JS_SetProperty(cx, target_obj.handle(), {str_to_cstr_ptr(forwardToAttrName)}, Ha
 """)
 
 
+class CGSpecializedLegacyLenientSetter(CGSpecializedSetter):
+    def definition_body(self) -> CGThing:
+        # generic_setter validates the receiver. Ignore the value without converting it.
+        return CGGeneric("true")
+
+
 class CGSpecializedReplaceableSetter(CGSpecializedSetter):
     """
     A class for generating the code for an IDL replaceable attribute setter.
@@ -4900,11 +4943,81 @@ class CGMemberJITInfo(CGThing):
         assert not alwaysInSlot or movable  # Things always in slots had better be movable
 
         def jitInfoInitializer(isTypedMethod: bool) -> str:
+            stringSetter = (opType == "Setter"
+                            and (self.member.type.isDOMString() or self.member.type.isEnum()
+                                 or (self.member.type.isUSVString() and not self.member.type.nullable()))
+                            and not any(self.member.getExtendedAttribute(key) for key in
+                                        ("PutForwards", "Replaceable", "LegacyLenientSetter")))
+            stringArgument = "Some((0, false))" if stringSetter else "None"
+            # Function.length counts required arguments only. Include optional
+            # slots and all overloads, but never truncate a variadic signature.
+            maxArguments = "None"
+            if opType == "Getter":
+                maxArguments = "Some(0)"
+            elif opType == "Setter":
+                maxArguments = "Some(1)"
+            elif opType == "Method" and not any(
+                    arg.variadic for _, params in self.member.signatures() for arg in params):
+                maxArguments = f"Some({self.member.maxArgCount})"
+                # Only the full-arity call can supply this slot. A primitive
+                # string cannot select the undefined default or another overload.
+                count = self.member.maxArgCount
+                full = self.member.signaturesForArgCount(count)
+                if count and len(full) == 1:
+                    last = full[0][1][-1]
+                    if last.optional and last.type.isEnum() and not last.type.nullable():
+                        stringArgument = f"Some(({count - 1}, false))"
+            # A string must reach its conversion in the original slot.
+            # Interface unions only test objects first. Overloads, defaults and
+            # nullable branches could inspect the placeholder instead.
+            variadicStrings = False
+            byteStringPair = False
+            optionalBoolean = "None"
+            numericArguments = 0
+            if opType == "Method" and len(self.member.signatures()) == 1:
+                parameters = self.member.signatures()[0][1]
+                byteStringPair = len(parameters) == 2 and all(
+                    not arg.optional and not arg.variadic and not arg.type.nullable()
+                    and arg.type.isByteString() for arg in parameters)
+                variadicStrings = (len(parameters) == 1 and parameters[0].variadic
+                                   and parameters[0].type.isDOMString()
+                                   and not parameters[0].type.nullable())
+                if parameters:
+                    last = parameters[-1]
+                    if last.optional and not last.variadic and not last.type.nullable():
+                        if last.type.isBoolean():
+                            optionalBoolean = f"Some({len(parameters) - 1})"
+                        elif last.type.isDOMString() or last.type.isUSVString():
+                            # Only primitive strings bypass interning. The binding
+                            # tests undefined before converting this same slot.
+                            stringArgument = f"Some(({len(parameters) - 1}, false))"
+                for i, arg in enumerate(parameters[:8]):
+                    # The bridge converts only primitive strings, preserving
+                    # undefined for optional arguments and their defaults.
+                    if not arg.variadic and not arg.type.nullable() and arg.type.isNumeric():
+                        numericArguments |= 1 << i
+                if parameters and not parameters[-1].optional and not parameters[-1].variadic:
+                    t = parameters[-1].type
+                    if (not t.nullable() and
+                            (t.isDOMString() or t.isEnum() or t.isUSVString() or t.isByteString())):
+                        stringArgument = f"Some(({len(parameters) - 1}, {toStringBool(t.isByteString())}))"
+                    elif t.isUnion() and not t.nullable() and not t.unroll().hasNullableType:
+                        members = t.unroll().flatMemberTypes
+                        if (any(m.isDOMString() for m in members)
+                                and all(m.isDOMString() or m.isInterface() for m in members)):
+                            stringArgument = f"Some(({len(parameters) - 1}, false))"
             initializer = fill(
                 """
                 JSJitInfo {
                     __bindgen_anon_1: JSJitInfo__bindgen_ty_1 {
                         ${opKind}: ${opValue},
+                        string_argument: ${stringArgument},
+                        byte_string_pair: ${byteStringPair},
+                        variadic_strings: ${variadicStrings},
+                        optional_boolean: ${optionalBoolean},
+                        numeric_arguments: ${numericArguments},
+                        text_encoder_into: ${textEncoderInto},
+                        max_arguments: ${maxArguments},
                         ..Default::default()
                     },
                     __bindgen_anon_2: JSJitInfo__bindgen_ty_2 {
@@ -4929,6 +5042,14 @@ class CGMemberJITInfo(CGThing):
                 }
                 """,
                 opValue=f"Some({CGDictionary.makeMemberName(opName)}::<D>)",
+                stringArgument=stringArgument,
+                byteStringPair=toStringBool(byteStringPair),
+                variadicStrings=toStringBool(variadicStrings),
+                optionalBoolean=optionalBoolean,
+                numericArguments=str(numericArguments),
+                textEncoderInto=toStringBool(opType == "Method" and self.descriptor.name == "TextEncoder"
+                                             and self.member.identifier.name == "encodeInto"),
+                maxArguments=maxArguments,
                 name=self.descriptor.name,
                 depth=str(self.descriptor.interface.inheritanceDepth()),
                 opType=opType,
@@ -5006,8 +5127,7 @@ pub(crate) fn init_{infoName}<D: DomTypes>() {{
                                         isAlwaysInSlot, isLazilyCachedInSlot,
                                         slotIndex,
                                         [self.member.type], None)
-            if (not self.member.readonly or self.member.getExtendedAttribute("PutForwards")
-                    or self.member.getExtendedAttribute("Replaceable")):
+            if hasSetter(self.member):
                 setterinfo = f"{internalMemberName}_setterinfo"
                 setter = f"set_{internalMemberName}"
                 # Setters are always fallible, since they have to do a typed unwrap.
@@ -6381,6 +6501,14 @@ class CGDOMJSProxyHandler_getOwnPropertyDescriptor(CGAbstractExternMethod):
                 'successCode': fillDescriptor,
                 'pre': 'rooted!(&in(cx) let mut rval = UndefinedValue());'
             }
+            if indexedGetter.signatures()[0][0].isDOMString():
+                # The native indexed interceptor scopes this exact output slot.
+                templateValues = {
+                    'pre': (f'desc.set_data_descriptor(ptr::null_mut(), UndefinedValue(), '
+                            f'({attrs}) as u32);'),
+                    'jsvalRef': 'MutableHandleValue::from_raw(&raw mut desc.value_)',
+                    'successCode': '*is_none = false;\nreturn true;',
+                }
             get += ("if let Some(index) = index {\n"
                     "    let this = UnwrapProxy::<D>(proxy.into());\n"
                     "    let this = &*this;\n"
@@ -6414,13 +6542,11 @@ class CGDOMJSProxyHandler_getOwnPropertyDescriptor(CGAbstractExternMethod):
             condition = "id.is_string() || id.is_int()"
             if indexedGetter:
                 condition = f"index.is_none() && ({condition})"
-            # Once we start supporting OverrideBuiltins we need to make
-            # ResolveOwnProperty or EnumerateOwnProperties filter out named
-            # properties that shadow prototype properties.
+            check_proto = not self.descriptor.interface.getExtendedAttribute('LegacyOverrideBuiltIns')
             namedGet = f"""
 if {condition} {{
     let mut has_on_proto = false;
-    if !has_property_on_prototype(cx, proxy, id, &mut has_on_proto) {{
+    if {str(check_proto).lower()} && !has_property_on_prototype(cx, proxy, id, &mut has_on_proto) {{
         return false;
     }}
     if !has_on_proto {{
@@ -6549,6 +6675,7 @@ class CGDOMJSProxyHandler_delete(CGAbstractExternMethod):
                 raise TypeError("Can't handle a deleter on an interface that has "
                                 "unforgeables. Figure out how that should work!")
             set += CGProxyNamedDeleter(self.descriptor).define()
+            return set + "return (*res).succeed();"
         set += "return proxyhandler::delete(cx.raw_cx(), proxy.into(), id.into(), res);"
         return set
 
@@ -6633,10 +6760,12 @@ class CGDOMJSProxyHandler_getOwnEnumerablePropertyKeys(CGAbstractExternMethod):
 
 
 class CGDOMJSProxyHandler_hasOwn(CGAbstractExternMethod):
-    def __init__(self, descriptor: Descriptor) -> None:
+    def __init__(self, descriptor: Descriptor, *, supported_name: bool = False) -> None:
         args = [Argument('*mut RawJSContext', 'cx'), Argument('RawHandleObject', 'proxy'),
                 Argument('RawHandleId', 'id'), Argument('*mut bool', 'bp')]
-        CGAbstractExternMethod.__init__(self, descriptor, "hasOwn", "bool", args, templateArgs=['D: DomTypes'])
+        self.supported_name = supported_name
+        name = "supports_name" if supported_name else "hasOwn"
+        CGAbstractExternMethod.__init__(self, descriptor, name, "bool", args, templateArgs=['D: DomTypes'])
         self.descriptor = descriptor
 
     def getBody(self) -> str:
@@ -6665,13 +6794,25 @@ class CGDOMJSProxyHandler_hasOwn(CGAbstractExternMethod):
                 let cx = &mut cx;
                 """)
 
+        if self.supported_name:
+            # WebIDL [[DefineOwnProperty]] checks support, not visibility.
+            # The native definer has already excluded indices and own expandos.
+            return indexed + CGProxyNamedPresenceChecker(self.descriptor).define() + "\n*bp = result.is_some();\ntrue"
+
         if indexedGetter:
+            # Native read-only indexed collections expose 0..Length(), just as
+            # own_property_keys does. A presence check must not reflect items.
+            if not self.descriptor.operations['IndexedSetter'] and not self.descriptor.operations['NamedGetter']:
+                needs_cx = "Length" in self.descriptor.cxMethods or "Length" in self.descriptor.cx_no_gcMethods
+                check = f"    *bp = index < this.Length({'cx' if needs_cx else ''});\n"
+            else:
+                check = (f"{CGIndenter(CGProxyIndexedGetter(self.descriptor)).define()}\n"
+                         "    *bp = result.is_some();\n")
             indexed += ("let index = get_array_index_from_id(id);\n"
                         "if let Some(index) = index {\n"
                         "    let this = UnwrapProxy::<D>(proxy.into());\n"
                         "    let this = &*this;\n"
-                        f"{CGIndenter(CGProxyIndexedGetter(self.descriptor)).define()}\n"
-                        "    *bp = result.is_some();\n"
+                        f"{check}"
                         "    return true;\n"
                         "}\n\n")
 
@@ -6679,10 +6820,11 @@ class CGDOMJSProxyHandler_hasOwn(CGAbstractExternMethod):
         if indexedGetter:
             condition = f"index.is_none() && ({condition})"
         if self.descriptor.supportsNamedProperties():
+            check_proto = not self.descriptor.interface.getExtendedAttribute('LegacyOverrideBuiltIns')
             named = f"""
 if {condition} {{
     let mut has_on_proto = false;
-    if !has_property_on_prototype(cx, proxy, id, &mut has_on_proto) {{
+    if {str(check_proto).lower()} && !has_property_on_prototype(cx, proxy, id, &mut has_on_proto) {{
         return false;
     }}
     if !has_on_proto {{
@@ -6801,17 +6943,9 @@ let mut vp = MutableHandle::from_raw(vp);
 {maybeCrossOriginGet}
 
 {getIndexedOrExpando}
-let mut found = false;
-if !get_property_on_prototype(cx, proxy, receiver, id, &mut found, vp.reborrow()) {{
-    return false;
-}}
-
-if found {{
-    return true;
-}}
+// The V8 get trap has already checked ordinary properties for non-override names.
 {getNamed}
-vp.set(UndefinedValue());
-true"""
+get_property_on_prototype(proxy, receiver, id, vp)"""
 
     def definition_body(self) -> CGThing:
         return CGGeneric(self.getBody())
@@ -7045,7 +7179,7 @@ class CGInterfaceTrait(CGThing):
 
             for m in descriptor.interface.members:
                 if (m.isMethod()
-                        and not m.isMaplikeOrSetlikeOrIterableMethod()
+                        and (not m.isMaplikeOrSetlikeOrIterableMethod() or descriptor.interface.isAsyncIterable())
                         and (not m.isIdentifierLess() or (m.isStringifier() and not m.underlyingAttr))
                         and not m.isDefaultToJSON()):
                     name = CGSpecializedMethod.makeNativeName(descriptor, m)
@@ -7278,11 +7412,7 @@ class CGInitStatics(CGThing):
         setters = [
             f'init_{internal(m)}_setterinfo::<D>();'
             for m in descriptor.interface.members
-            if m.isAttr() and (
-                not m.readonly
-                or m.getExtendedAttribute("PutForwards")
-                or m.getExtendedAttribute("Replaceable")
-            ) and not m.isStatic()
+            if m.isAttr() and hasSetter(m) and not m.isStatic()
         ]
         methods = '\n'.join(methods)
         getters = '\n'.join(getters)
@@ -7387,6 +7517,8 @@ class CGDescriptor(CGThing):
                     cgThings.append(CGSpecializedForwardingSetter(descriptor, m))
                 elif m.getExtendedAttribute("Replaceable"):
                     cgThings.append(CGSpecializedReplaceableSetter(descriptor, m))
+                elif m.getExtendedAttribute("LegacyLenientSetter"):
+                    cgThings.append(CGSpecializedLegacyLenientSetter(descriptor, m))
 
                 if (not m.isStatic() and not descriptor.interface.isCallback()):
                     cgThings.append(CGMemberJITInfo(descriptor, m))
@@ -7408,7 +7540,10 @@ class CGDescriptor(CGThing):
             reexports.append(f'{descriptor.name}Constants')
 
         if descriptor.proxy:
-            cgThings.append(CGDefineProxyHandler(descriptor))
+            handler = CGDefineProxyHandler(descriptor)
+            cgThings.append(handler)
+            if handler.check_supported_name:
+                cgThings.append(CGDOMJSProxyHandler_hasOwn(descriptor, supported_name=True))
 
         if descriptor.isMaybeCrossOriginObject():
             cgThings.append(CGCrossOriginProperties(descriptor))
@@ -7710,11 +7845,9 @@ impl{self.generic} Clone for {self.makeClassName(self.dictionary)}{self.genericS
             return CGGeneric(f"{name}: {conversion.define()},\n")
 
         def varInsert(varName: str, dictionaryName: str) -> CGThing:
-            insertion = (
-                f"rooted!(&in(cx) let mut {varName}_js = UndefinedValue());\n"
-                f"{varName}.safe_to_jsval(cx, {varName}_js.handle_mut());\n"
-                f'set_dictionary_property(cx, obj.handle(), c"{dictionaryName}", {varName}_js.handle()).unwrap();')
-            return CGGeneric(insertion)
+            return CGGeneric(
+                f'js::v8_glue::record::define(cx, obj.get(), js::v8_glue::record::Key::Member("{dictionaryName}"), {varName})'
+                '.expect("a fresh WebIDL dictionary is extensible");')
 
         def memberInsert(memberInfo: tuple[IDLArgument, JSToNativeConversionInfo]) -> CGThing:
             member, _ = memberInfo
@@ -7799,7 +7932,7 @@ impl{self.generic} Clone for {self.makeClassName(self.dictionary)}{self.genericS
             "    }\n"
             "\n"
             "    fn safe_to_jsval(&self, cx: &mut JSContext, mut rval: MutableHandleValue) {\n"
-            "        rooted!(&in(cx) let mut obj = unsafe { JS_NewObject(cx, ptr::null()) });\n"
+            "        rooted!(&in(cx) let mut obj = js::v8_glue::new_dictionary(rval.reborrow()));\n"
             "        self.to_jsobject(cx, obj.handle_mut());\n"
             "        rval.set(ObjectOrNullValue(obj.get()))\n"
             "    }\n"
@@ -8826,7 +8959,7 @@ class CallbackMethod(CallbackMember):
                                 needThisHandling)
 
     def getRvalDecl(self) -> str:
-        if self.usingOutparam:
+        if self.usingOutparam or self.retvalType.isUndefined():
             return ""
         else:
             return "rooted!(&in(cx) let mut rval = UndefinedValue());\n"
@@ -8850,7 +8983,10 @@ class CallbackMethod(CallbackMember):
         else:
             argv = "ptr::null_mut()"
             argc = "0"
-        suffix = "" if self.usingOutparam else ".handle_mut()"
+        result = "rval" if self.usingOutparam else "rval.handle_mut()"
+        if self.retvalType.isUndefined():
+            # Avoid rooting discarded JS objects in the V8 bridge.
+            result = "ptr::null_mut::<JSVal>()"
         return (f"{self.getCallableDecl()}"
                 f"rooted!(&in(cx) let rootedThis = {self.getThisObj()});\n"
                 f"let ok = {self.getCallGuard()}Call(\n"
@@ -8858,7 +8994,7 @@ class CallbackMethod(CallbackMember):
                 "    &HandleValueArray {\n"
                 f"        length_: {argc} as ::libc::size_t,\n"
                 f"        elements_: {argv}\n"
-                f"    }}, rval{suffix});\n"
+                f"    }}, {result});\n"
                 "maybe_resume_unwind();\n"
                 "if !ok {\n"
                 "    return Err(JSFailed);\n"
@@ -8891,6 +9027,19 @@ class CallbackOperationBase(CallbackMethod):
         self.singleOperation = singleOperation
         self.methodName = jsName
         CallbackMethod.__init__(self, signature, nativeName, descriptor, singleOperation)
+
+    def getCall(self) -> str:
+        if not (self.retvalType.isDOMString() and self.retvalType.nullable()):
+            return super().getCall()
+        values = "&argv[..argc]" if self.argCount else "&[]"
+        return (f"{self.getCallableDecl()}"
+                f"rooted!(&in(cx) let rootedThis = {self.getThisObj()});\n"
+                "let result = js::v8_glue::call_string_callback(\n"
+                f"    cx.raw_cx(), rootedThis.get(), callable.get(), {values}, rval.handle_mut());\n"
+                "maybe_resume_unwind();\n"
+                "if let Some(text) = result.map_err(|_| JSFailed)? {\n"
+                "    return Ok(Some(DOMString::from_callback_string(text)));\n"
+                "}\n")
 
     def getThisObj(self) -> str:
         if not self.singleOperation:
@@ -9016,13 +9165,7 @@ class CGIterableMethodGenerator(CGGeneric):
                   return false;
                 }
                 rooted!(&in(cx) let arg0 = ObjectValue(arg0));
-                rooted!(&in(cx) let mut call_arg1 = UndefinedValue());
-                rooted!(&in(cx) let mut call_arg2 = UndefinedValue());
-                rooted!(&in(cx) let mut call_args = vec![]);
-                call_args.push(UndefinedValue());
-                call_args.push(UndefinedValue());
-                call_args.push(ObjectValue(*_obj));
-                rooted!(&in(cx) let mut ignoredReturnVal = UndefinedValue());
+                let owner = ObjectValue(*_obj);
 
                 // This has to be a while loop since get_iterable_length() may change during
                 // the callback, and we need to avoid iterator invalidation.
@@ -9033,13 +9176,9 @@ class CGIterableMethodGenerator(CGGeneric):
                 // https://heycam.github.io/webidl/#es-forEach
                 let mut i = 0;
                 while i < (*this).get_iterable_length() {
-                  (*this).get_value_at_index(i).to_jsval(cx.raw_cx(), call_arg1.handle_mut());
-                  (*this).get_key_at_index(i).to_jsval(cx.raw_cx(), call_arg2.handle_mut());
-                  call_args.set_index(0, call_arg1.handle().get());
-                  call_args.set_index(1, call_arg2.handle().get());
-                  let call_args_handle = HandleValueArray::from(&call_args);
-                  if !Call(cx, arg1, arg0.handle(), &call_args_handle,
-                           ignoredReturnVal.handle_mut()) {
+                  if !js::v8_glue::iterator::for_each(cx, *arg1, arg0.get(), [
+                      &(*this).get_value_at_index(i), &(*this).get_key_at_index(i), &owner,
+                  ]) {
                     return false;
                   }
 
@@ -9264,20 +9403,27 @@ class GlobalGenRoots():
         descriptors = config.getDescriptors(register=True, isCallback=False)
         imports = [CGGeneric("use crate::dom::types::*;\n"),
                    CGGeneric("use script_bindings::codegen::InheritTypes::*;\n"),
-                   CGGeneric("use crate::dom::bindings::conversions::{DerivedFrom, get_dom_class};\n"),
+                   CGGeneric("use crate::dom::bindings::conversions::DerivedFrom;\n"),
                    CGGeneric("use crate::dom::bindings::inheritance::Castable;\n"),
                    CGGeneric("use script_bindings::reflector::DomObject;\n\n")]
         allprotos = []
-        topTypes = []
-        hierarchy = defaultdict(list)
+        # PrototypeList assigns a contiguous range to each inheritance tree.
+        # Leave holes for abstract interfaces, which have no native instances.
+        type_ids = {}
         for descriptor in descriptors:
             name = descriptor.name
             chain = descriptor.prototypeChain
             upcast = descriptor.hasDescendants()
-            downcast = len(chain) != 1
-
-            if upcast and not downcast:
-                topTypes.append(name)
+            if descriptor.concrete and (upcast or len(chain) > 1):
+                base = chain[0]
+                first, last = _proto_ranges[base]
+                if base not in type_ids:
+                    type_ids[base] = ['None'] * (last - first + 1)
+                value = f"{name}TypeId::{name}" if upcast else ""
+                for parent, child in reversed(list(zip(chain, chain[1:]))):
+                    suffix = f"({value})" if value else ""
+                    value = f"{parent}TypeId::{child}{suffix}"
+                type_ids[base][_proto_ranges[name][0] - first] = f"Some({value})"
 
             if not upcast:
                 # No other interface will implement DeriveFrom<Foo> for this Foo, so avoid
@@ -9292,24 +9438,19 @@ class GlobalGenRoots():
             if chain:
                 allprotos.append(CGGeneric("\n"))
 
-            if downcast:
-                assert descriptor.interface.parent is not None
-                hierarchy[descriptor.interface.parent.identifier.name].append(name)
-
         typeIdCode = []
-
-        for base, derived in hierarchy.items():
-            if base in topTypes:
-                typeIdCode.append(CGGeneric(f"""
+        for base, variants in type_ids.items():
+            entries = ",\n            ".join(variants)
+            typeIdCode.append(CGGeneric(f"""
 impl {base} {{
     #[allow(dead_code)]
+    #[inline]
     pub(crate) fn type_id(&self) -> &'static {base}TypeId {{
-        unsafe {{
-            &get_dom_class(self.reflector().get_jsobject().get())
-                .unwrap()
-                .type_id
-                .{base.lower()}
-        }}
+        static TYPES: [Option<{base}TypeId>; {len(variants)}] = [
+            {entries},
+        ];
+        let index = self.reflector().proto_id() - {_proto_ranges[base][0]};
+        TYPES[index as usize].as_ref().expect("abstract {base} prototype")
     }}
 }}
 
@@ -9322,41 +9463,14 @@ impl {base} {{
     @staticmethod
     def InheritTypes(config: Configuration) -> CGThing:
         descriptors = config.getDescriptors(register=True, isCallback=False)
-        topTypes = []
         hierarchy = defaultdict(list)
         for descriptor in descriptors:
             name = descriptor.name
-            upcast = descriptor.hasDescendants()
-            downcast = len(descriptor.prototypeChain) != 1
-
-            if upcast and not downcast:
-                topTypes.append(name)
-
-            if downcast:
+            if len(descriptor.prototypeChain) != 1:
                 assert descriptor.interface.parent is not None
                 hierarchy[descriptor.interface.parent.identifier.name].append(name)
 
         typeIdCode: list = []
-        topTypeVariants = [
-            ("ID used by abstract interfaces.", "pub abstract_: ()"),
-            ("ID used by interfaces that are not castable.", "pub alone: ()"),
-        ]
-        topTypeVariants += [
-            (f"ID used by interfaces that derive from {typeName}.",
-             f"pub {typeName.lower()}: {typeName}TypeId")
-            for typeName in topTypes
-        ]
-        topTypeVariantsAsStrings = [CGGeneric(f"/// {variant[0]}\n{variant[1]},") for variant in topTypeVariants]
-        typeIdCode.append(CGWrapper(CGIndenter(CGList(topTypeVariantsAsStrings, "\n"), 4),
-                                    pre="#[derive(Copy)]\npub union TopTypeId {\n",
-                                    post="\n}\n\n"))
-
-        typeIdCode.append(CGGeneric("""\
-impl Clone for TopTypeId {
-    fn clone(&self) -> Self { *self }
-}
-
-"""))
 
         def type_id_variant(name: str) -> str:
             # If `name` is present in the hierarchy keys', that means some other interfaces

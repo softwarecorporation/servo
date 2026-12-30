@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Named anchors and hyperlinks have distinct live collections</title>
+<link rel=help href="https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-anchors">
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<body>
+<script>
+test(() => {
+  const doc = document.implementation.createHTMLDocument();
+  const anchors = doc.anchors;
+  const links = doc.links;
+  doc.body.innerHTML = '<a name=""></a><a href=""></a><area name="area" href="#"><a id="id"></a>';
+  const [named, linked, area, identified] = doc.body.children;
+  assert_equals(doc.anchors, anchors);
+  assert_array_equals(anchors, [named]);
+  assert_array_equals(links, [linked, area]);
+  linked.name = 'target';
+  assert_array_equals(anchors, [named, linked]);
+  assert_equals(anchors.namedItem('target'), linked);
+  named.removeAttribute('name');
+  linked.removeAttribute('href');
+  identified.name = 'other';
+  assert_array_equals(anchors, [linked, identified]);
+  assert_array_equals(links, [area]);
+}, 'document.anchors tracks name presence on HTML anchors independently of href');
+</script>

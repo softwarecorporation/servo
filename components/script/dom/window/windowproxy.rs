@@ -372,6 +372,7 @@ impl WindowProxy {
             load_data,
             viewport_details: window.viewport_details(),
             user_content_manager_id: response.user_content_manager_id,
+            webview_hidden: false,
             // Use the current `WebView`'s theme initially, but the embedder may
             // change this later.
             theme: window.theme(),
@@ -819,6 +820,10 @@ impl WindowProxy {
         self.name.borrow().clone()
     }
 
+    pub(crate) fn has_name(&self, name: &str) -> bool {
+        self.name.borrow().str().as_ref() == name
+    }
+
     pub(crate) fn set_name(&self, name: DOMString) {
         *self.name.borrow_mut() = name;
     }
@@ -1152,6 +1157,11 @@ unsafe extern "C" fn get_prototype_if_ordinary(
 }
 
 static PROXY_TRAPS: ProxyTraps = ProxyTraps {
+    indexed: None,
+    named: None,
+    supports_name: None,
+    named_deleter: false,
+    override_builtins: false,
     // TODO: These traps should change their behavior depending on
     //       `IsPlatformObjectSameOrigin(this.[[Window]])`
     enter: None,
@@ -1394,6 +1404,11 @@ unsafe extern "C" fn preventExtensions_xorigin(
 }
 
 static XORIGIN_PROXY_TRAPS: ProxyTraps = ProxyTraps {
+    indexed: None,
+    named: None,
+    supports_name: None,
+    named_deleter: false,
+    override_builtins: false,
     enter: None,
     getOwnPropertyDescriptor: Some(getOwnPropertyDescriptor_xorigin),
     defineProperty: Some(defineProperty_xorigin),

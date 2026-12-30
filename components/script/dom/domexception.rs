@@ -62,6 +62,11 @@ pub(crate) enum DOMErrorName {
 
 impl DOMErrorName {
     pub(crate) fn from(s: &DOMString) -> Option<DOMErrorName> {
+        // Only ASCII names have legacy codes. Converting a wide name to bytes
+        // here would replace lone surrogates in the exception's stored name.
+        if s.wide_units().is_some_and(|units| units.iter().any(|&u| u > 0x7f)) {
+            return None;
+        }
         match_domstring_ascii!(s,
             "IndexSizeError" => Some(DOMErrorName::IndexSizeError),
             "HierarchyRequestError" => Some(DOMErrorName::HierarchyRequestError),
@@ -270,11 +275,10 @@ impl Serializable for DOMException {
     where
         Self: Sized,
     {
-        Ok(Self::new_with_custom_message(
-            cx,
+        Ok(reflect_dom_object_with_cx(
+            Box::new(Self::new_inherited(serialized.message.into(), serialized.name.into())),
             owner,
-            DOMErrorName::from(&DOMString::from(serialized.name)).ok_or(())?,
-            serialized.message,
+            cx,
         ))
     }
 

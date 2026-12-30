@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>CSSNumericValue.parse simplifies sums before reification</title>
+<link rel=help href="https://drafts.csswg.org/css-values-4/#simplify-a-calculation-tree">
+<link rel=help href="https://drafts.css-houdini.org/css-typed-om-1/#dom-cssnumericvalue-parse">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+for (const [input, expected] of [
+  ['1px + 2em + 1in', '97px + 2em'],
+  ['1px + (2em + 3px)', '4px + 2em'],
+  ['1px + 2em - 1px', '0px + 2em'],
+  ['5px - (2em - 3px)', '8px - 2em'],
+  ['1em - 3px + 1px', '1em - 2px'],
+  ['1px + min(10px, 5%) + 2px', '3px + min(10px, 5%)'],
+]) {
+  test(() => {
+    const sum = CSSNumericValue.parse(`calc(${input})`);
+    assert_equals(String(sum), `calc(${expected})`);
+    assert_equals(sum.values.length, 2);
+  }, `Simplify calc(${input})`);
+}
+test(() => {
+  const sum = CSSNumericValue.parse('calc(1px + 2em + 1in)');
+  sum.values[0].value = 6;
+  assert_equals(sum.toSum('px', 'em').values[0].value, 6);
+  assert_true(sum.equals(new CSSMathSum(CSS.px(6), CSS.em(2))));
+}, 'Mutating a combined leaf replaces the entire coefficient');
+test(() => {
+  assert_throws_dom('SyntaxError', () => CSSNumericValue.parse('calc(1px + 2s - 2s)'));
+  const explicit = new CSSMathSum(CSS.px(1), CSS.em(2), CSS.in(1));
+  assert_equals(explicit.values.length, 3);
+}, 'Zero still contributes its type and explicit constructors retain their operands');
+</script>

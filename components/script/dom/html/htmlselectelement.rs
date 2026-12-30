@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
 use std::default::Default;
 use std::iter;
 
@@ -34,6 +35,7 @@ use crate::dom::element::{AttributeMutation, CustomElementCreationMode, Element,
 use crate::dom::event::Event;
 use crate::dom::event::{EventBubbles, EventCancelable, EventComposed};
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::form::autocomplete::autocomplete;
 use crate::dom::html::htmlcollection::{CollectionFilter, CollectionSource, HTMLCollection};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlfieldsetelement::HTMLFieldSetElement;
@@ -44,6 +46,7 @@ use crate::dom::html::htmloptionscollection::HTMLOptionsCollection;
 use crate::dom::node::{BindContext, ChildrenMutation, Node, NodeTraits,  UnbindContext};
 use crate::dom::nodelist::NodeList;
 use crate::dom::text::Text;
+use crate::dom::keyboardevent::KeyboardEvent;
 use crate::dom::types::FocusEvent;
 use crate::dom::validation::{is_barred_by_datalist_ancestor, Validatable};
 use crate::dom::validitystate::{ValidationFlags, ValidityState};
@@ -53,12 +56,16 @@ use dom_struct::dom_struct;
 use embedder_traits::{EmbedderControlRequest, SelectElementRequest};
 use embedder_traits::{SelectElementOption, SelectElementOptionOrOptgroup};
 use html5ever::{local_name, ns, LocalName, Prefix, QualName};
+use keyboard_types::{Key, Modifiers, NamedKey};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use style::attr::AttrValue;
 use stylo_dom::ElementState;
 
 const DEFAULT_SELECT_SIZE: u32 = 0;
+
+/// How long, in milliseconds, a letter typed adds to the letters typed before it.
+const TYPED_WITHIN: f64 = 1000.0;
 
 const SELECT_BOX_STYLE: &str = "
     display: flex;
@@ -86,20 +93,49 @@ const CHEVRON_CONTAINER_STYLE: &str = "
 struct OptionsFilter;
 impl CollectionFilter for OptionsFilter {
     fn filter<'a>(&self, elem: &'a Element, root: &'a Node) -> bool {
-        if !elem.is::<HTMLOptionElement>() {
+        let Some(option) = elem.downcast::<HTMLOptionElement>() else {
             return false;
-        }
-
-        let node = elem.upcast::<Node>();
-        if root.is_parent_of(node) {
-            return true;
-        }
-
-        match node.GetParentNode() {
-            Some(optgroup) => optgroup.is::<HTMLOptGroupElement>() && root.is_parent_of(&optgroup),
-            None => false,
-        }
+        };
+        root.is_parent_of(elem.upcast()) ||
+            option.nearest_ancestor_select().is_some_and(|select| select.upcast::<Node>() == root)
     }
+}
+
+/// Walk one select or optgroup level in tree order. Return groups as units so
+/// the picker and the flat option list assign the same indices through wrappers.
+fn option_items<'b>(
+    root: &Node,
+    no_gc: &'b NoGC,
+) -> impl Iterator<Item = UnrootedDom<'b, Node>> + use<'b> {
+    let mut next = root.get_first_child_unrooted(no_gc);
+    iter::from_fn(move || loop {
+        let node = next.take()?;
+        let item = node.is::<HTMLOptionElement>() || node.is::<HTMLOptGroupElement>();
+        if !item && !node.is::<HTMLSelectElement>() &&
+            !node.downcast::<Element>().is_some_and(HTMLOptionElement::blocks_select) &&
+            let Some(child) = node.get_first_child_unrooted(no_gc)
+        {
+            next = Some(child);
+            continue;
+        }
+        next = node.get_next_sibling_unrooted(no_gc);
+        if next.is_none() {
+            let mut parent = node.get_parent_node_unrooted(no_gc);
+            while let Some(ancestor) = parent {
+                if ancestor.is::<HTMLSelectElement>() || ancestor.is::<HTMLOptGroupElement>() {
+                    break;
+                }
+                next = ancestor.get_next_sibling_unrooted(no_gc);
+                if next.is_some() {
+                    break;
+                }
+                parent = ancestor.get_parent_node_unrooted(no_gc);
+            }
+        }
+        if item {
+            return Some(node);
+        }
+    })
 }
 
 /// Provides selected options directly via [`HTMLSelectElement::list_of_options`],
@@ -130,10 +166,15 @@ pub(crate) struct HTMLSelectElement {
     htmlelement: HTMLElement,
     options: MutNullableDom<HTMLOptionsCollection>,
     selected_options: MutNullableDom<HTMLCollection>,
+    cached_selected_index: Cell<Option<(u64, i32)>>,
+    // Subtree version, option identity (zero if cold), and list position.
+    option_cursor: Cell<(u64, (usize, usize))>,
     form_owner: MutNullableDom<HTMLFormElement>,
     labels_node_list: MutNullableDom<NodeList>,
     validity_state: MutNullableDom<ValidityState>,
     shadow_tree: DomRefCell<Option<ShadowTree>>,
+    /// The letters typed to choose an option, and when the last of them came.
+    typed: DomRefCell<Option<(String, f64)>>,
 }
 
 /// Holds handles to all elements in the UA shadow tree
@@ -158,10 +199,13 @@ impl HTMLSelectElement {
             ),
             options: Default::default(),
             selected_options: Default::default(),
+            cached_selected_index: Cell::new(None),
+            option_cursor: Cell::default(),
             form_owner: Default::default(),
             labels_node_list: Default::default(),
             validity_state: Default::default(),
             shadow_tree: Default::default(),
+            typed: DomRefCell::new(None),
         }
     }
 
@@ -185,26 +229,63 @@ impl HTMLSelectElement {
         n
     }
 
+    pub(crate) fn invalidate_selected_options(&self) {
+        // Selectedness can change without a subtree mutation.
+        self.cached_selected_index.set(None);
+        if let Some(collection) = self.selected_options.get() {
+            collection.invalidate_membership();
+        }
+    }
+
+    pub(crate) fn option_index(&self, option: &HTMLOptionElement, no_gc: &NoGC) -> Option<usize> {
+        let root = self.upcast::<Node>();
+        let version = root.inclusive_descendants_version();
+        let (stamp, (last, index)) = self.option_cursor.get();
+        // Compare addresses only within an unchanged tree. Never dereference a cached address.
+        let identity = |item: &HTMLOptionElement| std::ptr::from_ref(item) as usize;
+        let key = identity(option);
+        let mut adjacent = None;
+        if stamp == version && last != 0 {
+            if key == last {
+                return Some(index);
+            }
+            // Both endpoints belong to this select. The first raw option in tree order
+            // proves adjacency only if it is the cursor. Excluded options force a miss.
+            const PROBE: usize = 8;
+            let node = option.upcast::<Node>();
+            if node.preceding_nodes_unrooted(no_gc, root)
+                .take(PROBE)
+                .find_map(UnrootedDom::downcast::<HTMLOptionElement>)
+                .is_some_and(|item| identity(&item) == last)
+            {
+                adjacent = Some(index + 1);
+            } else if node.following_nodes_unrooted(no_gc, root, ShadowIncluding::No)
+                .take(PROBE)
+                .find_map(UnrootedDom::downcast::<HTMLOptionElement>)
+                .is_some_and(|item| identity(&item) == last)
+            {
+                adjacent = index.checked_sub(1);
+            }
+        }
+        let position = adjacent.or_else(|| self.list_of_options(no_gc).position(|n| *n == option))?;
+        self.option_cursor.set((version, (key, position)));
+        Some(position)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#concept-select-option-list>
     pub(crate) fn list_of_options<'b>(
         &self,
         no_gc: &'b NoGC,
     ) -> impl Iterator<Item = UnrootedDom<'b, HTMLOptionElement>> + use<'b> {
-        self.upcast::<Node>()
-            .children_unrooted(no_gc)
-            .flat_map(|node| {
-                if node.is::<HTMLOptionElement>() {
-                    let node = UnrootedDom::downcast::<HTMLOptionElement>(node).unwrap();
-                    Choice3::First(iter::once(node))
-                } else if node.is::<HTMLOptGroupElement>() {
-                    Choice3::Second(
-                        node.children_unrooted(no_gc)
-                            .filter_map(UnrootedDom::downcast),
-                    )
-                } else {
-                    Choice3::Third(iter::empty())
-                }
-            })
+        option_items(self.upcast(), no_gc).flat_map(move |node| {
+            if node.is::<HTMLOptGroupElement>() {
+                itertools::Either::Left(
+                    option_items(&node, no_gc).filter_map(UnrootedDom::downcast::<HTMLOptionElement>),
+                )
+            } else {
+                itertools::Either::Right(UnrootedDom::downcast::<HTMLOptionElement>(node).into_iter())
+            }
+        })
     }
 
     /// <https://html.spec.whatwg.org/multipage/#placeholder-label-option>
@@ -223,26 +304,30 @@ impl HTMLSelectElement {
     }
 
     // https://html.spec.whatwg.org/multipage/#the-select-element:concept-form-reset-control
-    pub(crate) fn reset(&self, no_gc: &NoGC) {
-        for opt in self.list_of_options(no_gc) {
+    pub(crate) fn reset(&self, cx: &mut JSContext) {
+        for opt in self.list_of_options(cx.no_gc()) {
             opt.set_selectedness(opt.DefaultSelected());
             opt.set_dirtiness(false);
         }
-        self.ask_for_reset(no_gc);
+        self.ask_for_reset(cx.no_gc());
+        self.update_shadow_tree(cx);
     }
 
     // https://html.spec.whatwg.org/multipage/#ask-for-a-reset
-    pub(crate) fn ask_for_reset(&self, no_gc: &NoGC) {
+    // Return whether reset changed the selection, ignoring temporary clears.
+    pub(crate) fn ask_for_reset(&self, no_gc: &NoGC) -> bool {
         if self.Multiple() {
-            return;
+            return false;
         }
 
+        let mut changed = false;
         let mut first_enabled: Option<DomRoot<HTMLOptionElement>> = None;
         let mut last_selected: Option<DomRoot<HTMLOptionElement>> = None;
 
         for opt in self.list_of_options(no_gc) {
             if opt.Selected() {
                 opt.set_selectedness(false);
+                changed |= last_selected.is_some();
                 last_selected = Some(DomRoot::from_ref(&opt));
             }
             let element = opt.upcast::<Element>();
@@ -257,6 +342,17 @@ impl HTMLSelectElement {
             let Some(first_enabled) = first_enabled
         {
             first_enabled.set_selectedness(true);
+            changed = true;
+        }
+        changed
+    }
+
+    pub(crate) fn option_removed(&self, cx: &mut JSContext, was_selected: bool) {
+        let selection_changed = self.ask_for_reset(cx.no_gc());
+        self.validity_state(cx)
+            .perform_validation_and_update(cx, ValidationFlags::all());
+        if selection_changed || was_selected {
+            self.update_shadow_tree(cx);
         }
     }
 
@@ -373,28 +469,17 @@ impl HTMLSelectElement {
     pub(crate) fn update_shadow_tree(&self, cx: &mut JSContext) {
         let shadow_tree = self.shadow_tree(cx);
 
-        let selected_options = self.selected_options(cx.no_gc());
-        let selected_options_count = selected_options.len();
-
-        let displayed_text = if selected_options_count == 1 {
-            let first_selected_option = self
-                .selected_option(cx.no_gc())
-                .or_else(|| self.list_of_options(cx.no_gc()).next());
-
-            let first_selected_option_text = first_selected_option
-                .map(|option| option.displayed_label())
-                .unwrap_or_default();
-
-            // Replace newlines with whitespace, then collapse and trim whitespace
-            itertools::join(first_selected_option_text.str().split_whitespace(), " ")
-        } else {
-            format!("{selected_options_count} selected")
+        let mut selected = self.list_of_options(cx.no_gc()).filter(|opt| opt.Selected());
+        let displayed_text = match (selected.next(), selected.count()) {
+            (Some(option), 0) => itertools::join(option.displayed_label().str().split_whitespace(), " "),
+            (Some(_), others) => format!("{} selected", others + 1),
+            (None, _) => String::from("0 selected"),
         };
 
-        shadow_tree
-            .selected_option
-            .upcast::<CharacterData>()
-            .SetData(cx, displayed_text.trim().into());
+        let label = shadow_tree.selected_option.upcast::<CharacterData>();
+        if label.data().as_str() != displayed_text {
+            label.SetData(cx, displayed_text.into());
+        }
     }
 
     pub(crate) fn selected_option<'b>(
@@ -406,15 +491,6 @@ impl HTMLSelectElement {
             .or_else(|| self.list_of_options(no_gc).next())
     }
 
-    pub(crate) fn selected_options<'b>(
-        &self,
-        no_gc: &'b NoGC,
-    ) -> Vec<UnrootedDom<'b, HTMLOptionElement>> {
-        self.list_of_options(no_gc)
-            .filter(|opt_elem| opt_elem.Selected())
-            .collect()
-    }
-
     pub(crate) fn show_menu(&self, no_gc: &NoGC) {
         // Collect list of optgroups and options
         let mut index = 0;
@@ -422,24 +498,20 @@ impl HTMLSelectElement {
             let embedder_option = SelectElementOption {
                 id: index,
                 label: option.displayed_label().into(),
-                is_disabled: option.Disabled(),
+                is_disabled: option.upcast::<Element>().disabled_state(),
             };
             index += 1;
             embedder_option
         };
-        let options = self
-            .upcast::<Node>()
-            .children()
+        let options = option_items(self.upcast(), no_gc)
             .flat_map(|child| {
                 if let Some(option) = child.downcast::<HTMLOptionElement>() {
                     return Some(embedder_option_from_option(option).into());
                 }
 
                 if let Some(optgroup) = child.downcast::<HTMLOptGroupElement>() {
-                    let options = optgroup
-                        .upcast::<Node>()
-                        .children()
-                        .flat_map(DomRoot::downcast::<HTMLOptionElement>)
+                    let options = option_items(optgroup.upcast(), no_gc)
+                        .filter_map(UnrootedDom::downcast::<HTMLOptionElement>)
                         .map(|option| embedder_option_from_option(&option))
                         .collect();
                     let label = optgroup.Label().into();
@@ -531,6 +603,91 @@ impl HTMLSelectElement {
         }
     }
 
+    /// Chooses an option of a closed choice with the keyboard, as the other
+    /// engines do. A letter chooses the first option after the chosen one
+    /// whose label starts with the letters typed within a second. An arrow
+    /// key, Home or End chooses an enabled option beside the chosen one. The
+    /// page is told of the choice as it is of a choice made with the menu.
+    fn handle_keydown(&self, cx: &mut JSContext, keyboard_event: &KeyboardEvent, event: &Event) {
+        // A page that cancelled the key keeps the choice it had.
+        if !event.IsTrusted() ||
+            event.DefaultPrevented() ||
+            self.upcast::<Element>().disabled_state() ||
+            self.Multiple() ||
+            self.display_size() != 1 ||
+            keyboard_event
+                .modifiers()
+                .intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META)
+        {
+            return;
+        }
+
+        let key = keyboard_event.key();
+        if !matches!(key, Key::Character(_) | Key::Named(
+            NamedKey::ArrowDown | NamedKey::ArrowRight | NamedKey::ArrowUp |
+            NamedKey::ArrowLeft | NamedKey::Home | NamedKey::End
+        )) {
+            return;
+        }
+        let options: Vec<_> = self.list_of_options(cx.no_gc()).collect();
+        if options.is_empty() {
+            return;
+        }
+        let current = options.iter().position(|option| option.Selected());
+        let after = current.map_or(0, |index| index + 1);
+        let mut others = (after..options.len()).chain(0..current.unwrap_or(0));
+        let enabled = |index: &usize| !options[*index].upcast::<Element>().disabled_state();
+
+        let wanted = match key {
+            Key::Named(NamedKey::ArrowDown | NamedKey::ArrowRight) => others.find(enabled),
+            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowLeft) => others.rfind(enabled),
+            Key::Named(NamedKey::Home) => (0..options.len()).find(enabled),
+            Key::Named(NamedKey::End) => (0..options.len()).rev().find(enabled),
+            Key::Character(typed) => {
+                let now = *event.TimeStamp();
+                let (prefix, start) = {
+                    let mut typed_so_far = self.typed.borrow_mut();
+                    match typed_so_far.as_mut() {
+                        Some((prefix, last)) if now - *last <= TYPED_WITHIN => {
+                            *last = now;
+                            // Repeating a letter cycles; extending a prefix may keep the current match.
+                            if prefix.to_lowercase() == typed.to_lowercase() {
+                                (prefix.clone(), after)
+                            } else {
+                                prefix.push_str(&typed);
+                                (prefix.clone(), current.unwrap_or(0))
+                            }
+                        },
+                        _ => {
+                            *typed_so_far = Some((typed.clone(), now));
+                            (typed, after)
+                        },
+                    }
+                };
+                let prefix = prefix.to_lowercase();
+                (start..options.len()).chain(0..start).find(|index| {
+                    enabled(index) && options[*index].displayed_label().to_lowercase().starts_with(&prefix)
+                })
+            },
+            _ => None,
+        };
+        let Some(wanted) = wanted else {
+            return;
+        };
+        if Some(wanted) == current {
+            event.mark_as_handled();
+            return;
+        }
+
+        for (index, option) in options.iter().enumerate() {
+            option.set_selectedness(index == wanted);
+        }
+        options[wanted].set_dirtiness(true);
+        self.update_shadow_tree(cx);
+        self.send_update_notifications();
+        event.mark_as_handled();
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#send-select-update-notifications>
     fn send_update_notifications(&self) {
         // > When the user agent is to send select update notifications, queue an element task on the
@@ -597,6 +754,14 @@ impl HTMLSelectElementMethods<crate::DomTypeHolder> for HTMLSelectElement {
     ) -> ErrorResult {
         self.Options().Add(cx, element, before)
     }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete>
+    fn Autocomplete(&self) -> DOMString {
+        autocomplete(self.upcast::<Element>(), false)
+    }
+
+    // https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete
+    make_setter!(SetAutocomplete, "autocomplete");
 
     // https://html.spec.whatwg.org/multipage/#dom-fe-disabled
     make_bool_getter!(Disabled, "disabled");
@@ -728,33 +893,46 @@ impl HTMLSelectElementMethods<crate::DomTypeHolder> for HTMLSelectElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-select-value>
     fn SetValue(&self, cx: &mut JSContext, value: DOMString) {
+        let mut selection_did_change = false;
         let mut opt_iter = self.list_of_options(cx.no_gc());
         // Reset until we find an <option> with a matching value
         for opt in opt_iter.by_ref() {
             if opt.Value() == value {
+                selection_did_change |= !opt.Selected();
                 opt.set_selectedness(true);
                 opt.set_dirtiness(true);
                 break;
             }
+            selection_did_change |= opt.Selected();
             opt.set_selectedness(false);
         }
         // Reset remaining <option> elements
         for opt in opt_iter {
+            selection_did_change |= opt.Selected();
             opt.set_selectedness(false);
         }
 
+        if selection_did_change {
+            self.update_shadow_tree(cx);
+        }
         self.validity_state(cx)
             .perform_validation_and_update(cx, ValidationFlags::VALUE_MISSING);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-select-selectedindex>
     fn SelectedIndex(&self, cx: &JSContext) -> i32 {
-        self.list_of_options(cx.no_gc())
-            .enumerate()
-            .filter(|(_, opt_elem)| opt_elem.Selected())
-            .map(|(i, _)| i as i32)
-            .next()
-            .unwrap_or(-1)
+        let version = self.upcast::<Node>().inclusive_descendants_version();
+        if let Some((cached_version, index)) = self.cached_selected_index.get() &&
+            cached_version == version
+        {
+            return index;
+        }
+        let index = self
+            .list_of_options(cx.no_gc())
+            .position(|option| option.Selected())
+            .map_or(-1, |i| i as i32);
+        self.cached_selected_index.set(Some((version, index)));
+        index
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-select-selectedindex>
@@ -834,8 +1012,10 @@ impl VirtualMethods for HTMLSelectElement {
         match *attr.local_name() {
             local_name!("multiple") => {
                 self.multiple_attribute_mutated(cx, mutation);
+                self.validity_state(cx)
+                    .perform_validation_and_update(cx, ValidationFlags::VALUE_MISSING);
             },
-            local_name!("required") => {
+            local_name!("required") | local_name!("size") => {
                 self.validity_state(cx)
                     .perform_validation_and_update(cx, ValidationFlags::VALUE_MISSING);
             },
@@ -901,7 +1081,10 @@ impl VirtualMethods for HTMLSelectElement {
             s.children_changed(cx, mutation);
         }
 
-        self.update_shadow_tree(cx);
+        // Option binding and removal handle subsequent selection changes.
+        if !self.upcast::<Element>().is_shadow_host() {
+            self.update_shadow_tree(cx);
+        }
     }
 
     fn parse_plain_attribute(&self, local_name: &LocalName, value: DOMString) -> AttrValue {
@@ -922,6 +1105,10 @@ impl VirtualMethods for HTMLSelectElement {
             self.owner_document()
                 .embedder_controls()
                 .hide_embedder_control(self.upcast());
+        } else if event.type_() == atom!("keydown") {
+            if let Some(keyboard_event) = event.downcast::<KeyboardEvent>() {
+                self.handle_keydown(cx, keyboard_event, event);
+            }
         }
     }
 }
@@ -931,7 +1118,7 @@ impl FormControl for HTMLSelectElement {
         self.form_owner.get()
     }
 
-    fn set_form_owner(&self, form: Option<&HTMLFormElement>) {
+    fn set_form_owner(&self, _: &mut js::context::JSContext, form: Option<&HTMLFormElement>) {
         self.form_owner.set(form);
     }
 
@@ -1001,36 +1188,5 @@ impl Activatable for HTMLSelectElement {
         }
 
         self.show_menu(cx.no_gc());
-    }
-}
-
-enum Choice3<I, J, K> {
-    First(I),
-    Second(J),
-    Third(K),
-}
-
-impl<I, J, K, T> Iterator for Choice3<I, J, K>
-where
-    I: Iterator<Item = T>,
-    J: Iterator<Item = T>,
-    K: Iterator<Item = T>,
-{
-    type Item = T;
-
-    fn next(&mut self) -> Option<T> {
-        match *self {
-            Choice3::First(ref mut i) => i.next(),
-            Choice3::Second(ref mut j) => j.next(),
-            Choice3::Third(ref mut k) => k.next(),
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        match *self {
-            Choice3::First(ref i) => i.size_hint(),
-            Choice3::Second(ref j) => j.size_hint(),
-            Choice3::Third(ref k) => k.size_hint(),
-        }
     }
 }

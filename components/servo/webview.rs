@@ -38,7 +38,6 @@ use crate::clipboard_delegate::{ClipboardDelegate, DefaultClipboardDelegate};
 use crate::gamepad_delegate::{DefaultGamepadDelegate, GamepadDelegate};
 use crate::responders::IpcResponder;
 use crate::servo::PendingHandledInputEvent;
-use crate::soliloquy_bridge::record_webview_navigation_request;
 use crate::webview_delegate::{CreateNewWebViewRequest, DefaultWebViewDelegate, WebViewDelegate};
 use crate::{
     ColorPicker, ContextMenu, EmbedderControl, InputMethodControl, SelectElement, Servo,
@@ -214,7 +213,6 @@ impl WebView {
                     Url::parse("about:blank")
                         .expect("Should always be able to parse 'about:blank'."),
                 );
-                record_webview_navigation_request(webview.id(), url.to_string());
 
                 servo
                     .constellation_proxy()
@@ -488,18 +486,16 @@ impl WebView {
 
     /// Make this [`WebView`] visible within its [`RenderingContext`].
     pub fn show(&self) {
-        self.inner()
-            .servo
-            .paint()
+        let servo = self.inner().servo.clone();
+        servo.paint()
             .show_webview(self.id())
             .expect("BUG: invalid WebView instance");
     }
 
     /// Hide this [`WebView`] within its [`RenderingContext`].
     pub fn hide(&self) {
-        self.inner()
-            .servo
-            .paint()
+        let servo = self.inner().servo.clone();
+        servo.paint()
             .hide_webview(self.id())
             .expect("BUG: invalid WebView instance");
     }
@@ -520,7 +516,6 @@ impl WebView {
     /// This pushes a new entry onto the navigation history, so the user can navigate
     /// back to the previous page.
     pub fn load(&self, url: Url) {
-        record_webview_navigation_request(self.id(), url.to_string());
         self.inner()
             .servo
             .constellation_proxy()
@@ -535,7 +530,6 @@ impl WebView {
     /// This pushes a new entry onto the navigation history, so the user can navigate
     /// back to the previous page.
     pub fn load_request(&self, url_request: UrlRequest) {
-        record_webview_navigation_request(self.id(), url_request.url.to_string());
         self.inner()
             .servo
             .constellation_proxy()
@@ -760,6 +754,11 @@ impl WebView {
         self.inner().servo.paint().render(self.id());
     }
 
+    /// Whether the painted surface includes the root document rather than only its clear color.
+    pub fn has_document_frame(&self) -> bool {
+        self.inner().servo.paint().has_document_frame(self.id())
+    }
+
     /// Get the [`UserContentManager`] associated with this [`WebView`].
     pub fn user_content_manager(&self) -> Option<Rc<UserContentManager>> {
         self.inner().user_content_manager.clone()
@@ -777,6 +776,20 @@ impl WebView {
             script.to_string(),
             Box::new(callback),
         );
+    }
+
+    /// Evaluate the specified string of JavaScript code in the world of the host of this page.
+    /// The code uses the objects of the page, and the variables it stores are invisible to the
+    /// page's own scripts. Once execution is complete or an error occurs, Servo will call `callback`.
+    pub fn evaluate_javascript_in_host_world<T: ToString>(
+        &self,
+        script: T,
+        callback: impl FnOnce(Result<JSValue, JavaScriptEvaluationError>) + 'static,
+    ) {
+        self.inner()
+            .servo
+            .javascript_evaluator_mut()
+            .evaluate_in_host_world(self.id(), script.to_string(), Box::new(callback));
     }
 
     /// Asynchronously take a screenshot of the [`WebView`] contents, given a `rect` or the whole

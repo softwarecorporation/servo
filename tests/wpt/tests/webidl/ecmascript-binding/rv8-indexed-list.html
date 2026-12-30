@@ -1,0 +1,60 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Live indexed lists during iteration and argument conversion</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+test(() => {
+  const dt = new DataTransfer();
+  const files = dt.files;
+  for (const name of ['a', 'b', 'c']) dt.items.add(new File([], name));
+  const it = files[Symbol.iterator]();
+  const third = files.item(2);
+  assert_equals(it.next().value, files[0]);
+  dt.items.remove(0);
+  assert_equals(it.next().value, third);
+  dt.items.add(new File([], 'd'));
+  assert_equals(it.next().value.name, 'd');
+  assert_true(it.next().done);
+  dt.items.add(new File([], 'e'));
+  assert_true(it.next().done);
+}, 'FileList iterator follows shifted and appended files until exhausted');
+
+test(() => {
+  const element = document.createElement('div');
+  element.className = 'a b c';
+  const seen = [];
+  element.classList.forEach((value, index) => {
+    seen.push(value);
+    if (index === 0) element.className = 'x y z w';
+  });
+  assert_array_equals(seen, ['a', 'y', 'z']);
+}, 'DOMTokenList forEach reads new values up to the original length');
+
+test(() => {
+  const element = document.createElement('div');
+  element.className = 'first café 文 \ud800';
+  const list = element.classList;
+  const saved = Object.getOwnPropertyDescriptor(list, '1');
+  const entries = list.entries();
+  assert_equals(list[3], '\ud800');
+  assert_array_equals(entries.next().value, [0, 'first']);
+  assert_equals(Reflect.getOwnPropertyDescriptor(list, '2').value, '文');
+  element.className = 'one two';
+  assert_array_equals(entries.next().value, [1, 'two']);
+  assert_equals(list[1], 'two');
+  assert_equals(list[2], undefined);
+  assert_equals(Object.getOwnPropertyDescriptor(list, '2'), undefined);
+  assert_equals(saved.value, 'café');
+  assert_false(saved.writable);
+  assert_true(saved.enumerable);
+  assert_true(saved.configurable);
+}, 'DOMTokenList indexed reads remain live while returned string descriptors keep their values');
+
+for (const list of [new DataTransfer().files, document.createElement('div').classList]) {
+  test(() => {
+    const marker = {};
+    assert_throws_exactly(marker, () => list.item({valueOf() { throw marker; }}));
+  }, `${list.constructor.name}.item preserves an exception thrown converting the index`);
+}
+</script>

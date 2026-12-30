@@ -18,6 +18,7 @@ use style_traits::{ParseError, ParsingMode, ToCss};
 use crate::css::parser_context_for_document;
 use crate::dom::bindings::codegen::Bindings::MediaListBinding::MediaListMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
+use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
@@ -197,14 +198,12 @@ impl MediaListMethods<crate::DomTypeHolder> for MediaList {
         // Step 1
         let global = self.global();
         let medium = medium.str();
-        let m = Self::parse_media_query(&medium, global.as_window());
-        // Step 2
-        if m.is_err() {
+        let Ok(m) = Self::parse_media_query(&medium, global.as_window()) else {
             return;
-        }
+        };
         // Step 3
         {
-            let m_serialized = m.clone().unwrap().to_css_string();
+            let m_serialized = m.to_css_string();
             let guard = self.shared_lock().read();
             let any = self
                 .media_queries
@@ -224,32 +223,31 @@ impl MediaListMethods<crate::DomTypeHolder> for MediaList {
             .borrow()
             .write_with(&mut guard)
             .media_queries
-            .push(m.unwrap());
+            .push(m);
+        drop(guard);
         self.parent_stylesheet.notify_invalidations();
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-medialist-deletemedium>
-    fn DeleteMedium(&self, cx: &mut JSContext, medium: DOMString) {
-        // Step 1
+    fn DeleteMedium(&self, cx: &mut JSContext, medium: DOMString) -> ErrorResult {
         let global = self.global();
         let medium = medium.str();
-        let m = Self::parse_media_query(&medium, global.as_window());
-        // Step 2
-        if m.is_err() {
-            return;
-        }
-        // Step 3
+        let Ok(query) = Self::parse_media_query(&medium, global.as_window()) else {
+            return Ok(());
+        };
+        let serialized = query.to_css_string();
         self.parent_stylesheet.will_modify(cx);
-        let m_serialized = m.unwrap().to_css_string();
-        let mut guard = self.shared_lock().write();
-        let media_queries_borrowed = self.media_queries.borrow();
-        let media_list = media_queries_borrowed.write_with(&mut guard);
-        let new_vec = media_list
-            .media_queries
-            .drain(..)
-            .filter(|q| m_serialized != q.to_css_string())
-            .collect();
-        media_list.media_queries = new_vec;
+        {
+            let mut guard = self.shared_lock().write();
+            let list = self.media_queries.borrow();
+            let queries = &mut list.write_with(&mut guard).media_queries;
+            let before = queries.len();
+            queries.retain(|q| serialized != q.to_css_string());
+            if queries.len() == before {
+                return Err(Error::NotFound(None));
+            }
+        }
         self.parent_stylesheet.notify_invalidations();
+        Ok(())
     }
 }

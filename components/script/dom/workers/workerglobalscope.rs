@@ -2,12 +2,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::{OnceCell, RefCell, RefMut};
+use std::cell::{Cell, OnceCell, RefCell, RefMut};
 use std::default::Default;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use content_security_policy::CspList;
 use devtools_traits::{DevtoolScriptControlMsg, WorkerId};
@@ -16,7 +16,7 @@ use encoding_rs::UTF_8;
 use fonts::FontContext;
 use headers::{HeaderMapExt, ReferrerPolicy as ReferrerPolicyHeader};
 use js::context::JSContext;
-use js::jsapi::{Heap, JSContext as RawJSContext, Value};
+use js::jsapi::{Heap, Value};
 use js::realm::CurrentRealm;
 use js::rust::{HandleValue, MutableHandleValue, ParentRuntime};
 use mime::Mime;
@@ -38,7 +38,7 @@ use servo_base::id::{PipelineId, PipelineNamespace};
 use servo_canvas_traits::webgl::WebGLChan;
 use servo_constellation_traits::WorkerGlobalScopeInit;
 use servo_url::{MutableOrigin, ServoUrl};
-use timers::TimerScheduler;
+use timers::{TimerEventRequest, TimerScheduler};
 use uuid::Uuid;
 
 use crate::dom::bindings::codegen::Bindings::ImageBitmapBinding::{
@@ -66,6 +66,7 @@ use crate::dom::crypto::Crypto;
 use crate::dom::csp::{GlobalCspReporting, Violation, parse_csp_list_from_metadata};
 use crate::dom::debugger::debuggerglobalscope::DebuggerGlobalScope;
 use crate::dom::dedicatedworkerglobalscope::DedicatedWorkerGlobalScope;
+use crate::dom::fontfaceset::FontFaceSet;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::globalscope::script_execution::{ErrorReporting, RethrowErrors};
 use crate::dom::htmlscriptelement::{SCRIPT_JS_MIMES, Script};
@@ -90,9 +91,12 @@ use crate::microtask::{Microtask, MicrotaskQueue, UserMicrotask};
 use crate::network_listener::{FetchResponseListener, ResourceTimingListener, submit_timing};
 use crate::realms::enter_auto_realm;
 use crate::script_module::ScriptFetchOptions;
-use crate::script_runtime::{CanGc, IntroductionType, Runtime, get_reports};
+use crate::script_runtime::{
+    CanGc, IntroductionType, Runtime, ScriptThreadEventCategory, get_reports,
+};
 use crate::task::TaskCanceller;
 use crate::task_manager::TaskManager;
+use crate::task_source::TaskSourceName;
 use crate::timers::{IsInterval, OneshotTimers, TimerCallback};
 
 pub(crate) fn prepare_workerscope_init(
@@ -286,6 +290,7 @@ pub(crate) struct WorkerGlobalScope {
     runtime: DomRefCell<Option<Runtime>>,
     location: MutNullableDom<WorkerLocation>,
     navigator: MutNullableDom<WorkerNavigator>,
+    fonts: MutNullableDom<FontFaceSet>,
     crypto: MutNullableDom<Crypto>,
     #[no_trace]
     /// <https://html.spec.whatwg.org/multipage/#the-workerglobalscope-common-interface:policy-container>
@@ -347,6 +352,15 @@ pub(crate) struct WorkerGlobalScope {
     origin: MutableOrigin,
 }
 
+impl js::v8_glue::promises::HostMicrotask for WorkerGlobalScope {
+    fn run(cx: &mut JSContext, id: u32) {
+        let global = GlobalScope::from_current_realm(&CurrentRealm::assert(&mut *cx));
+        if let Some(worker) = global.downcast::<WorkerGlobalScope>() {
+            worker.microtask_queue.run_worker_callback(cx, id, &global);
+        }
+    }
+}
+
 impl WorkerGlobalScope {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_inherited(
@@ -370,6 +384,8 @@ impl WorkerGlobalScope {
             None => None,
         };
 
+        let font_context =
+            font_context.map(|parent| Arc::new(parent.for_worker(init.resource_threads.clone())));
         Self {
             globalscope: GlobalScope::new_inherited(
                 init.to_devtools_sender,
@@ -397,6 +413,7 @@ impl WorkerGlobalScope {
             runtime: DomRefCell::new(Some(runtime)),
             location: Default::default(),
             navigator: Default::default(),
+            fonts: Default::default(),
             crypto: Default::default(),
             policy_container: Default::default(),
             devtools_receiver,
@@ -426,8 +443,49 @@ impl WorkerGlobalScope {
             .get_or_init(|| OneshotTimers::new(self.upcast()))
     }
 
-    pub(crate) fn enqueue_microtask(&self, cx: &mut JSContext, job: Microtask) {
-        self.microtask_queue.enqueue(job, cx.into());
+    /// Register once, before running worker script, and unregister before clearing its runtime.
+    #[must_use]
+    pub(crate) fn register_v8_tasks(sender: ScriptEventLoopSender) -> impl Drop {
+        // A dedicated worker's sender contains a Trusted<Worker>, which is Send but not Sync.
+        let sender = Mutex::new(sender);
+        js::foreground::register(move |task| {
+            let sender = sender.lock().unwrap().clone();
+            let _ = sender.send(Self::v8_message(task));
+        })
+    }
+
+    fn v8_message(task: js::foreground::Task) -> CommonScriptMsg {
+        let run = task!(v8_worker_foreground: move || {
+            let delay = task.deadline.saturating_duration_since(Instant::now());
+            if delay.is_zero() {
+                task.run();
+                return;
+            }
+
+            // The outer worker loop entered this realm. Its scheduler holds a mutable
+            // borrow during dispatch, so requeue the task instead of running V8 there.
+            let global = GlobalScope::current().expect("worker task runs in its realm");
+            let sender = global.event_loop_sender().expect("worker task has a sender");
+            let pending = Cell::new(Some(task));
+            let _ = global.schedule_timer(TimerEventRequest {
+                duration: delay,
+                callback: Box::new(move || {
+                    if let Some(task) = pending.take() {
+                        let _ = sender.send(Self::v8_message(task));
+                    }
+                }),
+            });
+        });
+        CommonScriptMsg::Task(
+            ScriptThreadEventCategory::ScriptEvent,
+            Box::new(run),
+            None,
+            TaskSourceName::DOMManipulation,
+        )
+    }
+
+    pub(crate) fn enqueue_microtask(&self, job: Microtask) {
+        self.microtask_queue.enqueue(job);
     }
 
     /// Perform a microtask checkpoint.
@@ -449,6 +507,7 @@ impl WorkerGlobalScope {
 
     /// Clear various items when the worker event-loop shuts-down.
     pub(crate) fn clear_js_runtime(&self) {
+        self.upcast::<GlobalScope>().clean_up_all_file_resources();
         self.upcast::<GlobalScope>()
             .remove_web_messaging_and_dedicated_workers_infra();
 
@@ -601,7 +660,6 @@ impl WorkerGlobalScope {
     }
 
     /// onComplete algorithm defined inside <https://html.spec.whatwg.org/multipage/#run-a-worker>
-    #[expect(unsafe_code)]
     pub(crate) fn on_complete(&self, cx: &mut JSContext, script: Option<Script>) {
         // Step 1. If script is null or if script's error to rethrow is non-null, then:
         let script = match script {
@@ -626,11 +684,6 @@ impl WorkerGlobalScope {
             },
         };
 
-        unsafe {
-            // Handle interrupt requests
-            js::rust::wrappers2::JS_AddInterruptCallback(cx, Some(interrupt_callback));
-        }
-
         if self.is_closing() {
             return;
         }
@@ -639,6 +692,15 @@ impl WorkerGlobalScope {
             let mut realm = enter_auto_realm(cx, self);
             let cx = &mut realm.current_realm();
             define_all_exposed_interfaces(cx, self.upcast());
+            self.runtime
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .thread_safe_js_context()
+                .enable_worker_termination();
+            if self.is_closing() {
+                return;
+            }
             // Step 9. Set inside settings's execution ready flag.
             self.execution_ready.store(true, Ordering::Relaxed);
             match script {
@@ -692,6 +754,15 @@ impl WorkerGlobalScope {
 }
 
 impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
+    /// <https://drafts.csswg.org/css-font-loading/#font-face-source>
+    fn Fonts(&self, cx: &mut JSContext) -> DomRoot<FontFaceSet> {
+        self.fonts.or_init(|| {
+            let fonts = FontFaceSet::new(cx, self.upcast(), None);
+            fonts.fulfill_ready_promise_if_needed(cx);
+            fonts
+        })
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-workerglobalscope-self>
     fn Self_(&self) -> DomRoot<WorkerGlobalScope> {
         DomRoot::from_ref(self)
@@ -947,14 +1018,11 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-queuemicrotask>
-    fn QueueMicrotask(&self, cx: &mut JSContext, callback: Rc<VoidFunction>) {
-        self.enqueue_microtask(
-            cx,
-            Microtask::User(UserMicrotask {
-                callback,
-                pipeline: self.pipeline_id(),
-            }),
-        );
+    fn QueueMicrotask(&self, _cx: &mut JSContext, callback: Rc<VoidFunction>) {
+        self.microtask_queue.enqueue_v8::<Self>(Microtask::User(UserMicrotask {
+            callback,
+            pipeline: self.pipeline_id(),
+        }));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-createimagebitmap>
@@ -1025,6 +1093,10 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
     /// <https://w3c.github.io/webappsec-secure-contexts/#dom-windoworworkerglobalscope-issecurecontext>
     fn IsSecureContext(&self) -> bool {
         self.upcast::<GlobalScope>().is_secure_context()
+    }
+
+    fn CrossOriginIsolated(&self) -> bool {
+        js::CROSS_ORIGIN_ISOLATED
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-structuredclone>
@@ -1131,23 +1203,6 @@ impl WorkerGlobalScope {
             _ => debug!("got an unusable devtools control message inside the worker!"),
         }
     }
-}
-
-#[expect(unsafe_code)]
-unsafe extern "C" fn interrupt_callback(cx: *mut RawJSContext) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(std::ptr::NonNull::new(cx).unwrap()) };
-    let realm = CurrentRealm::assert(&mut cx);
-
-    let global = GlobalScope::from_current_realm(&realm);
-
-    // If we are running the debugger script, just exit immediately.
-    let Some(worker) = global.downcast::<WorkerGlobalScope>() else {
-        return false;
-    };
-
-    // A false response causes the script to terminate.
-    !worker.is_closing()
 }
 
 struct WorkerCspProcessor {

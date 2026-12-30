@@ -11,7 +11,7 @@ use embedder_traits::ViewportDetails;
 use euclid::{Point2D, Rect, SideOffsets2D, Size2D};
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::display_list::{
-    AxesScrollSensitivity, PaintDisplayListInfo, ReferenceFrameNodeInfo, ScrollableNodeInfo,
+    AxesScrollSensitivity, OverflowDirection, PaintDisplayListInfo, ReferenceFrameNodeInfo, ScrollableNodeInfo,
     SpatialTreeNodeInfo, StickyNodeInfo,
 };
 use servo_base::id::ScrollTreeNodeId;
@@ -23,6 +23,7 @@ use style::color::AbsoluteColor;
 use style::computed_values::overflow_x::T as ComputedOverflow;
 use style::computed_values::position::T as ComputedPosition;
 use style::computed_values::text_decoration_style::T as TextDecorationStyle;
+use style::servo::selector_parser::PseudoElement;
 use style::values::computed::angle::Angle;
 use style::values::computed::{ClipRectOrAuto, Length, TextDecorationLine};
 use style::values::generics::box_::{OverflowClipMarginBox, Perspective};
@@ -48,22 +49,29 @@ use crate::geom::{
 };
 use crate::style_ext::{ComputedValuesExt, TransformExt};
 
+#[derive(Clone, Copy)]
+struct StickyScrollport {
+    content_size: LayoutSize,
+    padding: PhysicalSides<Au>,
+}
+
 #[derive(Clone)]
 pub(crate) struct ContainingBlock {
     /// The SpatialId of the spatial node that contains the children
     /// of this containing block.
     scroll_node_id: ScrollTreeNodeId,
 
-    /// The size of the parent scroll frame of this containing block, used for resolving
-    /// sticky margins. If this is None, then this is a direct descendant of a reference
-    /// frame and sticky positioning isn't taken into account.
-    scroll_frame_size: Option<LayoutSize>,
+    sticky_scrollport: Option<StickyScrollport>,
 
     /// The [`ClipId`] to use for the children of this containing block.
     clip_id: ClipId,
 
     /// The physical rect of this containing block.
     rect: PhysicalRect<Au>,
+
+    /// Line boxes and anonymous block wrappers move the fragment origin without
+    /// establishing a new containing block for sticky positioning.
+    sticky_constraint_rect: PhysicalRect<Au>,
 
     /// Normally containing block offsets and display list items are positioned relative
     /// to their parent reference frame, but cumulative containing block boundaries on
@@ -74,26 +82,20 @@ pub(crate) struct ContainingBlock {
 }
 
 impl ContainingBlock {
-    pub(crate) fn new(
+    fn new(
         rect: PhysicalRect<Au>,
         scroll_node_id: ScrollTreeNodeId,
-        scroll_frame_size: Option<LayoutSize>,
+        sticky_scrollport: Option<StickyScrollport>,
         clip_id: ClipId,
         accumulated_reference_frame_offset: PhysicalVec<Au>,
     ) -> Self {
         ContainingBlock {
             scroll_node_id,
-            scroll_frame_size,
+            sticky_scrollport,
             clip_id,
             rect,
+            sticky_constraint_rect: rect,
             accumulated_reference_frame_offset,
-        }
-    }
-
-    pub(crate) fn new_replacing_rect(&self, rect: &PhysicalRect<Au>) -> Self {
-        ContainingBlock {
-            rect: *rect,
-            ..*self
         }
     }
 }
@@ -149,7 +151,10 @@ impl StackingContextTree {
         let cb_for_non_fixed_descendants = ContainingBlock::new(
             fragment_tree.initial_containing_block,
             root_scroll_node_id,
-            Some(viewport_size),
+            Some(StickyScrollport {
+                content_size: viewport_size,
+                padding: PhysicalSides::zero(),
+            }),
             ClipId::INVALID,
             PhysicalVec::zero(),
         );
@@ -235,6 +240,7 @@ impl StackingContextTree {
         content_rect: LayoutRect,
         clip_rect: LayoutRect,
         scroll_sensitivity: AxesScrollSensitivity,
+        overflow_direction: OverflowDirection,
     ) -> ScrollTreeNodeId {
         self.paint_info.scroll_tree.add_scroll_tree_node(
             Some(parent_scroll_node_id),
@@ -243,6 +249,7 @@ impl StackingContextTree {
                 content_rect,
                 clip_rect,
                 scroll_sensitivity,
+                overflow_direction,
                 offset: LayoutVector2D::zero(),
                 offset_changed: Cell::new(false),
             }),
@@ -529,14 +536,10 @@ struct ReferenceFrameData {
     transform: LayoutTransform,
     kind: wr::ReferenceFrameKind,
 }
-struct ScrollFrameData {
-    scroll_tree_node_id: ScrollTreeNodeId,
-    scroll_frame_rect: LayoutRect,
-}
 
 struct OverflowFrameData {
     clip_id: ClipId,
-    scroll_frame_data: Option<ScrollFrameData>,
+    scroll_tree_node_id: Option<ScrollTreeNodeId>,
 }
 
 impl BoxFragment {
@@ -634,13 +637,16 @@ impl BoxFragment {
         // properties will be replaced before recursing into children.
         assert!(style.establishes_containing_block_for_all_descendants(self.base.flags));
         let reference_frame_offset = reference_frame_data.origin.to_vector();
-        let adjusted_containing_block = ContainingBlock::new(
+        let mut adjusted_containing_block = ContainingBlock::new(
             containing_block.rect.translate(-reference_frame_offset),
             new_spatial_id,
             None,
             containing_block.clip_id,
             containing_block.accumulated_reference_frame_offset + reference_frame_offset,
         );
+        adjusted_containing_block.sticky_constraint_rect = containing_block
+            .sticky_constraint_rect
+            .translate(-reference_frame_offset);
         let new_containing_block_info =
             containing_block_info.new_for_non_absolute_descendants(&adjusted_containing_block);
 
@@ -676,15 +682,8 @@ impl BoxFragment {
             return;
         };
 
-        let new_scroll_frame_size = containing_block_info
-            .for_non_absolute_descendants
-            .scroll_frame_size;
-        let spatial_id = self.build_sticky_frame_if_necessary(
-            stacking_context_tree,
-            containing_block.scroll_node_id,
-            &containing_block.rect,
-            &new_scroll_frame_size,
-        );
+        let spatial_id =
+            self.build_sticky_frame_if_necessary(stacking_context_tree, containing_block);
 
         let clip_id = with_style.build_clip_frame_if_necessary(
             stacking_context_tree,
@@ -777,9 +776,9 @@ impl BoxFragmentWithStyle<'_> {
 
         // We want to build the scroll frame after the background and border, because
         // they shouldn't scroll with the rest of the box content.
-        let mut new_scroll_frame_size = containing_block_info
+        let mut sticky_scrollport = containing_block_info
             .for_non_absolute_descendants
-            .scroll_frame_size;
+            .sticky_scrollport;
         let mut new_clip_id = containing_block.clip_id;
         if let Some(overflow_frame_data) = self.build_overflow_frame_if_necessary(
             stacking_context_tree,
@@ -790,9 +789,12 @@ impl BoxFragmentWithStyle<'_> {
             new_clip_id = overflow_frame_data.clip_id;
             self.set_generated_clip_id(new_clip_id);
 
-            if let Some(scroll_frame_data) = overflow_frame_data.scroll_frame_data {
-                new_scroll_node_id = scroll_frame_data.scroll_tree_node_id;
-                new_scroll_frame_size = Some(scroll_frame_data.scroll_frame_rect.size());
+            if let Some(id) = overflow_frame_data.scroll_tree_node_id {
+                new_scroll_node_id = id;
+                sticky_scrollport = Some(StickyScrollport {
+                    content_size: self.content_rect().size.to_webrender(),
+                    padding: self.padding,
+                });
                 self.set_generated_scroll_tree_node_id(new_scroll_node_id);
             }
         }
@@ -807,17 +809,27 @@ impl BoxFragmentWithStyle<'_> {
         let for_absolute_descendants = ContainingBlock::new(
             padding_rect,
             new_scroll_node_id,
-            new_scroll_frame_size,
+            sticky_scrollport,
             new_clip_id,
             containing_block.accumulated_reference_frame_offset,
         );
-        let for_non_absolute_descendants = ContainingBlock::new(
+        let mut for_non_absolute_descendants = ContainingBlock::new(
             content_rect,
             new_scroll_node_id,
-            new_scroll_frame_size,
+            sticky_scrollport,
             new_clip_id,
             containing_block.accumulated_reference_frame_offset,
         );
+        if new_scroll_node_id != containing_block.scroll_node_id {
+            // Sticky children can travel through the entire scrollable content box.
+            for_non_absolute_descendants.sticky_constraint_rect = self
+                .scrollable_overflow()
+                .inner_rect(self.padding)
+                .translate(containing_block.rect.origin.to_vector());
+        } else if matches!(style.pseudo(), Some(PseudoElement::ServoAnonymousBox)) {
+            for_non_absolute_descendants.sticky_constraint_rect =
+                containing_block.sticky_constraint_rect;
+        }
 
         // Create a new `ContainingBlockInfo` for descendants depending on
         // whether or not this fragment establishes a containing block for
@@ -980,7 +992,7 @@ impl BoxFragmentWithStyle<'_> {
 
             return Some(OverflowFrameData {
                 clip_id,
-                scroll_frame_data: None,
+                scroll_tree_node_id: None,
             });
         }
 
@@ -1013,14 +1025,12 @@ impl BoxFragmentWithStyle<'_> {
             self.scrollable_overflow().to_webrender(),
             scroll_frame_rect,
             sensitivity,
+            style.overflow_direction(),
         );
 
         Some(OverflowFrameData {
             clip_id,
-            scroll_frame_data: Some(ScrollFrameData {
-                scroll_tree_node_id,
-                scroll_frame_rect,
-            }),
+            scroll_tree_node_id: Some(scroll_tree_node_id),
         })
     }
 }
@@ -1029,17 +1039,16 @@ impl BoxFragment {
     fn build_sticky_frame_if_necessary(
         &self,
         stacking_context_tree: &mut StackingContextTree,
-        parent_scroll_node_id: ScrollTreeNodeId,
-        containing_block_rect: &PhysicalRect<Au>,
-        scroll_frame_size: &Option<LayoutSize>,
+        containing_block: &ContainingBlock,
     ) -> Option<ScrollTreeNodeId> {
         let style = self.style();
         if style.get_box().position != ComputedPosition::Sticky {
             return None;
         }
 
-        let scroll_frame_size_for_resolve = match scroll_frame_size {
-            Some(size) => size,
+        let scrollport = containing_block.sticky_scrollport.as_ref();
+        let scroll_frame_size_for_resolve = match scrollport {
+            Some(port) => &port.content_size,
             None => {
                 // This is a direct descendant of a reference frame.
                 &stacking_context_tree
@@ -1049,9 +1058,8 @@ impl BoxFragment {
             },
         };
 
-        // Percentages sticky positions offsets are resovled against the size of the
-        // nearest scroll frame instead of the containing block like for other types
-        // of positioning.
+        // Sticky percentages use the scroll container's content size, even though
+        // the scroll frame itself clips to the padding box.
         let scroll_frame_height = Au::from_f32_px(scroll_frame_size_for_resolve.height);
         let scroll_frame_width = Au::from_f32_px(scroll_frame_size_for_resolve.width);
         let offsets = style.physical_box_offsets();
@@ -1063,9 +1071,7 @@ impl BoxFragment {
         );
         self.set_resolved_sticky_insets(offsets);
 
-        if scroll_frame_size.is_none() {
-            return None;
-        }
+        let padding = scrollport?.padding;
 
         if offsets.top.is_auto() &&
             offsets.right.is_auto() &&
@@ -1093,17 +1099,18 @@ impl BoxFragment {
         //
         // We implement this by enforcing a minimum negative offset and a maximum positive offset.
         // The logic below is a simplified (but equivalent) version of the description above.
-        let border_rect = self.border_rect();
+        let border_rect = self
+            .border_rect()
+            .translate(containing_block.rect.origin.to_vector());
         let computed_margin = style.physical_margin();
 
-        // Signed distance between each side of the border box to the corresponding side of the
-        // containing block. Note that |border_rect| is already in the coordinate system of the
-        // containing block.
+        // Measure both boxes in the current reference frame, not relative to the line box.
+        let cb = containing_block.sticky_constraint_rect;
         let distance_from_border_box_to_cb = PhysicalSides::new(
-            border_rect.min_y(),
-            containing_block_rect.width() - border_rect.max_x(),
-            containing_block_rect.height() - border_rect.max_y(),
-            border_rect.min_x(),
+            border_rect.min_y() - cb.min_y(),
+            cb.max_x() - border_rect.max_x(),
+            cb.max_y() - border_rect.max_y(),
+            border_rect.min_x() - cb.min_x(),
         );
 
         // Shrinks the signed distance by the margin, producing a limit on how much we can shift
@@ -1145,22 +1152,17 @@ impl BoxFragment {
             ),
         );
 
-        let frame_rect = border_rect
-            .translate(containing_block_rect.origin.to_vector())
-            .to_webrender();
-
-        // These are the "margins" between the scrollport and |frame_rect|. They are not the same
-        // as CSS margins.
+        // WebRender measures from the padding edge, CSS from the content edge.
         let margins = SideOffsets2D::new(
-            offsets.top.non_auto().map(|v| v.to_f32_px()),
-            offsets.right.non_auto().map(|v| v.to_f32_px()),
-            offsets.bottom.non_auto().map(|v| v.to_f32_px()),
-            offsets.left.non_auto().map(|v| v.to_f32_px()),
+            offsets.top.non_auto().map(|v| (v + padding.top).to_f32_px()),
+            offsets.right.non_auto().map(|v| (v + padding.right).to_f32_px()),
+            offsets.bottom.non_auto().map(|v| (v + padding.bottom).to_f32_px()),
+            offsets.left.non_auto().map(|v| (v + padding.left).to_f32_px()),
         );
 
         let sticky_node_id = stacking_context_tree.define_sticky_frame(
-            parent_scroll_node_id,
-            frame_rect,
+            containing_block.scroll_node_id,
+            border_rect.to_webrender(),
             margins,
             vertical_offset_bounds,
             horizontal_offset_bounds,
@@ -1343,7 +1345,15 @@ impl PositioningFragment {
             .base
             .rect()
             .translate(containing_block.rect.origin.to_vector());
-        let new_containing_block = containing_block.new_replacing_rect(&rect);
+        let new_containing_block = ContainingBlock {
+            rect,
+            sticky_constraint_rect: if self.is_line_box() {
+                containing_block.sticky_constraint_rect
+            } else {
+                rect
+            },
+            ..*containing_block
+        };
         let new_containing_block_info =
             containing_block_info.new_for_non_absolute_descendants(&new_containing_block);
 

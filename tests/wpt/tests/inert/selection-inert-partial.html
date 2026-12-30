@@ -1,0 +1,28 @@
+<!doctype html><meta charset=utf-8>
+<title>Selection stringification across inert text</title>
+<link rel=help href=https://html.spec.whatwg.org/multipage/interaction.html#inert>
+<script src=/resources/testharness.js></script><script src=/resources/testharnessreport.js></script>
+<div id=host><span>A🚀B</span><span inert>hide</span><span>中éZ</span></div>
+<script>
+const hostNode=document.getElementById('host'), [a,b,c]=Array.from(hostNode.children,n=>n.firstChild);
+function check(t,start,i,end,j,raw,visible){
+  const r=new Range(), s=getSelection();s.removeAllRanges();t.add_cleanup(()=>s.removeAllRanges());
+  r.setStart(start,i); r.setEnd(end,j); s.addRange(r);
+  assert_equals(r.toString(),raw,'Range');assert_equals(s.toString(),visible,'Selection');
+  assert_equals(s.getRangeAt(0),r,'same range');assert_equals(r.toString(),raw,'unchanged');
+}
+test(t=>check(t,a,1,a,3,'🚀','🚀'),'partial UTF-16 pair in active text');
+test(t=>check(t,b,1,b,3,'id',''),'partial inert text');
+test(t=>check(t,a,1,b,2,'🚀Bhi','🚀B'),'inert end');
+test(t=>check(t,b,2,c,2,'de中é','中é'),'inert start');
+test(t=>check(t,a,3,c,1,'Bhide中','B中'),'inert interior');
+test(t=>check(t,hostNode,1,hostNode,3,'hide中éZ','中éZ'),'partial child interval');
+test(t=>check(t,hostNode,0,hostNode,3,'A🚀Bhide中éZ','A🚀B中éZ'),'whole container');
+test(t=>check(t,b,2,b,2,'',''),'collapsed inert caret');
+test(t=>{
+  const n=document.createElement('div');document.body.append(n);t.add_cleanup(()=>n.remove());
+  n.innerHTML='first  <span inert>secret</span>  last<script type=text/plain>skip<\/script>';
+  check(t,n,0,n,n.childNodes.length,'first  secret  lastskip','first  last');
+  assert_equals(n.innerText,'first secret last','innerText still includes inert content');
+},'rendered spaces and script exclusion without changing innerText');
+</script>

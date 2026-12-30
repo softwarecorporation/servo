@@ -1,0 +1,80 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>normalize() keeps exact independent old values for each append</title>
+<link rel="help" href="https://dom.spec.whatwg.org/#dom-node-normalize">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+test(() => {
+  const root = document.createDocumentFragment();
+  const parts = ['é界', 'a', '', 'b', 'c', '\0', '😀', '\ud83d', '\ude00', '\ud800', 'Z'];
+  const nodes = parts.map(part => root.appendChild(new Text(part)));
+  const head = nodes[0];
+  const range = document.createRange();
+  range.setStart(root, 1);
+  range.setEnd(nodes[8], 1);
+  const all = new MutationObserver(() => {});
+  const direct = new MutationObserver(() => {});
+  const filtered = new MutationObserver(() => {});
+  all.observe(root, {subtree: true, characterDataOldValue: true, childList: true});
+  all.observe(head, {characterData: true});
+  direct.observe(head, {characterDataOldValue: true});
+  filtered.observe(root, {subtree: true, characterData: true});
+  root.normalize();
+  assert_equals(root.firstChild, head);
+  assert_equals(head.data, parts.join(''));
+  assert_equals(range.startContainer, head);
+  assert_equals(range.startOffset, 2);
+  assert_equals(range.endContainer, head);
+  assert_equals(range.endOffset, parts.slice(0, 9).join('').length);
+  const ordered = all.takeRecords();
+  const saved = direct.takeRecords();
+  const masked = filtered.takeRecords();
+  head.data = 'other';
+  root.append('X', 'Y', 'Z');
+  root.normalize();
+  head.remove();
+  head.data = 'gone';
+  assert_array_equals(direct.takeRecords().map(r => r.oldValue),
+                      [parts.join(''), 'other', 'otherX', 'otherXY', 'otherXYZ']);
+  let j = 0, k = 0;
+  for (let i = 1; i < parts.length; ++i) {
+    if (parts[i]) {
+      const prefix = parts.slice(0, i).join('');
+      assert_equals(ordered[j].type, 'characterData');
+      assert_equals(ordered[j].target, head);
+      assert_equals(ordered[j++].oldValue, prefix);
+      assert_equals(saved[k].oldValue, prefix);
+      assert_equals(masked[k++].oldValue, null);
+    }
+    assert_equals(ordered[j].type, 'childList');
+    assert_equals(ordered[j].target, root);
+    assert_array_equals(ordered[j++].removedNodes, [nodes[i]]);
+  }
+  assert_equals(j, ordered.length);
+  assert_equals(k, saved.length);
+  assert_equals(k, masked.length);
+  assert_equals(saved[1].oldValue, 'é界a');
+}, 'Overlapping registrations, empty siblings, split and lone surrogates survive edits and removal');
+
+promise_test(async () => {
+  const root = document.createDocumentFragment();
+  root.append('start', 'A', 'B', 'C');
+  const head = root.firstChild;
+  const delivered = await new Promise(resolve => {
+    const observer = new MutationObserver(records => {
+      head.data = 'reset';
+      root.append('1', '2', '3');
+      root.normalize();
+      const nested = observer.takeRecords();
+      observer.disconnect();
+      head.remove();
+      resolve([records, nested]);
+    });
+    observer.observe(head, {characterDataOldValue: true});
+    root.normalize();
+  });
+  assert_array_equals(delivered[1].map(r => r.oldValue), ['startABC', 'reset', 'reset1', 'reset12']);
+  assert_array_equals(delivered[0].map(r => r.oldValue), ['start', 'startA', 'startAB']);
+}, 'Normalizing again during observer delivery leaves earlier records intact');
+</script>

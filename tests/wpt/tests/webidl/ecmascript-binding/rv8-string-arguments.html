@@ -1,0 +1,164 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebIDL string conversion during nested calls and iteration</title>
+<link rel="help" href="https://webidl.spec.whatwg.org/#es-USVString">
+<link rel="help" href="https://webidl.spec.whatwg.org/#es-sequence">
+<link rel="help" href="https://webidl.spec.whatwg.org/#es-ByteString">
+<link rel="help" href="https://webidl.spec.whatwg.org/#es-enumeration">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+test(() => {
+  const url = new URL('https://example.org/');
+  url.hash = '\ud800🚀\udfff';
+  assert_equals(url.hash, '#%EF%BF%BD%F0%9F%9A%80%EF%BF%BD');
+  const params = url.searchParams;
+  params.set({toString() {
+    params.set('inner', 'ÿ\0\ud800');
+    return 'outer';
+  }}, '\udfff🚀');
+  assert_equals(params.get('inner'), 'ÿ\0\ufffd');
+  assert_equals(params.get('outer'), '\ufffd🚀');
+}, 'USVString conversion preserves the outer argument across a nested setter');
+
+test(() => {
+  const params = new URLSearchParams([['k', 'keep'], ['k', '\ufffd🚀']]);
+  const key = {toString() {
+    assert_true(params.has('k', 'keep'));
+    return 'k';
+  }};
+  assert_true(params.has(key, '\ud800🚀'));
+  assert_false(params.has(key, 'missing'));
+  const error = new Error('stop');
+  assert_throws_exactly(error, () => params.delete({toString() { throw error; }}, 'keep'));
+  params.delete(key, '\udfff🚀');
+  assert_array_equals(params.getAll('k'), ['keep']);
+  assert_true(params.has('k', undefined));
+}, 'Nested name conversion preserves optional USVString values and exceptions');
+
+test(() => {
+  const log = [];
+  function* pair() {
+    yield {toString() { log.push('convert'); return '\ud800'; }};
+    log.push('resume');
+    yield '\udc00\ud800🚀';
+  }
+  const params = new URLSearchParams([pair(), ['\ufffd', 'ÿ\0']]);
+  assert_array_equals(log, ['convert', 'resume']);
+  assert_array_equals(params.getAll('\ufffd'), ['\ufffd\ufffd🚀', 'ÿ\0']);
+}, 'Nested USVString sequences convert each item before advancing the iterator');
+
+test(() => {
+  const params = new URLSearchParams('k=first&k=&k=last');
+  const data = new FormData();
+  const file = new File(['bytes'], 'a.txt');
+  const text = 'λ\0🚀'.repeat(1025);
+  data.append('k', text);
+  data.append('k', file);
+  data.append('k', '\ud800');
+  data.append('k', file);
+  let inner;
+  const outer = data.getAll({toString() {
+    inner = params.getAll('k');
+    return 'k';
+  }});
+  const second = data.getAll('k');
+  assert_equals(Object.getPrototypeOf(outer), Array.prototype);
+  assert_array_equals(outer, [text, file, '\ufffd', file]);
+  outer.pop();
+  params.delete('k');
+  data.delete('k');
+  assert_array_equals(data.getAll('k'), []);
+  assert_array_equals(inner, ['first', '', 'last']);
+  assert_array_equals(second, [text, file, '\ufffd', file]);
+}, 'Nested getAll returns independent snapshots and keeps shared File identities');
+
+test(() => {
+  const headers = new Headers();
+  const marker = {};
+  assert_throws_exactly(marker, () => headers.set({toString() { throw marker; }}, '\u0100'));
+  headers.set({toString() {
+    headers.set('inner', 'ñ');
+    return 'outer';
+  }}, ('Ā' + 'ÿ'.repeat(80)).slice(1));
+  assert_equals(headers.get('inner'), 'ñ');
+  for (const invalid of ['\u0100', '\ud800', '\udfff', '🚀']) {
+    assert_throws_js(TypeError, () => headers.set('outer', invalid));
+    assert_equals(headers.get('outer'), 'ÿ'.repeat(80));
+  }
+}, 'ByteString conversion rejects wide values in argument order and preserves Latin-1');
+
+test(() => {
+  const element = document.createElement('div');
+  const nested = document.createElement('div');
+  const order = [];
+  const token = name => ({toString() {
+    order.push(name);
+    nested.classList.add('nested', name);
+    return name;
+  }});
+  element.classList.add('keep', 'a', 'b', 'c', 'é', '\ud800', '\ufffd', 'last');
+  assert_equals(element.className, 'keep a b c é \ud800 \ufffd last');
+  element.classList.remove('absent', token('a'), 'b', token('c'),
+                           ...Array(260).fill('absent'), 'é', '\ud800', 'last');
+  assert_array_equals(order, ['a', 'c']);
+  assert_equals(nested.className, 'nested a c');
+  assert_equals(element.className, 'keep \ufffd');
+}, 'Variadic strings survive nested calls, large argument lists and lone surrogates');
+
+test(() => {
+  const element = document.createElement('div');
+  element.className = 'keep first last';
+  const error = new Error('stop');
+  const throwing = {toString() {
+    element.classList.add('nested', 'change');
+    throw error;
+  }};
+  let called = false;
+  const later = {toString() { called = true; return 'last'; }};
+  assert_throws_exactly(error, () => element.classList.remove('first', throwing, 'last', later));
+  assert_false(called);
+  assert_equals(element.className, 'keep first last nested change');
+  element.classList.remove('first', 'last');
+  assert_equals(element.className, 'keep nested change');
+}, 'A throwing conversion stops remove without undoing nested mutations or converting later arguments');
+
+test(() => {
+  const field = document.createElement('textarea');
+  field.value = 'abcdef';
+  const nested = document.createElement('input');
+  nested.value = '1234';
+  const start = {valueOf() {
+    nested.setRangeText('XY', 0, 3, 'end');
+    return 1;
+  }};
+  field.setRangeText('Q', start, 4, 'select');
+  assert_equals(nested.value, 'XY4');
+  assert_equals(nested.selectionStart, 2);
+  assert_equals(field.value, 'aQef');
+  assert_equals(field.selectionStart, 1);
+  assert_equals(field.selectionEnd, 2);
+
+  const error = new Error('stop');
+  const throwing = {valueOf() { throw error; }};
+  assert_throws_exactly(error, () => field.setRangeText('Z', throwing, 1, 'bad'));
+  assert_throws_js(TypeError, () => field.setRangeText('Z', 0, 1, 'bad'));
+  assert_equals(field.value, 'aQef');
+}, 'A trailing optional enum survives nested calls and is validated after earlier arguments');
+
+test(() => {
+  const field = document.createElement('textarea');
+  field.value = 'abcdef';
+  const style = field.style;
+  const start = {valueOf() {
+    style.setProperty('color', 'green', 'important');
+    return 1;
+  }};
+  field.setSelectionRange(start, 4, 'backward');
+  assert_equals(field.selectionDirection, 'backward');
+  assert_equals(style.getPropertyPriority('color'), 'important');
+  style.setProperty('color', 'blue', undefined);
+  assert_equals(style.getPropertyPriority('color'), '');
+  assert_equals(style.color, 'blue');
+}, 'Nested calls preserve optional DOMString arguments and undefined still selects the default');
+</script>

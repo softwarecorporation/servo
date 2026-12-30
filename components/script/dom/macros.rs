@@ -4,6 +4,14 @@
 
 #[macro_export]
 macro_rules! make_getter(
+    ( $attr:ident, $htmlname:tt, USVString ) => (
+        fn $attr(&self) -> USVString {
+            use $crate::dom::bindings::inheritance::Castable;
+            use $crate::dom::element::Element;
+            let element = self.upcast::<Element>();
+            USVString(element.get_attribute_string_value(&html5ever::local_name!($htmlname)).unwrap_or_default())
+        }
+    );
     ( $attr:ident, $htmlname:tt ) => (
         fn $attr(&self) -> DOMString {
             use $crate::dom::bindings::inheritance::Castable;
@@ -345,14 +353,15 @@ macro_rules! make_clamped_uint_setter(
             use $crate::dom::bindings::inheritance::Castable;
             use $crate::dom::element::Element;
             use $crate::dom::values::UNSIGNED_LONG_MAX;
-            let value = if value > UNSIGNED_LONG_MAX {
-                $default
+            let value = if value > UNSIGNED_LONG_MAX { $default } else { value };
+            let clamped = value.clamp($min, $max);
+            let attr = if value == clamped {
+                value.into()
             } else {
-                value.clamp($min, $max)
+                style::attr::AttrValue::UInt(value.to_string().into(), clamped)
             };
-
             let element = self.upcast::<Element>();
-            element.set_attribute(cx, &html5ever::local_name!($htmlname), value.into())
+            element.set_attribute(cx, &html5ever::local_name!($htmlname), attr)
         }
     );
 );
@@ -740,10 +749,10 @@ macro_rules! global_event_handlers(
         event_handler!(transitionrun, GetOntransitionrun, SetOntransitionrun);
         event_handler!(volumechange, GetOnvolumechange, SetOnvolumechange);
         event_handler!(waiting, GetOnwaiting, SetOnwaiting);
-        event_handler!(webkitanimationend, GetOnwebkitanimationend, SetOnwebkitanimationend);
-        event_handler!(webkitanimationiteration, GetOnwebkitanimationiteration, SetOnwebkitanimationiteration);
-        event_handler!(webkitanimationstart, GetOnwebkitanimationstart, SetOnwebkitanimationstart);
-        event_handler!(webkittransitionend, GetOnwebkittransitionend, SetOnwebkittransitionend);
+        event_handler!(webkitAnimationEnd, GetOnwebkitanimationend, SetOnwebkitanimationend);
+        event_handler!(webkitAnimationIteration, GetOnwebkitanimationiteration, SetOnwebkitanimationiteration);
+        event_handler!(webkitAnimationStart, GetOnwebkitanimationstart, SetOnwebkitanimationstart);
+        event_handler!(webkitTransitionEnd, GetOnwebkittransitionend, SetOnwebkittransitionend);
         event_handler!(wheel, GetOnwheel, SetOnwheel);
     )
 );

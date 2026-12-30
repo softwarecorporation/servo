@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>cellIndex follows direct cells in live row order</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/tables.html#dom-tdth-cellindex">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+test(() => {
+  const x = document.createElement('tr'), y = document.createElement('tr');
+  const a = x.appendChild(document.createElement('th'));
+  a.colSpan = 3;
+  const gap = x.appendChild(document.createElement('div'));
+  const nested = gap.appendChild(document.createElement('td'));
+  const b = x.insertCell(), c = x.insertCell(), d = y.insertCell();
+  x.insertBefore(document.createComment('gap'), c);
+  x.insertBefore(document.createTextNode(' '), b);
+  const cells = x.cells;
+  assert_equals(nested.cellIndex, -1);
+  assert_equals(cells.item(2), c);
+  assert_equals(b.cellIndex, 1);
+  assert_equals(c.cellIndex, 2);
+  x.insertBefore(c, b);
+  assert_equals(c.cellIndex, 1);
+  assert_equals(b.cellIndex, 2);
+  y.appendChild(c);
+  assert_equals(b.cellIndex, 1);
+  assert_equals(c.cellIndex, 1);
+  assert_equals(cells.item(1), b);
+  y.deleteCell(0);
+  assert_equals(d.cellIndex, -1);
+  assert_equals(c.cellIndex, 0);
+  x.insertBefore(c, a);
+  assert_equals(b.cellIndex, 2);
+  assert_equals(a.cellIndex, 1);
+  assert_equals(cells.item(0), c);
+}, 'Moving and deleting cells updates indexes across non-cell siblings and nested cells');
+</script>

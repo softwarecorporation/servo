@@ -4,24 +4,19 @@
 
 use std::borrow::Cow;
 use std::ffi::CStr;
-use std::ptr::NonNull;
 use std::rc::Rc;
 
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use js::context::JSContext;
-use js::jsapi::{ExceptionStackBehavior, Heap, JSScript, SetScriptPrivate};
-use js::jsval::{PrivateValue, UndefinedValue};
+use js::jsapi::ExceptionStackBehavior;
 use js::panic::maybe_resume_unwind;
 use js::rust::wrappers2::{
-    Compile1, JS_ClearPendingException, JS_ExecuteScript, JS_GetScriptPrivate,
-    JS_IsExceptionPending, JS_SetPendingException,
+    JS_ClearPendingException, JS_IsExceptionPending, JS_SetPendingException,
 };
-use js::rust::{
-    CompileOptionsWrapper, HandleValue, MutableHandleValue, transform_str_to_source_text,
-};
+use js::rust::{CompileOptionsWrapper, HandleValue};
+use js::v8_glue::BoundScript;
 use script_bindings::cformat;
 use script_bindings::settings_stack::run_a_script;
-use script_bindings::trace::RootedTraceableBox;
 use servo_url::ServoUrl;
 
 use crate::DomTypeHolder;
@@ -33,22 +28,23 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::window::Window;
 use crate::realms::enter_auto_realm;
 use crate::script_module::{
-    ModuleScript, ModuleSource, ModuleTree, RethrowError, ScriptFetchOptions,
+    ModuleSource, ModuleTree, RethrowError, ScriptFetchOptions,
 };
 use crate::unminify::unminify_js;
+
+#[derive(JSTraceable)]
+pub(crate) struct CompiledScript {
+    #[no_trace]
+    script: BoundScript,
+}
 
 /// <https://html.spec.whatwg.org/multipage/#classic-script>
 #[derive(JSTraceable, MallocSizeOf)]
 pub(crate) struct ClassicScript {
     /// On script parsing success this will be <https://html.spec.whatwg.org/multipage/#concept-script-record>
     /// On failure <https://html.spec.whatwg.org/multipage/#concept-script-error-to-rethrow>
-    #[ignore_malloc_size_of = "mozjs"]
-    pub record: Result<RootedTraceableBox<Heap<*mut JSScript>>, RethrowError>,
-    /// <https://html.spec.whatwg.org/multipage/#concept-script-script-fetch-options>
-    fetch_options: ScriptFetchOptions,
-    /// <https://html.spec.whatwg.org/multipage/#concept-script-base-url>
-    #[no_trace]
-    url: ServoUrl,
+    #[ignore_malloc_size_of = "V8 script record"]
+    pub record: Result<CompiledScript, RethrowError>,
     /// <https://html.spec.whatwg.org/multipage/#muted-errors>
     muted_errors: ErrorReporting,
 }
@@ -77,7 +73,6 @@ pub(crate) enum RethrowErrors {
 impl GlobalScope {
     /// <https://html.spec.whatwg.org/multipage/#creating-a-classic-script>
     #[expect(clippy::too_many_arguments)]
-    #[expect(unsafe_code)]
     pub(crate) fn create_a_classic_script(
         &self,
         cx: &mut JSContext,
@@ -85,7 +80,7 @@ impl GlobalScope {
         url: ServoUrl,
         fetch_options: ScriptFetchOptions,
         muted_errors: ErrorReporting,
-        introduction_type: Option<&'static CStr>,
+        _introduction_type: Option<&'static CStr>,
         line_number: u32,
         external: bool,
     ) -> ClassicScript {
@@ -97,7 +92,8 @@ impl GlobalScope {
         };
         unminify_js(&mut script_source);
 
-        // TODO Step 1. If mutedErrors is true, then set baseURL to about:blank.
+        // BoundScript uses about:blank as the import base for muted scripts,
+        // while retaining the original filename for diagnostics.
 
         // TODO Step 2. If scripting is disabled for settings, then set source to the empty string.
 
@@ -105,40 +101,19 @@ impl GlobalScope {
 
         // TODO Step 9. Record classic script creation time given script and sourceURLForWindowScripts.
 
-        let options = fill_compile_options(
-            cx,
+        let mut realm = enter_auto_realm(cx, self);
+        let cx = &mut *realm;
+        let record = BoundScript::compile_with_options(
+            &script_source.source.str(),
             url.as_str(),
-            introduction_type,
-            muted_errors,
-            true, // noScriptRval
             line_number,
-        );
-        let mut source = transform_str_to_source_text(&script_source.source.str());
-
-        // Step 10. Let result be ParseScript(source, settings's realm, script).
-        rooted!(&in(cx) let compiled_script = unsafe { Compile1(cx, options.ptr, &mut source) });
-
-        // Step 11. If result is a list of errors, then:
-        let record = if compiled_script.get().is_null() {
-            // Step 11.1. Set script's parse error and its error to rethrow to result[0].
-            // Step 11.2. Return script.
-            Err(RethrowError::from_pending_exception(cx))
-        } else {
-            Ok(RootedTraceableBox::from_box(Heap::boxed(
-                compiled_script.get(),
-            )))
-        };
-
-        // Step 3. Let script be a new classic script that this algorithm will subsequently initialize.
-        // Step 5. Set script's base URL to baseURL.
-        // Step 6. Set script's fetch options to options.
-        // Step 7. Set script's muted errors to mutedErrors.
-        // Step 12. Set script's record to result.
-        // Step 13. Return script.
+            matches!(muted_errors, ErrorReporting::Muted),
+            fetch_options.import_options().as_deref(),
+        )
+        .map(|script| CompiledScript { script })
+        .ok_or_else(|| RethrowError::from_pending_exception(cx));
         ClassicScript {
             record,
-            url,
-            fetch_options,
             muted_errors,
         }
     }
@@ -166,10 +141,14 @@ impl GlobalScope {
         // Step 4. Prepare to run script given settings.
         // Once dropped this will run "Step 9. Clean up after running script" steps
         run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
+            // Script::Run returns before step 8 reports a throw. Neither that return
+            // nor the nested error listeners should drain jobs before step 9.
+            let _defer = js::v8_glue::promises::defer_until_script_cleanup();
+
             // Step 5. Let evaluationStatus be null.
             let mut result = false;
 
-            match script.record {
+            match &script.record {
                 // Step 6. If script's error to rethrow is not null, then set evaluationStatus to ThrowCompletion(script's error to rethrow).
                 Err(error_to_rethrow) => unsafe {
                     JS_SetPendingException(
@@ -180,16 +159,7 @@ impl GlobalScope {
                 },
                 // Step 7. Otherwise, set evaluationStatus to ScriptEvaluation(script's record).
                 Ok(compiled_script) => {
-                    rooted!(&in(cx) let mut rval = UndefinedValue());
-                    let script_ptr = NonNull::new(compiled_script.get())
-                        .expect("Compiled script must not be null");
-                    result = evaluate_script(
-                        cx,
-                        script_ptr,
-                        script.url,
-                        script.fetch_options,
-                        rval.handle_mut(),
-                    );
+                    result = compiled_script.script.run().is_some();
                 },
             }
 
@@ -283,21 +253,12 @@ impl GlobalScope {
                 }
             }
 
-            // Step 7.1. Otherwise: Let record be script's record.
-            let record = module_tree.get_record().map(|record| record.handle());
-
-            if let Some(record) = record {
-                // Step 7.2. Set evaluationPromise to record.Evaluate().
-                rooted!(&in(cx) let mut rval = UndefinedValue());
-                let evaluated = module_tree.execute_module(cx, self, record, rval.handle_mut());
-
-                // Step 8. If preventErrorReporting is false, then upon rejection of evaluationPromise
-                // with reason, report an exception given by reason for script's settings object's
-                // global object.
-                if let Err(exception) = evaluated {
-                    module_tree.set_rethrow_error(exception);
-                    module_tree.report_error(cx, self);
-                }
+            if let Some(record) = &module_tree.record
+                && !record.evaluate()
+                && js::v8_glue::is_exception_pending()
+            {
+                module_tree.set_rethrow_error(RethrowError::from_pending_exception(cx));
+                module_tree.report_error(cx, self);
             }
         });
     }
@@ -354,42 +315,4 @@ pub(crate) fn fill_compile_options(
     options.set_no_script_rval(no_script_rval);
 
     options
-}
-
-/// <https://tc39.es/ecma262/#sec-runtime-semantics-scriptevaluation>
-#[expect(unsafe_code)]
-pub(crate) fn evaluate_script(
-    cx: &mut JSContext,
-    compiled_script: NonNull<JSScript>,
-    url: ServoUrl,
-    fetch_options: ScriptFetchOptions,
-    rval: MutableHandleValue,
-) -> bool {
-    rooted!(&in(cx) let record = compiled_script.as_ptr());
-    rooted!(&in(cx) let mut script_private = UndefinedValue());
-
-    unsafe { JS_GetScriptPrivate(*record, script_private.handle_mut()) };
-
-    // When `ScriptPrivate` for the compiled script is undefined,
-    // we need to set it so that it can be used in dynamic import context.
-    if script_private.is_undefined() {
-        debug!("Set script private for {}", url);
-        let module_script_data = Rc::new(ModuleScript::new(
-            url,
-            fetch_options,
-            // We can't initialize an module owner here because
-            // the executing context of script might be different
-            // from the dynamic import script's executing context.
-            None,
-        ));
-
-        unsafe {
-            SetScriptPrivate(
-                *record,
-                &PrivateValue(Rc::into_raw(module_script_data) as *const _),
-            );
-        }
-    }
-
-    unsafe { JS_ExecuteScript(cx, record.handle(), rval) }
 }

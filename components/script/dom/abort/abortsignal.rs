@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::Weak;
 use std::sync::{Arc, Mutex};
 
 use dom_struct::dom_struct;
@@ -20,14 +20,13 @@ use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
 use script_bindings::weakref::WeakRef;
 
 use crate::dom::bindings::codegen::Bindings::AbortSignalBinding::AbortSignalMethods;
-use crate::dom::bindings::codegen::Bindings::EventListenerBinding::EventListener;
-use crate::dom::bindings::codegen::Bindings::EventTargetBinding::EventListenerOptions;
 use crate::dom::bindings::error::{Error, ErrorToJsval, Fallible};
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
-use crate::dom::eventtarget::EventTarget;
+use crate::dom::event::EventType;
+use crate::dom::eventtarget::{EventListenerEntry, EventTarget};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::readablestream::PipeTo;
 use crate::fetch::{DeferredFetchRecordId, FetchContext};
@@ -60,10 +59,12 @@ pub(crate) enum AbortAlgorithm {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct RemovableDomEventListener {
     pub(crate) event_target: Dom<EventTarget>,
-    pub(crate) ty: DOMString,
-    #[conditional_malloc_size_of]
-    pub(crate) listener: Option<Rc<EventListener>>,
-    pub(crate) options: EventListenerOptions,
+    #[no_trace]
+    pub(crate) ty: EventType,
+    // The target owns and traces the registration while it is installed.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Weak reference to the target's listener"]
+    pub(crate) entry: Weak<RefCell<EventListenerEntry>>,
 }
 
 /// <https://dom.spec.whatwg.org/#abortsignal>
@@ -170,7 +171,18 @@ impl AbortSignal {
         }
 
         // Step 2. Append algorithm to signal’s abort algorithms.
-        self.abort_algorithms.borrow_mut().push(algorithm.clone());
+        let mut algorithms = self.abort_algorithms.borrow_mut();
+        let capacity = algorithms.capacity();
+        if capacity != 0 && algorithms.len() == capacity {
+            // Removed and once-only listeners leave weak registrations. Reclaim
+            // them before growing, without scanning on every add if few expired.
+            algorithms.retain(|entry| {
+                !matches!(entry, AbortAlgorithm::DomEventListener(listener) if listener.entry.strong_count() == 0)
+            });
+            algorithms.reserve(capacity.div_ceil(2));
+        }
+        algorithms.push(algorithm.clone());
+        drop(algorithms);
 
         // if this is a dependent signal, it may now need to be kept alive.
         if self.dependent.get() {
@@ -203,12 +215,10 @@ impl AbortSignal {
                     .deferred_fetch_record_for_id(deferred_fetch_record_id)
                     .abort();
             },
-            AbortAlgorithm::DomEventListener(removable_listener) => {
-                removable_listener.event_target.remove_event_listener(
-                    removable_listener.ty.clone(),
-                    &removable_listener.listener,
-                    &removable_listener.options,
-                );
+            AbortAlgorithm::DomEventListener(listener) => {
+                if let Some(entry) = listener.entry.upgrade() {
+                    listener.event_target.remove_listener(&listener.ty, &entry);
+                }
             },
         }
     }

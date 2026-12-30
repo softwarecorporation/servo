@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Animation constructor properties without an effect</title>
+<link rel="help" href="https://drafts.csswg.org/web-animations-1/#dom-animation-animation">
+<link rel="help" href="https://drafts.csswg.org/web-animations-1/#dom-animation-id">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+test(() => {
+  const first = new Animation();
+  const second = new Animation();
+  first.id = 42;
+  assert_equals(first.id, '42');
+  assert_equals(second.id, '');
+  assert_throws_js(TypeError, () => { first.id = Symbol(); });
+  assert_equals(first.id, '42');
+}, 'Animation IDs are independent DOMStrings and failed conversions preserve the ID');
+
+test(() => {
+  assert_equals(new Animation().timeline, document.timeline);
+  assert_equals(new Animation(null, undefined).timeline, document.timeline);
+  assert_equals(new Animation(null, null).timeline, null);
+}, 'Omitted and undefined timelines use the document timeline, unlike null');
+
+test(() => {
+  const timeline = new DocumentTimeline({ originTime: 100 });
+  const animation = new Animation(null, timeline);
+  assert_equals(animation.timeline, timeline);
+  animation.timeline = null;
+  assert_equals(animation.timeline, null);
+  animation.timeline = document.timeline;
+  assert_equals(animation.timeline, document.timeline);
+}, 'An idle animation preserves timeline identity across reassignment');
+
+test(() => {
+  class Derived extends Animation {}
+  const animation = new Derived();
+  assert_equals(Object.getPrototypeOf(animation), Derived.prototype);
+  assert_true(animation instanceof EventTarget);
+}, 'Animation construction uses the derived prototype');
+</script>

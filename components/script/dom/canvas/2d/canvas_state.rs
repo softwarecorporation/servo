@@ -138,6 +138,18 @@ pub(super) struct CanvasContextState {
 impl CanvasContextState {
     const DEFAULT_FONT_STYLE: &'static str = "10px sans-serif";
 
+    fn text_anchor_x(&self, width: f64) -> f64 {
+        // TODO: Resolve inherited direction from the canvas element.
+        let is_rtl = self.direction == CanvasDirection::Rtl;
+        match self.text_align {
+            CanvasTextAlign::Start if is_rtl => width,
+            CanvasTextAlign::End if !is_rtl => width,
+            CanvasTextAlign::Right => width,
+            CanvasTextAlign::Center => width / 2.,
+            _ => 0.,
+        }
+    }
+
     pub(super) fn new() -> CanvasContextState {
         CanvasContextState {
             global_alpha: 1.0,
@@ -1414,6 +1426,10 @@ impl CanvasState {
             if clips_to_pop != 0 {
                 self.send_canvas_command(CanvasCommand::PopClips(clips_to_pop));
             }
+            // The current path is not part of the saved drawing state.
+            if self.state.borrow().transform != state.transform {
+                self.update_transform(state.transform);
+            }
             self.state.borrow_mut().clone_from(&state);
         }
     }
@@ -1578,21 +1594,17 @@ impl CanvasState {
         let font = font_group.first(font_context).expect("couldn't find font");
         let ascent = font.metrics.ascent.to_f64_px();
         let descent = font.metrics.descent.to_f64_px();
+        let (em_ascent, em_descent) = em_heights(&font.metrics);
         let runs = self.build_unshaped_text_runs(font_context, &text, &font_group);
 
         let mut total_advance = 0.0;
-        let shaped_runs: Vec<_> = runs
+        let bounding_box = runs
             .into_iter()
             .filter_map(|unshaped_text_run| {
                 let text_run = unshaped_text_run.into_shaped_text_run(total_advance)?;
                 total_advance += text_run.advance;
-                Some(text_run)
+                Some(text_run.bounds)
             })
-            .collect();
-
-        let bounding_box = shaped_runs
-            .iter()
-            .map(|text_run| text_run.bounds)
             .reduce(|a, b| a.union(&b))
             .unwrap_or_default();
 
@@ -1606,19 +1618,14 @@ impl CanvasState {
         let hanging_baseline = baseline.hanging_baseline as f64;
 
         let state = self.state.borrow();
-        let anchor_x = match state.text_align {
-            CanvasTextAlign::End => total_advance,
-            CanvasTextAlign::Center => total_advance / 2.,
-            CanvasTextAlign::Right => total_advance,
-            _ => 0.,
-        } as f64;
+        let anchor_x = state.text_anchor_x(total_advance as f64);
         let anchor_y = match state.text_baseline {
-            CanvasTextBaseline::Top => ascent,
+            CanvasTextBaseline::Top => em_ascent,
             CanvasTextBaseline::Hanging => hanging_baseline,
             CanvasTextBaseline::Ideographic => ideographic_baseline,
-            CanvasTextBaseline::Middle => (ascent - descent) / 2.,
+            CanvasTextBaseline::Middle => (em_ascent - em_descent) / 2.,
             CanvasTextBaseline::Alphabetic => alphabetic_baseline,
-            CanvasTextBaseline::Bottom => -descent,
+            CanvasTextBaseline::Bottom => -em_descent,
         };
 
         TextMetrics::new(
@@ -1627,12 +1634,12 @@ impl CanvasState {
             total_advance as f64,
             anchor_x - bounding_box.min_x(),
             bounding_box.max_x() - anchor_x,
+            ascent - anchor_y,
+            descent + anchor_y,
             bounding_box.max_y() - anchor_y,
             anchor_y - bounding_box.min_y(),
-            ascent - anchor_y,
-            descent + anchor_y,
-            ascent - anchor_y,
-            descent + anchor_y,
+            em_ascent - anchor_y,
+            em_descent + anchor_y,
             hanging_baseline - anchor_y,
             alphabetic_baseline - anchor_y,
             ideographic_baseline - anchor_y,
@@ -1778,7 +1785,7 @@ impl CanvasState {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-setlinedash>
-    pub(super) fn set_line_dash(&self, segments: Vec<f64>) {
+    pub(super) fn set_line_dash(&self, mut segments: Vec<f64>) {
         // > If any value in segments is not finite (e.g. an Infinity or a NaN value),
         // > or if any value is negative (less than zero), then return (without throwing
         // > an exception; user agents could show a message on a developer console,
@@ -1792,13 +1799,12 @@ impl CanvasState {
 
         // > If the number of elements in segments is odd, then let segments
         // > be the concatenation of two copies of segments.
-        let mut line_dash: Vec<_> = segments.clone();
         if segments.len() & 1 == 1 {
-            line_dash.extend(line_dash.clone());
+            segments.extend_from_within(..);
         }
 
         // > Let the object's dash list be segments.
-        self.state.borrow_mut().line_dash = line_dash.clone();
+        self.state.borrow_mut().line_dash = segments;
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-linedashoffset>
@@ -1934,42 +1940,26 @@ impl CanvasState {
             return;
         }
 
-        // FIXME(nox): There are many arithmetic operations here that can
-        // overflow or underflow, this should probably be audited.
-
-        let imagedata_size = Size2D::new(imagedata.Width(), imagedata.Height());
-        if imagedata_size.area() == 0 {
-            return;
-        }
-
-        // Step 1.
-        // Done later.
-
         // Step 2.
         // TODO: throw InvalidState if buffer is detached.
 
-        // Steps 3-6.
-        let (src_origin, src_size) = adjust_size_sign(
-            Point2D::new(dirty_x, dirty_y),
-            Size2D::new(dirty_width, dirty_height),
-        );
-        let src_rect = match pixels::clip(src_origin, src_size.to_u32(), imagedata_size.to_u32()) {
-            Some(rect) => rect,
-            None => return,
+        // Steps 3-6. Clip in source coordinates so both rectangles lose the same pixels.
+        let start = Point2D::new(i64::from(dirty_x), i64::from(dirty_y));
+        let end = start + vec2(i64::from(dirty_width), i64::from(dirty_height));
+        let offset = vec2(i64::from(dx), i64::from(dy));
+        let canvas = Rect::from_size(canvas_size.to_i64()).translate(-offset);
+        let Some(src_rect) = Rect::from_points([start, end])
+            .intersection(&Rect::from_size(imagedata.get_size().to_i64()))
+            .and_then(|rect| rect.intersection(&canvas))
+        else {
+            return;
         };
-        let (dst_origin, _) = adjust_size_sign(
-            Point2D::new(dirty_x.saturating_add(dx), dirty_y.saturating_add(dy)),
-            Size2D::new(dirty_width, dirty_height),
-        );
-        // By clipping to the canvas surface, we avoid sending any pixel
-        // that would fall outside it.
-        let dst_rect = match pixels::clip(dst_origin, src_rect.size, canvas_size) {
-            Some(rect) => rect,
-            None => return,
-        };
+        let dst_rect = src_rect.translate(offset).to_u32();
 
         // Step 7.
-        let snapshot = imagedata.get_snapshot_rect(Rect::new(src_rect.origin, dst_rect.size));
+        let Some(snapshot) = imagedata.get_snapshot_rect(src_rect.to_u32()) else {
+            return;
+        };
         // Flushing is not required for correctness, but optimization heuristics for heavy command.
         self.send_canvas_command_immediate(CanvasCommand::PutImageData(
             dst_rect,
@@ -2146,6 +2136,17 @@ impl CanvasState {
             CanvasFillRule::Evenodd => FillRule::Evenodd,
         };
         path.is_point_in_path(x, y, fill_rule)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinstroke>
+    pub(super) fn is_point_in_stroke(&self, x: f64, y: f64) -> bool {
+        self.is_point_in_stroke_(&self.current_default_path.borrow(), x, y)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinstroke>
+    pub(super) fn is_point_in_stroke_(&self, path: &Path, x: f64, y: f64) -> bool {
+        let state = self.state.borrow();
+        path.is_point_in_stroke(x, y, state.line_options(), state.transform)
     }
 
     // https://html.spec.whatwg.org/multipage/#dom-context-2d-scale
@@ -2492,38 +2493,35 @@ impl CanvasState {
         width: f64,
     ) -> Point2D<f64> {
         let state = self.state.borrow();
-        let is_rtl = match state.direction {
-            CanvasDirection::Ltr => false,
-            CanvasDirection::Rtl => true,
-            CanvasDirection::Inherit => false, // TODO: resolve direction wrt to canvas element
-        };
-
-        let text_align = match self.text_align() {
-            CanvasTextAlign::Start if is_rtl => CanvasTextAlign::Right,
-            CanvasTextAlign::Start => CanvasTextAlign::Left,
-            CanvasTextAlign::End if is_rtl => CanvasTextAlign::Left,
-            CanvasTextAlign::End => CanvasTextAlign::Right,
-            text_align => text_align,
-        };
-        let anchor_x = match text_align {
-            CanvasTextAlign::Center => -width / 2.,
-            CanvasTextAlign::Right => -width,
-            _ => 0.,
-        };
+        let anchor_x = -state.text_anchor_x(width);
 
         let ascent = metrics.ascent.to_f64_px();
         let descent = metrics.descent.to_f64_px();
+        let (em_ascent, em_descent) = em_heights(metrics);
         let anchor_y = match self.text_baseline() {
-            CanvasTextBaseline::Top => ascent,
+            CanvasTextBaseline::Top => em_ascent,
             CanvasTextBaseline::Hanging => ascent * HANGING_BASELINE_DEFAULT,
             CanvasTextBaseline::Ideographic => -descent * IDEOGRAPHIC_BASELINE_DEFAULT,
-            CanvasTextBaseline::Middle => (ascent - descent) / 2.,
+            CanvasTextBaseline::Middle => (em_ascent - em_descent) / 2.,
             CanvasTextBaseline::Alphabetic => 0.,
-            CanvasTextBaseline::Bottom => -descent,
+            CanvasTextBaseline::Bottom => -em_descent,
         };
 
         origin + Vector2D::new(anchor_x, anchor_y)
     }
+}
+
+// Font bounds need not span one em. Preserve their ratio when locating the em square.
+fn em_heights(metrics: &FontMetrics) -> (f64, f64) {
+    let em = metrics.em_size.to_f64_px();
+    let ascent = metrics.ascent.to_f64_px();
+    let height = ascent + metrics.descent.to_f64_px();
+    let em_ascent = if height > 0. {
+        em * (ascent / height)
+    } else {
+        em / 2.
+    };
+    (em_ascent, em - em_ascent)
 }
 
 impl Drop for CanvasState {

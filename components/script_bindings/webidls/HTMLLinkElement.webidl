@@ -23,14 +23,14 @@ interface HTMLLinkElement : HTMLElement {
            attribute DOMString hreflang;
   [CEReactions]
            attribute DOMString type;
-  // [SameObject, PutForwards=value] readonly attribute DOMTokenList sizes;
+  [SameObject, PutForwards=value] readonly attribute DOMTokenList sizes;
   // [CEReactions] attribute USVString imageSrcset;
   // [CEReactions] attribute DOMString imageSizes;
   [CEReactions]
            attribute DOMString referrerPolicy;
   [SameObject, PutForwards=value] readonly attribute DOMTokenList blocking;
   [CEReactions] attribute boolean disabled;
-  // [CEReactions] attribute DOMString fetchPriority;
+  [CEReactions] attribute DOMString fetchPriority;
 
   // also has obsolete members
 };

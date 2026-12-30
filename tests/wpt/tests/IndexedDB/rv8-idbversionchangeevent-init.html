@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>IDBVersionChangeEvent inherits EventInit members</title>
+<link rel="help" href="https://w3c.github.io/IndexedDB/#idbversionchangeevent">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+for (const member of ['bubbles', 'cancelable', 'composed']) {
+  test(() => {
+    assert_implements(typeof IDBVersionChangeEvent === 'function', 'IDBVersionChangeEvent is exposed');
+    assert_false(new IDBVersionChangeEvent('test')[member]);
+    assert_true(new IDBVersionChangeEvent('test', {[member]: true})[member]);
+  }, `IDBVersionChangeEvent honors ${member}`);
+}
+</script>

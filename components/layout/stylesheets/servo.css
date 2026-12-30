@@ -3,7 +3,7 @@ input[type="hidden"] {
 }
 
 /* Textual inputs */
-input:not([type="file"]),
+input:not([type="file"], [type="image" i]),
 textarea {
   background: white;
   border: solid grey 1px;
@@ -18,7 +18,7 @@ textarea {
     padding: 2px;
 }
 
-input {
+input:where(:not([type="image" i])) {
     padding: 1px 2px;
 }
 
@@ -66,6 +66,7 @@ input::placeholder {
   inset-block: 0 !important;
   margin-block: auto !important;
   white-space: pre;
+  overflow-wrap: normal;
 }
 
 input::-servo-text-control-inner-editor,
@@ -73,7 +74,6 @@ input::placeholder,
 textarea::-servo-text-control-inner-editor,
 textarea::placeholder {
   min-width: stretch;
-  overflow-wrap: normal;
 }
 
 input:not(:placeholder-shown)::placeholder,
@@ -411,6 +411,7 @@ input:is([type=submit i], [type=reset i], [type=button i], [type=checkbox i], [t
 textarea {
   cursor: text;
   overflow: auto;
+  overflow-wrap: break-word;
 }
 
 /* https://html.spec.whatwg.org/multipage/rendering.html#the-details-and-summary-elements */
@@ -489,6 +490,23 @@ svg > * {
   container: unset;
   scroll-margin: unset;
 
+  /* <https://drafts.csswg.org/css-tables/#global-style-overrides>
+     Properties that can force the used value of `transform-style` to `flat`
+     take effect on the table wrapper box and not the table grid box. The
+     wrapper's effect already covers the grid and the captions, so if the grid
+     inherited these too, they would take effect twice on the table's contents.
+     `will-change` is not in the spec's list, but it is unset so that it can't
+     make the grid establish a stacking context or containing block on behalf
+     of those properties. `overflow` is intentionally left on the grid. */
+  opacity: unset;
+  filter: unset;
+  mix-blend-mode: unset;
+  isolation: unset;
+  clip-path: unset;
+  perspective: unset;
+  perspective-origin: unset;
+  will-change: unset;
+
   /* The grid needs to be block-level, so avoid inheriting `display: inline-table`. */
   display: table;
 }
@@ -500,21 +518,6 @@ meter {
   border-radius: 6px;
   background: linear-gradient(#e6e6e6, #e6e6e6, #eeeeee 20%, #cccccc 45%, #cccccc 55%);
   overflow: clip;
-}
-
-/* FIXME: These should use the ::-moz-meter-bar pseudo element */
-meter div {
-  height: 100%;
-}
-
-meter:-moz-meter-optimum div {
-  background: linear-gradient(#ad7, #ad7, #cea 20%, #7a3 45%, #7a3 55%);
-}
-meter:-moz-meter-sub-optimum div {
-  background: linear-gradient(#fe7, #fe7, #ffc 20%, #db3 45%, #db3 55%);
-}
-meter:-moz-meter-sub-sub-optimum div {
-  background: linear-gradient(#f77, #f77, #fcc 20%, #d44 45%, #d44 55%);
 }
 
 /* https://html.spec.whatwg.org/#the-details-and-summary-elements */
@@ -537,12 +540,6 @@ progress {
   height: 6px;
   border-radius: 3px;
   border: 1px solid rgba(0, 0, 0, 0.5);
-}
-/* FIXME: This should use ::-moz-progress-bar */
-progress #-servo-progress-bar {
-  display: block;
-  height: 100%;
-  background-color: #7a3;
 }
 
 slot {

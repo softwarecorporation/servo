@@ -9,10 +9,10 @@ use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::jsapi::Heap;
-use js::jsval::{JSVal, UndefinedValue};
+use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject as SafeHandleObject, HandleValue as SafeHandleValue};
+use js::v8_glue::promises::StreamResolver;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{
     Reflector, reflect_dom_object_with_cx, reflect_dom_object_with_proto_and_cx,
@@ -20,44 +20,38 @@ use script_bindings::reflector::{
 
 use super::byteteereadrequest::ByteTeeReadRequest;
 use super::readablebytestreamcontroller::ReadableByteStreamController;
-use crate::dom::bindings::codegen::Bindings::ReadableStreamDefaultReaderBinding::{
-    ReadableStreamDefaultReaderMethods, ReadableStreamReadResult,
-};
+use crate::dom::bindings::codegen::Bindings::ReadableStreamDefaultReaderBinding::ReadableStreamDefaultReaderMethods;
 use crate::dom::bindings::error::{Error, ErrorToJsval, Fallible};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
-use crate::dom::bindings::trace::RootedTraceableBox;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
-use crate::dom::readablestream::{ReadableStream, bytes_from_chunk_jsval};
+use crate::dom::readablestream::{PipeTo, ReadableStream};
 use crate::dom::stream::defaultteereadrequest::DefaultTeeReadRequest;
 use crate::dom::stream::readablestreamgenericreader::ReadableStreamGenericReader;
 use crate::dom::types::ReadableStreamDefaultController;
+use crate::microtask::Microtask;
 use crate::realms::enter_auto_realm;
 
-type ReadAllBytesSuccessSteps = dyn Fn(&mut js::context::JSContext, &[u8]);
+type ReadAllBytesSuccessSteps = dyn Fn(&mut js::context::JSContext, Vec<u8>);
 type ReadAllBytesFailureSteps = dyn Fn(&mut js::context::JSContext, SafeHandleValue);
-
-impl js::gc::Rootable for ContinueReadMicrotask {}
 
 /// Microtask handler to continue the read loop without recursion.
 /// Spec note: "This recursion could potentially cause a stack overflow
 /// if implemented directly. Implementations will need to mitigate this,
 /// e.g. by using a non-recursive variant of this algorithm, or queuing
 /// a microtask…"
-#[derive(Clone, JSTraceable, MallocSizeOf)]
-#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
-struct ContinueReadMicrotask {
-    reader: Dom<ReadableStreamDefaultReader>,
-    request: ReadRequest,
-}
+#[derive(JSTraceable, MallocSizeOf)]
+pub(crate) struct ContinueReadMicrotask(ReadRequest);
 
-impl Callback for ContinueReadMicrotask {
-    fn callback(&self, cx: &mut CurrentRealm, _v: SafeHandleValue) {
-        // https://streams.spec.whatwg.org/#ref-for-read-loop%E2%91%A0
-        // Note: continuing the read-loop from inside a micro-task to break recursion.
-        self.reader.read(cx, &self.request);
+impl ContinueReadMicrotask {
+    pub(crate) fn run(&self, cx: &mut JSContext) {
+        let ReadRequest::ReadLoop { reader, .. } = &self.0 else {
+            unreachable!()
+        };
+        let mut realm = enter_auto_realm(cx, &**reader);
+        reader.read(&mut realm, &self.0);
     }
 }
 
@@ -86,7 +80,14 @@ fn read_loop(
 #[derive(Clone, JSTraceable, MallocSizeOf)]
 pub(crate) enum ReadRequest {
     /// <https://streams.spec.whatwg.org/#default-reader-read>
-    Read(#[conditional_malloc_size_of] Rc<Promise>),
+    Read(#[no_trace] #[ignore_malloc_size_of = "V8 persistent handle"] Rc<StreamResolver>),
+    Native(#[conditional_malloc_size_of] Rc<Promise>),
+    PipeTo(#[conditional_malloc_size_of] Rc<PipeTo>),
+    Iterator {
+        #[conditional_malloc_size_of]
+        promise: Rc<Promise>,
+        reader: Dom<ReadableStreamDefaultReader>,
+    },
     /// <https://streams.spec.whatwg.org/#ref-for-read-request%E2%91%A2>
     DefaultTee {
         tee_read_request: Dom<DefaultTeeReadRequest>,
@@ -114,20 +115,19 @@ impl ReadRequest {
     pub(crate) fn chunk_steps(
         &self,
         cx: &mut js::context::JSContext,
-        chunk: RootedTraceableBox<Heap<JSVal>>,
+        chunk: SafeHandleValue,
         global: &GlobalScope,
     ) {
         match self {
-            ReadRequest::Read(promise) => {
-                // chunk steps, given chunk
-                // Resolve promise with «[ "value" → chunk, "done" → false ]».
-                promise.resolve_native(
-                    cx,
-                    &ReadableStreamReadResult {
-                        done: Some(false),
-                        value: chunk,
-                    },
-                );
+            ReadRequest::PipeTo(pipe) => pipe.deliver(cx, Some(chunk.get())),
+            ReadRequest::Native(promise) | ReadRequest::Iterator { promise, .. } => {
+                assert!(js::v8_glue::promises::resolve_pipe_read(
+                    promise.promise_obj().get(), Some(chunk.get()),
+                ));
+            },
+            ReadRequest::Read(resolver) => {
+                let _realm = enter_auto_realm(cx, global);
+                assert!(resolver.settle_read(Ok(Some(chunk.get()))));
             },
             ReadRequest::DefaultTee { tee_read_request } => {
                 tee_read_request.enqueue_chunk_steps(cx, chunk);
@@ -146,38 +146,19 @@ impl ReadRequest {
                 // Spec: chunk steps, given chunk
                 let global = reader.global();
 
-                match bytes_from_chunk_jsval(cx, &chunk) {
-                    Ok(vec) => {
-                        // Step 2. Append the bytes represented by chunk to bytes.
-                        bytes.borrow_mut().extend_from_slice(&vec);
-
-                        // Step 3. Read-loop given reader, bytes, successSteps, and failureSteps.
-                        // Spec note: Avoid direct recursion; queue into a microtask.
-                        // Resolving the promise will queue a microtask to call into the native handler.
-                        let tick = Promise::new(cx, &global);
-                        tick.resolve_native(cx, &());
-
-                        let handler = PromiseNativeHandler::new(
-                            cx,
-                            &global,
-                            Some(Box::new(ContinueReadMicrotask {
-                                reader: Dom::from_ref(reader),
-                                request: self.clone(),
-                            })),
-                            None,
-                        );
-
-                        let mut realm = enter_auto_realm(cx, &*global);
-                        let cx = &mut realm.current_realm();
-                        tick.append_native_handler(cx, &handler);
-                    },
-                    Err(err) => {
-                        // Step 1. If chunk is not a Uint8Array object, call failureSteps with a TypeError and abort.
-                        rooted!(&in(cx) let mut v = UndefinedValue());
-                        err.to_jsval(cx, &global, v.handle_mut());
-                        (failure_steps)(cx, v.handle());
-                    },
+                let appended =
+                    js::v8_glue::stream_buffers::append_chunk(chunk.get(), &mut bytes.borrow_mut());
+                if appended.is_none() {
+                    let err = Error::Type(c"Expected a Uint8Array stream chunk".to_owned());
+                    rooted!(&in(cx) let mut v = UndefinedValue());
+                    err.to_jsval(cx, &global, v.handle_mut());
+                    (failure_steps)(cx, v.handle());
+                    return;
                 }
+                global.enqueue_microtask(
+                    cx,
+                    Microtask::ContinueRead(ContinueReadMicrotask(self.clone())),
+                );
             },
         }
     }
@@ -185,18 +166,17 @@ impl ReadRequest {
     /// <https://streams.spec.whatwg.org/#read-request-close-steps>
     pub(crate) fn close_steps(&self, cx: &mut js::context::JSContext) {
         match self {
-            ReadRequest::Read(promise) => {
-                // close steps
-                // Resolve promise with «[ "value" → undefined, "done" → true ]».
-                let result = RootedTraceableBox::new(Heap::default());
-                result.set(UndefinedValue());
-                promise.resolve_native(
-                    cx,
-                    &ReadableStreamReadResult {
-                        done: Some(true),
-                        value: result,
-                    },
-                );
+            ReadRequest::Iterator { promise, reader } => {
+                reader.release(cx).expect("Iterator owns the default reader");
+                promise.resolve_native(cx, &());
+            },
+            ReadRequest::PipeTo(pipe) => pipe.deliver(cx, None),
+            ReadRequest::Native(promise) => {
+                assert!(js::v8_glue::promises::resolve_pipe_read(promise.promise_obj().get(), None));
+            },
+            ReadRequest::Read(resolver) => {
+                // The closing operation creates the result in its current realm.
+                assert!(resolver.settle_read(Ok(None)));
             },
             ReadRequest::DefaultTee { tee_read_request } => {
                 tee_read_request.close_steps(cx);
@@ -215,7 +195,8 @@ impl ReadRequest {
                 ..
             } => {
                 // Step 1. Call successSteps with bytes.
-                (success_steps)(cx, &bytes.borrow());
+                let contents = mem::take(&mut *bytes.borrow_mut());
+                (success_steps)(cx, contents);
 
                 reader
                     .release(cx)
@@ -227,7 +208,16 @@ impl ReadRequest {
     /// <https://streams.spec.whatwg.org/#read-request-error-steps>
     pub(crate) fn error_steps(&self, cx: &mut js::context::JSContext, e: SafeHandleValue) {
         match self {
-            ReadRequest::Read(promise) => {
+            ReadRequest::Iterator { promise, reader } => {
+                reader.release(cx).expect("Iterator owns the default reader");
+                promise.reject_native(cx, &e);
+            },
+            ReadRequest::Read(resolver) => {
+                assert!(resolver.settle_read(Err(e.get())));
+            },
+            // The pipe observes the reader's closed promise for errors.
+            ReadRequest::PipeTo(_) => {},
+            ReadRequest::Native(promise) => {
                 // error steps, given e
                 // Reject promise with e.
                 promise.reject_native(cx, &e)
@@ -647,29 +637,13 @@ impl ReadableStreamDefaultReaderMethods<crate::DomTypeHolder> for ReadableStream
             );
             return Promise::new_rejected(cx, &self.global(), error.handle());
         }
-        // Let promise be a new promise.
-        let promise = Promise::new(cx, &self.global());
-
-        // Let readRequest be a new read request with the following items:
-        // chunk steps, given chunk
-        // Resolve promise with «[ "value" → chunk, "done" → false ]».
-        //
-        // close steps
-        // Resolve promise with «[ "value" → undefined, "done" → true ]».
-        //
-        // error steps, given e
-        // Reject promise with e.
-
-        // Rooting(unrooted_must_root): the read request contains only a promise,
-        // which does not need to be rooted,
-        // as it is safely managed natively via an Rc.
-        let read_request = ReadRequest::Read(promise.clone());
-
-        // Perform ! ReadableStreamDefaultReaderRead(this, readRequest).
-        self.read(cx, &read_request);
-
-        // Return promise.
-        promise
+        let resolver = {
+            let _realm = enter_auto_realm(cx, self);
+            Rc::new(StreamResolver::pending())
+        };
+        self.read(cx, &ReadRequest::Read(resolver.clone()));
+        rooted!(&in(cx) let promise = resolver.return_promise());
+        Promise::new_with_js_promise(cx, promise.handle())
     }
 
     /// <https://streams.spec.whatwg.org/#default-reader-release-lock>

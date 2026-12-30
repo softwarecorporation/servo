@@ -14,6 +14,7 @@ use js::rust::HandleObject;
 use layout_api::BoxAreaType;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx};
+use style::dom::OpaqueNode;
 use style_traits::CSSPixel;
 
 use crate::dom::bindings::callback::ExceptionHandling;
@@ -42,7 +43,6 @@ impl ResizeObservationDepth {
 }
 
 /// <https://drafts.csswg.org/resize-observer/#resize-observer-slots>
-/// See `ObservationState` for active and skipped observation targets.
 #[dom_struct]
 pub(crate) struct ResizeObserver {
     reflector_: Reflector,
@@ -52,11 +52,6 @@ pub(crate) struct ResizeObserver {
     callback: Rc<ResizeObserverCallback>,
 
     /// <https://drafts.csswg.org/resize-observer/#dom-resizeobserver-observationtargets-slot>
-    ///
-    /// This list simultaneously also represents the
-    /// [`[[activeTargets]]`](https://drafts.csswg.org/resize-observer/#dom-resizeobserver-activetargets-slot)
-    /// and [`[[skippedTargets]]`](https://drafts.csswg.org/resize-observer/#dom-resizeobserver-skippedtargets-slot)
-    /// internal slots.
     observation_targets: DomRefCell<Vec<(ResizeObservation, Dom<Element>)>>,
 }
 
@@ -85,31 +80,34 @@ impl ResizeObserver {
     pub(crate) fn gather_active_resize_observations_at_depth(
         &self,
         depth: &ResizeObservationDepth,
-        has_active: &mut bool,
-    ) {
+        has_skipped: &mut bool,
+        previous: &mut Option<GatheredSize>,
+    ) -> bool {
+        let mut has_active = false;
         // Step 2.1 Clear observer’s [[activeTargets]], and [[skippedTargets]].
         // NOTE: This happens as part of Step 2.2
 
         // Step 2.2 For each observation in observer.[[observationTargets]] run this step:
         for (observation, target) in self.observation_targets.borrow_mut().iter_mut() {
-            observation.state = Default::default();
+            observation.active = false;
 
             // Step 2.2.1 If observation.isActive() is true
-            if observation.is_active(target) {
+            if observation.is_active(target, previous) {
                 // Step 2.2.1.1 Let targetDepth be result of calculate depth for node for observation.target.
                 let target_depth = calculate_depth_for_node(target);
 
                 // Step 2.2.1.2 If targetDepth is greater than depth then add observation to [[activeTargets]].
                 if target_depth > *depth {
-                    observation.state = ObservationState::Active;
-                    *has_active = true;
+                    observation.active = true;
+                    has_active = true;
                 }
                 // Step 2.2.1.3 Else add observation to [[skippedTargets]].
                 else {
-                    observation.state = ObservationState::Skipped;
+                    *has_skipped = true;
                 }
             }
         }
+        has_active
     }
 
     /// Step 2 of <https://drafts.csswg.org/resize-observer/#broadcast-active-resize-observations>
@@ -118,26 +116,19 @@ impl ResizeObserver {
         cx: &mut JSContext,
         shallowest_target_depth: &mut ResizeObservationDepth,
     ) {
-        // Step 2.1 If observer.[[activeTargets]] slot is empty, continue.
-        // NOTE: Due to the way we implement the activeTarges internal slot we can't easily
-        // know if it's empty. Instead we remember whether there were any active observation
-        // targets during the following traversal and return if there were none.
-        let mut has_active_observation_targets = false;
-
         // Step 2.2 Let entries be an empty list of ResizeObserverEntryies.
         let mut entries: Vec<DomRoot<ResizeObserverEntry>> = Default::default();
 
         // Step 2.3 For each observation in [[activeTargets]] perform these steps:
         for (observation, target) in self.observation_targets.borrow_mut().iter_mut() {
-            let ObservationState::Active = observation.state else {
+            if !observation.active {
                 continue;
-            };
-            has_active_observation_targets = true;
+            }
 
             let window = target.owner_window();
             let entry = create_and_populate_a_resizeobserverentry(cx, &window, target, observation);
             entries.push(entry);
-            observation.state = ObservationState::Done;
+            observation.active = false;
 
             let target_depth = calculate_depth_for_node(target);
             if target_depth < *shallowest_target_depth {
@@ -145,7 +136,8 @@ impl ResizeObserver {
             }
         }
 
-        if !has_active_observation_targets {
+        // An earlier callback can disconnect this observer after gathering.
+        if entries.is_empty() {
             return;
         }
 
@@ -155,15 +147,7 @@ impl ResizeObserver {
             .Call_(cx, self, entries, self, ExceptionHandling::Report);
 
         // Step 2.5 Clear observer.[[activeTargets]].
-        // NOTE: The observation state was modified in Step 2.2
-    }
-
-    /// <https://drafts.csswg.org/resize-observer/#has-skipped-observations-h>
-    pub(crate) fn has_skipped_resize_observations(&self) -> bool {
-        self.observation_targets
-            .borrow()
-            .iter()
-            .any(|(observation, _)| observation.state == ObservationState::Skipped)
+        // NOTE: The observation state was modified in Step 2.3.
     }
 }
 
@@ -180,8 +164,7 @@ fn create_and_populate_a_resizeobserverentry(
     let content_box_size = calculate_box_size(target, &ResizeObserverBoxOptions::Content_box);
 
     // Step 5. Set this.devicePixelContentBoxSize slot to result of calculating box size given target and observedBox of "device-pixel-content-box".
-    let device_pixel_content_box =
-        calculate_box_size(target, &ResizeObserverBoxOptions::Device_pixel_content_box);
+    let device_pixel_content_box = device_pixel_box(window, content_box_size);
 
     // Note: this is safe because an observation is
     // initialized with one reported size (zero).
@@ -310,17 +293,6 @@ impl ResizeObserverMethods<crate::DomTypeHolder> for ResizeObserver {
     }
 }
 
-/// State machine equivalent of active and skipped observations.
-#[derive(Default, MallocSizeOf, PartialEq)]
-enum ObservationState {
-    #[default]
-    Done,
-    /// <https://drafts.csswg.org/resize-observer/#dom-resizeobserver-activetargets-slot>
-    Active,
-    /// <https://drafts.csswg.org/resize-observer/#dom-resizeobserver-skippedtargets-slot>
-    Skipped,
-}
-
 /// <https://drafts.csswg.org/resize-observer/#resizeobservation>
 ///
 /// Note: `target` is kept out of here, to avoid having to root the `ResizeObservation`.
@@ -331,9 +303,16 @@ struct ResizeObservation {
     observed_box: ResizeObserverBoxOptions,
     /// <https://drafts.csswg.org/resize-observer/#dom-resizeobservation-lastreportedsizes>
     last_reported_sizes: Vec<ResizeObserverSizeImpl>,
-    /// State machine mimicking the "active" and "skipped" targets slots of the observer.
-    #[no_trace]
-    state: ObservationState,
+    /// <https://drafts.csswg.org/resize-observer/#dom-resizeobserver-activetargets-slot>
+    active: bool,
+}
+
+/// Only consecutive matching reads in one gather can share a size. A callback
+/// may change layout before the next observer's entry is created.
+pub(crate) struct GatheredSize {
+    target: OpaqueNode,
+    observed_box: ResizeObserverBoxOptions,
+    size: Rect<f64, CSSPixel>,
 }
 
 impl ResizeObservation {
@@ -342,16 +321,31 @@ impl ResizeObservation {
         ResizeObservation {
             observed_box,
             last_reported_sizes: vec![],
-            state: Default::default(),
+            active: false,
         }
     }
 
     /// <https://drafts.csswg.org/resize-observer/#dom-resizeobservation-isactive>
-    fn is_active(&self, target: &Element) -> bool {
+    fn is_active(&self, target: &Element, previous: &mut Option<GatheredSize>) -> bool {
         let Some(last_reported_size) = self.last_reported_sizes.first() else {
             return true;
         };
-        let box_size = calculate_box_size(target, &self.observed_box);
+        let id = target.upcast::<Node>().to_opaque();
+        let box_size = if let Some(last) = previous.as_ref() &&
+            last.target == id &&
+            last.observed_box == self.observed_box &&
+            target.owner_document().restyle_reason().is_empty()
+        {
+            last.size
+        } else {
+            let size = calculate_box_size(target, &self.observed_box);
+            *previous = Some(GatheredSize {
+                target: id,
+                observed_box: self.observed_box,
+                size,
+            });
+            size
+        };
         box_size.width() != last_reported_size.inline_size() ||
             box_size.height() != last_reported_size.block_size()
     }
@@ -374,54 +368,32 @@ fn calculate_box_size(
     target: &Element,
     observed_box: &ResizeObserverBoxOptions,
 ) -> Rect<f64, CSSPixel> {
-    match observed_box {
-        ResizeObserverBoxOptions::Content_box => {
-            // Note: only taking first fragment,
-            // but the spec will expand to cover all fragments.
-            let content_box = target
-                .owner_window()
-                .box_area_query(target.upcast(), BoxAreaType::Content, true)
-                .unwrap_or_else(Rect::zero);
-
-            Rect::new(
-                content_box.origin.map(|coordinate| coordinate.to_f64_px()),
-                Size2D::new(
-                    content_box.size.width.to_f64_px(),
-                    content_box.size.height.to_f64_px(),
-                ),
-            )
+    let area = match observed_box {
+        ResizeObserverBoxOptions::Border_box => BoxAreaType::Border,
+        ResizeObserverBoxOptions::Content_box | ResizeObserverBoxOptions::Device_pixel_content_box => {
+            BoxAreaType::Content
         },
-        ResizeObserverBoxOptions::Border_box => {
-            // Note: only taking first fragment,
-            // but the spec will expand to cover all fragments.
-            let border_box = target
-                .owner_window()
-                .box_area_query(target.upcast(), BoxAreaType::Border, true)
-                .unwrap_or_else(Rect::zero);
-
-            Rect::new(
-                border_box.origin.map(|coordinate| coordinate.to_f64_px()),
-                Size2D::new(
-                    border_box.size.width.to_f64_px(),
-                    border_box.size.height.to_f64_px(),
-                ),
-            )
-        },
-        ResizeObserverBoxOptions::Device_pixel_content_box => {
-            let device_pixel_ratio = target.owner_window().device_pixel_ratio().get() as f64;
-            let content_box = target
-                .owner_window()
-                .box_area_query(target.upcast(), BoxAreaType::Content, true)
-                .unwrap_or_else(Rect::zero);
-
-            let to_device_px = |length: Au| (length.to_f64_px() * device_pixel_ratio).round();
-            Rect::new(
-                content_box.origin.map(to_device_px),
-                Size2D::new(
-                    to_device_px(content_box.size.width),
-                    to_device_px(content_box.size.height),
-                ),
-            )
-        },
+    };
+    let window = target.owner_window();
+    let rect = window
+        .box_area_query(target.upcast(), area, true)
+        .unwrap_or_else(Rect::zero);
+    let css_box = Rect::new(
+        rect.origin.map(|coordinate| coordinate.to_f64_px()),
+        Size2D::new(rect.size.width.to_f64_px(), rect.size.height.to_f64_px()),
+    );
+    if *observed_box == ResizeObserverBoxOptions::Device_pixel_content_box {
+        device_pixel_box(&window, css_box)
+    } else {
+        css_box
     }
+}
+
+fn device_pixel_box(window: &Window, content: Rect<f64, CSSPixel>) -> Rect<f64, CSSPixel> {
+    let ratio = window.device_pixel_ratio().get() as f64;
+    let round = |length: f64| (length * ratio).round();
+    Rect::new(
+        content.origin.map(round),
+        Size2D::new(round(content.width()), round(content.height())),
+    )
 }

@@ -364,7 +364,7 @@ where
         } else if let Token::CName(name_token) = self.expect_current_token()? {
             self.advance(1);
 
-            if name_token.local_name == "*" {
+            if name_token.local_name == "*" && name_token.prefix.is_none() {
                 NodeTest::Wildcard
             } else {
                 let namespace = name_token
@@ -372,7 +372,11 @@ where
                     .map(|prefix| self.resolve_qualified_name(cx, prefix))
                     .transpose()?;
 
-                let local_name = if self.is_in_html_document && name_token.prefix.is_none() {
+                // Attribute case depends on the owner, which can be SVG even in text/html.
+                let local_name = if self.is_in_html_document &&
+                    axis != Axis::Attribute &&
+                    name_token.prefix.is_none()
+                {
                     LocalName::from(name_token.local_name.to_ascii_lowercase().as_str())
                 } else {
                     LocalName::from(name_token.local_name)

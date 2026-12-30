@@ -4,24 +4,34 @@
 
 use std::ops::Range;
 
-use icu_segmenter::{LineBreakOptions, LineSegmenter};
+use icu_segmenter::{
+    GraphemeClusterSegmenter, LineBreakOptions, LineBreakStrictness, LineSegmenter,
+};
+use smallvec::SmallVec;
 
 pub(crate) struct LineBreaker {
-    linebreaks: Vec<usize>,
+    // Keep short rows, including their end-of-text boundary, on the stack.
+    linebreaks: SmallVec<[usize; 4]>,
     current_offset: usize,
 }
 
 impl LineBreaker {
     pub(crate) fn new(string: &str, options: LineBreakOptions) -> Self {
-        let line_segmenter = LineSegmenter::new_auto_with_options(options);
+        // CSS allows breaks between typographic units. ICU's Anywhere mode also
+        // breaks inside combining sequences and joined emoji. Both iterators start at 0.
+        let linebreaks = if options.strictness == LineBreakStrictness::Anywhere {
+            GraphemeClusterSegmenter::new()
+                .segment_str(string)
+                .skip(1)
+                .collect()
+        } else {
+            LineSegmenter::new_auto_with_options(options)
+                .segment_str(string)
+                .skip(1)
+                .collect()
+        };
         Self {
-            // From https://docs.rs/icu_segmenter/1.5.0/icu_segmenter/struct.LineSegmenter.html
-            // > For consistency with the grapheme, word, and sentence segmenters, there is always a
-            // > breakpoint returned at index 0, but this breakpoint is not a meaningful line break
-            // > opportunity.
-            //
-            // Skip this first line break opportunity, as it isn't interesting to us.
-            linebreaks: line_segmenter.segment_str(string).skip(1).collect(),
+            linebreaks,
             current_offset: 0,
         }
     }
@@ -61,7 +71,7 @@ mod test {
     #[test]
     fn test_linebreaker_ranges() {
         let linebreaker = LineBreaker::new("abc def", LineBreakOptions::default());
-        assert_eq!(linebreaker.linebreaks, [4, 7]);
+        assert_eq!(linebreaker.linebreaks.as_slice(), [4, 7]);
         assert_eq!(
             linebreaker.linebreaks_in_range_after_current_offset(0..5),
             0..1
@@ -73,7 +83,7 @@ mod test {
         );
 
         let linebreaker = LineBreaker::new("abc d def", LineBreakOptions::default());
-        assert_eq!(linebreaker.linebreaks, [4, 6, 9]);
+        assert_eq!(linebreaker.linebreaks.as_slice(), [4, 6, 9]);
         assert_eq!(
             linebreaker.linebreaks_in_range_after_current_offset(0..5),
             0..1
@@ -102,7 +112,7 @@ mod test {
     #[test]
     fn test_linebreaker_stateful_advance() {
         let mut linebreaker = LineBreaker::new("abc d def", LineBreakOptions::default());
-        assert_eq!(linebreaker.linebreaks, [4, 6, 9]);
+        assert_eq!(linebreaker.linebreaks.as_slice(), [4, 6, 9]);
         assert!(linebreaker.advance_to_linebreaks_in_range(0..7) == &[4, 6]);
         assert!(linebreaker.advance_to_linebreaks_in_range(8..9).is_empty());
 

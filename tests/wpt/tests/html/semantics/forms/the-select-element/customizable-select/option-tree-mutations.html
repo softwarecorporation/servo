@@ -1,0 +1,91 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Wrapped options retain tree order and nearest select ownership</title>
+<link rel=help href="https://html.spec.whatwg.org/multipage/form-elements.html#concept-select-option-list">
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<body><script>
+function add(parent, tag) { return parent.appendChild(document.createElement(tag)); }
+function opt(parent, value, selected=false) {
+  const o = document.createElement('option');
+  o.value = o.id = value;
+  o.selected = selected;
+  return parent.appendChild(o);
+}
+function check(list, expected) {
+  assert_array_equals(Array.from(list, o => o.value), expected.map(o => o.value));
+  expected.forEach((o,i) => assert_equals(list.item(i),o));
+}
+test(() => {
+  const s = document.createElement('select'); s.multiple = true;
+  const all = s.options, picked = s.selectedOptions;
+  const a = opt(s,'a',true), box = add(s,'div'), b = opt(add(box,'span'),'b'), c = opt(s,'c',true);
+  check(all,[a,b,c]); check(picked,[a,c]); assert_equals(all.namedItem('b'),b);
+  b.selected = true; check(picked,[a,b,c]); a.selected = false; check(picked,[b,c]);
+  assert_equals(s.selectedIndex,1); assert_equals(s.value,'b'); assert_equals(b.index,1);
+  s.insertBefore(box,a); check(all,[b,a,c]); assert_equals(b.index,0);
+  s.value = 'c'; check(picked,[c]); assert_equals(s.selectedIndex,2);
+  box.remove(); check(all,[a,c]); assert_equals(s.selectedIndex,1);
+},'Retained options and selectedOptions after selection, reordering and subtree removal');
+test(() => {
+  const s = document.createElement('select'), wrap = add(s,'div'), a = opt(wrap,'a');
+  const inner = add(wrap,'select'), b = opt(add(inner,'div'),'b',true);
+  const group = add(wrap,'optgroup'), c = opt(add(group,'span'),'c');
+  opt(add(add(group,'div'),'optgroup'),'nested',true);
+  for (const tag of ['hr','datalist']) opt(add(wrap,tag),tag,true);
+  opt(a,'nested-option',true);
+  const d = opt(s,'d');
+  check(s.options,[a,c,d]); check(inner.options,[b]);
+  s.value='c'; check(s.selectedOptions,[c]); assert_equals(inner.value,'b');
+},'Skip blocked branches, descend through one wrapped optgroup and resume at siblings');
+test(() => {
+  const s = document.createElement('select'); s.multiple = true;
+  opt(add(s,'selectedcontent'),'copy',true);
+  const a = opt(s,'real',true); check(s.options,[a]); check(s.selectedOptions,[a]);
+},'Selectedcontent descendants are excluded from both lists');
+test(() => {
+  const s = document.createElement('select'), wrapper = add(s,'div');
+  const blocked = opt(wrapper,'disabled'); blocked.disabled = true;
+  const first = opt(wrapper,'first'), last = opt(s,'last',true);
+  last.remove(); assert_equals(s.value,'first'); assert_equals(s.selectedIndex,1);
+  first.remove(); assert_equals(s.selectedIndex,-1); assert_equals(s.value,'');
+},'Removing the selected option falls back to the first enabled wrapped option');
+test(() => {
+  const s = document.createElement('select'), box = add(s,'div'), a = opt(box,'a'), b = opt(box,'b');
+  const list = s.options, x = document.createElement('option');
+  list[1] = x; assert_equals(x.parentNode,box); check(list,[a,x]);
+  list.length = 1; check(list,[a]); assert_equals(x.parentNode,null);
+},'Indexed replacement and truncation use the option’s actual parent');
+test(() => {
+  const s = document.createElement('select'), inner = add(s,'select');
+  const outerList = s.options, innerList = inner.options, selected = s.selectedOptions;
+  const box = add(s,'div'), a = opt(box,'a',true), b = opt(inner,'b');
+  check(outerList,[a]); check(selected,[a]); check(innerList,[b]);
+  inner.appendChild(box); check(outerList,[]); check(selected,[]); check(innerList,[b,a]);
+  assert_equals(inner.value,'a'); assert_equals(a.index,1);
+  s.appendChild(box); check(innerList,[b]); check(selected,[a]); assert_equals(inner.value,'b');
+},'Moving an option subtree between selects updates both live lists and fallback');
+test(() => {
+  const s = document.createElement('select');
+  const box = s.appendChild(document.createElementNS('urn:example','datalist'));
+  const o = opt(box,'foreign',true); check(s.options,[o]); assert_equals(s.value,'foreign');
+},'A foreign element with the same local name is not an HTML boundary');
+test(() => {
+  const s = document.createElement('select'), other = document.createElement('select');
+  const a = opt(s,'a'), box = add(s,'div'), b = opt(box,'b');
+  const group = add(s,'optgroup'), c = opt(group,'c');
+  const nested = add(group,'optgroup'), d = opt(nested,'d');
+  const blocked = opt(add(s,'datalist'),'blocked');
+  for (let i = 0; i < 16; ++i) add(s,'span');
+  const end = opt(s,'end'), tail = opt(other,'tail');
+  const indices = (...options) => options.map(o => o.index);
+  assert_array_equals(indices(a,b,c,end,c,d,blocked,b), [0,1,2,3,2,0,0,1], 'initial and reverse');
+  group.appendChild(box);
+  assert_array_equals(indices(b,c,b,end), [2,1,2,3], 'wrapped option moved within select');
+  s.insertBefore(nested,group);
+  assert_array_equals(indices(end,d,c,b,end), [4,1,2,3,4], 'nested group becomes eligible');
+  assert_equals(tail.index, 0);
+  other.insertBefore(group,tail);
+  assert_array_equals(indices(end,tail,b,c,b,tail), [2,2,1,0,1,2], 'both selects after group move');
+},'Option indices follow reparented wrappers and groups across excluded descendants and gaps');
+</script>

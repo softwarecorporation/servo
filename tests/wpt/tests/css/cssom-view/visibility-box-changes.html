@@ -1,0 +1,56 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Visibility and image coordinates follow changes to layout boxes</title>
+<link rel=help href="https://drafts.csswg.org/cssom-view/#dom-element-checkvisibility">
+<link rel=help href="https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-x">
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<body>
+<script>
+test(t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  host.style.cssText = 'position:absolute;left:43px;top:71px;transform:translate(5px, 8px)';
+  const image = host.appendChild(new Image(20, 10));
+  image.style.display = 'block';
+  assert_array_equals([image.x, image.y], [43, 71]);
+  host.style.display = 'none';
+  assert_array_equals([image.y, image.x], [0, 0]);
+  host.style.display = 'block';
+  assert_array_equals([image.x, image.y], [43, 71]);
+  image.remove();
+  assert_array_equals([image.x, image.y], [0, 0]);
+}, 'Image coordinates ignore transforms and clear when the box disappears');
+
+test(t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  const child = host.appendChild(document.createElement('div'));
+  host.style.cssText = 'display:contents;visibility:hidden';
+  child.style.cssText = 'width:0;height:0;visibility:visible';
+  assert_false(host.checkVisibility());
+  assert_true(child.checkVisibility({visibilityProperty:true}));
+  host.style.display = 'none';
+  assert_false(child.checkVisibility());
+  host.style.display = 'block';
+  assert_true(child.checkVisibility());
+  child.style.visibility = 'inherit';
+  assert_false(child.checkVisibility({checkVisibilityCSS:true}));
+}, 'A zero-size child can override inherited visibility and still have a box');
+
+test(t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  const slot = host.attachShadow({mode:'open'}).appendChild(document.createElement('slot'));
+  const fallback = slot.appendChild(document.createElement('div'));
+  const child = host.appendChild(document.createElement('div'));
+  assert_false(fallback.checkVisibility());
+  host.style.opacity = '0';
+  assert_true(child.checkVisibility());
+  assert_false(child.checkVisibility({opacityProperty:true}));
+  child.slot = 'unmatched';
+  assert_false(child.checkVisibility());
+  assert_true(fallback.checkVisibility());
+  assert_false(fallback.checkVisibility({checkOpacity:true}));
+}, 'Opacity and box presence follow slot assignment and fallback');
+</script>

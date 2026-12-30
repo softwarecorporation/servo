@@ -36,10 +36,10 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::element::Element;
-use crate::dom::eventtarget::{EventListeners, EventTarget, ListenerPhase};
+use crate::dom::eventtarget::{EventListenerEntry, EventListeners, EventTarget, ListenerPhase};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlslotelement::HTMLSlotElement;
-use crate::dom::html::input_element::InputActivationState;
+use crate::dom::html::input_element::{HTMLInputElement, InputActivationState};
 use crate::dom::mouseevent::MouseEvent;
 use crate::dom::node::virtualmethods::vtable_for;
 use crate::dom::node::{Node, NodeTraits};
@@ -47,6 +47,43 @@ use crate::dom::shadowroot::ShadowRoot;
 use crate::dom::types::{KeyboardEvent, PointerEvent, UserActivation};
 use crate::dom::window::Window;
 use crate::task::TaskOnce;
+
+/// Keep native names as atoms. An unpaired surrogate has no UTF-8 spelling,
+/// so its exact code units, not the replacement character, identify the name.
+#[derive(Clone, Eq, PartialEq, MallocSizeOf)]
+pub(crate) struct EventType {
+    pub(crate) atom: Atom,
+    units: Option<Box<[u16]>>,
+}
+
+impl std::hash::Hash for EventType {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match &self.units {
+            Some(units) => units.hash(state),
+            None => self.atom.hash(state),
+        }
+    }
+}
+
+impl From<Atom> for EventType {
+    fn from(atom: Atom) -> Self {
+        Self { atom, units: None }
+    }
+}
+
+impl From<DOMString> for EventType {
+    fn from(name: DOMString) -> Self {
+        let units = name.wide_units().and_then(|units| {
+            char::decode_utf16(units.iter().copied())
+                .any(|c| c.is_err())
+                .then(|| Box::from(&*units))
+        });
+        Self {
+            atom: Atom::from(name),
+            units,
+        }
+    }
+}
 
 /// <https://dom.spec.whatwg.org/#concept-event>
 #[dom_struct]
@@ -61,7 +98,7 @@ pub(crate) struct Event {
 
     /// <https://dom.spec.whatwg.org/#dom-event-type>
     #[no_trace]
-    type_: DomRefCell<Atom>,
+    type_: DomRefCell<EventType>,
 
     /// <https://dom.spec.whatwg.org/#dom-event-eventphase>
     phase: Cell<EventPhase>,
@@ -114,17 +151,21 @@ pub(crate) struct EventPathSegment {
 
 impl Event {
     pub(crate) fn new_inherited() -> Event {
+        Self::new_inherited_at(CrossProcessInstant::now())
+    }
+
+    pub(crate) fn new_inherited_at(time_stamp: CrossProcessInstant) -> Event {
         Event {
             reflector_: Reflector::new(),
             current_target: Default::default(),
             target: Default::default(),
-            type_: DomRefCell::new(atom!("")),
+            type_: DomRefCell::new(atom!("").into()),
             phase: Cell::new(EventPhase::None),
             flags: Cell::new(EventFlags::empty()),
             cancelable: Cell::new(false),
             bubbles: Cell::new(false),
             is_trusted: Cell::new(false),
-            time_stamp: CrossProcessInstant::now(),
+            time_stamp,
             path: DomRefCell::default(),
             related_target: Default::default(),
         }
@@ -170,6 +211,10 @@ impl Event {
     /// <https://dom.spec.whatwg.org/#dom-event-initevent>
     /// and <https://dom.spec.whatwg.org/#concept-event-initialize>
     pub(crate) fn init_event(&self, type_: Atom, bubbles: bool, cancelable: bool) {
+        self.init_event_type(type_.into(), bubbles, cancelable);
+    }
+
+    pub(crate) fn init_event_type(&self, type_: EventType, bubbles: bool, cancelable: bool) {
         // https://dom.spec.whatwg.org/#dom-event-initevent
         if self.has_flag(EventFlags::Dispatch) {
             return;
@@ -369,7 +414,17 @@ impl Event {
 
             // Step 6.4. Let isActivationEvent be true, if event is a MouseEvent object and
             // event’s type attribute is "click"; otherwise false.
-            let is_activation_event = self.is::<MouseEvent>() && self.type_() == atom!("click");
+            let (is_activation_event, stop_at_disabled_control) = if self.is::<MouseEvent>() {
+                let name = &self.type_.borrow().atom;
+                let click = *name == atom!("click");
+                let button_event = click ||
+                    *name == atom!("mousedown") ||
+                    *name == atom!("mouseup") ||
+                    &**name == "dblclick";
+                (click, self.is_trusted.get() && button_event)
+            } else {
+                (false, false)
+            };
 
             // Step 6.5. If isActivationEvent is true and target has activation behavior,
             // then set activationTarget to target.
@@ -396,10 +451,21 @@ impl Event {
 
             // Step 6.8. Let parent be the result of invoking target’s get the parent with event.
             let mut parent_or_none = target.get_the_parent(self);
+            let mut crosses_tree = slottable.is_some() || target.is::<ShadowRoot>();
             let mut done = false;
 
             // Step 6.9. While parent is non-null:
             while let Some(parent) = parent_or_none.clone() {
+                // A child of a disabled control can receive native mouse events, but
+                // the control and its ancestors must not see them, even in capture.
+                if stop_at_disabled_control &&
+                    parent
+                        .downcast::<Element>()
+                        .is_some_and(Element::suppresses_click)
+                {
+                    break;
+                }
+
                 // Step 6.9.1. If slottable is non-null:
                 if slottable.is_some() {
                     // Step 6.9.1.1. Assert: parent is a slot.
@@ -442,17 +508,17 @@ impl Event {
                 // touchTarget against parent to touchTargets.
                 // TODO
 
-                // Step 6.9.6. If parent is a Window object, or parent is a node and target’s root is a
-                // shadow-including inclusive ancestor of parent:
-                let root_is_shadow_inclusive_ancestor = parent
-                    .downcast::<Node>()
-                    .zip(target.downcast::<Node>())
-                    .is_some_and(|(parent, target)| {
-                        target
-                            .GetRootNode(&GetRootNodeOptions::empty())
-                            .is_shadow_including_inclusive_ancestor_of(parent)
+                // The previous invocation target is in scope after retargeting. Its ordinary
+                // parent has the same root. Only slot and shadow-host edges need a new check.
+                let keep_target = !crosses_tree ||
+                    parent.downcast::<Node>().is_none_or(|parent| {
+                        target.downcast::<Node>().is_some_and(|target| {
+                            target
+                                .GetRootNode(&GetRootNodeOptions::empty())
+                                .is_shadow_including_inclusive_ancestor_of(parent)
+                        })
                     });
-                if parent.is::<Window>() || root_is_shadow_inclusive_ancestor {
+                if keep_target {
                     // Step 6.9.6.1. If isActivationEvent is true, event’s bubbles attribute is true, activationTarget
                     // is null, and parent has activation behavior, then set activationTarget to parent.
                     if is_activation_event &&
@@ -507,6 +573,7 @@ impl Event {
                 // Step 6.9.9. If parent is non-null, then set parent to the result of invoking parent’s
                 // get the parent with event
                 if !done {
+                    crosses_tree = slottable.is_some() || parent.is::<ShadowRoot>();
                     parent_or_none = parent.get_the_parent(self);
                 } else {
                     parent_or_none = None;
@@ -558,7 +625,15 @@ impl Event {
                 .filter(|window| window.need_emit_timeline_marker(TimelineMarkerType::DOMEvent));
 
             // Step 6.13. For each struct in event’s path, in reverse order:
-            for (index, segment) in self.path.borrow().iter().enumerate().rev() {
+            // Each non-null target starts a run. Capture leaves that run after invoking
+            // its first segment; bubbling enters it before invoking that segment.
+            let path = self.path.borrow();
+            let mut targets = path
+                .iter()
+                .rev()
+                .filter_map(|segment| segment.shadow_adjusted_target.as_deref());
+            let mut adjusted_target = targets.next();
+            for segment in path.iter().rev() {
                 // Step 6.13.1. If struct’s shadow-adjusted target is non-null, then set event’s
                 // eventPhase attribute to AT_TARGET.
                 if segment.shadow_adjusted_target.is_some() {
@@ -573,19 +648,23 @@ impl Event {
                 invoke(
                     cx,
                     segment,
-                    index,
+                    adjusted_target,
                     self,
                     ListenerPhase::Capturing,
                     timeline_window.as_deref(),
                     legacy_output_did_listeners_throw,
-                )
+                );
+                if segment.shadow_adjusted_target.is_some() {
+                    adjusted_target = targets.next();
+                }
             }
 
             // Step 6.14. For each struct in event’s path:
-            for (index, segment) in self.path.borrow().iter().enumerate() {
+            for segment in path.iter() {
                 // Step 6.14.1. If struct’s shadow-adjusted target is non-null, then set event’s
                 // eventPhase attribute to AT_TARGET.
-                if segment.shadow_adjusted_target.is_some() {
+                if let Some(target) = segment.shadow_adjusted_target.as_deref() {
+                    adjusted_target = Some(target);
                     self.phase.set(EventPhase::AtTarget);
                 }
                 // Step 6.14.2. Otherwise:
@@ -603,7 +682,7 @@ impl Event {
                 invoke(
                     cx,
                     segment,
-                    index,
+                    adjusted_target,
                     self,
                     ListenerPhase::Bubbling,
                     timeline_window.as_deref(),
@@ -669,18 +748,15 @@ impl Event {
 
         // Step 12. If activationTarget is non-null:
         if let Some(activation_target) = activation_target {
-            // NOTE: The activation target may have been disabled by an event handler
-            if let Some(activatable) = activation_target.as_maybe_activatable() {
-                // Step 12.1. If event’s canceled flag is unset, then run activationTarget’s
-                // activation behavior with event.
-                if !self.DefaultPrevented() {
+            if !self.DefaultPrevented() {
+                if let Some(activatable) = activation_target.as_maybe_activatable() {
                     activatable.activation_behavior(cx, self, &target);
                 }
-                // Step 12.2. Otherwise, if activationTarget has legacy-canceled-activation behavior, then run
-                // activationTarget’s legacy-canceled-activation behavior.
-                else {
-                    activatable.legacy_canceled_activation_behavior(cx, pre_activation_result);
-                }
+            } else if let Some(state) = pre_activation_result &&
+                let Some(input) = activation_target.downcast::<HTMLInputElement>()
+            {
+                // A listener may have changed the type or disabled the input.
+                state.restore(cx, input);
             }
         }
 
@@ -700,7 +776,7 @@ impl Event {
 
     #[inline]
     pub(crate) fn type_(&self) -> Atom {
-        self.type_.borrow().clone()
+        self.type_.borrow().atom.clone()
     }
 
     #[inline]
@@ -845,7 +921,7 @@ impl EventMethods<crate::DomTypeHolder> for Event {
         let event = Event::inner_creation_steps(cx, global, proto, init);
 
         // Step 2. Initialize event’s type attribute to type.
-        *event.type_.borrow_mut() = Atom::from(type_);
+        *event.type_.borrow_mut() = type_.into();
 
         // Step 3. Return event.
         Ok(event)
@@ -858,7 +934,11 @@ impl EventMethods<crate::DomTypeHolder> for Event {
 
     /// <https://dom.spec.whatwg.org/#dom-event-type>
     fn Type(&self) -> DOMString {
-        DOMString::from(&*self.type_()) // FIXME(ajeffrey): Directly convert from Atom to DOMString
+        let name = self.type_.borrow();
+        match &name.units {
+            Some(units) => DOMString::from_code_units(units),
+            None => DOMString::from(&*name.atom),
+        }
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-target>
@@ -949,7 +1029,7 @@ impl EventMethods<crate::DomTypeHolder> for Event {
             // Step 12.2 If currentHiddenLevel is less than or equal to maxHiddenLevel,
             // then prepend path[index]'s invocation target to composedPath.
             if current_hidden_level <= max_hidden_level {
-                composed_path.insert(0, element.invocation_target.as_rooted());
+                composed_path.push(element.invocation_target.as_rooted());
             }
 
             // Step 12.3 If path[index]'s slot-in-closed-tree is true:
@@ -966,6 +1046,8 @@ impl EventMethods<crate::DomTypeHolder> for Event {
 
             // Step 12.4 Decrease index by 1.
         }
+        // Reverse the visible prefix once instead of shifting it on every prepend.
+        composed_path.reverse();
 
         // Step 13. Set currentHiddenLevel and maxHiddenLevel to currentTargetHiddenSubtreeLevel.
         current_hidden_level = current_target_hidden_subtree_level;
@@ -1074,7 +1156,7 @@ impl EventMethods<crate::DomTypeHolder> for Event {
 
     /// <https://dom.spec.whatwg.org/#dom-event-initevent>
     fn InitEvent(&self, type_: DOMString, bubbles: bool, cancelable: bool) {
-        self.init_event(Atom::from(type_), bubbles, cancelable)
+        self.init_event_type(type_.into(), bubbles, cancelable)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>
@@ -1247,7 +1329,7 @@ impl TaskOnce for SimpleEventTask {
 fn invoke(
     cx: &mut JSContext,
     segment: &EventPathSegment,
-    segment_index_in_path: usize,
+    adjusted_target: Option<&EventTarget>,
     event: &Event,
     phase: ListenerPhase,
     timeline_window: Option<&Window>,
@@ -1255,14 +1337,7 @@ fn invoke(
 ) {
     // Step 1. Set event’s target to the shadow-adjusted target of the last struct in event’s path,
     // that is either struct or preceding struct, whose shadow-adjusted target is non-null.
-    event.target.set(
-        event.path.borrow()[..segment_index_in_path + 1]
-            .iter()
-            .rev()
-            .flat_map(|segment| segment.shadow_adjusted_target.clone())
-            .next()
-            .as_deref(),
-    );
+    event.target.set(adjusted_target);
 
     // Step 2. Set event’s relatedTarget to struct’s relatedTarget.
     event.related_target.set(segment.related_target.as_deref());
@@ -1278,7 +1353,9 @@ fn invoke(
     event.current_target.set(Some(&segment.invocation_target));
 
     // Step 6. Let listeners be a clone of event’s currentTarget attribute value’s event listener list.
-    let listeners = segment.invocation_target.get_listeners_for(&event.type_());
+    let listeners = segment
+        .invocation_target
+        .get_listeners_for(&event.type_.borrow());
 
     // Step 7. Let invocationTargetInShadowTree be struct’s invocation-target-in-shadow-tree.
     let invocation_target_in_shadow_tree = segment.invocation_target_in_shadow_tree;
@@ -1308,9 +1385,12 @@ fn invoke(
             atom!("animationiteration") => atom!("webkitAnimationIteration"),
             atom!("animationstart") => atom!("webkitAnimationStart"),
             atom!("transitionend") => atom!("webkitTransitionEnd"),
-            atom!("transitionrun") => atom!("webkitTransitionRun"),
             _ => return,
         };
+        // Servo indexes listeners by type. No callback ran in the first pass,
+        // so this bucket still represents the snapshot from step 6.
+        let legacy_type = EventType::from(legacy_type);
+        let listeners = segment.invocation_target.get_listeners_for(&legacy_type);
         *event.type_.borrow_mut() = legacy_type;
 
         // Step 9.3 Inner invoke with event, listeners, phase, invocationTargetInShadowTree,
@@ -1326,7 +1406,7 @@ fn invoke(
         );
 
         // Step 9.4 Set event’s type attribute value to originalEventType.
-        *event.type_.borrow_mut() = original_type;
+        *event.type_.borrow_mut() = original_type.into();
     }
 }
 
@@ -1367,13 +1447,11 @@ fn inner_invoke(
         // Step 2.5 If listener’s once is true, then remove an event listener given event’s currentTarget
         // attribute value and listener.
         if listener.borrow().once() {
-            event_target.remove_listener(&event.type_(), listener);
+            event_target.remove_listener(&event.type_.borrow(), listener);
         }
 
         let Some(compiled_listener) =
-            listener
-                .borrow()
-                .get_compiled_listener(cx, &event_target, &event.type_())
+            EventListenerEntry::get_compiled_listener(listener, cx, &event_target, &event.type_())
         else {
             continue;
         };

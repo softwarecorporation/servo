@@ -6,30 +6,21 @@
 
 use std::convert::TryFrom;
 use std::ffi::CStr;
-use std::ptr::{self, NonNull};
+use std::ptr;
 
 use js::error::throw_type_error;
 use js::glue::UncheckedUnwrapObject;
-use js::jsapi::JS::CompartmentIterResult;
 use js::jsapi::{
-    CallArgs, CheckedUnwrapStatic, Compartment, CompartmentSpecifier, GetNonCCWObjectGlobal,
-    GetRealmGlobalOrNull, HandleObject as RawHandleObject, IsSharableCompartment,
-    IsSystemCompartment, JS_GetFunctionObject, JS_NewObject, JS_NewStringCopyN, JS_SetReservedSlot,
-    JSClass, JSClassOps, JSContext, JSFUN_CONSTRUCTOR, JSFunctionSpec, JSObject, JSPROP_ENUMERATE,
-    JSPROP_PERMANENT, JSPROP_READONLY, JSPROP_RESOLVING, JSPropertySpec, JSString, JSTracer,
-    ObjectOps, OnNewGlobalHookOption, SymbolCode, TrueHandleValue, Value, jsid,
+    CallArgs, CheckedUnwrapStatic, GetNonCCWObjectGlobal, HandleObject as RawHandleObject,
+    JS_NewStringCopyN, JS_SetReservedSlot, JSClass, JSClassOps, JSContext, JSFunctionSpec, JSObject,
+    JSPropertySpec, JSString, ObjectOps, Value,
 };
 use js::jsval::{JSVal, NullValue, PrivateValue};
 use js::realm::AutoRealm;
-use js::rust::wrappers2::{
-    GetWellKnownSymbol, JS_AtomizeAndPinString, JS_DefineProperty, JS_DefineProperty3,
-    JS_DefineProperty4, JS_DefineProperty5, JS_DefinePropertyById5, JS_FireOnNewGlobalObject,
-    JS_IterateCompartments, JS_LinkConstructorAndPrototype, JS_NewFunction, JS_NewGlobalObject,
-    JS_NewObjectWithGivenProto, JS_SetTrustedPrincipals, RUST_SYMBOL_TO_JSID,
-};
+use js::rust::wrappers2::{JS_FireOnNewGlobalObject, JS_NewObjectWithGivenProto};
 use js::rust::{
-    HandleObject, HandleValue, MutableHandleObject, RealmOptions, define_methods,
-    define_properties, get_object_class, is_dom_class, maybe_wrap_object,
+    HandleObject, MutableHandleObject, define_methods, define_properties,
+    get_object_class, is_dom_class, maybe_wrap_object,
 };
 use servo_url::MutableOrigin;
 
@@ -129,51 +120,23 @@ impl InterfaceConstructorBehavior {
     }
 }
 
-/// A trace hook.
-pub(crate) type TraceHook = unsafe extern "C" fn(trc: *mut JSTracer, obj: *mut JSObject);
-
 /// Create a global object with the given class.
 pub(crate) unsafe fn create_global_object<D: DomTypes>(
     cx: &mut js::context::JSContext,
-    class: &'static JSClass,
+    class: &'static DOMJSClass,
     private: *const libc::c_void,
-    trace: TraceHook,
     mut rval: MutableHandleObject,
     origin: &MutableOrigin,
-    use_system_compartment: bool,
+    can_block: bool,
 ) {
     assert!(rval.is_null());
 
-    let mut options = RealmOptions::default();
-    options.creationOptions_.traceGlobal_ = Some(trace);
-    options.creationOptions_.sharedMemoryAndAtomics_ = false;
-    if use_system_compartment {
-        options.creationOptions_.compSpec_ = CompartmentSpecifier::NewCompartmentAndZone;
-        options.creationOptions_.__bindgen_anon_1.comp_ = std::ptr::null_mut();
-    } else {
-        select_compartment(cx, &mut options);
-    }
-
-    // “System or addon” principals control JIT policy (IsBaselineJitEnabled, IsIonEnabled) and WASM policy
-    // (IsSimdPrivilegedContext, HasSupport). This is unrelated to the concept of “system” compartments, though WASM
-    // HasSupport describes checking this flag as “check trusted principals”, which seems to be a mistake.
-    // Servo currently creates all principals as non-system-or-addon principals.
     let principal = ServoJSPrincipals::new::<D>(origin);
-    if use_system_compartment {
-        // “System” compartments are those that have all “system” realms, which in turn are those that were
-        // created with the runtime’s global “trusted” principals. This influences the IsSystemCompartment() check
-        // in select_compartment() below [1], preventing compartment reuse in either direction between this global
-        // and any globals created with `use_system_compartment` set to false.
-        // [1] IsSystemCompartment() → Realm::isSystem() → Realm::isSystem_ → principals == trustedPrincipals()
-        JS_SetTrustedPrincipals(cx.raw_cx(), principal.as_raw());
-    }
-
-    rval.set(JS_NewGlobalObject(
-        cx.raw_cx(),
-        class,
-        principal.as_raw(),
-        OnNewGlobalHookOption::DontFireOnNewGlobalHook,
-        &*options,
+    rval.set(js::v8_glue::create_agent_global(
+        &class.base,
+        principal.as_raw().cast(),
+        can_block,
+        class.dom_class.global.contains(Globals::WINDOW),
     ));
     assert!(!rval.is_null());
 
@@ -192,43 +155,6 @@ pub(crate) unsafe fn create_global_object<D: DomTypes>(
     JS_FireOnNewGlobalObject(cx.raw_cx(), rval.handle());
 }
 
-/// Choose the compartment to create a new global object in.
-fn select_compartment(cx: &mut js::context::JSContext, options: &mut RealmOptions) {
-    type Data = *mut Compartment;
-    unsafe extern "C" fn callback(
-        _cx: *mut JSContext,
-        data: *mut libc::c_void,
-        compartment: *mut Compartment,
-    ) -> CompartmentIterResult {
-        let data = data as *mut Data;
-
-        if !IsSharableCompartment(compartment) || IsSystemCompartment(compartment) {
-            return CompartmentIterResult::KeepGoing;
-        }
-
-        // Choose any sharable, non-system compartment in this context to allow
-        // same-agent documents to share JS and DOM objects.
-        *data = compartment;
-        CompartmentIterResult::Stop
-    }
-
-    let mut compartment: Data = ptr::null_mut();
-    unsafe {
-        JS_IterateCompartments(
-            cx.raw_cx(),
-            (&mut compartment) as *mut Data as *mut libc::c_void,
-            Some(callback),
-        );
-    }
-
-    if compartment.is_null() {
-        options.creationOptions_.compSpec_ = CompartmentSpecifier::NewCompartmentAndZone;
-    } else {
-        options.creationOptions_.compSpec_ = CompartmentSpecifier::ExistingCompartment;
-        options.creationOptions_.__bindgen_anon_1.comp_ = compartment;
-    }
-}
-
 /// Create and define the interface object of a callback interface.
 pub(crate) fn create_callback_interface_object<D: DomTypes>(
     cx: &mut js::context::JSContext,
@@ -238,13 +164,9 @@ pub(crate) fn create_callback_interface_object<D: DomTypes>(
     mut rval: MutableHandleObject,
 ) {
     assert!(!constants.is_empty());
-    unsafe {
-        rval.set(JS_NewObject(cx.raw_cx(), ptr::null()));
-    }
-    assert!(!rval.is_null());
+    rval.set(js::v8_glue::callback_interface(name, invalid_constructor));
     define_guarded_constants::<D>(cx, rval.handle(), constants, global);
-    define_name(cx, rval.handle(), name);
-    define_on_global_object(cx, global, name, rval.handle());
+    js::v8_glue::define_interface(global.get(), name, rval.get());
 }
 
 /// Create the interface prototype object of a non-callback interface.
@@ -272,23 +194,10 @@ pub(crate) fn create_interface_prototype_object<D: DomTypes>(
     );
 
     if !unscopable_names.is_empty() {
-        rooted!(&in(cx) let mut unscopable_obj = ptr::null_mut::<JSObject>());
-        create_unscopable_object(cx, unscopable_names, unscopable_obj.handle_mut());
-        unsafe {
-            let unscopable_symbol = GetWellKnownSymbol(cx, SymbolCode::unscopables);
-            assert!(!unscopable_symbol.is_null());
-
-            rooted!(&in(cx) let mut unscopable_id: jsid);
-            RUST_SYMBOL_TO_JSID(unscopable_symbol, unscopable_id.handle_mut());
-
-            assert!(JS_DefinePropertyById5(
-                cx,
-                rval.handle(),
-                unscopable_id.handle(),
-                unscopable_obj.handle(),
-                JSPROP_READONLY as u32
-            ))
-        }
+        assert!(js::v8_glue::unscopables::define_unscopables(
+            rval.get(),
+            unscopable_names,
+        ));
     }
 }
 
@@ -305,33 +214,38 @@ pub(crate) fn create_noncallback_interface_object<D: DomTypes>(
     interface_prototype_object: HandleObject,
     name: &CStr,
     length: u32,
+    html_constructor: bool,
     legacy_window_alias_names: &[&CStr],
     mut rval: MutableHandleObject,
 ) {
-    create_object::<D>(
-        cx,
-        global,
-        proto,
-        class.as_jsclass(),
-        static_methods,
-        static_properties,
-        constants,
-        rval.reborrow(),
+    // NonCallbackInterfaceObjectClass::new stores a static InterfaceConstructorBehavior.
+    let ops = unsafe { &*class._class.cOps };
+    let constructor = js::v8_glue::interface_constructor(
+        Some(class.as_jsclass()),
+        ops.call.expect("interface call hook"),
+        ops.construct.expect("interface constructor hook"),
+        name,
+        interface_prototype_object.get(),
+        i32::try_from(length).expect("constructor arity"),
+        html_constructor,
     );
-    unsafe {
-        assert!(JS_LinkConstructorAndPrototype(
-            cx.raw_cx(),
-            rval.handle(),
-            interface_prototype_object
-        ));
+    rval.set(js::v8_glue::set_prototype(constructor, *proto));
+    define_guarded_methods::<D>(cx, rval.handle(), static_methods, global);
+    define_guarded_properties::<D>(cx, rval.handle(), static_properties, global);
+    define_guarded_constants::<D>(cx, rval.handle(), constants, global);
+    // Internal objects such as lazy image observers still need their prototype.
+    // Reflecting one must not publish a constructor excluded from this global.
+    if D::interface_map()
+        .get(name.to_bytes())
+        .is_some_and(|interface| !(interface.enabled)(cx, global))
+    {
+        return;
     }
-    define_name(cx, rval.handle(), name);
-    define_length(cx, rval.handle(), i32::try_from(length).expect("overflow"));
-    define_on_global_object(cx, global, name, rval.handle());
+    js::v8_glue::define_interface(global.get(), name, rval.get());
 
     if is_exposed_in(global, Globals::WINDOW) {
         for legacy_window_alias in legacy_window_alias_names {
-            define_on_global_object(cx, global, legacy_window_alias, rval.handle());
+            js::v8_glue::define_interface(global.get(), legacy_window_alias, rval.get());
         }
     }
 }
@@ -346,28 +260,16 @@ pub(crate) fn create_named_constructors(
     rooted!(&in(cx) let mut constructor = ptr::null_mut::<JSObject>());
 
     for &(native, name, arity) in named_constructors {
-        unsafe {
-            let fun = JS_NewFunction(
-                cx.raw_cx(),
-                Some(native),
-                arity,
-                JSFUN_CONSTRUCTOR,
-                name.as_ptr(),
-            );
-            assert!(!fun.is_null());
-            constructor.set(JS_GetFunctionObject(fun));
-            assert!(!constructor.is_null());
-
-            assert!(JS_DefineProperty3(
-                cx,
-                constructor.handle(),
-                c"prototype".as_ptr(),
-                interface_prototype_object,
-                (JSPROP_PERMANENT | JSPROP_READONLY) as u32
-            ));
-        }
-
-        define_on_global_object(cx, global, name, constructor.handle());
+        constructor.set(js::v8_glue::interface_constructor(
+            None,
+            non_new_constructor,
+            native,
+            name,
+            interface_prototype_object.get(),
+            i32::try_from(arity).expect("constructor arity"),
+            false,
+        ));
+        js::v8_glue::define_interface(global.get(), name, constructor.get());
     }
 }
 
@@ -383,8 +285,10 @@ pub(crate) fn create_object<D: DomTypes>(
     constants: &[Guard<&[ConstantSpec]>],
     mut rval: MutableHandleObject,
 ) {
-    unsafe {
-        rval.set(JS_NewObjectWithGivenProto(cx, class, proto));
+    if rval.is_null() {
+        unsafe {
+            rval.set(JS_NewObjectWithGivenProto(cx, class, proto));
+        }
     }
     assert!(!rval.is_null());
     define_guarded_methods::<D>(cx, rval.handle(), methods, global);
@@ -415,9 +319,7 @@ pub(crate) fn define_guarded_methods<D: DomTypes>(
 ) {
     for guard in methods {
         if let Some(specs) = guard.expose::<D>(cx, obj, global) {
-            unsafe {
-                define_methods(cx, obj, specs).unwrap();
-            }
+            define_methods(cx, obj, specs).unwrap();
         }
     }
 }
@@ -431,9 +333,7 @@ pub(crate) fn define_guarded_properties<D: DomTypes>(
 ) {
     for guard in properties {
         if let Some(specs) = guard.expose::<D>(cx, obj, global) {
-            unsafe {
-                define_properties(cx, obj, specs).unwrap();
-            }
+            define_properties(cx, obj, specs).unwrap();
         }
     }
 }
@@ -445,25 +345,6 @@ pub(crate) fn is_exposed_in(object: HandleObject, globals: Globals) -> bool {
         let unwrapped = UncheckedUnwrapObject(object.get(), /* stopAtWindowProxy = */ false);
         let dom_class = get_dom_class(unwrapped).unwrap();
         globals.contains(dom_class.global)
-    }
-}
-
-/// Define a property with a given name on the global object. Should be called
-/// through the resolve hook.
-pub(crate) fn define_on_global_object(
-    cx: &mut js::context::JSContext,
-    global: HandleObject,
-    name: &CStr,
-    obj: HandleObject,
-) {
-    unsafe {
-        assert!(JS_DefineProperty3(
-            cx,
-            global,
-            name.as_ptr(),
-            obj,
-            JSPROP_RESOLVING
-        ));
     }
 }
 
@@ -491,58 +372,6 @@ unsafe extern "C" fn fun_to_string_hook(
     let ret = JS_NewStringCopyN(cx, repr.as_ptr() as *const libc::c_char, repr.len());
     assert!(!ret.is_null());
     ret
-}
-
-fn create_unscopable_object(
-    cx: &mut js::context::JSContext,
-    names: &[&CStr],
-    mut rval: MutableHandleObject,
-) {
-    assert!(!names.is_empty());
-    assert!(rval.is_null());
-    unsafe {
-        rval.set(JS_NewObjectWithGivenProto(
-            cx,
-            ptr::null(),
-            HandleObject::null(),
-        ));
-        assert!(!rval.is_null());
-        for &name in names {
-            assert!(JS_DefineProperty(
-                cx,
-                rval.handle(),
-                name.as_ptr(),
-                HandleValue::from_raw(TrueHandleValue),
-                JSPROP_ENUMERATE as u32,
-            ));
-        }
-    }
-}
-
-fn define_name(cx: &mut js::context::JSContext, obj: HandleObject, name: &CStr) {
-    unsafe {
-        rooted!(&in(cx) let name = JS_AtomizeAndPinString(cx, name.as_ptr()));
-        assert!(!name.is_null());
-        assert!(JS_DefineProperty4(
-            cx,
-            obj,
-            c"name".as_ptr(),
-            name.handle(),
-            JSPROP_READONLY as u32
-        ));
-    }
-}
-
-fn define_length(cx: &mut js::context::JSContext, obj: HandleObject, length: i32) {
-    unsafe {
-        assert!(JS_DefineProperty5(
-            cx,
-            obj,
-            c"length".as_ptr(),
-            length,
-            JSPROP_READONLY as u32
-        ));
-    }
 }
 
 unsafe extern "C" fn invalid_constructor(
@@ -704,18 +533,16 @@ pub fn get_desired_proto(
 
         // Fall back to getting the proto for our given proto id in the realm that
         // GetFunctionRealm(newTarget) returns.
-        let realm = js::rust::wrappers2::GetFunctionRealm(cx, new_target.handle());
-
-        if realm.is_null() {
+        let global = js::v8_glue::function_global(*original_new_target);
+        if global.is_null() {
             return Err(());
         }
 
         {
-            let mut realm = AutoRealm::new(&mut *cx, NonNull::new(GetRealmGlobalOrNull(&*realm)).unwrap());
-            let (global, realm) = realm.global_and_reborrow();
+            let mut realm = AutoRealm::new(&mut *cx, global);
             get_per_interface_object_handle(
-                realm,
-                global,
+                &mut realm,
+                js::v8_glue::current_global_handle(),
                 ProtoOrIfaceIndex::ID(proto_id),
                 creator,
                 desired_proto.reborrow(),

@@ -5,8 +5,9 @@
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::gc::HandleObject;
-use num_traits::ToPrimitive;
+use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::DocumentTimelineBinding::DocumentTimelineOptions;
+use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::reflector::{
     reflect_dom_object_with_cx, reflect_dom_object_with_proto_and_cx,
 };
@@ -22,37 +23,9 @@ use crate::dom::types::{AnimationTimeline, Window};
 #[dom_struct]
 pub(crate) struct DocumentTimeline {
     animation_timeline: AnimationTimeline,
-    /// An offset from the `Document`'s time origin as a [`Duration`] offset. This is determined by the original
-    /// "originTime" specified during construction of the [`AnimationTimeline`] in the options object.
-    /// Note that this value might be negative.
-    ///
-    /// See:
-    ///   - <https://drafts.csswg.org/web-animations-1/#dom-documenttimelineoptions-origintime>
-    ///   - <https://html.spec.whatwg.org/multipage/#concept-settings-object-time-origin>
-    #[no_trace]
-    origin_offset: Duration,
 }
 
 impl DocumentTimeline {
-    fn new_with_duration(
-        cx: &mut JSContext,
-        window: &Window,
-        proto: Option<HandleObject>,
-        origin_time: Duration,
-    ) -> DomRoot<Self> {
-        let duration_since_time_origin =
-            CrossProcessInstant::now() - window.navigation_start() - origin_time;
-        reflect_dom_object_with_proto_and_cx(
-            Box::new(Self {
-                animation_timeline: AnimationTimeline::new_inherited(duration_since_time_origin),
-                origin_offset: origin_time,
-            }),
-            window,
-            proto,
-            cx,
-        )
-    }
-
     pub(crate) fn new(cx: &mut JSContext, window: &Window) -> DomRoot<DocumentTimeline> {
         let duration = if pref!(layout_animations_test_enabled) {
             Duration::ZERO
@@ -62,7 +35,6 @@ impl DocumentTimeline {
         reflect_dom_object_with_cx(
             Box::new(Self {
                 animation_timeline: AnimationTimeline::new_inherited(duration),
-                origin_offset: Duration::ZERO,
             }),
             window,
             cx,
@@ -71,10 +43,8 @@ impl DocumentTimeline {
 
     /// Updates the value of the `AnimationTimeline` to the current clock time.
     pub(crate) fn update(&self, window: &Window) {
-        let duration_since_time_origin =
-            CrossProcessInstant::now() - window.navigation_start() - self.origin_offset;
         self.animation_timeline
-            .set_current_time(duration_since_time_origin);
+            .set_current_time(CrossProcessInstant::now() - window.navigation_start());
     }
 
     /// Increments the current value of the timeline by a specific number of seconds.
@@ -91,11 +61,16 @@ impl DocumentTimelineMethods<crate::DomTypeHolder> for DocumentTimeline {
         proto: Option<HandleObject>,
         options: &DocumentTimelineOptions,
     ) -> DomRoot<Self> {
-        Self::new_with_duration(
-            cx,
+        let default_timeline = window.Document().Timeline();
+        reflect_dom_object_with_proto_and_cx(
+            Box::new(Self {
+                animation_timeline: default_timeline
+                    .animation_timeline
+                    .with_origin_time(*options.originTime),
+            }),
             window,
             proto,
-            Duration::seconds_f64(options.originTime.to_f64().unwrap_or_default() / 1000.),
+            cx,
         )
     }
 }

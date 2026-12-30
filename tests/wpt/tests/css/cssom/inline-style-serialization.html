@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Inline CSSOM serialization follows the declaration block, not raw author text</title>
+<link rel="help" href="https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-csstext">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+for (const element of [document.createElement('div'),
+                       document.createElementNS('http://www.w3.org/2000/svg', 'g'),
+                       document.createElementNS('http://www.w3.org/1998/Math/MathML', 'mi')]) {
+  test(() => {
+    const style = element.style;
+    style.width = '1px';
+    assert_equals(style.cssText, 'width: 1px;');
+    const observer = new MutationObserver(() => {});
+    observer.observe(element, {attributeOldValue: true});
+    style.width = '2px';
+    assert_equals(style.cssText, 'width: 2px;');
+    assert_equals(observer.takeRecords()[0].oldValue, 'width: 1px;');
+    observer.disconnect();
+    const raw = 'WIDTH:3px; invalid:value';
+    element.setAttribute('style', raw);
+    const clone = element.cloneNode(false);
+    assert_equals(style.cssText, 'width: 3px;');
+    assert_equals(clone.style.cssText, 'width: 3px;');
+    assert_equals(clone.getAttribute('style'), raw);
+    clone.style.width = '4px';
+    assert_equals(clone.style.cssText, 'width: 4px;');
+    assert_equals(style.cssText, 'width: 3px;');
+    clone.removeAttribute('style');
+    assert_equals(clone.style.cssText, '');
+  }, `${element.localName}: CSSOM writes, mutation records, raw clones and removal`);
+}
+</script>

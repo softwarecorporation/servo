@@ -1,0 +1,32 @@
+<!doctype html>
+<title>Nested scroll transforms remain current across independent scrolls</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  host.innerHTML = `<div style="width:160px;height:120px;overflow:auto">
+    <div style="height:40px"></div>
+    <div style="height:90px;overflow:auto;transform:translateY(7px)">
+      <div style="position:sticky;top:0;height:15px"></div>
+      <div style="height:250px"></div>
+    </div><div style="height:150px"></div></div>`.repeat(2);
+  const [a,b] = host.children;
+  const top = e => e.getBoundingClientRect().top;
+  const check = (outer, x, y) => {
+    const inner = outer.children[1];
+    assert_equals(top(inner), top(outer) + 47 - x, 'transformed scrollport');
+    assert_equals(top(inner.firstElementChild), top(inner), 'sticky child');
+    assert_equals(top(inner.lastElementChild), top(inner) + 15 - y, 'moving child');
+  };
+  check(a,0,0); check(b,0,0);
+  a.scrollTop = 21; a.children[1].scrollTop = 35;
+  check(a,21,35); check(b,0,0);
+  b.children[1].scrollTop = 64; b.scrollTop = 13;
+  check(a,21,35); check(b,13,64);
+  a.scrollTop = 0; a.children[1].scrollTop = 0;
+  check(a,0,0); check(b,13,64);
+}, 'Scrolling invalidates transformed descendants and keeps sticky and sibling positions');
+</script>

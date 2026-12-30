@@ -281,6 +281,7 @@ pub(crate) mod indexeddb;
 pub(crate) use self::indexeddb::*;
 pub(crate) mod intersectionobserver;
 pub(crate) use self::intersectionobserver::*;
+pub(crate) mod mathmlelement;
 pub(crate) mod media;
 pub(crate) use self::media::*;
 pub(crate) mod mimetype;

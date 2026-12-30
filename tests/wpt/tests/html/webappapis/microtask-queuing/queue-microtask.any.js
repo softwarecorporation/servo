@@ -29,6 +29,13 @@ async_test(t => {
 }, "It does not pass any arguments");
 
 async_test(t => {
+  queueMicrotask(function () {
+    t.step(() => assert_equals(this, undefined));
+    t.done();
+  });
+}, "It calls a strict callback with undefined this");
+
+async_test(t => {
   const happenings = [];
   Promise.resolve().then(() => happenings.push("a"));
   queueMicrotask(() => happenings.push("b"));

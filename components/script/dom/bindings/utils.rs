@@ -12,7 +12,6 @@ use js::conversions::ToJSValConvertible;
 use js::glue::{IsWrapper, JSPrincipalsCallbacks, UnwrapObjectStatic};
 use js::jsapi::{CallArgs, DOMCallbacks, JSObject};
 use js::realm::CurrentRealm;
-use js::rust::wrappers2::JS_FreezeObject;
 use js::rust::{HandleObject, MutableHandleValue, get_object_class, is_dom_class};
 use script_bindings::interfaces::{DomHelpers, Interface};
 use script_bindings::reflector::{DomObject, DomObjectWrap, reflect_dom_object_with_cx};
@@ -62,7 +61,7 @@ pub(crate) fn to_frozen_array<T: ToJSValConvertible>(
     );
 
     rooted!(&in(cx) let obj = rval.to_object());
-    unsafe { JS_FreezeObject(cx, obj.handle()) };
+    assert!(js::v8_glue::frozen::freeze_object(obj.get()));
 }
 
 /// Returns wether `obj` is a platform object using static unwrap
@@ -120,6 +119,34 @@ pub(crate) const DOM_CALLBACKS: DOMCallbacks = DOMCallbacks {
     instanceClassMatchesProto: Some(instance_class_has_proto_at_depth),
     instanceClassIsError: Some(instance_class_is_error),
 };
+
+pub(crate) fn activate_window(global: &GlobalScope) {
+    let origin = global.origin();
+    if !origin.has_domain() && matches!(origin.scheme(), Some("http" | "https")) {
+        js::v8_glue::set_window_origin(
+            global.reflector().get_jsobject().get(),
+            Some(&origin.immutable().ascii_serialization()),
+        );
+    }
+}
+
+pub(crate) fn install_window_interfaces(cx: &mut JSContext, global: &GlobalScope) {
+    activate_window(global);
+    let window = global.reflector().get_jsobject();
+    let names: Vec<_> = InterfaceObjectMap::MAP
+        .entries()
+        .filter_map(|(name, interface)| (interface.enabled)(cx, window).then_some(*name))
+        .collect();
+    js::v8_glue::install_window_interfaces(window.get(), &names, |cx, obj, name| {
+        if let Some(interface) = InterfaceObjectMap::MAP.get(name) {
+            (interface.define)(cx, obj);
+        }
+    });
+}
+
+pub(crate) fn isolate_window(global: &GlobalScope) {
+    js::v8_glue::set_window_origin(global.reflector().get_jsobject().get(), None);
+}
 
 /// Eagerly define all relevant WebIDL interface constructors on the
 /// provided global object.

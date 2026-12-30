@@ -1,0 +1,88 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Selection.setBaseAndExtent within one shadow tree</title>
+<link rel="help" href="https://w3c.github.io/selection-api/#dom-selection-setbaseandextent">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<p>light</p>
+<script>
+const selection = getSelection();
+const light = document.querySelector('p').firstChild;
+
+for (const mode of ['open', 'closed']) {
+  function fixture(t, doc = document) {
+    selection.removeAllRanges();
+    const host = doc.body.appendChild(doc.createElement('div'));
+    const root = host.attachShadow({mode});
+    const text = root.appendChild(doc.createTextNode('hello'));
+    t.add_cleanup(() => {
+      selection.removeAllRanges();
+      host.remove();
+    });
+    return {host, root, text};
+  }
+
+  test(t => {
+    const {text} = fixture(t);
+    selection.setBaseAndExtent(text, 1, text, 4);
+    assert_equals(selection.direction, 'forward');
+    assert_equals(selection.rangeCount, 1);
+    assert_equals(String(selection), 'ell');
+    selection.setBaseAndExtent(text, 4, text, 1);
+    assert_equals(selection.direction, 'backward');
+    assert_equals(String(selection), 'ell');
+    assert_throws_dom('IndexSizeError', () => selection.getRangeAt(1));
+  }, `${mode}: forward and backward selections in shadow text`);
+
+  test(t => {
+    const {root, text} = fixture(t);
+    const last = root.appendChild(document.createTextNode('world'));
+    selection.setBaseAndExtent(last, 2, text, 3);
+    assert_equals(selection.direction, 'backward');
+    assert_equals(String(selection), 'lowo');
+  }, `${mode}: order distinct text nodes within one shadow root`);
+
+  test(t => {
+    const {host, text} = fixture(t);
+    host.remove();
+    selection.setBaseAndExtent(light, 1, light, 3);
+    selection.setBaseAndExtent(text, 4, text, 1);
+    assert_equals(selection.direction, 'forward');
+    assert_equals(String(selection), 'ig');
+    document.body.appendChild(host);
+    selection.setBaseAndExtent(text, 4, text, 1);
+    assert_equals(selection.direction, 'backward');
+    assert_equals(String(selection), 'ell');
+  }, `${mode}: ignore detached endpoints and accept them after attachment`);
+
+  test(t => {
+    const other = document.implementation.createHTMLDocument('other');
+    const {text} = fixture(t, other);
+    assert_true(text.isConnected);
+    selection.setBaseAndExtent(light, 3, light, 1);
+    selection.setBaseAndExtent(text, 1, text, 4);
+    assert_equals(selection.direction, 'backward');
+    assert_equals(String(selection), 'ig');
+  }, `${mode}: reject a connected shadow root in another document`);
+
+  test(t => {
+    const {text} = fixture(t);
+    selection.setBaseAndExtent(light, 1, light, 3);
+    assert_throws_dom('IndexSizeError', () => selection.setBaseAndExtent(text, 6, text, 1));
+    assert_throws_dom('IndexSizeError', () => selection.setBaseAndExtent(text, 1, text, 6));
+    assert_equals(String(selection), 'ig');
+  }, `${mode}: invalid anchor and focus offsets preserve the selection`);
+
+  test(t => {
+    const {host, text} = fixture(t);
+    selection.setBaseAndExtent(text, 4, text, 1);
+    assert_equals(String(selection), 'ell');
+    host.remove();
+    assert_equals(String(selection), '', 'removed host');
+    document.querySelector('p').appendChild(host);
+    assert_equals(String(selection), '', 'reparenting must not revive the selection');
+    selection.setBaseAndExtent(text, 1, text, 4);
+    assert_equals(String(selection), 'ell', 'explicit reselection');
+  }, `${mode}: removing and reparenting the host clears selected text`);
+}
+</script>

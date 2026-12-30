@@ -2,7 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 use js::jsapi::JSObject;
-use script_bindings::proxyhandler;
 use servo_config::pref;
 
 use crate::dom::bindings::codegen::RegisterBindings;
@@ -198,7 +197,6 @@ pub fn init() -> JSEngineSetup {
             js::jsapi::DisableJitBackend();
         }
     }
-    proxyhandler::init();
 
     // Create the global vtables used by the (generated) DOM
     // bindings to implement JS proxies.

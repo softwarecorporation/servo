@@ -526,13 +526,8 @@ impl DOMMatrixReadOnlyMethods<crate::DomTypeHolder> for DOMMatrixReadOnly {
         global: &GlobalScope,
         array: CustomAutoRooterGuard<Float32Array>,
     ) -> Fallible<DomRoot<DOMMatrixReadOnly>> {
-        let vec: Vec<f64> = array.to_vec().iter().map(|&x| x as f64).collect();
-        DOMMatrixReadOnly::Constructor(
-            cx,
-            global,
-            None,
-            Some(StringOrUnrestrictedDoubleSequence::UnrestrictedDoubleSequence(vec)),
-        )
+        entries_to_matrix(array.as_slice())
+            .map(|(is2D, matrix)| Self::new(global, is2D, matrix, cx))
     }
 
     /// <https://drafts.fxtf.org/geometry-1/#dom-dommatrixreadonly-fromfloat64array>
@@ -541,13 +536,8 @@ impl DOMMatrixReadOnlyMethods<crate::DomTypeHolder> for DOMMatrixReadOnly {
         global: &GlobalScope,
         array: CustomAutoRooterGuard<Float64Array>,
     ) -> Fallible<DomRoot<DOMMatrixReadOnly>> {
-        let vec: Vec<f64> = array.to_vec();
-        DOMMatrixReadOnly::Constructor(
-            cx,
-            global,
-            None,
-            Some(StringOrUnrestrictedDoubleSequence::UnrestrictedDoubleSequence(vec)),
-        )
+        entries_to_matrix(array.as_slice())
+            .map(|(is2D, matrix)| Self::new(global, is2D, matrix, cx))
     }
 
     /// <https://drafts.fxtf.org/geometry-1/#dom-dommatrixreadonly-m11>
@@ -1069,11 +1059,13 @@ impl Serializable for DOMMatrixReadOnly {
 }
 
 // https://drafts.fxtf.org/geometry-1/#dom-dommatrixreadonly-dommatrixreadonly-numbersequence
-pub(crate) fn entries_to_matrix(entries: &[f64]) -> Fallible<(bool, Transform3D<f64>)> {
-    if let Ok(array) = entries.try_into() {
-        Ok((true, Transform2D::from_array(array).to_3d()))
-    } else if let Ok(array) = entries.try_into() {
-        Ok((false, Transform3D::from_array(array)))
+pub(crate) fn entries_to_matrix<T: Copy + Into<f64>>(
+    entries: &[T],
+) -> Fallible<(bool, Transform3D<f64>)> {
+    if let Ok(array) = <[T; 6]>::try_from(entries) {
+        Ok((true, Transform2D::from_array(array.map(Into::into)).to_3d()))
+    } else if let Ok(array) = <[T; 16]>::try_from(entries) {
+        Ok((false, Transform3D::from_array(array.map(Into::into))))
     } else {
         let err_msg = cformat!("Expected 6 or 16 entries, but found {}.", entries.len());
         Err(error::Error::Type(err_msg))
@@ -1225,6 +1217,14 @@ pub(crate) fn dommatrixinit_to_matrix(dict: &DOMMatrixInit) -> Fallible<(bool, T
 
 #[inline]
 fn normalize_point(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    // A finite axis can have an unrepresentable length. Scale before squaring
+    // so that even a subnormal axis has a component of magnitude one.
+    let scale = x.abs().max(y.abs()).max(z.abs());
+    let (x, y, z) = if scale > 0.0 && scale.is_finite() {
+        (x / scale, y / scale, z / scale)
+    } else {
+        (x, y, z)
+    };
     let len = (x * x + y * y + z * z).sqrt();
     if len == 0.0 {
         (0.0, 0.0, 0.0)
@@ -1239,8 +1239,14 @@ pub(crate) fn transform_to_matrix(value: &str) -> Fallible<(bool, Transform3D<f6
     let mut input = ParserInput::new(value);
     let mut parser = Parser::new(&mut input);
     let url_data = Url::parse("about:blank").unwrap().into();
-    let context =
-        parser_context_for_anonymous_content(CssRuleType::Style, ParsingMode::DEFAULT, &url_data);
+    // Geometry §6.2 requires absolute lengths before CSS math can fold away units.
+    // Stylo's Page context excludes viewport and container units; the parsing
+    // mode independently excludes font-relative units.
+    let context = parser_context_for_anonymous_content(
+        CssRuleType::Page,
+        ParsingMode::DISALLOW_COMPUTATIONALLY_DEPENDENT,
+        &url_data,
+    );
 
     let transform = match parser.parse_entirely(|t| transform::parse(&context, t)) {
         Ok(result) => result,

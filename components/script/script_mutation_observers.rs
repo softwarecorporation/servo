@@ -3,7 +3,6 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
-use std::rc::Rc;
 
 use js::context::JSContext;
 use script_bindings::callback::ExceptionHandling;
@@ -12,7 +11,8 @@ use script_bindings::inheritance::Castable;
 use script_bindings::root::{Dom, DomRoot};
 
 use crate::dom::types::{EventTarget, HTMLSlotElement, MutationObserver, MutationRecord};
-use crate::microtask::{Microtask, MicrotaskQueue};
+use crate::microtask::Microtask;
+use crate::script_thread::ScriptThread;
 
 /// A helper struct for mutation observers used in `ScriptThread`
 /// Since the Rc is always stored in ScriptThread, it's always reachable by the GC.
@@ -20,10 +20,16 @@ use crate::microtask::{Microtask, MicrotaskQueue};
 #[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_in_rc)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct ScriptMutationObservers {
+    // Registrations follow nodes across same-agent documents.
+    pub(crate) registrations: Cell<usize>,
+    // Transients are covered by their source until replacement or disconnect.
+    pub(crate) subtree_attributes: Cell<usize>,
+    pub(crate) subtree_character_data: Cell<usize>,
+    pub(crate) subtree_child_list: Cell<usize>,
     /// Microtask Queue for adding support for mutation observer microtasks
     mutation_observer_microtask_queued: Cell<bool>,
 
-    /// The unit of related similar-origin browsing contexts' list of MutationObserver objects
+    next_creation_index: Cell<u64>,
     mutation_observers: DomRefCell<Vec<Dom<MutationObserver>>>,
 
     /// <https://dom.spec.whatwg.org/#signal-slot-list>
@@ -31,7 +37,16 @@ pub(crate) struct ScriptMutationObservers {
 }
 
 impl ScriptMutationObservers {
+    pub(crate) fn allocate_creation_index(&self) -> u64 {
+        let index = self.next_creation_index.get();
+        self.next_creation_index.set(index + 1);
+        index
+    }
+
     pub(crate) fn add_mutation_observer(&self, observer: &MutationObserver) {
+        if observer.replace_pending(true) {
+            return;
+        }
         self.mutation_observers
             .borrow_mut()
             .push(Dom::from_ref(observer));
@@ -44,7 +59,8 @@ impl ScriptMutationObservers {
 
         // Step 2. Let notifySet be a clone of the surrounding agent’s pending mutation observers.
         // Step 3. Empty the surrounding agent’s pending mutation observers.
-        let notify_list = self.take_mutation_observers();
+        let mut notify_list = self.take_mutation_observers();
+        notify_list.sort_unstable_by_key(|mo| mo.creation_index());
 
         // Step 4. Let signalSet be a clone of the surrounding agent’s signal slots.
         // Step 5. Empty the surrounding agent’s signal slots.
@@ -64,8 +80,8 @@ impl ScriptMutationObservers {
             // Step 6.2 Empty mo’s record queue.
             record_queue.borrow_mut().clear();
 
-            // TODO Step 6.3 For each node of mo’s node list, remove all transient registered observers
-            // whose observer is mo from node’s registered observer list.
+            // Step 6.3. Stop observing removed subtrees before invoking the callback.
+            mo.clear_transients(None);
 
             // Step 6.4 If records is not empty, then invoke mo’s callback with « records,
             // mo » and "report", and with callback this value mo.
@@ -85,7 +101,7 @@ impl ScriptMutationObservers {
     }
 
     /// <https://dom.spec.whatwg.org/#queue-a-mutation-observer-compound-microtask>
-    pub(crate) fn queue_mutation_observer_microtask(&self, microtask_queue: Rc<MicrotaskQueue>) {
+    pub(crate) fn queue_mutation_observer_microtask(&self) {
         // Step 1. If the surrounding agent’s mutation observer microtask queued is true, then return.
         if self.mutation_observer_microtask_queued.get() {
             return;
@@ -95,9 +111,7 @@ impl ScriptMutationObservers {
         self.mutation_observer_microtask_queued.set(true);
 
         // Step 3. Queue a microtask to notify mutation observers.
-        crate::script_thread::with_script_thread(|script_thread| {
-            microtask_queue.enqueue(Microtask::NotifyMutationObservers, script_thread.get_cx());
-        });
+        ScriptThread::enqueue_microtask(Microtask::NotifyMutationObservers);
     }
 
     pub(crate) fn add_signal_slot(&self, observer: &HTMLSlotElement) {
@@ -119,7 +133,10 @@ impl ScriptMutationObservers {
         self.mutation_observers
             .take()
             .iter()
-            .map(|mo| mo.as_rooted())
+            .map(|mo| {
+                mo.replace_pending(false);
+                mo.as_rooted()
+            })
             .collect()
     }
 }

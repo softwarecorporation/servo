@@ -1,0 +1,46 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Location.href uses the entry settings object for relative URLs in promise jobs</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-href">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/webappapis.html#hostenqueuepromisejob">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<base href="entry/">
+<body>
+<script>
+for (const [mode, expected] of [
+  ['direct call', 'entry'],
+  ['promise reaction', 'relevant'],
+  ['event listener', 'relevant'],
+  ['direct call after event dispatch', 'entry'],
+]) {
+  promise_test(async t => {
+    const frame = document.createElement('iframe');
+    t.add_cleanup(() => frame.remove());
+    const ready = new Promise(resolve => frame.onload = resolve);
+    frame.src = '../relevant/empty.html';
+    document.body.append(frame);
+    await ready;
+
+    const child = frame.contentWindow;
+    const navigate = child.Function('location.href = "target.html"');
+    const loaded = new Promise(resolve => frame.onload = resolve);
+    if (mode === 'promise reaction') {
+      Promise.resolve().then(navigate);
+    } else if (mode === 'event listener') {
+      child.addEventListener('probe', navigate);
+      child.dispatchEvent(new Event('probe'));
+    } else {
+      if (mode === 'direct call after event dispatch') {
+        child.addEventListener('probe', child.Function('window.called = true'));
+        child.dispatchEvent(new Event('probe'));
+        assert_true(child.called);
+      }
+      navigate();
+    }
+    await loaded;
+    assert_equals(frame.contentWindow.location.href,
+                  new URL(`${expected}/target.html`, location.href).href);
+  }, `Relative Location.href in a child function: ${mode}`);
+}
+</script>

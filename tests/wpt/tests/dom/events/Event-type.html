@@ -19,4 +19,48 @@ test(function() {
   var e = new Event("bar")
   assert_equals(e.type, "bar")
 }, "Event.type should be initialized by the constructor");
+
+const names = ["click", "", "\0d800", "\uE000d800", "\u{1F600}", "\uFFFD",
+               "\uD800", "\uD801", "\uDC00", "a\uD800\u{1F600}b"];
+for (const Ctor of [Event, CustomEvent]) {
+  test(() => {
+    for (const name of names) assert_equals(new Ctor(name).type, name);
+  }, `${Ctor.name} preserves UTF-16 code units in the constructor`);
+
+  test(() => {
+    const event = new Ctor("start");
+    for (const name of names.concat("click")) {
+      if (Ctor === CustomEvent) event.initCustomEvent(name);
+      else event.initEvent(name);
+      assert_equals(event.type, name);
+    }
+  }, `${Ctor.name} preserves UTF-16 code units on reinitialization`);
+}
+
+test(() => {
+  const target = new EventTarget();
+  const seen = [];
+  for (const name of names) target.addEventListener(name, () => seen.push(name));
+  for (const name of names) target.dispatchEvent(new Event(name));
+  assert_array_equals(seen, names);
+}, "Listener lookup distinguishes lone surrogates, ordinary names and U+FFFD");
+
+test(() => {
+  const target = new EventTarget();
+  const controller = new AbortController();
+  const seen = [];
+  const record = e => seen.push(e.type);
+  target.addEventListener("\uD800", record, {once: true});
+  target.addEventListener("\uD801", record, {signal: controller.signal});
+  target.addEventListener("\uFFFD", record);
+  target.removeEventListener("\uDC00", record);
+  target.dispatchEvent(new Event("\uD801"));
+  controller.abort();
+  for (const name of ["\uD801", "\uD800", "\uD800", "\uFFFD"]) {
+    target.dispatchEvent(new CustomEvent(name));
+  }
+  target.removeEventListener("\uFFFD", record);
+  target.dispatchEvent(new Event("\uFFFD"));
+  assert_array_equals(seen, ["\uD801", "\uD800", "\uFFFD"]);
+}, "Duplicate detection, remove, once and abort use the exact event type");
 </script>

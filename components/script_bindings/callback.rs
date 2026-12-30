@@ -217,10 +217,12 @@ impl<D: DomTypes> CallbackInterface<D> {
             }
 
             if !callable.is_object() || !IsCallable(callable.to_object()) {
-                return Err(Error::Type(cformat!(
+                let message = cformat!(
                     "The value of the {} property is not callable",
                     name.to_string_lossy()
-                )));
+                );
+                js::error::throw_type_error(cx.raw_cx(), &message);
+                return Err(Error::JSFailed);
             }
         }
         Ok(callable.get())
@@ -271,6 +273,9 @@ pub fn call_setup<D: DomTypes, T: CallbackContainer<D>, R>(
     // Step 8: Prepare to run script with relevant settings.
     run_a_script::<D, R, _>(cx, global, move |cx| {
         let actual_callback = || {
+            // Exception reporting can invoke onerror before this callback returns.
+            // Let script cleanup drain jobs after the nested event is restored.
+            let _defer = js::v8_glue::promises::defer_until_script_cleanup();
             let old_realm = unsafe { EnterRealm(cx, callback.callback()) };
             let result = f(cx);
             unsafe {

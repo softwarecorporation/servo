@@ -7,6 +7,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
@@ -24,20 +25,22 @@ use layout_api::{
     LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode, NodeRenderingType,
     OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
     ReflowRequestRestyle, ReflowResult, ReflowStatistics, ScrollContainerQueryFlags,
-    ScrollContainerResponse, TrustedNodeAddress, with_layout_state,
+    ScrollContainerResponse, TrustedNodeAddress, node_id_from_scroll_id, with_layout_state,
 };
 use log::{debug, warn};
 use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
 use net_traits::image_cache::ImageCache;
 use paint_api::CrossProcessPaintApi;
-use paint_api::display_list::{AxesScrollSensitivity, PaintDisplayListInfo, ScrollType};
+use paint_api::display_list::{
+    AxesScrollSensitivity, PaintDisplayListInfo, ScrollType, SpatialTreeNodeInfo, StickyNodeInfo,
+};
 use parking_lot::{Mutex, RwLock};
 use profile_traits::mem::{Report, ReportKind};
 use profile_traits::time::{
     self as profile_time, TimerMetadata, TimerMetadataFrameType, TimerMetadataReflowType,
 };
 use profile_traits::{path, time_profile};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use script::layout_dom::{
     ServoDangerousStyleDocument, ServoDangerousStyleElement, ServoLayoutElement, ServoLayoutNode,
 };
@@ -200,6 +203,9 @@ pub struct LayoutThread {
     /// The [`StackingContextTree`] cached from previous layouts.
     stacking_context_tree: RefCell<Option<StackingContextTree>>,
 
+    /// Nonzero positions of connected elements temporarily without a scrolling box.
+    saved_scroll_offsets: RefCell<FxHashMap<ExternalScrollId, LayoutVector2D>>,
+
     // A cache that maps image resources specified in CSS (e.g as the `url()` value
     // for `background-image` or `content` properties) to either the final resolved
     // image data, or an error if the image cache failed to load/decode the image.
@@ -305,11 +311,9 @@ impl Layout for LayoutThread {
         &mut self,
         stylesheet: ServoArc<Stylesheet>,
         before_stylesheet: Option<ServoArc<Stylesheet>>,
-        document_context: &WebFontDocumentContext,
     ) {
         let guard = stylesheet.shared_lock.read();
         let stylesheet = DocumentStyleSheet(stylesheet.clone());
-        self.load_all_web_fonts_from_stylesheet_with_guard(&stylesheet, &guard, document_context);
 
         match before_stylesheet {
             Some(insertion_point) => self.stylist.insert_stylesheet_before(
@@ -325,12 +329,7 @@ impl Layout for LayoutThread {
     fn remove_stylesheet(&mut self, stylesheet: ServoArc<Stylesheet>) {
         let guard = stylesheet.shared_lock.read();
         let stylesheet = DocumentStyleSheet(stylesheet.clone());
-        self.stylist.remove_stylesheet(stylesheet.clone(), &guard);
-        self.font_context.remove_all_web_fonts_from_stylesheet(
-            &stylesheet,
-            self.stylist.device(),
-            &guard,
-        );
+        self.stylist.remove_stylesheet(stylesheet, &guard);
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -467,10 +466,40 @@ impl Layout for LayoutThread {
     }
 
     #[servo_tracing::instrument(skip_all)]
+    fn query_text_rects(
+        &self,
+        node: TrustedNodeAddress,
+        range: Option<Range<usize>>,
+    ) -> CSSPixelRectVec {
+        with_layout_state(|| {
+            if range.as_ref().is_some_and(|r| r.start > r.end) ||
+                self.fragment_tree.borrow().is_none()
+            {
+                return Vec::new();
+            }
+            let tree = self.stacking_context_tree.borrow();
+            let Some(tree) = tree.as_ref() else {
+                return Vec::new();
+            };
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            crate::query::process_text_rects_request(tree, node, range)
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
     fn query_client_rect(&self, node: TrustedNodeAddress) -> Rect<i32, CSSPixel> {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };
             process_client_rect_request(node)
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_mouse_offset_origin(&self, node: TrustedNodeAddress) -> Option<Point2D<Au, CSSPixel>> {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            let tree = self.stacking_context_tree.borrow();
+            crate::query::mouse_offset_origin(self, tree.as_ref()?, node)
         })
     }
 
@@ -483,12 +512,79 @@ impl Layout for LayoutThread {
     }
 
     #[servo_tracing::instrument(skip_all)]
-    fn query_element_inner_outer_text(&self, node: layout_api::TrustedNodeAddress) -> String {
+    fn query_element_inner_outer_text(
+        &self,
+        node: TrustedNodeAddress,
+        excluded: Option<&FxHashSet<OpaqueNode>>,
+    ) -> String {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };
-            get_the_text_steps(node)
+            get_the_text_steps(node, excluded)
         })
     }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_layout_box(&self, node: TrustedNodeAddress, area: BoxAreaType) -> Option<Rect<Au, CSSPixel>> {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            node.query_fragments(None, |fragments| {
+                fragments
+                    .iter()
+                    .filter_map(|fragment| fragment.cumulative_box_area_rect(area, self.into()))
+                    .reduce(|a, b| a.union(&b))
+            })
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_sticky_frame(&self, node: TrustedNodeAddress) -> Option<StickyNodeInfo> {
+        with_layout_state(|| {
+            if self.need_new_stacking_context_tree.get() {
+                return None;
+            }
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            let id = node.query_fragments(None, |fragments| {
+                fragments.first()?.retrieve_box_fragment()?.spatial_tree_node()
+            })?;
+            let tree = self.stacking_context_tree.borrow();
+            let scroll_tree = &tree.as_ref()?.paint_info.scroll_tree;
+            // Descendants share the sticky spatial node. Do not cross another
+            // scrollport or mix coordinates from different reference frames.
+            let spatial = scroll_tree.get_node(id);
+            let SpatialTreeNodeInfo::Sticky(sticky) = &spatial.info else {
+                return None;
+            };
+            let SpatialTreeNodeInfo::Scroll(port) = &scroll_tree.get_node(spatial.parent?).info else {
+                return None;
+            };
+            let mut frame = sticky.clone();
+            frame.frame_rect = frame.frame_rect.translate(-port.clip_rect.min.to_vector());
+            Some(frame)
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_offset_size(&self, node: TrustedNodeAddress) -> Size2D<Au, CSSPixel> {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            node.query_fragments(None, |fragments| {
+                // The offset parent and sticky offsets only translate the border box.
+                if let [first] = fragments && let Some(fragment) = first.retrieve_box_fragment() {
+                    return Some(fragment.border_rect().size);
+                }
+                // Fragments on different lines need a common coordinate space.
+                fragments
+                    .iter()
+                    .filter_map(|fragment| {
+                        fragment.cumulative_box_area_rect(BoxAreaType::Border, self.into())
+                    })
+                    .reduce(|a, b| a.union(&b))
+                    .map(|rect| rect.size)
+            })
+        })
+        .unwrap_or_default()
+    }
+
     #[servo_tracing::instrument(skip_all)]
     fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse {
         with_layout_state(|| {
@@ -522,25 +618,30 @@ impl Layout for LayoutThread {
         animations: DocumentAnimationSet,
         animation_timeline_value: f64,
     ) -> String {
-        with_layout_state(|| {
-            let node = unsafe { ServoLayoutNode::new(&node) };
-            let document = unsafe { node.dangerous_style_node() }.owner_doc();
-            let shared_locks = document.shared_style_locks();
-            let guards = StylesheetGuards {
-                author: &shared_locks.author.read(),
-                ua_or_user: &shared_locks.ua_or_user.read(),
-            };
-            let snapshot_map = SnapshotMap::new();
+        self.with_style_context(node, animations, animation_timeline_value, |context, node| {
+            process_resolved_style_request(self, context, node, &pseudo, &property_id)
+        })
+    }
 
-            let shared_style_context = self.build_shared_style_context(
-                guards,
-                &snapshot_map,
-                animation_timeline_value,
-                &animations,
-                TraversalFlags::empty(),
-            );
+    fn with_animation_context(
+        &self,
+        node: TrustedNodeAddress,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+        query: &mut dyn FnMut(&SharedStyleContext),
+    ) {
+        self.with_style_context(node, animations, animation_timeline_value, |context, _| query(context))
+    }
 
-            process_resolved_style_request(self, &shared_style_context, node, &pseudo, &property_id)
+    fn query_computed_style(
+        &self,
+        node: TrustedNodeAddress,
+        pseudo: Option<PseudoElement>,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Option<ServoArc<ComputedValues>> {
+        self.with_style_context(node, animations, animation_timeline_value, |context, node| {
+            crate::query::computed_style(context, node, pseudo)
         })
     }
 
@@ -607,6 +708,37 @@ impl Layout for LayoutThread {
     }
 
     #[servo_tracing::instrument(skip_all)]
+    fn query_caret_hit(
+        &self,
+        point: webrender_api::units::LayoutPoint,
+    ) -> Option<(
+        layout_api::ElementsFromPointResult,
+        Option<layout_api::CaretHit>,
+    )> {
+        with_layout_state(|| HitTest::caret(self.stacking_context_tree.borrow().as_ref()?, point))
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_caret_source(
+        &self,
+        node: TrustedNodeAddress,
+        hit: layout_api::CaretHit,
+    ) -> Option<(OpaqueNode, u32)> {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            crate::query::caret_source(node, hit)
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_element_from_point(
+        &self,
+        point: webrender_api::units::LayoutPoint,
+    ) -> Option<OpaqueNode> {
+        with_layout_state(|| HitTest::topmost(self.stacking_context_tree.borrow().as_ref()?, point))
+    }
+
+    #[servo_tracing::instrument(skip_all)]
     fn query_elements_from_point(
         &self,
         point: webrender_api::units::LayoutPoint,
@@ -628,7 +760,10 @@ impl Layout for LayoutThread {
         })
     }
 
-    fn exit_now(&mut self) {}
+    fn exit_now(&mut self) {
+        // CSS image resolutions can keep raster pixels alive until the Window is collected.
+        self.resolved_images_cache.write().clear();
+    }
 
     fn collect_reports(&self, reports: &mut Vec<Report>, ops: &mut MallocSizeOfOps) {
         // TODO: Measure more than just display list, stylist, and font context.
@@ -729,6 +864,11 @@ impl Layout for LayoutThread {
             .set_all_scroll_offsets(scroll_states);
     }
 
+    fn reset_scroll_offset(&self, id: ExternalScrollId) {
+        self.saved_scroll_offsets.borrow_mut().remove(&id);
+        self.set_scroll_offset_from_script(id, LayoutVector2D::zero());
+    }
+
     fn scroll_offset(&self, id: ExternalScrollId) -> Option<LayoutVector2D> {
         self.stacking_context_tree
             .borrow_mut()
@@ -775,9 +915,56 @@ impl Layout for LayoutThread {
     fn set_needs_accessibility_update(&self) {
         self.needs_accessibility_update.set(true);
     }
+
+    fn layout_is_current(&self, goal: &ReflowGoal) -> bool {
+        if self.fragment_tree.borrow().is_none() || self.needs_accessibility_update() {
+            return false;
+        }
+
+        let necessary_phases = ReflowPhases::necessary(goal);
+        if necessary_phases.is_empty() {
+            return true;
+        }
+        if necessary_phases == ReflowPhases::StackingContextTreeConstruction {
+            return self.stacking_context_tree.borrow().is_some() &&
+                !self.need_new_stacking_context_tree.get();
+        }
+        assert_eq!(
+            necessary_phases,
+            ReflowPhases::StackingContextTreeConstruction | ReflowPhases::DisplayListConstruction
+        );
+        !self.need_new_display_list.get()
+    }
 }
 
 impl LayoutThread {
+    fn with_style_context<R>(
+        &self,
+        node: TrustedNodeAddress,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+        query: impl FnOnce(&SharedStyleContext, ServoLayoutNode<'_>) -> R,
+    ) -> R {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            let document = unsafe { node.dangerous_style_node() }.owner_doc();
+            let shared_locks = document.shared_style_locks();
+            let guards = StylesheetGuards {
+                author: &shared_locks.author.read(),
+                ua_or_user: &shared_locks.ua_or_user.read(),
+            };
+            let snapshot_map = SnapshotMap::new();
+            let context = self.build_shared_style_context(
+                guards,
+                &snapshot_map,
+                animation_timeline_value,
+                &animations,
+                TraversalFlags::empty(),
+            );
+            query(&context, node)
+        })
+    }
+
     fn new(config: LayoutConfig) -> LayoutThread {
         // Let webrender know about this pipeline by sending an empty display list.
         config
@@ -828,6 +1015,7 @@ impl LayoutThread {
             box_tree: Default::default(),
             fragment_tree: Default::default(),
             stacking_context_tree: Default::default(),
+            saved_scroll_offsets: Default::default(),
             paint_api: config.paint_api,
             stylist: Stylist::new(device, QuirksMode::NoQuirks),
             resolved_images_cache: Default::default(),
@@ -891,46 +1079,6 @@ impl LayoutThread {
             Arc::new(web_font_finished_loading_callback) as StylesheetWebFontLoadFinishedCallback,
             document_context,
         );
-    }
-
-    /// In some cases, if a restyle isn't necessary we can skip doing any work for layout
-    /// entirely. This check allows us to return early from layout without doing any work
-    /// at all.
-    fn can_skip_reflow_request_entirely(&self, reflow_request: &ReflowRequest) -> bool {
-        // If a restyle is necessary, restyle and reflow is a necessity.
-        if reflow_request.restyle.is_some() {
-            return false;
-        }
-        // We always need to at least build a fragment tree.
-        if self.fragment_tree.borrow().is_none() {
-            return false;
-        }
-        // If accessibility was just activated, we need reflow to build the accessibility tree.
-        if self.needs_accessibility_update() {
-            return false;
-        }
-
-        // If we have a fragment tree and it's up-to-date and this reflow
-        // doesn't need more reflow results, we can skip the rest of layout.
-        let necessary_phases = ReflowPhases::necessary(&reflow_request.reflow_goal);
-        if necessary_phases.is_empty() {
-            return true;
-        }
-
-        // If only the stacking context tree is required, and it's up-to-date,
-        // layout is unnecessary, otherwise a layout is necessary.
-        if necessary_phases == ReflowPhases::StackingContextTreeConstruction {
-            return self.stacking_context_tree.borrow().is_some() &&
-                !self.need_new_stacking_context_tree.get();
-        }
-
-        // Otherwise, the only interesting thing is whether the current display
-        // list is up-to-date.
-        assert_eq!(
-            necessary_phases,
-            ReflowPhases::StackingContextTreeConstruction | ReflowPhases::DisplayListConstruction
-        );
-        !self.need_new_display_list.get()
     }
 
     fn maybe_print_reflow_event(&self, reflow_request: &ReflowRequest) {
@@ -1002,7 +1150,7 @@ impl LayoutThread {
     fn handle_reflow(&mut self, mut reflow_request: ReflowRequest) -> Option<ReflowResult> {
         self.maybe_print_reflow_event(&reflow_request);
 
-        if self.can_skip_reflow_request_entirely(&reflow_request) {
+        if reflow_request.restyle.is_none() && self.layout_is_current(&reflow_request.reflow_goal) {
             // We can skip layout, but we might need to update a scroll node.
             return self
                 .handle_update_scroll_node_request(&reflow_request)
@@ -1017,7 +1165,12 @@ impl LayoutThread {
             .as_document()
             .unwrap();
         let Some(root_element) = document.root_element() else {
-            if !self.last_display_list_was_empty.get() {
+            // The registration transaction at epoch zero isn't a document frame.
+            // Publish the first blank frame even if script removed the root before paint.
+            if !self.last_display_list_was_empty.get() ||
+                (!self.have_ever_generated_display_list.get() &&
+                    reflow_request.reflow_goal == ReflowGoal::UpdateTheRendering)
+            {
                 return self.clear_layout_trees_and_send_empty_display_list(&reflow_request);
             }
             debug!("layout: No root node: bailing");
@@ -1042,6 +1195,12 @@ impl LayoutThread {
             root_element,
             &image_resolver,
         );
+        if reflow_phases_run.contains(ReflowPhasesRun::DeferredLayout) {
+            return Some(ReflowResult {
+                reflow_phases_run,
+                ..Default::default()
+            });
+        }
         if self.build_stacking_context_tree_for_reflow(&reflow_request) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
         }
@@ -1245,6 +1404,25 @@ impl LayoutThread {
             dirty_root = driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node();
         }
 
+        // A computed-style read does not need boxes or fragments. Leave the
+        // damage and dirty descendant flags intact for the next layout.
+        // Post-reflow animation maintenance inspects boxes. Check after Stylo
+        // traversal, which can itself start a transition or animation.
+        if restyle.may_defer_layout &&
+            !device_has_changed &&
+            self.fragment_tree.borrow().is_some() &&
+            self.box_tree.borrow().is_some() &&
+            !self.needs_accessibility_update() &&
+            reflow_request.animations.sets.read().is_empty() &&
+            reflow_request.animating_images.read().is_empty() &&
+            image_resolver.pending_images.lock().is_empty() &&
+            image_resolver.pending_rasterization_images.lock().is_empty() &&
+            image_resolver.pending_svg_elements_for_serialization.lock().is_empty()
+        {
+            layout_context.style_context.stylist.rule_tree().maybe_gc();
+            return (ReflowPhasesRun::DeferredLayout, IFrameSizes::default());
+        }
+
         let root_node = root_element.as_node();
         let damage_from_environment = if device_has_changed {
             LayoutDamage::Relayout
@@ -1253,24 +1431,37 @@ impl LayoutThread {
         };
 
         let mut box_tree = self.box_tree.borrow_mut();
-        let mut layout_roots = Vec::new();
-        let damage = {
+        let (damage, all_roots_laid_out) = {
             let box_tree = &mut *box_tree;
-            let mut compute_damage_and_build_box_tree = || {
-                compute_damage_and_rebuild_box_tree(
+            let mut rebuild_and_try_layout_roots = || {
+                let mut layout_roots = Vec::new();
+                let damage = compute_damage_and_rebuild_box_tree(
                     box_tree,
                     &layout_context,
                     dirty_root.layout_node(),
                     root_node,
                     damage_from_environment,
                     &mut layout_roots,
-                )
+                );
+                if damage.contains(LayoutDamage::Relayout)
+                    || !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot)
+                {
+                    return (damage, false);
+                }
+
+                // Keep parallel work inside each root on Stylo's pool without a
+                // second handoff from a script thread outside the pool.
+                debug_assert!(!layout_roots.is_empty());
+                let all_roots_laid_out = layout_roots
+                    .into_iter()
+                    .all(|layout_root| layout_root.try_layout(&layout_context));
+                (damage, all_roots_laid_out)
             };
 
             if let Some(pool) = rayon_pool {
-                pool.install(compute_damage_and_build_box_tree)
+                pool.install(rebuild_and_try_layout_roots)
             } else {
-                compute_damage_and_build_box_tree()
+                rebuild_and_try_layout_roots()
             }
         };
 
@@ -1297,11 +1488,7 @@ impl LayoutThread {
                 return (ReflowPhasesRun::empty(), IFrameSizes::default());
             }
 
-            debug_assert!(!layout_roots.is_empty());
-            if layout_roots
-                .into_iter()
-                .all(|layout_root| layout_root.try_layout(&layout_context))
-            {
+            if all_roots_laid_out {
                 return (
                     ReflowPhasesRun::RanLayout,
                     std::mem::take(&mut *layout_context.iframe_sizes.lock()),
@@ -1370,9 +1557,16 @@ impl LayoutThread {
         };
 
         let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
-        let old_scroll_offsets = stacking_context_tree
-            .as_ref()
-            .map(|tree| tree.paint_info.scroll_tree.scroll_offsets());
+        let mut offsets = self.saved_scroll_offsets.borrow_mut();
+        if let Some(tree) = stacking_context_tree.as_ref() {
+            for node in &tree.paint_info.scroll_tree.nodes {
+                if let Some(offset) = node.offset() && offset != LayoutVector2D::zero() &&
+                    let Some(id) = node.external_id()
+                {
+                    offsets.insert(id, offset);
+                }
+            }
+        }
 
         // This will be done during `StackingContextTree::new` below
         self.need_containing_block_calculation.set(false);
@@ -1388,14 +1582,18 @@ impl LayoutThread {
             &self.debug,
         );
 
-        // When a new StackingContextTree is built, it contains a freshly built
-        // ScrollTree. We want to preserve any existing scroll offsets in that tree,
-        // adjusted by any new scroll constraints.
-        if let Some(old_scroll_offsets) = old_scroll_offsets {
-            new_stacking_context_tree
-                .paint_info
-                .scroll_tree
-                .set_all_scroll_offsets(&old_scroll_offsets);
+        // Restoring clamps to the new bounds. Once restored, the tree owns the
+        // position again. Only elements have an unbind hook to forget a saved id.
+        if !offsets.is_empty() {
+            let tree = &mut new_stacking_context_tree.paint_info.scroll_tree;
+            tree.set_all_scroll_offsets(&offsets);
+            for id in tree.nodes.iter().filter_map(|node| node.external_id()) {
+                offsets.remove(&id);
+                if offsets.is_empty() {
+                    break;
+                }
+            }
+            offsets.retain(|id, _| !id.is_root() && node_id_from_scroll_id(id.0 as usize) as u64 == id.0);
         }
 
         if self.debug.is_enabled(DiagnosticsLoggingOption::ScrollTree) {
@@ -1425,6 +1623,14 @@ impl LayoutThread {
     ) -> bool {
         if !ReflowPhases::necessary(&reflow_request.reflow_goal)
             .contains(ReflowPhases::DisplayListConstruction)
+        {
+            return false;
+        }
+        // A synchronous scroll before the first rendering update needs a scroll tree,
+        // but publishing it at the registration epoch would consume the pending paint.
+        if reflow_request.epoch == Epoch(0) &&
+            !self.have_ever_generated_display_list.get() &&
+            matches!(reflow_request.reflow_goal, ReflowGoal::UpdateScrollNode(..))
         {
             return false;
         }
@@ -1522,6 +1728,10 @@ impl LayoutThread {
                 ScrollType::Script,
             )
         {
+            // The first display list carries the offset. Paint has no node to scroll yet.
+            if !self.have_ever_generated_display_list.get() {
+                return true;
+            }
             self.paint_api.scroll_node_by_delta(
                 self.webview_id,
                 self.id.into(),
@@ -1834,7 +2044,8 @@ impl SnapshotSetter<'_> {
 
             // Stash the data on the element for processing by the style system.
             style_data.hint.insert(restyle.hint);
-            style_data.damage = restyle.damage;
+            // An earlier style query may have left unconsumed box damage.
+            style_data.damage |= restyle.damage;
         }
         Self {
             elements_with_snapshot,
@@ -1910,6 +2121,7 @@ impl ReflowPhases {
                 QueryMsg::EffectiveOverflow |
                 QueryMsg::ElementInnerOuterTextQuery |
                 QueryMsg::InnerWindowDimensionsQuery |
+                QueryMsg::OffsetSizeQuery |
                 QueryMsg::PaddingQuery |
                 QueryMsg::ResolvedFontStyleQuery |
                 QueryMsg::ScrollParentQuery |

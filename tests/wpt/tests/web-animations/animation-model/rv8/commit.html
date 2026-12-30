@@ -1,0 +1,50 @@
+<!doctype html>
+<title>Committing one animation preserves the rest of the effect stack</title>
+<link rel="help" href="https://drafts.csswg.org/web-animations-1/#dom-animation-commitstyles">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  target.style.cssText = 'opacity: 0.1; margin-left: 5px; margin-right: 7px';
+  const a = target.animate({opacity: [0, 1], marginLeft: ['10px', '30px']}, 1000);
+  const b = target.animate({opacity: [1, 0], marginRight: ['30px', '50px']}, 1000);
+  t.add_cleanup(() => { a.cancel(); b.cancel(); });
+  a.pause(); b.pause();
+  a.currentTime = b.currentTime = 250;
+  const style = getComputedStyle(target);
+  assert_equals(style.opacity, '0.75');
+  const observer = new MutationObserver(() => {});
+  t.add_cleanup(() => observer.disconnect());
+  observer.observe(target, {attributes: true, attributeFilter: ['style']});
+  a.commitStyles();
+  assert_equals(observer.takeRecords().length, 1);
+  assert_equals(target.style.opacity, '0.25');
+  assert_equals(target.style.marginLeft, '15px');
+  assert_equals(target.style.marginRight, '7px');
+  assert_equals(style.opacity, '0.75');
+  assert_equals(style.marginRight, '35px');
+  a.commitStyles();
+  assert_equals(observer.takeRecords().length, 0);
+  a.cancel(); b.cancel();
+  assert_equals(style.opacity, '0.25');
+  assert_equals(style.marginLeft, '15px');
+  assert_equals(style.marginRight, '7px');
+}, 'A single attribute mutation commits only the selected properties through the selected effect');
+
+test(t => {
+  const target = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => target.remove());
+  const a = target.animate({opacity: [0.2, 0.75]}, {duration: 100, delay: 50});
+  t.add_cleanup(() => a.cancel());
+  a.finish();
+  assert_equals(a.effect.getComputedTiming().progress, null);
+  a.commitStyles();
+  assert_equals(target.style.opacity, '0.75');
+  assert_equals(a.effect.getComputedTiming().progress, null);
+  assert_equals(a.effect.getTiming().fill, 'auto');
+  assert_equals(a.playState, 'finished');
+}, 'Including the active endpoint during commit does not alter fill or playback state');
+</script>

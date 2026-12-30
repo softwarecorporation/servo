@@ -4,11 +4,17 @@
 
 pub(crate) use self::event::*;
 pub(crate) mod animationevent;
+pub(crate) mod animationplaybackevent;
 pub(crate) mod beforeunloadevent;
 pub(crate) mod closeevent;
 pub(crate) mod commandevent;
 pub(crate) mod compositionevent;
 pub(crate) mod customevent;
+pub(crate) mod devicemotionevent;
+pub(crate) mod devicemotioneventacceleration;
+pub(crate) mod devicemotioneventrotationrate;
+pub(crate) mod deviceorientationevent;
+pub(crate) mod dragevent;
 pub(crate) mod errorevent;
 #[allow(clippy::module_inception, reason = "The interface name is Event")]
 pub(crate) mod event;
@@ -28,6 +34,7 @@ pub(crate) mod progressevent;
 pub(crate) mod promiserejectionevent;
 pub(crate) mod storageevent;
 pub(crate) mod submitevent;
+pub(crate) mod textevent;
 pub(crate) mod toggleevent;
 pub(crate) mod touchevent;
 pub(crate) mod transitionevent;

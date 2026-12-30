@@ -387,6 +387,36 @@ impl Path {
             .any(|seg| seg.nearest(p, 0.00001).distance_sq < 0.00001)
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinstroke>
+    pub fn is_point_in_stroke(
+        &self,
+        x: f64,
+        y: f64,
+        options: LineOptions,
+        transform: Transform2D<f64>,
+    ) -> bool {
+        let point = Point::new(x, y);
+        if !point.is_finite() || !transform.is_invertible() || !self.0.is_finite() {
+            return false;
+        }
+        let stroke = options.into_stroke();
+        let affine = kurbo::Affine::from(transform);
+        if !stroke.is_finite() || !affine.is_finite() {
+            return false;
+        }
+
+        // Match vello_common::flatten::stroke: expand in user space, then map the
+        // outline (including caps and dashes) to the canvas, not the query point.
+        let tolerance = 0.25 / transform.m11.abs().max(transform.m22.abs()).max(1.0);
+        let mut outline = kurbo::stroke(&self.0, &stroke, &kurbo::StrokeOpts::default(), tolerance);
+        outline.apply_affine(affine);
+        // Winding alone excludes some points exactly on a cap or edge.
+        outline.winding(point) != 0 ||
+            outline
+                .segments()
+                .any(|segment| segment.nearest(point, 1e-9).distance_sq <= 1e-18)
+    }
+
     pub fn bounding_box(&self) -> Rect<f64> {
         self.0.control_box().into()
     }
@@ -435,6 +465,30 @@ pub struct LineOptions {
     pub miter_limit: f64,
     pub dash: Vec<f32>,
     pub dash_offset: f64,
+}
+
+impl LineOptions {
+    pub fn into_stroke(self) -> kurbo::Stroke {
+        let cap = match self.cap_style {
+            LineCapStyle::Butt => kurbo::Cap::Butt,
+            LineCapStyle::Round => kurbo::Cap::Round,
+            LineCapStyle::Square => kurbo::Cap::Square,
+        };
+        let join = match self.join_style {
+            LineJoinStyle::Round => kurbo::Join::Round,
+            LineJoinStyle::Bevel => kurbo::Join::Bevel,
+            LineJoinStyle::Miter => kurbo::Join::Miter,
+        };
+        let mut stroke = kurbo::Stroke::new(self.width)
+            .with_caps(cap)
+            .with_join(join)
+            .with_miter_limit(self.miter_limit);
+        // A zero-length dash cycle is solid. Kurbo normalizes offsets modulo the cycle.
+        if self.dash.iter().any(|&length| length > 0.0) {
+            stroke = stroke.with_dashes(self.dash_offset, self.dash.into_iter().map(f64::from));
+        }
+        stroke
+    }
 }
 
 pub type CanvasMsg = (CanvasId, CanvasCommand);

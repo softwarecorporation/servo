@@ -551,6 +551,8 @@ pub struct WorkerScriptLoadOrigin {
 pub struct IFrameSizeMsg {
     /// The child browsing context for this iframe.
     pub browsing_context_id: BrowsingContextId,
+    /// A local pipeline already notified by layout, if any.
+    pub notified_pipeline: Option<PipelineId>,
     /// The size and scale factor of the iframe.
     pub size: ViewportDetails,
     /// The kind of sizing operation.
@@ -681,7 +683,14 @@ pub enum ScriptToConstellationMessage {
     ///
     /// The second field is a sequence number that the constellation should use
     /// when sending a focus-related message to the sender pipeline next time.
-    FocusAncestorBrowsingContextsForFocusingSteps(Option<BrowsingContextId>, FocusSequenceNumber),
+    ///
+    /// The last field lists local ancestors that already focused this branch,
+    /// nearest first, and their sequence numbers for subsequent operations.
+    FocusAncestorBrowsingContextsForFocusingSteps(
+        Option<BrowsingContextId>,
+        FocusSequenceNumber,
+        Vec<(PipelineId, FocusSequenceNumber)>,
+    ),
     /// Focus a remote `BrowsingContext` and run the focusing steps. This is used in two situations:
     /// - When calling the DOM `focus()` API on a remote `Window` as well as from
     ///   WebDriver. The difference between this and `FocusDocumentAsPartOfFocusingSteps` is that this

@@ -27,7 +27,12 @@ use crate::dom::bindings::serializable::Serializable;
 use crate::dom::bindings::structuredclone::StructuredData;
 use crate::dom::bindings::transferable::Transferable;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::types::Promise;
+use crate::dom::types::{ImageData, Promise};
+
+enum BitmapInput<'a> {
+    Snapshot(Snapshot),
+    ImageData(&'a ImageData),
+}
 
 #[dom_struct]
 pub(crate) struct ImageBitmap {
@@ -81,15 +86,25 @@ impl ImageBitmap {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#cropped-to-the-source-rectangle-with-formatting>
-    pub(crate) fn crop_and_transform_bitmap_data(
-        input: Snapshot,
+    fn crop_and_transform_bitmap_data(
+        input: BitmapInput<'_>,
         mut sx: i32,
         mut sy: i32,
         sw: Option<i32>,
         sh: Option<i32>,
         options: &ImageBitmapOptions,
     ) -> Option<Snapshot> {
-        let input_size = input.size().to_i32();
+        let (size, format, alpha) = match &input {
+            BitmapInput::Snapshot(s) => (s.size(), s.format(), s.alpha_mode()),
+            BitmapInput::ImageData(data) => (
+                data.get_size(),
+                SnapshotPixelFormat::RGBA,
+                SnapshotAlphaMode::Transparent {
+                    premultiplied: false,
+                },
+            ),
+        };
+        let input_size = size.to_i32();
 
         // Step 2. If sx, sy, sw and sh are specified, let sourceRectangle be a rectangle whose corners
         // are the four points (sx, sy), (sx+sw, sy), (sx+sw, sy+sh), (sx, sy+sh). Otherwise,
@@ -137,12 +152,12 @@ impl ImageBitmap {
             (Some(width), None) => {
                 let height =
                     source_rect.size.height as f64 * width as f64 / source_rect.size.width as f64;
-                Size2D::new(width, height.round() as u32)
+                Size2D::new(width, height.ceil() as u32)
             },
             (None, Some(height)) => {
                 let width =
                     source_rect.size.width as f64 * height as f64 / source_rect.size.height as f64;
-                Size2D::new(width.round() as u32, height)
+                Size2D::new(width.ceil() as u32, height)
             },
             (None, None) => source_rect.size.to_u32(),
         };
@@ -181,8 +196,8 @@ impl ImageBitmap {
         // Step 6. Let output be the rectangle on the plane denoted by sourceRectangle.
         let mut source: Snapshot = Snapshot::from_vec(
             source_rect.size.cast(),
-            input.format(),
-            input.alpha_mode(),
+            format,
+            alpha,
             vec![0; source_byte_length],
         );
 
@@ -194,14 +209,19 @@ impl ImageBitmap {
             input_rect_cropped.size,
         );
 
-        pixels::copy_rgba8_image(
-            input.size(),
-            input_rect_cropped.cast(),
-            input.as_raw_bytes(),
-            source.size(),
-            source_rect_cropped.cast(),
-            source.as_raw_bytes_mut(),
-        );
+        let src = input_rect_cropped.cast();
+        let dst = source_rect_cropped.cast();
+        match input {
+            BitmapInput::Snapshot(snapshot) => pixels::copy_rgba8_image(
+                size,
+                src,
+                snapshot.as_raw_bytes(),
+                source.size(),
+                dst,
+                source.as_raw_bytes_mut(),
+            ),
+            BitmapInput::ImageData(data) => data.copy_rect_into(src, &mut source, dst)?,
+        }
 
         // Step 7. Scale output to the size specified by outputWidth and outputHeight.
         let mut output = if source.size() != output_size {
@@ -347,6 +367,8 @@ impl ImageBitmap {
             );
         };
 
+        let crop = |input| Self::crop_and_transform_bitmap_data(input, sx, sy, sw, sh, options);
+
         // Step 3. Check the usability of the image argument. If this throws an exception or returns bad,
         // then return a promise rejected with an "InvalidStateError" DOMException.
         // Step 6. Switch on image:
@@ -367,9 +389,7 @@ impl ImageBitmap {
 
                 // Step 6.3. Set imageBitmap's bitmap data to a copy of image's media data,
                 // cropped to the source rectangle with formatting.
-                let Some(bitmap_data) =
-                    ImageBitmap::crop_and_transform_bitmap_data(snapshot, sx, sy, sw, sh, options)
-                else {
+                let Some(bitmap_data) = crop(BitmapInput::Snapshot(snapshot)) else {
                     p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 };
@@ -407,9 +427,7 @@ impl ImageBitmap {
                 // playback position, at the media resource's natural width and natural height
                 // (i.e., after any aspect-ratio correction has been applied),
                 // cropped to the source rectangle with formatting.
-                let Some(bitmap_data) =
-                    ImageBitmap::crop_and_transform_bitmap_data(snapshot, sx, sy, sw, sh, options)
-                else {
+                let Some(bitmap_data) = crop(BitmapInput::Snapshot(snapshot)) else {
                     p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 };
@@ -438,9 +456,7 @@ impl ImageBitmap {
 
                 // Step 6.1. Set imageBitmap's bitmap data to a copy of image's bitmap data,
                 // cropped to the source rectangle with formatting.
-                let Some(bitmap_data) =
-                    ImageBitmap::crop_and_transform_bitmap_data(snapshot, sx, sy, sw, sh, options)
-                else {
+                let Some(bitmap_data) = crop(BitmapInput::Snapshot(snapshot)) else {
                     p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 };
@@ -469,9 +485,7 @@ impl ImageBitmap {
 
                 // Step 6.1. Set imageBitmap's bitmap data to a copy of image's bitmap data,
                 // cropped to the source rectangle with formatting.
-                let Some(bitmap_data) =
-                    ImageBitmap::crop_and_transform_bitmap_data(snapshot, sx, sy, sw, sh, options)
-                else {
+                let Some(bitmap_data) = crop(BitmapInput::Snapshot(snapshot)) else {
                     p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 };
@@ -500,9 +514,7 @@ impl ImageBitmap {
 
                 // Step 6.1. Set imageBitmap's bitmap data to a copy of image's bitmap data,
                 // cropped to the source rectangle with formatting.
-                let Some(bitmap_data) =
-                    ImageBitmap::crop_and_transform_bitmap_data(snapshot, sx, sy, sw, sh, options)
-                else {
+                let Some(bitmap_data) = crop(BitmapInput::Snapshot(snapshot)) else {
                     p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 };
@@ -543,9 +555,7 @@ impl ImageBitmap {
                 // Step 6.4. Set imageBitmap's bitmap data to imageData, cropped
                 // to the source rectangle with formatting.
                 let snapshot = raster_image.as_snapshot();
-                let Some(bitmap_data) =
-                    ImageBitmap::crop_and_transform_bitmap_data(snapshot, sx, sy, sw, sh, options)
-                else {
+                let Some(bitmap_data) = crop(BitmapInput::Snapshot(snapshot)) else {
                     reject_promise_on_bitmap_task_source(&p);
                     return p;
                 };
@@ -565,22 +575,9 @@ impl ImageBitmap {
                     return p;
                 }
 
-                let alpha_mode = SnapshotAlphaMode::Transparent {
-                    premultiplied: false,
-                };
-
-                let snapshot = Snapshot::from_vec(
-                    image_data.get_size().cast(),
-                    SnapshotPixelFormat::RGBA,
-                    alpha_mode,
-                    image_data.to_vec(),
-                );
-
                 // Step 6.3. Set imageBitmap's bitmap data to image's image data,
                 // cropped to the source rectangle with formatting.
-                let Some(bitmap_data) =
-                    ImageBitmap::crop_and_transform_bitmap_data(snapshot, sx, sy, sw, sh, options)
-                else {
+                let Some(bitmap_data) = crop(BitmapInput::ImageData(image_data)) else {
                     p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 };

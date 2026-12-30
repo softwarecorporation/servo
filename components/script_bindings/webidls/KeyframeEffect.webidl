@@ -5,25 +5,31 @@
 // https://drafts.csswg.org/web-animations-1/#keyframeeffect
 [Exposed=Window, Pref="dom_web_animations_enabled"]
 interface KeyframeEffect : AnimationEffect {
+  [Throws]
   constructor(Element?       target,
               object?        keyframes,
               optional (unrestricted double or KeyframeEffectOptions) options = {});
-//   constructor(KeyframeEffect source);
-//   attribute Element?           target;
-//   attribute CSSOMString?       pseudoElement;
-//   attribute CompositeOperation composite;
-//   sequence<object> getKeyframes();
-   undefined        setKeyframes(object? keyframes);
+  [Throws] constructor(KeyframeEffect source);
+  attribute Element? target;
+  [SetterThrows] attribute CSSOMString? pseudoElement;
+  attribute CompositeOperation composite;
+  attribute IterationCompositeOperation iterationComposite;
+  [Throws]
+  sequence<object> getKeyframes();
+  [Throws]
+  undefined setKeyframes(object? keyframes);
 };
 
 // https://drafts.csswg.org/web-animations-1/#dictdef-keyframeeffectoptions
 dictionary KeyframeEffectOptions : EffectTiming {
     CompositeOperation composite = "replace";
+    IterationCompositeOperation iterationComposite = "replace";
     CSSOMString?       pseudoElement = null;
 };
 
 // https://drafts.csswg.org/web-animations-1/#the-compositeoperation-enumeration
 enum CompositeOperation { "replace", "add", "accumulate" };
+enum IterationCompositeOperation { "replace", "accumulate" };
 enum CompositeOperationOrAuto { "replace", "add", "accumulate", "auto" };
 
 // Necessary for https://drafts.csswg.org/web-animations-1/#process-a-keyframe-like-object

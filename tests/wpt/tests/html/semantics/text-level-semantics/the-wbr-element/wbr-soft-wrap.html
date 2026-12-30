@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>wbr provides a soft wrap without adding text</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/text-level-semantics.html#the-wbr-element">
+<link rel="stylesheet" href="/fonts/ahem.css">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  #sample { font: 20px/1 Ahem; width: 100px; }
+</style>
+<div id="sample">abc<wbr>defghij</div>
+<script>
+const sample = document.getElementById('sample');
+
+promise_test(async () => {
+  await document.fonts.ready;
+  const range = document.createRange();
+  function position(node, offset) {
+    range.setStart(node, offset);
+    range.setEnd(node, offset + 1);
+    return range.getBoundingClientRect();
+  }
+  const origin = position(sample.firstChild, 0);
+  assert_equals(origin.width, 20, 'Ahem glyph width');
+  for (const width of [0, 60, 100]) {
+    sample.style.width = width + 'px';
+    assert_equals(sample.offsetHeight, 40, `normal at ${width}px`);
+    assert_equals(position(sample.lastChild, 0).top, origin.top + 20);
+  }
+  for (const mode of ['anywhere', 'break-word']) {
+    sample.style.overflowWrap = mode;
+    assert_equals(sample.offsetHeight, 60, mode);
+    assert_equals(position(sample.lastChild, 4).top, origin.top + 20);
+    assert_equals(position(sample.lastChild, 5).top, origin.top + 40);
+  }
+  assert_equals(sample.innerText, 'abcdefghij');
+}, 'Prefer wbr to emergency wrapping and preserve offsets in the following text');
+
+promise_test(async () => {
+  await document.fonts.ready;
+  sample.style.cssText = 'width: min-content';
+  assert_equals(sample.offsetWidth, 140);
+  sample.style.whiteSpace = 'nowrap';
+  assert_equals(sample.offsetWidth, 200);
+  sample.style.width = '100px';
+  assert_equals(sample.offsetHeight, 20);
+}, 'Inherited nowrap suppresses the wbr opportunity for min-content and line layout');
+
+promise_test(async () => {
+  await document.fonts.ready;
+  sample.style.cssText = '';
+  sample.querySelector('wbr').style.display = 'none';
+  assert_equals(sample.offsetHeight, 20);
+  sample.innerHTML = 'ab <wbr>cd';
+  assert_equals(sample.offsetHeight, 20);
+  assert_equals(sample.innerText, 'ab cd');
+}, 'wbr respects display:none and adds no space');
+</script>

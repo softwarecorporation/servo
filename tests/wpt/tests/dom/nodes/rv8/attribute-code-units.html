@@ -1,0 +1,102 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Attribute values preserve unpaired UTF-16 code units</title>
+<link rel=help href="https://dom.spec.whatwg.org/#concept-element-attributes-change">
+<link rel=help href="https://dom.spec.whatwg.org/#concept-node-clone">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+const high = 'a\ud800z', low = 'a\udc00z', ns = 'urn:test';
+
+test(() => {
+  const el = document.createElement('div');
+  el.dataset.x = 'initial';
+  const attr = el.getAttributeNode('data-x');
+  el.dataset.x = high;
+  assert_equals(el.attributes[0], attr);
+  assert_equals(attr.nodeValue, high);
+  attr.textContent = low;
+  assert_equals(el.dataset.x, low);
+  assert_equals(el.removeAttributeNode(attr), attr);
+  assert_equals(attr.value, low);
+  attr.value = 'a\ufffdz';
+  el.setAttributeNode(attr);
+  assert_equals(el.getAttribute('data-x'), 'a\ufffdz');
+}, 'An exposed Attr stays live and retains its value after removal');
+
+test(() => {
+  const el = document.createElement('div');
+  const observer = new MutationObserver(() => {});
+  observer.observe(el, {attributeOldValue: true});
+  el.setAttributeNS(ns, 'p:x', high);
+  const replacement = document.createAttributeNS(ns, 'p:x');
+  replacement.value = low;
+  const old = el.setAttributeNodeNS(replacement);
+  el.removeAttributeNS(ns, 'x');
+  assert_array_equals(observer.takeRecords().map(r => r.oldValue), [null, high, low]);
+  assert_equals(old.value, high);
+}, 'Mutation records snapshot namespaced values through replacement and removal');
+
+test(() => {
+  const el = document.createElement('div');
+  el.dataset.x = high;
+  el.setAttributeNS(ns, 'p:x', low);
+  const copy = el.cloneNode();
+  const imported = document.implementation.createHTMLDocument('').importNode(el);
+  el.dataset.x = 'changed';
+  el.removeAttributeNS(ns, 'x');
+  for (const other of [copy, imported]) {
+    assert_equals(other.dataset.x, high);
+    assert_equals(other.getAttributeNS(ns, 'x'), low);
+  }
+}, 'Cloning and importing copy both attribute values independently');
+
+test(() => {
+  const calls = [];
+  customElements.define('attr-units', class extends HTMLElement {
+    static get observedAttributes() { return ['data-x']; }
+    attributeChangedCallback(name, before, after) { calls.push(before, after); }
+  });
+  const el = document.createElement('attr-units');
+  el.dataset.x = high;
+  el.getAttributeNode('data-x').value = low;
+  el.removeAttribute('data-x');
+  assert_array_equals(calls, [null, high, high, low, low, null]);
+}, 'Custom element reactions distinguish lone surrogates in old and new values');
+
+test(() => {
+  const el = document.createElement('div');
+  el.setAttribute('x', high);
+  const copy = el.cloneNode();
+  const attr = el.getAttributeNode('x');
+  const other = copy.getAttributeNode('x');
+  assert_true(el.isEqualNode(copy));
+  assert_true(attr.isEqualNode(other));
+  for (const value of [low, 'a\ufffdz']) {
+    other.value = value;
+    assert_false(el.isEqualNode(copy));
+    assert_false(attr.isEqualNode(other));
+  }
+}, 'Element and Attr equality compare original code units, including unpaired surrogates');
+
+test(() => {
+  const el = document.createElement('div');
+  const observer = new MutationObserver(() => {});
+  observer.observe(el, {attributeFilter: [high, 'normal']});
+  el.setAttribute('normal', '1');
+  el.setAttribute('a\ufffdz', '2');
+  assert_array_equals(observer.takeRecords().map(r => r.attributeName), ['normal']);
+}, 'Testing a filter against another name does not replace its unpaired surrogates');
+
+test(() => {
+  const calls = [];
+  customElements.define('attr-filter', class extends HTMLElement {
+    static get observedAttributes() { return [low, 'normal']; }
+    attributeChangedCallback(name) { calls.push(name); }
+  });
+  const el = document.createElement('attr-filter');
+  el.setAttribute('normal', '1');
+  el.setAttribute('a\ufffdz', '2');
+  assert_array_equals(calls, ['normal']);
+}, 'Observed attribute names distinguish unpaired surrogates from U+FFFD');
+</script>

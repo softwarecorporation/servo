@@ -12,18 +12,18 @@ use js::context::JSContext;
 use js::rust::HandleObject;
 use keyboard_types::Modifiers;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
-use script_bindings::match_domstring_ascii;
 use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
-use script_traits::ConstellationInputEvent;
 use style::Atom;
 use style_traits::CSSPixel;
 
 use crate::dom::bindings::codegen::Bindings::EventBinding::Event_Binding::EventMethods;
 use crate::dom::bindings::codegen::Bindings::MouseEventBinding;
 use crate::dom::bindings::codegen::Bindings::MouseEventBinding::MouseEventMethods;
+use crate::dom::bindings::codegen::Bindings::PointerEventBinding::PointerEventMethods;
 use crate::dom::bindings::codegen::Bindings::UIEventBinding::UIEventMethods;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
@@ -31,7 +31,7 @@ use crate::dom::document::FireMouseEventType;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::inputevent::HitTestResult;
-use crate::dom::node::Node;
+use crate::dom::node::{Node, NodeTraits};
 use crate::dom::pointerevent::{PointerEvent, PointerId};
 use crate::dom::uievent::UIEvent;
 use crate::dom::window::Window;
@@ -48,7 +48,7 @@ pub(crate) struct MouseEvent {
     /// <https://w3c.github.io/uievents/#dom-mouseevent-screenx>
     /// <https://w3c.github.io/uievents/#dom-mouseevent-screeny>
     #[no_trace]
-    screen_point: Cell<Point2D<i32, CSSPixel>>,
+    screen_point: Cell<Point2D<f64, CSSPixel>>,
 
     /// The point in the viewport of where this [`MouseEvent`] was originally triggered,
     /// to use during the dispatch phase.
@@ -57,7 +57,7 @@ pub(crate) struct MouseEvent {
     /// <https://w3c.github.io/uievents/#dom-mouseevent-clientx>
     /// <https://w3c.github.io/uievents/#dom-mouseevent-clienty>
     #[no_trace]
-    client_point: Cell<Point2D<i32, CSSPixel>>,
+    client_point: Cell<Point2D<f64, CSSPixel>>,
 
     /// The point in the initial containing block of where this [`MouseEvent`] was
     /// originally triggered to use during the dispatch phase.
@@ -66,7 +66,7 @@ pub(crate) struct MouseEvent {
     /// <https://w3c.github.io/uievents/#dom-mouseevent-pagex>
     /// <https://w3c.github.io/uievents/#dom-mouseevent-pagey>
     #[no_trace]
-    page_point: Cell<Point2D<i32, CSSPixel>>,
+    page_point: Cell<Point2D<f64, CSSPixel>>,
 
     /// The keyboard modifiers that were active when this mouse event was triggered.
     #[no_trace]
@@ -177,9 +177,9 @@ impl MouseEvent {
             cancelable,
             view,
             detail,
-            screen_point,
-            client_point,
-            page_point,
+            screen_point.to_f64(),
+            client_point.to_f64(),
+            page_point.to_f64(),
             modifiers,
             button,
             buttons,
@@ -198,9 +198,9 @@ impl MouseEvent {
         cancelable: EventCancelable,
         view: Option<&Window>,
         detail: i32,
-        screen_point: Point2D<i32, CSSPixel>,
-        client_point: Point2D<i32, CSSPixel>,
-        page_point: Point2D<i32, CSSPixel>,
+        screen_point: Point2D<f64, CSSPixel>,
+        client_point: Point2D<f64, CSSPixel>,
+        page_point: Point2D<f64, CSSPixel>,
         modifiers: Modifiers,
         button: i16,
         buttons: u16,
@@ -233,7 +233,8 @@ impl MouseEvent {
         window: &Window,
         event_name: FireMouseEventType,
         hit_test_result: &HitTestResult,
-        input_event: &ConstellationInputEvent,
+        modifiers: Modifiers,
+        buttons: u16,
     ) -> DomRoot<Self> {
         // These values come from the event tables in
         // <https://w3c.github.io/pointerevents/#mouse-event-types>.
@@ -261,9 +262,9 @@ impl MouseEvent {
             hit_test_result
                 .point_relative_to_initial_containing_block
                 .to_i32(),
-            input_event.active_keyboard_modifiers,
+            modifiers,
             0i16,
-            input_event.pressed_mouse_buttons,
+            buttons,
             None,
             None,
         );
@@ -322,6 +323,49 @@ impl MouseEvent {
         Some(self.client_point.get().to_f32())
     }
 
+    pub(crate) fn image_submit_coordinates(&self, input: &Node) -> (i32, i32) {
+        if let Some(point) = self.point_in_target.get() {
+            return (point.x.round() as i32, point.y.round() as i32);
+        }
+        if self.downcast::<PointerEvent>().is_some_and(|event| {
+            event.PointerId() == PointerId::NonPointerDevice as i32
+        }) {
+            return (0, 0);
+        }
+        // Activation runs after dispatch, when OffsetX/Y would return page coordinates.
+        let offset = self.offset_from_target(input);
+        (offset.x as i32, offset.y as i32)
+    }
+
+    fn offset_from_target(&self, node: &Node) -> Point2D<f64, CSSPixel> {
+        let client = self.client_point.get();
+        let origin = if self.IsTrusted() {
+            node.client_rect().origin
+        } else {
+            // Synthetic client coordinates are viewport-relative. client_rect() only
+            // gives the padding edge relative to the node's own border box.
+            let window = node.owner_window();
+            window.layout_reflow(layout_api::QueryMsg::BoxArea);
+            let origin = window
+                .layout()
+                .query_mouse_offset_origin(node.to_trusted_node_address())
+                .unwrap_or_default();
+            if self.is::<PointerEvent>()
+                && PointerEvent::fractional_coordinates(&self.upcast::<Event>().type_())
+            {
+                return Point2D::new(
+                    client.x - origin.x.to_f64_px(),
+                    client.y - origin.y.to_f64_px(),
+                );
+            }
+            Point2D::new(origin.x.to_nearest_px(), origin.y.to_nearest_px())
+        };
+        Point2D::new(
+            f64::from((client.x as i32).saturating_sub(origin.x)),
+            f64::from((client.y as i32).saturating_sub(origin.y)),
+        )
+    }
+
     /// Create a PointerEvent from this MouseEvent.
     /// <https://w3c.github.io/pointerevents/#the-primary-pointer>
     /// For mouse, the pointer ID is always -1, and is_primary is always true.
@@ -364,9 +408,9 @@ impl MouseEvent {
             EventCancelable::from(self.upcast::<Event>().Cancelable()),
             self.uievent.GetView().as_deref(),
             self.uievent.Detail(),
-            Point2D::new(self.ScreenX(), self.ScreenY()),
-            Point2D::new(self.ClientX(), self.ClientY()),
-            Point2D::new(self.PageX(), self.PageY()),
+            self.screen_point.get().to_i32(),
+            self.client_point.get().to_i32(),
+            Point2D::new(*self.PageX() as i32, *self.PageY() as i32),
             self.modifiers.get(),
             button,
             self.Buttons(),
@@ -423,9 +467,9 @@ impl MouseEvent {
             cancelable,
             self.uievent.GetView().as_deref(),
             self.uievent.Detail(),
-            Point2D::new(self.ScreenX(), self.ScreenY()),
-            Point2D::new(self.ClientX(), self.ClientY()),
-            Point2D::new(self.PageX(), self.PageY()),
+            self.screen_point.get().to_i32(),
+            self.client_point.get().to_i32(),
+            Point2D::new(*self.PageX() as i32, *self.PageY() as i32),
             self.modifiers.get(),
             -1, // button: -1 for hover events (no button pressed)
             self.Buttons(),
@@ -460,6 +504,59 @@ impl MouseEvent {
 
         pointer_event
     }
+
+    pub(crate) fn coordinates_from_dict(
+        window: &Window,
+        init: &MouseEventBinding::MouseEventInit,
+        fractional: bool,
+    ) -> [Point2D<f64, CSSPixel>; 3] {
+        // Floor before converting to a WebIDL long. A direct float-to-i32 cast
+        // truncates negatives and saturates instead of wrapping out-of-range values.
+        let coordinate = |v: Finite<f64>| {
+            if fractional {
+                *v
+            } else {
+                f64::from((v.floor() % 4294967296.0) as i64 as i32)
+            }
+        };
+        let screen = Point2D::new(coordinate(init.screenX), coordinate(init.screenY));
+        let client = Point2D::new(coordinate(init.clientX), coordinate(init.clientY));
+        let scroll = window.scroll_offset();
+        let page = Point2D::new(
+            f64::from(scroll.x as i32) + client.x,
+            f64::from(scroll.y as i32) + client.y,
+        );
+        [screen, client, page]
+    }
+
+    pub(crate) fn init_from_dict(
+        &self,
+        window: &Window,
+        event_type: DOMString,
+        init: &MouseEventBinding::MouseEventInit,
+    ) {
+        let bubbles = EventBubbles::from(init.parent.parent.parent.bubbles);
+        let cancelable = EventCancelable::from(init.parent.parent.parent.cancelable);
+        let [screen, client, page] = Self::coordinates_from_dict(window, init, false);
+        self.initialize_mouse_event(
+            event_type.into(),
+            bubbles,
+            cancelable,
+            init.parent.parent.view.as_deref(),
+            init.parent.parent.detail,
+            screen,
+            client,
+            page,
+            init.parent.modifiers(),
+            init.button,
+            init.buttons,
+            init.relatedTarget.as_deref(),
+            None,
+        );
+        let event = self.upcast::<Event>();
+        event.set_target(None);
+        event.set_composed(init.parent.parent.parent.composed);
+    }
 }
 
 impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
@@ -471,101 +568,75 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
         event_type: DOMString,
         init: &MouseEventBinding::MouseEventInit,
     ) -> Fallible<DomRoot<MouseEvent>> {
-        let bubbles = EventBubbles::from(init.parent.parent.parent.bubbles);
-        let cancelable = EventCancelable::from(init.parent.parent.parent.cancelable);
-        let scroll_offset = window.scroll_offset();
-        let page_point = Point2D::new(
-            scroll_offset.x as i32 + init.clientX,
-            scroll_offset.y as i32 + init.clientY,
-        );
-        let event = MouseEvent::new_with_proto(
-            cx,
-            window,
-            proto,
-            event_type.into(),
-            bubbles,
-            cancelable,
-            init.parent.parent.view.as_deref(),
-            init.parent.parent.detail,
-            Point2D::new(init.screenX, init.screenY),
-            Point2D::new(init.clientX, init.clientY),
-            page_point,
-            init.parent.modifiers(),
-            init.button,
-            init.buttons,
-            init.relatedTarget.as_deref(),
-            None,
-        );
-        event
-            .upcast::<Event>()
-            .set_composed(init.parent.parent.parent.composed);
+        let event = MouseEvent::new_uninitialized_with_proto(cx, window, proto);
+        event.init_from_dict(window, event_type, init);
         Ok(event)
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-mouseevent-screenx>
-    fn ScreenX(&self) -> i32 {
-        self.screen_point.get().x
+    fn ScreenX(&self) -> Finite<f64> {
+        Finite::wrap(self.screen_point.get().x)
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-mouseevent-screeny>
-    fn ScreenY(&self) -> i32 {
-        self.screen_point.get().y
+    fn ScreenY(&self) -> Finite<f64> {
+        Finite::wrap(self.screen_point.get().y)
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-mouseevent-clientx>
-    fn ClientX(&self) -> i32 {
-        self.client_point.get().x
+    fn ClientX(&self) -> Finite<f64> {
+        Finite::wrap(self.client_point.get().x)
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-mouseevent-clienty>
-    fn ClientY(&self) -> i32 {
-        self.client_point.get().y
+    fn ClientY(&self) -> Finite<f64> {
+        Finite::wrap(self.client_point.get().y)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mouseevent-pagex>
-    fn PageX(&self) -> i32 {
+    fn PageX(&self) -> Finite<f64> {
         // The pageX attribute must follow these steps:
         // > 1. If the event’s dispatch flag is set, return the horizontal coordinate of the
         // > position where the event occurred relative to the origin of the initial containing
         // > block and terminate these steps.
         if self.upcast::<Event>().dispatching() {
-            return self.page_point.get().x;
+            return Finite::wrap(self.page_point.get().x);
         }
 
         // > 2. Let offset be the value of the scrollX attribute of the event’s associated
         // > Window object, if there is one, or zero otherwise.
         // > 3. Return the sum of offset and the value of the event’s clientX attribute.
-        self.global().as_window().ScrollX() + self.ClientX()
+        Finite::wrap(f64::from(self.global().as_window().ScrollX()) + *self.ClientX())
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mouseevent-pagey>
-    fn PageY(&self) -> i32 {
+    fn PageY(&self) -> Finite<f64> {
         // The pageY attribute must follow these steps:
         // > 1. If the event’s dispatch flag is set, return the vertical coordinate of the
         // > position where the event occurred relative to the origin of the initial
         // > containing block and terminate these steps.
         if self.upcast::<Event>().dispatching() {
-            return self.page_point.get().y;
+            return Finite::wrap(self.page_point.get().y);
         }
 
         // > 2. Let offset be the value of the scrollY attribute of the event’s associated
         // > Window object, if there is one, or zero otherwise.
         // > 3. Return the sum of offset and the value of the event’s clientY attribute.
-        self.global().as_window().ScrollY() + self.ClientY()
+        Finite::wrap(f64::from(self.global().as_window().ScrollY()) + *self.ClientY())
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mouseevent-x>
-    fn X(&self) -> i32 {
+    fn X(&self) -> Finite<f64> {
         self.ClientX()
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mouseevent-y>
-    fn Y(&self) -> i32 {
+    fn Y(&self) -> Finite<f64> {
         self.ClientY()
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx>
-    fn OffsetX(&self) -> i32 {
+    fn OffsetX(&self) -> Finite<f64> {
         // > The offsetX attribute must follow these steps:
         // > 1. If the event’s dispatch flag is set, return the x-coordinate of the position
         // >    where the event occurred relative to the origin of the padding edge of the
@@ -574,12 +645,12 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
         let event = self.upcast::<Event>();
         if event.dispatching() {
             let Some(target) = event.GetTarget() else {
-                return 0;
+                return Finite::default();
             };
             let Some(node) = target.downcast::<Node>() else {
-                return 0;
+                return Finite::default();
             };
-            return self.ClientX() - node.client_rect().origin.x;
+            return Finite::wrap(self.offset_from_target(node).x);
         }
 
         // > 2. Return the value of the event’s pageX attribute.
@@ -587,7 +658,7 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsety>
-    fn OffsetY(&self) -> i32 {
+    fn OffsetY(&self) -> Finite<f64> {
         // > The offsetY attribute must follow these steps:
         // > 1. If the event’s dispatch flag is set, return the y-coordinate of the
         // >    position where the event occurred relative to the origin of the padding edge of
@@ -596,12 +667,12 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
         let event = self.upcast::<Event>();
         if event.dispatching() {
             let Some(target) = event.GetTarget() else {
-                return 0;
+                return Finite::default();
             };
             let Some(node) = target.downcast::<Node>() else {
-                return 0;
+                return Finite::default();
             };
-            return self.ClientY() - node.client_rect().origin.y;
+            return Finite::wrap(self.offset_from_target(node).y);
         }
 
         // 2. Return the value of the event’s pageY attribute.
@@ -674,15 +745,15 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
             detail_arg,
         );
         self.screen_point
-            .set(Point2D::new(screen_x_arg, screen_y_arg));
+            .set(Point2D::new(screen_x_arg, screen_y_arg).to_f64());
         self.client_point
-            .set(Point2D::new(client_x_arg, client_y_arg));
+            .set(Point2D::new(client_x_arg, client_y_arg).to_f64());
 
         let global = self.global();
         let scroll_offset = global.as_window().scroll_offset();
         self.page_point.set(Point2D::new(
-            scroll_offset.x as i32 + client_x_arg,
-            scroll_offset.y as i32 + client_y_arg,
+            f64::from(scroll_offset.x as i32) + f64::from(client_x_arg),
+            f64::from(scroll_offset.y as i32) + f64::from(client_y_arg),
         ));
 
         let mut modifiers = Modifiers::empty();
@@ -720,22 +791,6 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
 
     /// <https://w3c.github.io/pointerevents/#dfn-getmodifierstate-keyarg>
     fn GetModifierState(&self, key_arg: DOMString) -> bool {
-        self.modifiers
-            .get()
-            .contains(match_domstring_ascii!(key_arg,
-                "Alt" => Modifiers::ALT,
-                "AltGraph" => Modifiers::ALT_GRAPH,
-                "CapsLock" => Modifiers::CAPS_LOCK,
-                "Control" => Modifiers::CONTROL,
-                "Fn" => Modifiers::FN,
-                "FnLock" => Modifiers::FN_LOCK,
-                "Meta" => Modifiers::META,
-                "NumLock" => Modifiers::NUM_LOCK,
-                "ScrollLock" => Modifiers::SCROLL_LOCK,
-                "Shift" => Modifiers::SHIFT,
-                "Symbol" => Modifiers::SYMBOL,
-                "SymbolLock" => Modifiers::SYMBOL_LOCK,
-                    _ => { return false; },
-            ))
+        crate::dom::uievent::modifier_state(self.modifiers.get(), key_arg)
     }
 }

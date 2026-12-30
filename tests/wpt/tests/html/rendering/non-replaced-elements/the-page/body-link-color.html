@@ -1,0 +1,56 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Body link color participates in the cascade</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/rendering.html#the-page">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function fixture(t) {
+  const frame = document.body.appendChild(document.createElement('iframe'));
+  t.add_cleanup(() => frame.remove());
+  const doc = frame.contentDocument;
+  const link = doc.body.appendChild(doc.createElement('a'));
+  link.href = '#target';
+  return {doc, link, color: () => frame.contentWindow.getComputedStyle(link).color};
+}
+
+test(t => {
+  const {doc, link, color} = fixture(t);
+  const initial = color();
+  doc.body.setAttribute('link', '00ff00');
+  assert_equals(color(), 'rgb(0, 255, 0)');
+  doc.linkColor = 'red';
+  assert_equals(color(), 'rgb(255, 0, 0)');
+  link.removeAttribute('href');
+  assert_equals(color(), doc.defaultView.getComputedStyle(doc.body).color);
+  link.href = '#new';
+  assert_equals(color(), 'rgb(255, 0, 0)');
+  doc.body.removeAttribute('link');
+  assert_equals(color(), initial);
+}, 'Legacy colors follow body and href mutations');
+
+test(t => {
+  const {doc, link, color} = fixture(t);
+  doc.body.link = 'red';
+  const sheet = doc.head.appendChild(doc.createElement('style'));
+  sheet.textContent = '@layer theme { * { color: green } }';
+  assert_equals(color(), 'rgb(0, 128, 0)');
+  link.style.color = 'purple';
+  assert_equals(color(), 'rgb(128, 0, 128)');
+  link.style.removeProperty('color');
+  sheet.remove();
+  assert_equals(color(), 'rgb(255, 0, 0)');
+}, 'Author rules and inline declarations outrank the body link color');
+
+test(t => {
+  const {doc, link, color} = fixture(t);
+  doc.body.link = 'red';
+  assert_equals(color(), 'rgb(255, 0, 0)');
+  const replacement = doc.createElement('body');
+  replacement.link = 'green';
+  doc.body = replacement;
+  replacement.append(link);
+  assert_equals(color(), 'rgb(0, 128, 0)');
+}, 'A replacement body supplies the new link color');
+</script>

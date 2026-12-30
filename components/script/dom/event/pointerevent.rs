@@ -18,10 +18,11 @@ use crate::dom::bindings::codegen::Bindings::MouseEventBinding::MouseEventMethod
 use crate::dom::bindings::codegen::Bindings::PointerEventBinding::{
     PointerEventInit, PointerEventMethods,
 };
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
-use crate::dom::event::{EventBubbles, EventCancelable};
+use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::mouseevent::MouseEvent;
 use crate::dom::window::Window;
@@ -37,8 +38,8 @@ pub(crate) enum PointerId {
 pub(crate) struct PointerEvent {
     mouseevent: MouseEvent,
     pointer_id: Cell<i32>,
-    width: Cell<i32>,
-    height: Cell<i32>,
+    width: Cell<Finite<f64>>,
+    height: Cell<Finite<f64>>,
     pressure: Cell<f32>,
     tangential_pressure: Cell<f32>,
     tilt_x: Cell<i32>,
@@ -57,8 +58,8 @@ impl PointerEvent {
         PointerEvent {
             mouseevent: MouseEvent::new_inherited(),
             pointer_id: Cell::new(0),
-            width: Cell::new(0),
-            height: Cell::new(0),
+            width: Cell::default(),
+            height: Cell::default(),
             pressure: Cell::new(0.),
             tangential_pressure: Cell::new(0.),
             tilt_x: Cell::new(0),
@@ -131,17 +132,17 @@ impl PointerEvent {
             cancelable,
             view,
             detail,
-            screen_point,
-            client_point,
-            page_point,
+            screen_point.to_f64(),
+            client_point.to_f64(),
+            page_point.to_f64(),
             modifiers,
             button,
             buttons,
             related_target,
             point_in_target,
             pointer_id,
-            width,
-            height,
+            Finite::wrap(f64::from(width)),
+            Finite::wrap(f64::from(height)),
             pressure,
             tangential_pressure,
             tilt_x,
@@ -156,6 +157,11 @@ impl PointerEvent {
         )
     }
 
+    // https://www.w3.org/TR/pointerevents4/#event-coordinates
+    pub(crate) fn fractional_coordinates(event_type: &str) -> bool {
+        !matches!(event_type, "click" | "auxclick" | "contextmenu")
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn new_with_proto(
         cx: &mut JSContext,
@@ -166,17 +172,17 @@ impl PointerEvent {
         cancelable: EventCancelable,
         view: Option<&Window>,
         detail: i32,
-        screen_point: Point2D<i32, CSSPixel>,
-        client_point: Point2D<i32, CSSPixel>,
-        page_point: Point2D<i32, CSSPixel>,
+        screen_point: Point2D<f64, CSSPixel>,
+        client_point: Point2D<f64, CSSPixel>,
+        page_point: Point2D<f64, CSSPixel>,
         modifiers: Modifiers,
         button: i16,
         buttons: u16,
         related_target: Option<&EventTarget>,
         point_in_target: Option<Point2D<f32, CSSPixel>>,
         pointer_id: i32,
-        width: i32,
-        height: i32,
+        width: Finite<f64>,
+        height: Finite<f64>,
         pressure: f32,
         tangential_pressure: f32,
         tilt_x: i32,
@@ -234,23 +240,24 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
     ) -> DomRoot<PointerEvent> {
         let bubbles = EventBubbles::from(init.parent.parent.parent.parent.bubbles);
         let cancelable = EventCancelable::from(init.parent.parent.parent.parent.cancelable);
-        let scroll_offset = window.scroll_offset();
-        let page_point = Point2D::new(
-            scroll_offset.x as i32 + init.parent.clientX,
-            scroll_offset.y as i32 + init.parent.clientY,
+        let event_type: Atom = event_type.into();
+        let [screen, client, page] = MouseEvent::coordinates_from_dict(
+            window,
+            &init.parent,
+            Self::fractional_coordinates(&event_type),
         );
-        PointerEvent::new_with_proto(
+        let event = PointerEvent::new_with_proto(
             cx,
             window,
             proto,
-            event_type.into(),
+            event_type,
             bubbles,
             cancelable,
             init.parent.parent.parent.view.as_deref(),
             init.parent.parent.parent.detail,
-            Point2D::new(init.parent.screenX, init.parent.screenY),
-            Point2D::new(init.parent.clientX, init.parent.clientY),
-            page_point,
+            screen,
+            client,
+            page,
             init.parent.parent.modifiers(),
             init.parent.button,
             init.parent.buttons,
@@ -270,7 +277,11 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
             init.isPrimary,
             init.coalescedEvents.clone(),
             init.predictedEvents.clone(),
-        )
+        );
+        event
+            .upcast::<Event>()
+            .set_composed(init.parent.parent.parent.parent.composed);
+        event
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-pointerevent-pointerid>
@@ -279,12 +290,12 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-pointerevent-width>
-    fn Width(&self) -> i32 {
+    fn Width(&self) -> Finite<f64> {
         self.width.get()
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-pointerevent-height>
-    fn Height(&self) -> i32 {
+    fn Height(&self) -> Finite<f64> {
         self.height.get()
     }
 

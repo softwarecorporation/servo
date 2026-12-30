@@ -1,0 +1,31 @@
+<!doctype html>
+<title>Mixed logical and physical keyframes retain their property order</title>
+<link rel="help" href="https://drafts.csswg.org/web-animations-1/#calculating-computed-keyframes">
+<link rel="help" href="https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-getkeyframes">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/web-animations/testcommon.js"></script>
+<body>
+<script>
+test(t => {
+  const target = createDiv(t);
+  target.style.bottom = '4px';
+  const animation = target.animate({
+    insetBlockEnd: ['20px', '68px'],
+    bottom: '44px'
+  }, 1000);
+  t.add_cleanup(() => animation.cancel());
+  animation.pause();
+  const style = getComputedStyle(target);
+  // Only the end has both names. Its physical value wins: 20px to 44px.
+  animation.currentTime = 250;
+  assert_equals(style.bottom, '26px', 'quarter');
+  animation.currentTime = 750;
+  assert_equals(style.bottom, '38px', 'three quarters');
+  const end = animation.effect.getKeyframes()[1];
+  const keys = Object.keys(end).filter(k => k === 'bottom' || k === 'insetBlockEnd');
+  assert_array_equals(keys, ['bottom', 'insetBlockEnd'], 'exposed property order');
+  assert_equals(end.bottom, '44px');
+  assert_equals(end.insetBlockEnd, '68px', 'the overridden value is still exposed');
+}, 'A logical start and a physical end share a track without reordering getKeyframes()');
+</script>

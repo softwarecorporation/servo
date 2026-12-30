@@ -3,11 +3,16 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use html5ever::{LocalName, Prefix};
+use html5ever::{LocalName, Prefix, local_name};
 use js::rust::HandleObject;
+use style::attr::parse_integer;
 
+use crate::dom::bindings::codegen::Bindings::HTMLOListElementBinding::HTMLOListElementMethods;
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
+use crate::dom::element::Element;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::Node;
 
@@ -43,4 +48,38 @@ impl HTMLOListElement {
             proto,
         )
     }
+}
+
+impl HTMLOListElementMethods<crate::DomTypeHolder> for HTMLOListElement {
+    // https://html.spec.whatwg.org/multipage/#dom-ol-reversed
+    make_bool_getter!(Reversed, "reversed");
+
+    // https://html.spec.whatwg.org/multipage/#dom-ol-reversed
+    make_bool_setter!(SetReversed, "reversed");
+
+    // https://html.spec.whatwg.org/multipage/#dom-ol-start
+    fn Start(&self) -> i32 {
+        parse_integer(
+            self.upcast::<Element>()
+                .get_string_attribute(&local_name!("start"))
+                .str()
+                .chars(),
+        )
+        .unwrap_or(1)
+    }
+
+    // https://html.spec.whatwg.org/multipage/#dom-ol-start
+    make_int_setter!(SetStart, "start");
+
+    // https://html.spec.whatwg.org/multipage/#dom-ol-type
+    make_getter!(Type, "type");
+
+    // https://html.spec.whatwg.org/multipage/#dom-ol-type
+    make_setter!(SetType, "type");
+
+    // https://html.spec.whatwg.org/multipage/#dom-ol-compact
+    make_bool_getter!(Compact, "compact");
+
+    // https://html.spec.whatwg.org/multipage/#dom-ol-compact
+    make_bool_setter!(SetCompact, "compact");
 }

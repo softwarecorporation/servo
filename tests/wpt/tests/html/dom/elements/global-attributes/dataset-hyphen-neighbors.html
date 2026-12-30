@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>DOMStringMap preserves neighboring hyphenated attributes</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/dom.html#domstringmap">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const [key, suffix, neighbor] of [
+  ['x-1', 'x-1', 'x--1'], ['x-.', 'x-.', 'x--.'], ['x-É', 'x-É', 'x--É'],
+  ['x--', 'x--', 'x---'], ['x--B', 'x---b', 'x----b']
+]) {
+  test(() => {
+    const el = document.createElement('div');
+    const map = el.dataset;
+    el.setAttribute('data-' + suffix, 'target');
+    el.setAttribute('data-' + neighbor, 'guard');
+    const attr = el.getAttributeNode('data-' + suffix);
+    assert_equals(map[key], 'target');
+    map[key] = 'changed';
+    assert_equals(attr.value, 'changed');
+    assert_equals(el.getAttribute('data-' + neighbor), 'guard');
+    assert_true(delete map[key]);
+    assert_equals(attr.ownerElement, null);
+    assert_equals(el.getAttribute('data-' + neighbor), 'guard');
+  }, `Setting and deleting ${key} affects only data-${suffix}`);
+}
+
+for (const key of ['x--a', 'x--z']) {
+  test(() => {
+    const el = document.createElement('div');
+    const map = el.dataset;
+    el.setAttribute('data-' + key, 'target');
+    el.setAttribute('data-x---' + key.slice(-1), 'guard');
+    const upper = key.slice(-1).toUpperCase();
+    assert_array_equals(Object.keys(map), ['x-' + upper, 'x--' + upper]);
+    assert_false(key in map);
+    assert_equals(map[key], undefined);
+    assert_true(delete map[key]);
+    assert_throws_dom('SyntaxError', () => { map[key] = 'changed'; });
+    assert_equals(map['x-' + upper], 'target');
+    assert_equals(map['x--' + upper], 'guard');
+  }, `A lowercase letter after two hyphens makes ${key} unsupported`);
+}
+</script>

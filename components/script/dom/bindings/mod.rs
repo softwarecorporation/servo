@@ -140,7 +140,6 @@ pub(crate) mod conversions;
 pub(crate) mod domname;
 pub(crate) mod error;
 pub(crate) mod frozenarray;
-pub(crate) mod function;
 pub(crate) mod import;
 pub(crate) mod inheritance;
 pub(crate) mod like;

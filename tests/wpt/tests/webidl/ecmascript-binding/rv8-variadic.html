@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>DOMTokenList variadic WebIDL conversion</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+for (const method of ['add', 'remove']) {
+  test(() => {
+    const el = document.createElement('div'), list = el.classList, log = [];
+    const high = '\ud800', low = '\udc00';
+    el.className = method === 'add' ? 'keep' : `keep ${high} a b ${low} \ufffd`;
+    list[method](high, {
+      [Symbol.toPrimitive](hint) {
+        log.push(hint);
+        list.add('inner', {toString() { log.push('nested'); return 'side'; }});
+        return 'a';
+      }
+    }, {toString() { log.push('last'); return 'b'; }}, low);
+    assert_array_equals(log, ['string', 'nested', 'last']);
+    assert_equals(el.className, method === 'add' ? `keep inner side ${high} a b ${low}` : 'keep \ufffd inner side');
+  }, `${method}: nested calls preserve outer argument order and lone surrogates`);
+
+  test(() => {
+    const el = document.createElement('div'), list = el.classList, error = {}, log = [];
+    el.className = 'keep';
+    const first = {toString() { log.push('first'); return ''; }};
+    const fail = {toString() { log.push('fail'); list.add('side'); throw error; }};
+    const skipped = {toString() { log.push('skipped'); return 'oops'; }};
+    assert_throws_exactly(error, () => list[method]('keep', first, fail, skipped));
+    assert_throws_js(TypeError, () => list[method](Symbol(), skipped));
+    assert_throws_js(TypeError, () => list[method].call({}, skipped));
+    assert_array_equals(log, ['first', 'fail']);
+    assert_equals(el.className, 'keep side');
+  }, `${method}: conversion precedes validation, stops at throws and requires a valid receiver`);
+}
+</script>

@@ -39,7 +39,8 @@ use servo_geometry::DeviceIndependentPixel;
 use smallvec::SmallVec;
 use style_traits::CSSPixel;
 use webrender::{
-    MemoryReport, ONE_TIME_USAGE_HINT, RenderApi, ShaderPrecacheFlags, Transaction, UploadMethod,
+    MemoryReport, ONE_TIME_USAGE_HINT, RenderApi, ResourceUpdate, ShaderPrecacheFlags, Transaction,
+    UploadMethod,
 };
 use webrender_api::units::{
     DevicePixel, DevicePoint, LayoutPoint, LayoutRect, LayoutSize, LayoutTransform, LayoutVector2D,
@@ -62,7 +63,17 @@ use crate::render_notifier::RenderNotifier;
 use crate::screenshot::ScreenshotTaker;
 use crate::web_content_animation::WebContentAnimator;
 use crate::webrender_external_images::WebGLExternalImages;
-use crate::webview_renderer::{PinchZoomResult, ScrollResult, UnknownWebView, WebViewRenderer};
+use crate::webview_renderer::{
+    PinchZoomResult, ResizeFrame, ScrollResult, UnknownWebView, WebViewRenderer,
+};
+
+enum CachedAnimation {
+    Raw(Arc<Vec<u8>>),
+    Deferred(embedder_traits::AnimationPlayer),
+}
+
+// Content pipeline IDs start at (1, 1); (0, 0) is WebRender's dummy pipeline.
+const ROOT_PIPELINE: WebRenderPipelineId = WebRenderPipelineId(0, 1);
 
 /// A [`Painter`] is responsible for all of the painting to a particular [`RenderingContext`].
 /// This holds all of the WebRender specific data structures and state necessary for painting
@@ -101,6 +112,9 @@ pub(crate) struct Painter {
     /// The active webrender document.
     pub(crate) webrender_document: DocumentId,
 
+    /// A rendered content pipeline may still belong to a scene that omits the view.
+    visibility_epoch: WebRenderEpoch,
+
     /// The webrender renderer.
     pub(crate) webrender_renderer: Option<webrender::Renderer>,
 
@@ -125,9 +139,8 @@ pub(crate) struct Painter {
     /// Calculater for largest-contentful-paint.
     lcp_calculator: LargestContentfulPaintCalculator,
 
-    /// A cache that stores data for all animating images uploaded to WebRender. This is used
-    /// for animated images, which only need to update their offset in the data.
-    animation_image_cache: FxHashMap<ImageKey, Arc<Vec<u8>>>,
+    /// Per-image decoder state lives until the image key is deleted.
+    animation_image_cache: FxHashMap<ImageKey, CachedAnimation>,
 
     /// A [`WebContentAnimator`] used to manage web content-derived animations. Currently this only
     /// manages blinking caret animations.
@@ -275,6 +288,7 @@ impl Painter {
             webrender_renderer: Some(webrender_renderer),
             webrender_api,
             webrender_document,
+            visibility_epoch: WebRenderEpoch(0),
             webrender_gl,
             last_mouse_move_position: None,
             frame_delayer: Default::default(),
@@ -337,6 +351,28 @@ impl Painter {
 
     pub(crate) fn webview_renderer(&self, webview_id: WebViewId) -> Option<&WebViewRenderer> {
         self.webview_renderers.get(&webview_id)
+    }
+
+    pub(crate) fn has_document_frame(&self, id: WebViewId) -> bool {
+        let Some(view) = self.webview_renderer(id) else {
+            return false;
+        };
+        let Some(root) = view.root_pipeline_id else {
+            return false;
+        };
+        let Some(wr) = self.webrender_renderer.as_ref() else {
+            return false;
+        };
+        // A surface resize can repaint the old layout at the new dimensions.
+        // Epoch zero is the empty transaction before the first layout.
+        let minimum = match view.resize_frame {
+            Some(ResizeFrame::AwaitingLayout(_)) => return false,
+            Some(ResizeFrame::AwaitingPaint(epoch)) => epoch.0,
+            None => 1,
+        };
+        wr.current_epoch(self.webrender_document, ROOT_PIPELINE) == Some(self.visibility_epoch) &&
+            wr.current_epoch(self.webrender_document, root.into())
+                .is_some_and(|epoch| epoch.0 >= minimum)
     }
 
     pub(crate) fn webview_renderer_mut(
@@ -590,10 +626,7 @@ impl Painter {
     /// for each visible top-level browsing context, applying a transformation on the root for
     /// pinch zoom, page zoom, and HiDPI scaling.
     fn send_root_pipeline_display_list_in_transaction(&self, transaction: &mut Transaction) {
-        // Every display list needs a pipeline, but we'd like to choose one that is unlikely
-        // to conflict with our content pipelines, which start at (1, 1). (0, 0) is WebRender's
-        // dummy pipeline, so we choose (0, 1).
-        let root_pipeline = WebRenderPipelineId(0, 1);
+        let root_pipeline = ROOT_PIPELINE;
         transaction.set_root_pipeline(root_pipeline);
 
         let mut builder = webrender_api::DisplayListBuilder::new(root_pipeline);
@@ -659,10 +692,7 @@ impl Painter {
 
         let built_display_list = builder.end();
 
-        // NB: We are always passing 0 as the epoch here, but this doesn't seem to
-        // be an issue. WebRender will still update the scene and generate a new
-        // frame even though the epoch hasn't changed.
-        transaction.set_display_list(WebRenderEpoch(0), built_display_list);
+        transaction.set_display_list(self.visibility_epoch, built_display_list);
         self.update_transaction_with_all_scroll_offsets(transaction);
     }
 
@@ -924,13 +954,14 @@ impl Painter {
         webview_id: WebViewId,
         pipeline_id: PipelineId,
         epoch: Epoch,
+        inert_children: Vec<PipelineId>,
     ) {
         let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) else {
             return warn!("Could not find WebView for Epoch update.");
         };
-        webview_renderer
-            .ensure_pipeline_details(pipeline_id)
-            .display_list_epoch = Some(Epoch(epoch.0));
+        let details = webview_renderer.ensure_pipeline_details(pipeline_id);
+        details.display_list_epoch = Some(Epoch(epoch.0));
+        details.inert_children = inert_children;
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -996,6 +1027,15 @@ impl Painter {
 
         let mut transaction = Transaction::new();
         let is_root_pipeline = Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
+        // Keep the first matching epoch. An animation may submit another list
+        // before WebRender finishes painting this one.
+        if is_root_pipeline &&
+            let Some(ResizeFrame::AwaitingLayout(target)) = webview_renderer.resize_frame &&
+            display_list_info.viewport_details == target &&
+            epoch.0 != 0
+        {
+            webview_renderer.resize_frame = Some(ResizeFrame::AwaitingPaint(epoch));
+        }
         if is_root_pipeline && old_scale != webview_renderer.device_pixels_per_page_pixel() {
             self.send_root_pipeline_display_list_in_transaction(&mut transaction);
         }
@@ -1010,6 +1050,16 @@ impl Painter {
         self.frame_delayer.set_pending_frame(true);
 
         if !self.frame_delayer.needs_new_frame() {
+            return;
+        }
+
+        // Display lists are already submitted. Showing a view rebuilds the root
+        // and requests a frame, so don't queue an empty scene in the meantime.
+        if self.webview_renderers.values().all(WebViewRenderer::hidden) &&
+            self.frame_delayer.waiting_pipelines.is_empty() &&
+            !self.screenshot_taker.has_requests()
+        {
+            self.frame_delayer.set_pending_frame(false);
             return;
         }
 
@@ -1037,10 +1087,26 @@ impl Painter {
         is_animated_image: bool,
     ) -> ImageData {
         match data {
+            SerializableImageData::Animation {
+                poster,
+                source,
+                frame_count,
+            } => {
+                let poster = poster.into_arc_vec();
+                let player = embedder_traits::AnimationPlayer::new(
+                    source.into_arc_vec(),
+                    poster.clone(),
+                    frame_count,
+                );
+                self.animation_image_cache
+                    .insert(key, CachedAnimation::Deferred(player));
+                ImageData::Raw(poster)
+            },
             SerializableImageData::Raw(shared_memory) => {
                 let data = shared_memory.into_arc_vec();
                 if is_animated_image {
-                    self.animation_image_cache.insert(key, Arc::clone(&data));
+                    self.animation_image_cache
+                        .insert(key, CachedAnimation::Raw(data.clone()));
                 }
                 ImageData::Raw(data)
             },
@@ -1075,15 +1141,28 @@ impl Painter {
                     }
                     txn.update_image(key, desc, data.into(), &DirtyRect::All)
                 },
-                ImageUpdate::UpdateImageForAnimation(image_key, desc) => {
-                    let Some(image) = self.animation_image_cache.get(&image_key) else {
+                ImageUpdate::UpdateImageForAnimation(image_key, mut desc) => {
+                    let Some(image) = self.animation_image_cache.get_mut(&image_key) else {
                         error!("Could not find image key in image cache.");
                         continue;
+                    };
+                    let bytes = match image {
+                        CachedAnimation::Raw(bytes) => bytes.clone(),
+                        CachedAnimation::Deferred(player) => {
+                            let Ok(index) = usize::try_from(desc.offset) else {
+                                continue;
+                            };
+                            let Some(bytes) = player.frame(index) else {
+                                continue;
+                            };
+                            desc.offset = 0;
+                            bytes
+                        },
                     };
                     txn.update_image(
                         image_key,
                         desc,
-                        ImageData::new_shared(image.clone()),
+                        ImageData::new_shared(bytes),
                         &DirtyRect::All,
                     );
                 },
@@ -1124,8 +1203,11 @@ impl Painter {
         data: Arc<GenericSharedMemory>,
         index: u32,
     ) {
+        let data = Arc::unwrap_or_clone(data).into_arc_vec();
         let mut transaction = Transaction::new();
-        transaction.add_raw_font(font_key, (**data).into(), index);
+        transaction.update_resources(vec![ResourceUpdate::AddFont(webrender::AddFont::Raw(
+            font_key, data, index,
+        ))]);
         self.send_transaction(transaction);
     }
 
@@ -1235,11 +1317,15 @@ impl Painter {
         hidden: bool,
     ) -> Result<(), UnknownWebView> {
         debug!("Setting WebView visiblity for {webview_id:?} to hidden={hidden}");
-        let Some(webview_renderer) = self.webview_renderer_mut(webview_id) else {
+        let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) else {
             return Err(UnknownWebView(webview_id));
         };
         if !webview_renderer.set_hidden(hidden) {
             return Ok(());
+        }
+        self.visibility_epoch.0 = self.visibility_epoch.0.wrapping_add(1);
+        if !hidden && self.animation_refresh_driver_observer.notify_animation_state_changed(webview_renderer) {
+            self.refresh_driver.add_observer(self.animation_refresh_driver_observer.clone());
         }
         self.send_root_pipeline_display_list();
         Ok(())

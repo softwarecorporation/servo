@@ -3,15 +3,21 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::conversions::ToJSValConvertible;
 use js::gc::MutableHandleValue;
-use js::jsval::NullValue;
+use js::jsapi::Heap;
+use js::jsval::{JSVal, NullValue};
 use js::rust::HandleValue;
+use js::structured_clone::{ReadTarget, StoredSnapshot};
+use profile_traits::generic_channel::channel;
 use script_bindings::cell::DomRefCell;
-use script_bindings::codegen::GenericBindings::IDBObjectStoreBinding::IDBIndexParameters;
+use script_bindings::codegen::GenericBindings::IDBObjectStoreBinding::{
+    IDBGetAllOptions, IDBIndexParameters,
+};
 use script_bindings::codegen::GenericUnionTypes::StringOrStringSequence;
 use script_bindings::error::ErrorResult;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
@@ -23,34 +29,55 @@ use storage_traits::indexeddb::{
 
 use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::IDBCursorDirection;
 use crate::dom::bindings::codegen::Bindings::IDBDatabaseBinding::IDBObjectStoreParameters;
+use crate::dom::bindings::codegen::Bindings::IDBIndexBinding::IDBIndexMethods;
 use crate::dom::bindings::codegen::Bindings::IDBObjectStoreBinding::IDBObjectStoreMethods;
 use crate::dom::bindings::codegen::Bindings::IDBTransactionBinding::{
     IDBTransactionMethods, IDBTransactionMode,
 };
 // We need to alias this name, otherwise test-tidy complains at &String reference.
 use crate::dom::bindings::codegen::UnionTypes::StringOrStringSequence as StrOrStringSequence;
+use crate::dom::bindings::conversions::{ConversionResult, root_from_handlevalue};
 use crate::dom::bindings::error::{Error, Fallible};
-use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::structuredclone;
 use crate::dom::domstringlist::DOMStringList;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::indexeddb::idbcursor::{IDBCursor, IterationParam, ObjectStoreOrIndex};
+use crate::dom::idbkeyrange::IDBKeyRange;
+use crate::dom::indexeddb::idbcursor::{IDBCursor, ObjectStoreOrIndex};
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
 use crate::dom::indexeddb::idbindex::IDBIndex;
 use crate::dom::indexeddb::idbrequest::IDBRequest;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
 use crate::indexeddb::{
     ExtractionResult, can_inject_key_into_value, convert_value_to_key, convert_value_to_key_range,
-    extract_key, inject_key_into_value, is_valid_key_path,
+    extract_key, is_valid_key_path,
 };
 
 #[derive(Clone, JSTraceable, MallocSizeOf)]
 pub enum KeyPath {
     String(DOMString),
     StringSequence(Vec<DOMString>),
+}
+
+impl KeyPath {
+    pub(super) fn reflect(
+        &self,
+        cx: &mut JSContext,
+        cached: &Heap<JSVal>,
+        mut out: MutableHandleValue,
+    ) {
+        // Mutating the exposed array must not change the path used to extract keys.
+        match self {
+            Self::String(path) => path.safe_to_jsval(cx, out),
+            Self::StringSequence(_) if cached.get().is_object() => out.set(cached.get()),
+            Self::StringSequence(paths) => {
+                paths.safe_to_jsval(cx, out.reborrow());
+                cached.set(out.get());
+            },
+        }
+    }
 }
 
 impl From<StringOrStringSequence> for KeyPath {
@@ -84,13 +111,11 @@ impl From<KeyPath> for indexeddb::KeyPath {
     }
 }
 
-#[derive(Clone, JSTraceable, MallocSizeOf)]
+#[derive(JSTraceable, MallocSizeOf)]
 struct IDBObjectStoreRollbackState {
     newly_created_during_transaction: bool,
     rollback_name: Option<DOMString>,
-    #[no_trace]
-    rollback_indexes: Vec<indexeddb::IndexedDBIndex>,
-    key_generator_current_number: Option<i64>,
+    rollback_indexes: Option<HashMap<DOMString, Dom<IDBIndex>>>,
 }
 
 #[dom_struct]
@@ -98,11 +123,15 @@ pub struct IDBObjectStore {
     reflector_: Reflector,
     name: DomRefCell<DOMString>,
     key_path: Option<KeyPath>,
+    #[ignore_malloc_size_of = "V8"]
+    key_path_array: Heap<JSVal>,
     index_set: DomRefCell<HashMap<DOMString, Dom<IDBIndex>>>,
+    #[conditional_malloc_size_of]
+    index_names: DomRefCell<Option<Rc<Vec<DOMString>>>>,
+    deleted: Cell<bool>,
     abort_state_on_abort: DomRefCell<Option<IDBObjectStoreRollbackState>>,
     transaction: Dom<IDBTransaction>,
     has_key_generator: bool,
-    key_generator_current_number: Cell<Option<i64>>,
 
     // We store the db name in the object store to address backend operations
     // that are keyed by (origin, database name, object store name).
@@ -111,53 +140,42 @@ pub struct IDBObjectStore {
 
 pub(crate) struct IDBObjectStoreAbortState {
     pub(crate) newly_created_during_transaction: bool,
-    pub(crate) rollback_indexes_on_abort: Vec<indexeddb::IndexedDBIndex>,
-    pub(crate) key_generator_current_number: Option<i64>,
+    pub(crate) index_count: usize,
 }
 
 impl IDBObjectStore {
     pub fn new_inherited(
         db_name: DOMString,
         name: DOMString,
-        options: Option<&IDBObjectStoreParameters>,
+        options: &IDBObjectStoreParameters,
         abort_state: IDBObjectStoreAbortState,
         transaction: &IDBTransaction,
     ) -> IDBObjectStore {
-        let key_path: Option<KeyPath> = match options {
-            Some(options) => options.keyPath.as_ref().map(|path| match path {
-                StrOrStringSequence::String(inner) => KeyPath::String(inner.clone()),
-                StrOrStringSequence::StringSequence(inner) => {
-                    KeyPath::StringSequence(inner.clone())
-                },
-            }),
-            None => None,
-        };
-        let has_key_generator = options.is_some_and(|options| options.autoIncrement);
+        let key_path = options.keyPath.as_ref().map(|path| match path {
+            StrOrStringSequence::String(inner) => KeyPath::String(inner.clone()),
+            StrOrStringSequence::StringSequence(inner) => KeyPath::StringSequence(inner.clone()),
+        });
+        let has_key_generator = options.autoIncrement;
         let IDBObjectStoreAbortState {
             newly_created_during_transaction,
-            rollback_indexes_on_abort,
-            key_generator_current_number,
+            index_count,
         } = abort_state;
-        let key_generator_current_number = if has_key_generator {
-            Some(key_generator_current_number.unwrap_or(1))
-        } else {
-            None
-        };
 
         IDBObjectStore {
             reflector_: Reflector::new(),
             name: DomRefCell::new(name),
             key_path,
-            index_set: DomRefCell::new(HashMap::new()),
+            key_path_array: Heap::default(),
+            index_set: DomRefCell::new(HashMap::with_capacity(index_count)),
+            index_names: DomRefCell::new(None),
+            deleted: Cell::new(false),
             abort_state_on_abort: DomRefCell::new(Some(IDBObjectStoreRollbackState {
                 newly_created_during_transaction,
                 rollback_name: None,
-                rollback_indexes: rollback_indexes_on_abort,
-                key_generator_current_number,
+                rollback_indexes: None,
             })),
             transaction: Dom::from_ref(transaction),
             has_key_generator,
-            key_generator_current_number: Cell::new(key_generator_current_number),
             db_name,
         }
     }
@@ -167,7 +185,7 @@ impl IDBObjectStore {
         global: &GlobalScope,
         db_name: DOMString,
         name: DOMString,
-        options: Option<&IDBObjectStoreParameters>,
+        options: &IDBObjectStoreParameters,
         abort_state: IDBObjectStoreAbortState,
         transaction: &IDBTransaction,
     ) -> DomRoot<IDBObjectStore> {
@@ -189,10 +207,11 @@ impl IDBObjectStore {
     }
 
     /// <https://w3c.github.io/IndexedDB/#abort-an-upgrade-transaction>
-    pub(crate) fn restore_metadata_after_abort(&self, cx: &mut JSContext) {
-        let Some(abort_state) = self.abort_state_on_abort.borrow().as_ref().cloned() else {
+    pub(crate) fn restore_metadata_after_abort(&self) {
+        let Some(abort_state) = self.abort_state_on_abort.borrow_mut().take() else {
             return;
         };
+        self.deleted.set(abort_state.newly_created_during_transaction);
 
         // Step 5.1. If handle’s object store was not newly created during transaction,
         // set handle’s name to its object store’s name.
@@ -204,23 +223,22 @@ impl IDBObjectStore {
 
         // Step 5.2. Set handle’s index set to the set of indexes that reference
         // its object store.
-        self.index_set.borrow_mut().clear();
-        for index in abort_state.rollback_indexes {
-            self.add_index(
-                cx,
-                index.name.clone().into(),
-                &IDBIndexParameters {
-                    multiEntry: index.multi_entry,
-                    unique: index.unique,
-                },
-                index.key_path.clone().into(),
-            );
+        if let Some(indexes) = abort_state.rollback_indexes {
+            for (name, index) in &indexes {
+                index.set_handle_name(name.clone());
+            }
+            *self.index_set.borrow_mut() = indexes;
+            self.index_names.borrow_mut().take();
         }
+    }
 
-        // Restore key generator state for existing object store handles.
-        if self.has_key_generator && !abort_state.newly_created_during_transaction {
-            self.key_generator_current_number
-                .set(abort_state.key_generator_current_number);
+    // Keep the original handles, even if an index is deleted and its name reused.
+    fn snapshot_indexes_before_change(&self) {
+        self.index_names.borrow_mut().take();
+        if let Some(state) = self.abort_state_on_abort.borrow_mut().as_mut() {
+            state
+                .rollback_indexes
+                .get_or_insert_with(|| self.index_set.borrow().clone());
         }
     }
 
@@ -233,12 +251,11 @@ impl IDBObjectStore {
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#clone>
-    fn clone_value_in_target_realm(
+    fn serialize_value(
         &self,
         cx: &mut JSContext,
         value: HandleValue,
-        clone: MutableHandleValue<'_>,
-    ) -> Fallible<()> {
+    ) -> Fallible<servo_constellation_traits::StructuredSerializedData> {
         // Step 1. Assert: transaction's state is active.
         debug_assert!(self.transaction.is_active());
 
@@ -249,19 +266,8 @@ impl IDBObjectStore {
         // additional requests against the transaction.
         self.transaction.set_active_flag(false);
 
-        let result = (|| {
-            // Step 3. Let serialized be ? StructuredSerializeForStorage(value).
-            let serialized = structuredclone::write(cx, value, None)?;
-
-            // Step 4. Let clone be ? StructuredDeserialize(serialized, targetRealm).
-            let _ = structuredclone::read(cx, &self.global(), serialized, clone)?;
-            Ok(())
-        })();
-
-        // Step 5. Set transaction's state to active.
+        let result = structuredclone::write(cx, value, None);
         self.transaction.set_active_flag(true);
-
-        // Step 6. Return clone.
         result
     }
 
@@ -269,69 +275,26 @@ impl IDBObjectStore {
         self.has_key_generator
     }
 
-    /// <https://w3c.github.io/IndexedDB/#generate-a-key>
-    fn generate_key_for_put(&self) -> Fallible<(IndexedDBKeyType, i64)> {
-        // Step 1. Let generator be store's key generator.
-        let Some(current_number) = self.key_generator_current_number.get() else {
-            return Err(Error::Data(None));
-        };
-        // Step 2. Let key be generator's current number.
-        let key = current_number as f64;
-        // Step 3. If key is greater than 2^53 (9007199254740992), then return failure.
-        if key > 9_007_199_254_740_992.0 {
-            return Err(Error::Constraint(None));
-        }
-        // Step 4. Increase generator's current number by 1.
-        let next_current_number = current_number
-            .checked_add(1)
-            .ok_or(Error::Constraint(None))?;
-        // Step 5. Return key.
-        Ok((IndexedDBKeyType::Number(key), next_current_number))
-    }
-
-    /// <https://w3c.github.io/IndexedDB/#possibly-update-the-key-generator>
-    fn possibly_update_the_key_generator(&self, key: &IndexedDBKeyType) -> Option<i64> {
-        // Step 1. If the type of key is not number, abort these steps.
-        let IndexedDBKeyType::Number(number) = key else {
-            return None;
-        };
-
-        // Step 2. Let value be the value of key.
-        let mut value = *number;
-        // Step 3. Set value to the minimum of value and 2^53 (9007199254740992).
-        value = value.min(9_007_199_254_740_992.0);
-        // Step 4. Set value to the largest integer not greater than value.
-        value = value.floor();
-        // Step 5. Let generator be store's key generator.
-        let current_number = self.key_generator_current_number.get()?;
-        // Step 6. If value is greater than or equal to generator's current number,
-        // then set generator's current number to value + 1.
-        if value < current_number as f64 {
-            return None;
-        }
-
-        let next = value + 1.0;
-        if next > i64::MAX as f64 {
-            return Some(i64::MAX);
-        }
-        Some(next as i64)
-    }
-
     /// <https://www.w3.org/TR/IndexedDB-3/#object-store-in-line-keys>
     fn uses_inline_keys(&self) -> bool {
         self.key_path.is_some()
     }
 
-    fn verify_not_deleted(&self) -> ErrorResult {
-        let db = self.transaction.Db();
-        if !db.object_store_exists(&self.name.borrow()) {
+    pub(super) fn mark_deleted(&self) {
+        self.deleted.set(true);
+        self.snapshot_indexes_before_change();
+        self.index_set.borrow_mut().clear();
+    }
+
+    pub(super) fn verify_not_deleted(&self) -> ErrorResult {
+        if self.deleted.get() {
             return Err(Error::InvalidState(None));
         }
         Ok(())
     }
 
     /// Checks if the transaction is active, throwing a "TransactionInactiveError" DOMException if not.
-    fn check_transaction_active(&self) -> Fallible<()> {
+    pub(super) fn check_transaction_active(&self) -> Fallible<()> {
         // Let transaction be this object store handle's transaction.
         let transaction = &self.transaction;
 
@@ -348,7 +311,7 @@ impl IDBObjectStore {
 
     /// Checks if the transaction is active, throwing a "TransactionInactiveError" DOMException if not.
     /// it then checks if the transaction is a read-only transaction, throwing a "ReadOnlyError" DOMException if so.
-    fn check_readwrite_transaction_active(&self) -> Fallible<()> {
+    pub(super) fn check_readwrite_transaction_active(&self) -> Fallible<()> {
         // Let transaction be this object store handle's transaction.
         let transaction = &self.transaction;
 
@@ -391,84 +354,44 @@ impl IDBObjectStore {
         }
 
         // Step 8. If key was given, then:
-        let mut serialized_key = None;
-        let mut key_generator_current_number_for_put = None;
-
-        if !key.is_undefined() {
-            // Step 8.1. Let r be the result of converting a value to a key with key.
-            // Rethrow any exceptions.
-            let key = convert_value_to_key(cx, key, None)?.into_result()?;
-            // Step 8.2. If r is "invalid value" or "invalid type", throw a
-            // "DataError" DOMException.
-            // Handled by `into_result()` above.
-            // Step 8.3. Let key be r.
-            key_generator_current_number_for_put = self.possibly_update_the_key_generator(&key);
-            serialized_key = Some(key);
-        }
-
-        // Step 9. Let targetRealm be a user-agent defined Realm.
-        // Step 10. Let clone be a clone of value in targetRealm during transaction.
-        // Rethrow any exceptions.
-        rooted!(&in(cx) let mut cloned_js_value = NullValue());
-        self.clone_value_in_target_realm(cx, value, cloned_js_value.handle_mut())?;
-
-        // Step 11. If store uses in-line keys, then:
-        let cloned_value = match self.key_path.as_ref() {
-            Some(key_path) => {
-                // Step 11.1. Let kpk be the result of extracting a key from a value using a key
-                // path with clone and store’s key path. Rethrow any exceptions.
-                match extract_key(cx, cloned_js_value.handle(), key_path, None)? {
-                    // Step 11.2. If kpk is invalid, throw a "DataError" DOMException.
-                    ExtractionResult::Invalid => return Err(Error::Data(None)),
-                    // Step 11.3. If kpk is not failure, let key be kpk.
-                    ExtractionResult::Key(kpk) => {
-                        key_generator_current_number_for_put =
-                            self.possibly_update_the_key_generator(&kpk);
-                        serialized_key = Some(kpk);
-                    },
-                    // Step 11.4. Otherwise (kpk is failure):
-                    ExtractionResult::Failure => {
-                        // Step 11.4.1. If store does not have a key generator, throw a
-                        // "DataError" DOMException.
-                        if !self.has_key_generator() {
-                            return Err(Error::Data(None));
-                        }
-                        let KeyPath::String(key_path) = key_path else {
-                            return Err(Error::Data(None));
-                        };
-                        // Step 11.4.2. If check that a key could be injected into a value with
-                        // clone and store’s key path return false, throw a "DataError"
-                        // DOMException.
-                        if !can_inject_key_into_value(cx, cloned_js_value.handle(), key_path)? {
-                            return Err(Error::Data(None));
-                        }
-
-                        // Prepares the generated key and injected clone here so Step 12 can
-                        // pass the final key/value pair to the storage backend.
-                        let (generated_key, next_current_number) = self.generate_key_for_put()?;
-                        if !inject_key_into_value(
-                            cx,
-                            cloned_js_value.handle(),
-                            &generated_key,
-                            key_path,
-                        )? {
-                            return Err(Error::Data(None));
-                        }
-                        serialized_key = Some(generated_key);
-                        key_generator_current_number_for_put = Some(next_current_number);
-                    },
-                }
-
-                structuredclone::write(cx, cloned_js_value.handle(), None)?
-            },
-            None => structuredclone::write(cx, cloned_js_value.handle(), None)?,
+        let key = if key.is_undefined() {
+            None
+        } else {
+            Some(convert_value_to_key(cx, key, None)?.into_result()?)
         };
-        let Ok(serialized_value) = postcard::to_stdvec(&cloned_value) else {
-            return Err(Error::InvalidState(None));
+        self.store_value(cx, value, key, no_overwrite)
+    }
+
+    pub(super) fn store_value(
+        &self,
+        cx: &mut JSContext,
+        value: HandleValue,
+        mut serialized_key: Option<IndexedDBKeyType>,
+        no_overwrite: bool,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        let serialized = self.serialize_value(cx, value)?;
+        let serialized_value =
+            postcard::to_stdvec(&serialized).map_err(|_| Error::InvalidState(None))?;
+
+        // Read the clone once for all key paths, never invoking the original getters again.
+        let indexes = if self.key_path.is_some() || !self.index_set.borrow().is_empty() {
+            let mut snapshot = StoredSnapshot::default();
+            self.transaction.set_active_flag(false);
+            let result = structuredclone::read_into(
+                cx,
+                &self.global(),
+                serialized,
+                ReadTarget::Snapshot(&mut snapshot),
+                None,
+            );
+            self.transaction.set_active_flag(true);
+            result?;
+            snapshot.inspect(|value| self.extract_keys(cx, value, &mut serialized_key))?
+        } else {
+            Vec::new()
         };
-        // Step 12. Let operation be an algorithm to run store a record into an object store with
-        // store, clone, key, and no-overwrite flag.
-        let request = IDBRequest::execute_async(
+
+        IDBRequest::execute_async(
             cx,
             self,
             |callback| {
@@ -476,40 +399,86 @@ impl IDBObjectStore {
                     callback,
                     key: serialized_key,
                     value: serialized_value,
+                    indexes,
                     should_overwrite: !no_overwrite,
-                    key_generator_current_number: key_generator_current_number_for_put,
                 })
             },
             None,
             None,
-        )?;
-        // Keep the in-memory key generator in sync with the queued put request.
-        if let Some(next_key_generator_current_number) = key_generator_current_number_for_put {
-            self.key_generator_current_number
-                .set(Some(next_key_generator_current_number));
+        )
+    }
+
+    fn extract_keys(
+        &self,
+        cx: &mut JSContext,
+        value: HandleValue,
+        serialized_key: &mut Option<IndexedDBKeyType>,
+    ) -> Fallible<Vec<indexeddb::IndexUpdate>> {
+        // Step 11. If store uses in-line keys, then:
+        let mut generated_path = None;
+        if let Some(key_path) = self.key_path.as_ref() {
+            // Step 11.1. Let kpk be the result of extracting a key from a value using a key
+            // path with clone and store’s key path. Rethrow any exceptions.
+            match extract_key(cx, value, key_path, false)? {
+                // Step 11.2. If kpk is invalid, throw a "DataError" DOMException.
+                ExtractionResult::Invalid => return Err(Error::Data(None)),
+                // Step 11.3. If kpk is not failure, let key be kpk.
+                ExtractionResult::Key(kpk) => {
+                    // Only cursor.update supplies a key to an inline store.
+                    if serialized_key.as_ref().is_some_and(|key| key != &kpk) {
+                        return Err(Error::Data(None));
+                    }
+                    *serialized_key = Some(kpk);
+                },
+                // Step 11.4. Otherwise (kpk is failure):
+                ExtractionResult::Failure => {
+                    // Step 11.4.1. If store does not have a key generator, throw a
+                    // "DataError" DOMException.
+                    if serialized_key.is_some() || !self.has_key_generator() {
+                        return Err(Error::Data(None));
+                    }
+                    let KeyPath::String(key_path) = key_path else {
+                        return Err(Error::Data(None));
+                    };
+                    // Step 11.4.2. If check that a key could be injected into a value with
+                    // clone and store’s key path return false, throw a "DataError"
+                    // DOMException.
+                    if !can_inject_key_into_value(cx, value, key_path)? {
+                        return Err(Error::Data(None));
+                    }
+
+                    // Only the scheduled writer sees the preceding transaction's final counter.
+                    generated_path = Some(key_path);
+                },
+            }
         }
-        // Step 13. Return the result (an IDBRequest) of running asynchronously execute a request
-        // with handle and operation.
-        Ok(request)
+        let mut indexes = Vec::with_capacity(self.index_set.borrow().len());
+        for (name, index) in self.index_set.borrow().iter() {
+            // Empty updates remove stale entries when a replacement no longer has a valid key.
+            indexes.push(indexeddb::IndexUpdate {
+                name: name.to_string(),
+                keys: index.index_keys(cx, value, generated_path)?,
+            });
+        }
+        Ok(indexes)
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-opencursor>
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-openkeycursor>
-    fn open_cursor(
+    pub(super) fn open_cursor(
         &self,
         cx: &mut JSContext,
         query: HandleValue,
         direction: IDBCursorDirection,
         key_only: bool,
+        index: Option<&IDBIndex>,
     ) -> Fallible<DomRoot<IDBRequest>> {
-        // Step 1. Let transaction be this object store handle's transaction.
-        // Step 2. Let store be this object store handle's object store.
-
-        // Step 3. If store has been deleted, throw an "InvalidStateError" DOMException.
-        self.verify_not_deleted()?;
-
-        // Step 4. If transaction is not active, throw a "TransactionInactiveError" DOMException.
-        self.check_transaction_active()?;
+        if let Some(index) = index {
+            self.verify_index(index, &index.Name())?;
+        } else {
+            self.verify_not_deleted()?;
+            self.check_transaction_active()?;
+        }
 
         // Step 5. Let range be the result of running the steps to convert a value to a key range
         // with query. Rethrow any exceptions.
@@ -520,7 +489,10 @@ impl IDBObjectStore {
 
         // Step 6. Let cursor be a new cursor with transaction set to transaction, an undefined
         // position, direction set to direction, got value flag unset, and undefined key and value.
-        // The source of cursor is store. The range of cursor is range.
+        let source = || match index {
+            Some(index) => ObjectStoreOrIndex::Index(Dom::from_ref(index)),
+            None => ObjectStoreOrIndex::ObjectStore(Dom::from_ref(self)),
+        };
         //
         // NOTE: A cursor that has the key only flag unset implements the IDBCursorWithValue
         // interface as well.
@@ -531,7 +503,7 @@ impl IDBObjectStore {
                 &self.transaction,
                 direction,
                 false,
-                ObjectStoreOrIndex::ObjectStore(Dom::from_ref(self)),
+                source(),
                 range.clone(),
                 key_only,
             )
@@ -542,36 +514,167 @@ impl IDBObjectStore {
                 &self.transaction,
                 direction,
                 false,
-                ObjectStoreOrIndex::ObjectStore(Dom::from_ref(self)),
+                source(),
                 range.clone(),
                 key_only,
             ))
         };
 
-        // Step 7. Run the steps to asynchronously execute a request and return the IDBRequest
-        // created by these steps. The steps are run with this object store handle as source and
-        // the steps to iterate a cursor as operation, using the current Realm as targetRealm, and
-        // cursor.
-        let iteration_param = IterationParam {
-            cursor: Trusted::new(&cursor),
-            key: None,
-            primary_key: None,
-            count: None,
-        };
+        let request = cursor.iterate(cx, range, 0, None)?;
+        if let Some(index) = index {
+            request.set_index_source(index);
+        }
+        cursor.set_request(&request);
+        Ok(request)
+    }
 
-        IDBRequest::execute_async(
-            cx,
-            self,
-            |callback| {
-                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
-                    callback,
-                    key_range: range,
-                })
-            },
-            None,
-            Some(iteration_param),
-        )
-        .inspect(|request| cursor.set_request(request))
+    pub(super) fn bulk_query(
+        cx: &mut JSContext,
+        query: HandleValue,
+        count: Option<u32>,
+    ) -> Fallible<(indexeddb::IndexedDBKeyRange, Option<u32>, bool, bool)> {
+        if query.is_object() {
+            let obj = query.to_object();
+            // Invalid Dates, detached buffers and sparse arrays are still keys,
+            // so conversion must reject them rather than read dictionary members.
+            if js::v8_glue::date_value(obj).is_none()
+                && js::v8_glue::native_array_length(obj).is_none()
+                && !js::v8_glue::is_array_buffer(obj)
+                && !js::v8_glue::is_array_buffer_view(obj)
+                && root_from_handlevalue::<IDBKeyRange>(query, cx.into()).is_err()
+            {
+                let options = match IDBGetAllOptions::new(cx, query) {
+                    Ok(ConversionResult::Success(options)) => options,
+                    Ok(ConversionResult::Failure(error)) => {
+                        return Err(Error::Type(error.into_owned()));
+                    },
+                    Err(()) => return Err(Error::JSFailed),
+                };
+                return Self::bulk_options(cx, &options);
+            }
+        }
+        let range = convert_value_to_key_range(cx, query, None)?;
+        Ok((range, count, false, false))
+    }
+
+    pub(super) fn bulk_options(
+        cx: &mut JSContext,
+        options: &IDBGetAllOptions,
+    ) -> Fallible<(indexeddb::IndexedDBKeyRange, Option<u32>, bool, bool)> {
+        let range = convert_value_to_key_range(cx, options.query.handle(), None)?;
+        let reverse = matches!(
+            options.direction,
+            IDBCursorDirection::Prev | IDBCursorDirection::Prevunique
+        );
+        let unique = matches!(
+            options.direction,
+            IDBCursorDirection::Nextunique | IDBCursorDirection::Prevunique
+        );
+        Ok((range, options.count, reverse, unique))
+    }
+
+    pub(super) fn verify_index(&self, index: &IDBIndex, name: &DOMString) -> ErrorResult {
+        self.verify_not_deleted()?;
+        if !self
+            .index_set
+            .borrow()
+            .get(name)
+            .is_some_and(|current| std::ptr::eq(&**current, index))
+        {
+            return Err(Error::InvalidState(None));
+        }
+        self.check_transaction_active()
+    }
+
+    /// <https://w3c.github.io/IndexedDB/#dom-idbindex-name>
+    pub(super) fn rename_index(
+        &self,
+        index: &IDBIndex,
+        old_name: DOMString,
+        new_name: DOMString,
+    ) -> ErrorResult {
+        if self.transaction.Mode() != IDBTransactionMode::Versionchange {
+            return Err(Error::InvalidState(None));
+        }
+        self.verify_index(index, &old_name)?;
+        if old_name == new_name {
+            return Ok(());
+        }
+        if self.index_set.borrow().contains_key(&new_name) {
+            return Err(Error::Constraint(None));
+        }
+
+        let (sender, receiver) = channel(self.global().time_profiler_chan().clone())
+            .ok_or(Error::Operation(None))?;
+        let operation = SyncOperation::RenameIndex {
+            sender,
+            origin: self.global().origin().immutable().clone(),
+            db_name: self.db_name.to_string(),
+            txn: self.transaction.get_serial_number(),
+            store_name: self.name.borrow().to_string(),
+            old_name: old_name.to_string(),
+            new_name: new_name.to_string(),
+        };
+        self.get_idb_thread()
+            .send(IndexedDBThreadMsg::Sync(operation))
+            .map_err(|_| Error::Operation(None))?;
+        receiver
+            .recv()
+            .map_err(|_| Error::Operation(None))?
+            .map_err(crate::indexeddb::map_backend_error_to_dom_error)?;
+
+        self.snapshot_indexes_before_change();
+        let mut indexes = self.index_set.borrow_mut();
+        indexes.remove(&old_name);
+        indexes.insert(new_name.clone(), Dom::from_ref(index));
+        index.set_handle_name(new_name);
+        Ok(())
+    }
+
+    fn populate_index(
+        &self,
+        cx: &mut JSContext,
+        index: &IDBIndex,
+        name: &DOMString,
+    ) -> ErrorResult {
+        let global = self.global();
+        let mut entries = Vec::new();
+        loop {
+            let (sender, receiver) =
+                channel(global.time_profiler_chan().clone()).ok_or(Error::Operation(None))?;
+            let operation = SyncOperation::PopulateIndex {
+                sender,
+                origin: global.origin().immutable().clone(),
+                db_name: self.db_name.to_string(),
+                txn: self.transaction.get_serial_number(),
+                store_name: self.name.borrow().to_string(),
+                index_name: name.to_string(),
+                entries,
+            };
+            self.get_idb_thread()
+                .send(IndexedDBThreadMsg::Sync(operation))
+                .map_err(|_| Error::Operation(None))?;
+            let batch = receiver
+                .recv()
+                .map_err(|_| Error::Operation(None))?
+                .map_err(crate::indexeddb::map_backend_error_to_dom_error)?
+                .ok_or(Error::Constraint(None))?;
+            if batch.is_empty() {
+                return Ok(());
+            }
+            entries = Vec::with_capacity(batch.len());
+            for (key, bytes) in batch {
+                let mut snapshot = StoredSnapshot::default();
+                super::idbrequest::read_record(
+                    cx,
+                    &global,
+                    &bytes,
+                    ReadTarget::Snapshot(&mut snapshot),
+                )?;
+                let keys = snapshot.inspect(|value| index.index_keys(cx, value, None))?;
+                entries.push((key, keys));
+            }
+        }
     }
 
     pub(crate) fn add_index(
@@ -584,7 +687,7 @@ impl IDBObjectStore {
         let index = IDBIndex::new(
             cx,
             &self.global(),
-            DomRoot::from_ref(self),
+            self,
             name.clone(),
             options.multiEntry,
             options.unique,
@@ -738,80 +841,87 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         })
     }
 
-    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-getall>
+    /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-getall>
     fn GetAll(
         &self,
         cx: &mut JSContext,
         query: HandleValue,
         count: Option<u32>,
     ) -> Fallible<DomRoot<IDBRequest>> {
-        // Step 1. Let transaction be this’s transaction.
-        // Step 2. Let store be this's object store.
-        // Step 3. If store has been deleted, throw an "InvalidStateError" DOMException.
         self.verify_not_deleted()?;
-
-        // Step 4. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
         self.check_transaction_active()?;
-
-        // Step 5. Let range be the result of converting a value to a key range with query and true. Rethrow any exceptions.
-        let serialized_query = convert_value_to_key_range(cx, query, None);
-
-        // Step 6. Run the steps to asynchronously execute a request and return the IDBRequest created by these steps.
-        // The steps are run with this object store handle as source and the steps to retrieve a key from an object
-        // store as operation, using store and range.
-        serialized_query.and_then(|q| {
-            IDBRequest::execute_async(
-                cx,
-                self,
-                |callback| {
-                    AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllItems {
-                        callback,
-                        key_range: q,
-                        count,
-                    })
-                },
-                None,
-                None,
-            )
-        })
+        let (key_range, count, reverse, _) = Self::bulk_query(cx, query, count)?;
+        IDBRequest::execute_async(
+            cx,
+            self,
+            |callback| {
+                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllItems {
+                    callback,
+                    index: None,
+                    unique: false,
+                    key_range,
+                    count,
+                    reverse,
+                })
+            },
+            None,
+            None,
+        )
     }
 
-    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-getallkeys>
+    /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-getallkeys>
     fn GetAllKeys(
         &self,
         cx: &mut JSContext,
         query: HandleValue,
         count: Option<u32>,
     ) -> Fallible<DomRoot<IDBRequest>> {
-        // Step 1. Let transaction be this’s transaction.
-        // Step 2. Let store be this's object store.
-        // Step 3. If store has been deleted, throw an "InvalidStateError" DOMException.
         self.verify_not_deleted()?;
-
-        // Step 4. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
         self.check_transaction_active()?;
+        let (key_range, count, reverse, _) = Self::bulk_query(cx, query, count)?;
+        IDBRequest::execute_async(
+            cx,
+            self,
+            |callback| {
+                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllKeys {
+                    callback,
+                    index: None,
+                    unique: false,
+                    key_range,
+                    count,
+                    reverse,
+                })
+            },
+            None,
+            None,
+        )
+    }
 
-        // Step 5. Let range be the result of converting a value to a key range with query and true. Rethrow any exceptions.
-        let serialized_query = convert_value_to_key_range(cx, query, None);
-
-        // Step 6. Run the steps to asynchronously execute a request and return the IDBRequest created by these steps.
-        // The steps are run with this object store handle as source and the steps to retrieve a key from an object
-        // store as operation, using store and range.
-        serialized_query.and_then(|q| {
-            IDBRequest::execute_async(
-                cx,
-                self,
-                |callback| {
-                    AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllKeys {
-                        callback,
-                        key_range: q,
-                        count,
-                    })
-                },
-                None,
-                None,
-            )
-        })
+    /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-getallrecords>
+    fn GetAllRecords(
+        &self,
+        cx: &mut JSContext,
+        options: script_bindings::trace::RootedTraceableBox<IDBGetAllOptions>,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        self.verify_not_deleted()?;
+        self.check_transaction_active()?;
+        let (key_range, count, reverse, _) = Self::bulk_options(cx, &options)?;
+        IDBRequest::execute_async(
+            cx,
+            self,
+            |callback| {
+                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllRecords {
+                    callback,
+                    index: None,
+                    unique: false,
+                    key_range,
+                    count,
+                    reverse,
+                })
+            },
+            None,
+            None,
+        )
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-count>
@@ -852,7 +962,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         query: HandleValue,
         direction: IDBCursorDirection,
     ) -> Fallible<DomRoot<IDBRequest>> {
-        self.open_cursor(cx, query, direction, false)
+        self.open_cursor(cx, query, direction, false, None)
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-openkeycursor>
@@ -862,7 +972,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         query: HandleValue,
         direction: IDBCursorDirection,
     ) -> Fallible<DomRoot<IDBRequest>> {
-        self.open_cursor(cx, query, direction, true)
+        self.open_cursor(cx, query, direction, true, None)
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-name>
@@ -901,16 +1011,17 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         }
 
         let old_name = self.name.borrow().clone();
+        transaction.Db().rename_object_store(
+            transaction.get_serial_number(),
+            &old_name,
+            name.clone(),
+        )?;
         if let Some(abort_state) = self.abort_state_on_abort.borrow_mut().as_mut() &&
             abort_state.rollback_name.is_none()
         {
             abort_state.rollback_name = Some(old_name.clone());
         }
 
-        // Step 9. Set store’s name to name.
-        transaction
-            .Db()
-            .rename_object_store_name(&old_name, name.clone());
         // Step 10. Set this’s name to name.
         *self.name.borrow_mut() = name.clone();
         transaction.rename_object_store_handle_cache(&old_name, &name, self);
@@ -920,15 +1031,20 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-keypath>
     fn KeyPath(&self, cx: &mut JSContext, mut ret_val: MutableHandleValue) {
         match &self.key_path {
-            Some(KeyPath::String(path)) => path.safe_to_jsval(cx, ret_val),
-            Some(KeyPath::StringSequence(paths)) => paths.safe_to_jsval(cx, ret_val),
+            Some(path) => path.reflect(cx, &self.key_path_array, ret_val),
             None => ret_val.set(NullValue()),
         }
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-indexnames>
     fn IndexNames(&self, cx: &mut JSContext) -> DomRoot<DOMStringList> {
-        DOMStringList::new_sorted(cx, &self.global(), self.index_set.borrow().keys())
+        let global = self.global();
+        if let Some(names) = self.index_names.borrow().clone() {
+            return DOMStringList::new(cx, &global, names);
+        }
+        let list = DOMStringList::new_sorted(cx, &global, self.index_set.borrow().keys());
+        *self.index_names.borrow_mut() = Some(list.snapshot());
+        list
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-transaction>
@@ -971,7 +1087,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         };
 
         // Step 7. If keyPath is not a valid key path, throw a "SyntaxError" DOMException.
-        if !is_valid_key_path(cx, &js_key_path)? {
+        if !is_valid_key_path(&js_key_path) {
             return Err(Error::Syntax(None));
         }
         // Step 8. Let unique be set if options’s unique member is true, and unset otherwise.
@@ -987,6 +1103,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         let create_index_operation = SyncOperation::CreateIndex(
             self.global().origin().immutable().clone(),
             self.db_name.to_string(),
+            self.transaction.get_serial_number(),
             self.name.borrow().to_string(),
             name.to_string(),
             key_path.clone().into(),
@@ -1002,7 +1119,16 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         }
 
         // Step 12. Add index to this object store handle's index set.
-        let index = self.add_index(cx, name, options, key_path);
+        self.snapshot_indexes_before_change();
+        let index = self.add_index(cx, name.clone(), options, key_path);
+        match self.populate_index(cx, &index, &name) {
+            Ok(()) => {},
+            Err(Error::Constraint(_)) => self.transaction.defer_index_conflict(),
+            Err(error) => {
+                self.transaction.initiate_abort(cx, error);
+                self.transaction.request_backend_abort();
+            },
+        }
 
         // Step 13. Return a new index handle associated with index and this object store handle.
         Ok(index)
@@ -1024,11 +1150,13 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
             return Err(Error::NotFound(None));
         }
         // Step 7. Remove index from this object store handle's index set.
+        self.snapshot_indexes_before_change();
         self.index_set.borrow_mut().retain(|n, _| n != &name);
         // Step 8. Destroy index.
         let delete_index_operation = SyncOperation::DeleteIndex(
             self.global().origin().immutable().clone(),
             self.db_name.to_string(),
+            self.transaction.get_serial_number(),
             self.name.borrow().to_string(),
             String::from(name),
         );
@@ -1044,7 +1172,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         self.verify_not_deleted()?;
 
         // Step 4. If the transaction's state is finished, then throw an "InvalidStateError" DOMException.
-        if self.transaction.is_finished() {
+        if !self.transaction.can_lookup_handles() {
             return Err(Error::InvalidState(None));
         }
 

@@ -12,8 +12,11 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::text::{Utf8CodeUnitLength, Utf16CodeUnitLength};
 
 fn contents_vec(contents: impl Into<String>) -> Vec<String> {
+    let contents = contents.into();
+    if !contents.contains('\n') {
+        return vec![contents];
+    }
     let mut contents: Vec<_> = contents
-        .into()
         .split('\n')
         .map(|line| format!("{line}\n"))
         .collect();
@@ -54,6 +57,17 @@ impl Rope {
 
     pub fn contents(&self) -> String {
         self.lines.join("")
+    }
+
+    /// Compare the logical text without joining the lines into a temporary string.
+    pub fn contents_equal(&self, mut text: &[u8]) -> bool {
+        for line in &self.lines {
+            let Some(rest) = text.strip_prefix(line.as_bytes()) else {
+                return false;
+            };
+            text = rest;
+        }
+        text.is_empty()
     }
 
     pub fn last_index(&self) -> RopeIndex {
@@ -378,18 +392,31 @@ impl Rope {
         &self,
         utf16_offset: Utf16CodeUnitLength,
     ) -> Utf8CodeUnitLength {
+        self.utf16_boundary(utf16_offset).0.start
+    }
+
+    /// Return the scalar boundary (or bytes of the split scalar) and the UTF-16
+    /// offset clamped to the content, without a second traversal.
+    pub fn utf16_boundary(
+        &self,
+        utf16_offset: Utf16CodeUnitLength,
+    ) -> (Range<Utf8CodeUnitLength>, Utf16CodeUnitLength) {
         let mut current_utf16_offset = Utf16CodeUnitLength::zero();
         let mut current_utf8_offset = Utf8CodeUnitLength::zero();
 
         for character in self.chars() {
             let utf16_length = character.len_utf16();
             if current_utf16_offset + Utf16CodeUnitLength(utf16_length) > utf16_offset {
-                return current_utf8_offset;
+                let start = current_utf8_offset;
+                if current_utf16_offset != utf16_offset {
+                    current_utf8_offset += Utf8CodeUnitLength(character.len_utf8());
+                }
+                return (start..current_utf8_offset, utf16_offset);
             }
             current_utf8_offset += Utf8CodeUnitLength(character.len_utf8());
             current_utf16_offset += Utf16CodeUnitLength(utf16_length);
         }
-        current_utf8_offset
+        (current_utf8_offset..current_utf8_offset, current_utf16_offset)
     }
 
     /// Find the boundaries of the word most relevant to the given [`RopeIndex`]. Word
@@ -627,6 +654,27 @@ impl DoubleEndedIterator for RopeChars<'_> {
         self.movement_iterator
             .next_back()
             .and_then(|index| self.movement_iterator.slice.rope.character_at(index))
+    }
+}
+
+#[test]
+fn test_rope_line_splitting() {
+    for (contents, expected) in [
+        ("", vec![""]),
+        ("é🦀", vec!["é🦀"]),
+        ("a\rb", vec!["a\rb"]),
+        ("\n", vec!["\n", ""]),
+        ("a\n", vec!["a\n", ""]),
+        ("a\n\n", vec!["a\n", "\n", ""]),
+        ("\na\nb", vec!["\n", "a\n", "b"]),
+    ] {
+        let rope = Rope::new(contents.to_owned());
+        assert_eq!(rope.lines, expected);
+        assert_eq!(rope.contents(), contents);
+        assert!(rope.contents_equal(contents.as_bytes()));
+        assert!(!rope.contents_equal(format!("{contents}x").as_bytes()));
+        assert!(!rope.contents_equal(format!("x{contents}").as_bytes()));
+        assert_eq!(rope.last_index().line, expected.len() - 1);
     }
 }
 

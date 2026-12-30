@@ -1,0 +1,51 @@
+<!doctype html>
+<title>Replaced flex items preserve a border-box aspect ratio when percentage padding changes</title>
+<link rel="help" href="https://drafts.csswg.org/css-sizing-4/#aspect-ratio">
+<link rel="help" href="https://drafts.csswg.org/css-flexbox/#algo-cross-item">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  .outer, .row { display: flex; align-items: flex-start }
+  .outer { width: 500px }
+  .row { flex: 1 1 0px; min-width: 0 }
+  .spacer { flex: none }
+  canvas {
+    display: block;
+    flex: 0 0 140px;
+    width: 140px;
+    height: auto;
+    min-width: 0;
+    min-height: 0;
+    box-sizing: border-box;
+    aspect-ratio: 1 / 1;
+    padding-top: 10%;
+  }
+</style>
+<body>
+<script>
+for (const natural of [10, 100]) {
+  for (const initial of [300, 100]) {
+    test(t => {
+      const outer = document.createElement('div');
+      outer.className = 'outer';
+      outer.innerHTML = `
+        <div class="row"><canvas width="${natural}" height="${natural}"></canvas></div>
+        <div class="spacer"></div>`;
+      const row = outer.firstElementChild;
+      const canvas = row.firstElementChild;
+      const spacer = outer.lastElementChild;
+      document.body.appendChild(outer);
+      t.add_cleanup(() => outer.remove());
+
+      for (const width of [initial, 400 - initial, initial]) {
+        spacer.style.width = `${width}px`;
+        const box = canvas.getBoundingClientRect();
+        assert_equals(row.getBoundingClientRect().width, 500 - width, 'row width');
+        assert_equals(getComputedStyle(canvas).paddingTop, `${(500 - width) / 10}px`, 'padding');
+        assert_equals(box.width, 140, 'canvas width');
+        assert_equals(box.height, 140, `canvas height beside a ${width}px sibling`);
+      }
+    }, `Canvas with natural width ${natural}px beside a sibling starting at ${initial}px`);
+  }
+}
+</script>

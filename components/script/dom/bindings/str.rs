@@ -194,6 +194,8 @@ impl ToInputValueString for OffsetDateTime {
     fn to_time_string(&self) -> String {
         if self.second().is_zero() && self.millisecond().is_zero() {
             format!("{:02}:{:02}", self.hour(), self.minute())
+        } else if self.millisecond().is_zero() {
+            format!("{:02}:{:02}:{:02}", self.hour(), self.minute(), self.second())
         } else {
             // This needs to trim off the zero parts of the milliseconds.
             format!(
@@ -203,7 +205,7 @@ impl ToInputValueString for OffsetDateTime {
                 self.second(),
                 self.millisecond()
             )
-            .trim_end_matches(['.', '0'])
+            .trim_end_matches('0')
             .to_owned()
         }
     }

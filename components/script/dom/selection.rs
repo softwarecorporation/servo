@@ -3,11 +3,16 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::cmp::Ordering;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
+use layout_api::QueryMsg;
+use rustc_hash::FxHashSet;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 
+use crate::dom::abstractrange::bp_position;
+use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
 use crate::dom::bindings::codegen::Bindings::RangeBinding::RangeMethods;
 use crate::dom::bindings::codegen::Bindings::SelectionBinding::SelectionMethods;
@@ -19,8 +24,13 @@ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::html::htmlelement::HTMLElement;
+use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
+use crate::dom::html::input_element::HTMLInputElement;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::range::Range;
+use crate::dom::text::Text;
 
 #[derive(Clone, Copy, JSTraceable, MallocSizeOf)]
 enum Direction {
@@ -62,21 +72,22 @@ impl Selection {
         // If we are setting to literally the same Range object
         // (not just the same positions), then there's nothing changing
         // and no task to queue.
-        if let Some(existing) = self.range.get() &&
-            &*existing == range
-        {
-            return;
+        if let Some(existing) = self.range.get() {
+            if &*existing == range {
+                return;
+            }
+            existing.disassociate_selection();
         }
         self.range.set(Some(range));
         range.associate_selection(self);
         self.queue_selectionchange_task();
     }
 
-    fn clear_range(&self) {
+    pub(crate) fn clear_range(&self) {
         // If we already don't have a a Range object, then there's
         // nothing changing and no task to queue.
         if let Some(range) = self.range.get() {
-            range.disassociate_selection(self);
+            range.disassociate_selection();
             self.range.set(None);
             self.queue_selectionchange_task();
         }
@@ -120,8 +131,9 @@ impl Selection {
             );
     }
 
-    fn is_same_root(&self, node: &Node) -> bool {
-        &*node.GetRootNode(&GetRootNodeOptions::empty()) == self.document.upcast::<Node>()
+    // A selection belongs to the document, but its Range can be inside a shadow tree.
+    pub(crate) fn is_in_document(&self, node: &Node) -> bool {
+        node.is_connected() && &*node.owner_doc() == &*self.document
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#active-range>
@@ -141,7 +153,7 @@ impl Selection {
         assert!(range.collapsed(), "Must only extend after collapsing");
 
         let anchor_node = range.start_container();
-        if (*anchor_node == *node && range.start_offset() < offset) || anchor_node.is_before(node) {
+        if bp_position(&anchor_node, range.start_offset(), node, offset) != Some(Ordering::Greater) {
             range.set_end(node, offset);
             self.direction.set(Direction::Forwards);
         } else {
@@ -227,6 +239,18 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
         }
     }
 
+    /// <https://w3c.github.io/selection-api/#dom-selection-direction>
+    fn Direction(&self) -> DOMString {
+        if self.IsCollapsed() {
+            return DOMString::from("none");
+        }
+        match self.direction.get() {
+            Direction::Directionless => DOMString::from("none"),
+            Direction::Forwards => DOMString::from("forward"),
+            Direction::Backwards => DOMString::from("backward"),
+        }
+    }
+
     /// <https://w3c.github.io/selection-api/#dom-selection-getrangeat>
     fn GetRangeAt(&self, index: u32) -> Fallible<DomRoot<Range>> {
         if index != 0 {
@@ -241,7 +265,7 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
     /// <https://w3c.github.io/selection-api/#dom-selection-addrange>
     fn AddRange(&self, range: &Range) {
         // Step 1
-        if !self.is_same_root(&range.start_container()) {
+        if !self.is_in_document(&range.start_container()) {
             return;
         }
 
@@ -291,7 +315,7 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
                 return Err(Error::IndexSize(None));
             }
 
-            if !self.is_same_root(node) {
+            if !self.is_in_document(node) {
                 // Step 3
                 return Ok(());
             }
@@ -341,7 +365,7 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
     // TODO: When implementing actual selection UI, this may be the correct
     // method to call as the continue-selection action
     fn Extend(&self, cx: &mut JSContext, node: &Node, offset: u32) -> ErrorResult {
-        if !self.is_same_root(node) {
+        if !self.is_in_document(node) {
             // Step 1
             return Ok(());
         }
@@ -357,22 +381,16 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
                 return Err(Error::IndexSize(None));
             }
 
-            // Step 4
-            if !self.is_same_root(&range.start_container()) {
+            // A Range cannot span two different trees, even in one document.
+            let options = GetRootNodeOptions::empty();
+            if range.start_container().GetRootNode(&options) != node.GetRootNode(&options) {
                 // Step 5, and its following 8 and 9
                 self.set_range(&Range::new(cx, &self.document, node, offset, node, offset));
                 self.direction.set(Direction::Forwards);
             } else {
                 let old_anchor_node = &*self.GetAnchorNode().unwrap(); // has range, therefore has anchor node
                 let old_anchor_offset = self.AnchorOffset();
-                let is_old_anchor_before_or_equal = {
-                    if old_anchor_node == node {
-                        old_anchor_offset <= offset
-                    } else {
-                        old_anchor_node.is_before(node)
-                    }
-                };
-                if is_old_anchor_before_or_equal {
+                if bp_position(old_anchor_node, old_anchor_offset, node, offset) != Some(Ordering::Greater) {
                     // Step 6, and its following 8 and 9
                     self.set_range(&Range::new(
                         cx,
@@ -423,19 +441,16 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
         }
 
         // Step 2
-        if !self.is_same_root(anchor_node) || !self.is_same_root(focus_node) {
+        if !self.is_in_document(anchor_node) {
             return Ok(());
         }
 
         // Steps 5-7
-        let is_focus_before_anchor = {
-            if anchor_node == focus_node {
-                focus_offset < anchor_offset
-            } else {
-                focus_node.is_before(anchor_node)
-            }
+        let Some(order) = bp_position(focus_node, focus_offset, anchor_node, anchor_offset) else {
+            // Boundary points in different roots have no DOM order.
+            return Ok(());
         };
-        if is_focus_before_anchor {
+        if order == Ordering::Less {
             self.set_range(&Range::new(
                 cx,
                 &self.document,
@@ -465,7 +480,7 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
             // w3c/selection-api#118
             return Err(Error::InvalidNodeType(None));
         }
-        if !self.is_same_root(node) {
+        if !self.is_in_document(node) {
             return Ok(());
         }
 
@@ -497,65 +512,104 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
 
     /// <https://w3c.github.io/selection-api/#dom-selection-containsnode>
     fn ContainsNode(&self, node: &Node, allow_partial_containment: bool) -> bool {
-        // TODO: Spec requires a "visually equivalent to" check, which is
-        // probably up to a layout query. This is therefore not a full implementation.
-        if !self.is_same_root(node) {
+        if !self.is_in_document(node) {
             return false;
         }
-        if let Some(range) = self.range.get() {
-            let start_node = &*range.start_container();
-            if !self.is_same_root(start_node) {
-                // node can't be contained in a range with a different root
-                return false;
-            }
-            if allow_partial_containment {
-                // Spec seems to be incorrect here, w3c/selection-api#116
-                if node.is_before(start_node) {
-                    return false;
-                }
-                let end_node = &*range.end_container();
-                if end_node.is_before(node) {
-                    return false;
-                }
-                if node == start_node {
-                    return range.start_offset() < node.len();
-                }
-                if node == end_node {
-                    return range.end_offset() > 0;
-                }
-                true
-            } else {
-                if node.is_before(start_node) {
-                    return false;
-                }
-                let end_node = &*range.end_container();
-                if end_node.is_before(node) {
-                    return false;
-                }
-                if node == start_node {
-                    return range.start_offset() == 0;
-                }
-                if node == end_node {
-                    return range.end_offset() == node.len();
-                }
-                true
-            }
-        } else {
-            // No range
-            false
+        let Some(range) = self.range.get() else {
+            return false;
+        };
+        if allow_partial_containment {
+            return range.IntersectsNode(node);
         }
+        // Selecting all of an element's children doesn't select the element itself.
+        // Text endpoints can coincide exactly with the first or last code unit.
+        // TODO: Account for visually equivalent positions after layout.
+        if node.is::<Text>() {
+            return matches!(
+                bp_position(node, 0, &range.start_container(), range.start_offset()),
+                Some(Ordering::Greater | Ordering::Equal)
+            ) && matches!(
+                bp_position(node, node.len(), &range.end_container(), range.end_offset()),
+                Some(Ordering::Less | Ordering::Equal)
+            );
+        }
+        range.contains(node)
     }
 
     /// <https://w3c.github.io/selection-api/#dom-selection-stringifier>
     fn Stringifier(&self) -> DOMString {
-        // The spec as of Jan 31 2020 just says
-        // "See W3C bug 10583." for this method.
-        // Stringifying the range seems at least approximately right
-        // and passes the non-style-dependent case in the WPT tests.
         if let Some(range) = self.range.get() {
-            range.Stringifier()
-        } else {
-            DOMString::from("")
+            if range.collapsed() {
+                return DOMString::new();
+            }
+            let start = range.start_container();
+            let end = range.end_container();
+            let from = range.start_offset();
+            let to = range.end_offset();
+            let may_be_inert = self.document.may_have_inert_subtrees();
+            let shadow = self.document.has_shadow_roots();
+            let selectable = |node: &Node| (!shadow || node.is_in_flat_tree()) && !node.is_inert();
+            // Only a fully selected HTML container can use the rendered-text
+            // query without reading beyond the selection's UTF-16 boundaries.
+            if start == end && from == 0 && to == start.children_count() && start.is::<HTMLElement>()
+            {
+                let modal = self.document.blocking_modal_dialog();
+                let root = modal
+                    .as_ref()
+                    .map(|m| m.upcast::<Node>())
+                    .filter(|m| start.is_inclusive_ancestor_of(m))
+                    .unwrap_or(&start);
+                // A shadow dialog can receive selected light children through
+                // slots even though their host is outside the active modal.
+                if modal.as_ref().is_some_and(|m| m.upcast::<Node>().is_in_a_shadow_tree()) {
+                    return range.text_for_nodes(selectable);
+                }
+                if !selectable(root) {
+                    return DOMString::new();
+                }
+                let window = root.owner_window();
+                window.layout_reflow(QueryMsg::ElementInnerOuterTextQuery);
+                let excluded = (may_be_inert || shadow).then(|| {
+                    let mut nodes = root.traverse_preorder(ShadowIncluding::No);
+                    nodes.next();
+                    let mut excluded = FxHashSet::default();
+                    while let Some(node) = nodes.peek() {
+                        // A light child inherits its parent's state unless it
+                        // crosses a slot boundary or is replaced by a shadow tree.
+                        let skip = node.downcast::<HTMLElement>().is_some_and(|html| html.Inert()) ||
+                            (shadow && node.GetParentElement().is_some_and(|p| p.is_shadow_host()) &&
+                                !selectable(node));
+                        if skip {
+                            excluded.insert(node.to_opaque());
+                            nodes.next_skipping_children();
+                        } else {
+                            nodes.next();
+                        }
+                    }
+                    excluded
+                });
+                return window
+                    .layout()
+                    .query_element_inner_outer_text(root.to_trusted_node_address(), excluded.as_ref())
+                    .into();
+            }
+            if !may_be_inert && !shadow {
+                return range.Stringifier();
+            }
+            return range.text_for_nodes(selectable);
         }
+        // Text controls keep their selection outside the document range.
+        if let Some(element) = self.document.focus_handler().focused_area().element() {
+            if element.upcast::<Node>().is_inert() {
+                return DOMString::new();
+            }
+            if let Some(input) = element.downcast::<HTMLInputElement>() {
+                return input.selection().masked_selection_content();
+            }
+            if let Some(area) = element.downcast::<HTMLTextAreaElement>() {
+                return area.selection().masked_selection_content();
+            }
+        }
+        DOMString::new()
     }
 }

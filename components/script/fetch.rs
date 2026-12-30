@@ -219,7 +219,7 @@ pub(crate) fn Fetch(
 
     // Step 7. Let responseObject be null.
     // NOTE: We do initialize the object earlier so we can use it to track errors.
-    let response = Response::new(cx, global);
+    let response = Response::new_for_fetch(cx, global);
     response.Headers(cx).set_guard(Guard::Immutable);
 
     // Step 2. Let requestObject be the result of invoking the initial value of Request as constructor
@@ -619,9 +619,7 @@ impl FetchResponseListener for FetchContext {
         let response_object = self.response_object.root();
         let mut realm = enter_auto_realm(cx, &*response_object);
         let cx = &mut realm.current_realm();
-        if let Err(ref error) = response &&
-            *error == NetworkError::DecompressionError
-        {
+        if response.is_err() {
             response_object.error_stream(cx, Error::Type(c"Network error occurred".to_owned()));
         }
         response_object.finish(cx);

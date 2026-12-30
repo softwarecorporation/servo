@@ -7,14 +7,10 @@
 interface HTMLEmbedElement : HTMLElement {
   [HTMLConstructor] constructor();
 
-  // [CEReactions]
-  //         attribute DOMString src;
-  // [CEReactions]
-  //         attribute DOMString type;
-  // [CEReactions]
-  //         attribute DOMString width;
-  // [CEReactions]
-  //         attribute DOMString height;
+  [CEReactions] attribute USVString src;
+  [CEReactions] attribute DOMString type;
+  [CEReactions] attribute DOMString width;
+  [CEReactions] attribute DOMString height;
   //legacycaller any (any... arguments);
 
   // also has obsolete members
@@ -22,8 +18,6 @@ interface HTMLEmbedElement : HTMLElement {
 
 // https://html.spec.whatwg.org/multipage/#HTMLEmbedElement-partial
 partial interface HTMLEmbedElement {
-  // [CEReactions]
-  //         attribute DOMString align;
-  // [CEReactions]
-  //         attribute DOMString name;
+  [CEReactions] attribute DOMString align;
+  [CEReactions] attribute DOMString name;
 };

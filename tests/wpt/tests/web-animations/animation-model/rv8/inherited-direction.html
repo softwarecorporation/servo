@@ -1,0 +1,29 @@
+<!doctype html>
+<title>Inherited direction changes which animation covers a physical margin</title>
+<link rel="help" href="https://drafts.csswg.org/web-animations-1/#removing-replaced-animations">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const flush of [false, true]) {
+  promise_test(async t => {
+    const parent = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => parent.remove());
+    const target = parent.appendChild(document.createElement('div'));
+    const options = {duration: 1, fill: 'forwards'};
+    const first = target.animate({marginRight: '10px'}, options);
+    const last = target.animate({marginInlineStart: '20px'}, options);
+    t.add_cleanup(() => { first.cancel(); last.cancel(); });
+    await Promise.all([first.finished, last.finished]);
+    await new Promise(requestAnimationFrame);
+    assert_equals(first.replaceState, 'active');
+    parent.style.direction = 'rtl';
+    if (flush) assert_equals(getComputedStyle(target).marginRight, '20px');
+    assert_equals(first.replaceState, 'active');
+    await new Promise(requestAnimationFrame);
+    assert_equals(first.replaceState, 'removed');
+    assert_equals(last.replaceState, 'active');
+    assert_array_equals(target.getAnimations(), [last]);
+  }, `Inherited direction changes logical coverage with forced style read: ${flush}`);
+}
+</script>

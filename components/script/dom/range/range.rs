@@ -12,7 +12,7 @@ use euclid::Rect;
 use js::context::JSContext;
 use js::jsapi::JSTracer;
 use js::rust::HandleObject;
-use script_bindings::cell::DomRefCell;
+use layout_api::{BoxAreaType, QueryMsg};
 use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
 use style_traits::CSSPixel;
 
@@ -27,11 +27,11 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::TrustedHTMLOrString;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::{Castable, CharacterDataTypeId, NodeTypeId};
-use crate::dom::bindings::root::{Dom, DomRoot};
+use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::JSTraceable;
 use crate::dom::bindings::weakref::{WeakRef, WeakRefVec};
-use crate::dom::characterdata::CharacterData;
+use crate::dom::characterdata::{CharacterData, TextBuffer};
 use crate::dom::document::Document;
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::domrect::DOMRect;
@@ -48,16 +48,8 @@ use crate::dom::window::Window;
 #[dom_struct]
 pub(crate) struct Range {
     abstract_range: AbstractRange,
-    // A range that belongs to a Selection needs to know about it
-    // so selectionchange can fire when the range changes.
-    // A range shouldn't belong to more than one Selection at a time,
-    // but from the spec as of Feb 1 2020 I can't rule out a corner case like:
-    // * Select a range R in document A, from node X to Y
-    // * Insert everything from X to Y into document B
-    // * Set B's selection's range to R
-    // which leaves R technically, and observably, associated with A even though
-    // it will fail the same-root-node check on many of A's selection's methods.
-    associated_selections: DomRefCell<Vec<Dom<Selection>>>,
+    // Each document has one selection. Moving the range to a different root detaches it.
+    associated_selection: MutNullableDom<Selection>,
 }
 
 pub(crate) struct ContainedChildren {
@@ -82,7 +74,7 @@ impl Range {
                 end_container,
                 end_offset,
             ),
-            associated_selections: DomRefCell::new(vec![]),
+            associated_selection: MutNullableDom::new(None),
         }
     }
 
@@ -154,18 +146,6 @@ impl Range {
         )
     }
 
-    /// <https://dom.spec.whatwg.org/#partially-contained>
-    fn partially_contains(&self, node: &Node) -> bool {
-        // > A node is partially contained in a live range if it’s an inclusive ancestor
-        // > of the live range’s start node but not its end node, or vice versa.
-        self.start_container()
-            .inclusive_ancestors(ShadowIncluding::No)
-            .any(|n| &*n == node) !=
-            self.end_container()
-                .inclusive_ancestors(ShadowIncluding::No)
-                .any(|n| &*n == node)
-    }
-
     /// <https://dom.spec.whatwg.org/#concept-range-clone>
     pub(crate) fn contained_children(&self) -> Fallible<ContainedChildren> {
         let start_node = self.start_container();
@@ -173,31 +153,29 @@ impl Range {
         // Steps 5-6.
         let common_ancestor = self.CommonAncestorContainer();
 
-        let first_partially_contained_child = if start_node.is_inclusive_ancestor_of(&end_node) {
-            // Step 7.
-            None
-        } else {
-            // Step 8.
-            common_ancestor
-                .children()
-                .find(|node| Range::partially_contains(self, node))
+        // Steps 7-10. Each boundary below the common ancestor selects one partial child.
+        let partial_child = |node: &Node| {
+            node.inclusive_ancestors(ShadowIncluding::No)
+                .take_while(|ancestor| *ancestor != common_ancestor)
+                .last()
         };
+        let first_partially_contained_child = partial_child(&start_node);
+        let last_partially_contained_child = partial_child(&end_node);
 
-        let last_partially_contained_child = if end_node.is_inclusive_ancestor_of(&start_node) {
-            // Step 9.
-            None
-        } else {
-            // Step 10.
-            common_ancestor
-                .rev_children()
-                .find(|node| Range::partially_contains(self, node))
+        // Step 11. Snapshot only the siblings between the two partial children or offsets.
+        let after = |offset| Self::after_boundary(&common_ancestor, &common_ancestor, offset);
+        let first = match &first_partially_contained_child {
+            Some(child) => child.GetNextSibling(),
+            None => after(self.start_offset()),
         };
-
-        // Step 11.
-        let contained_children: Vec<DomRoot<Node>> = common_ancestor
-            .children()
-            .filter(|n| self.contains(n))
-            .collect();
+        let siblings = iter::successors(first, |child| child.GetNextSibling());
+        let contained_children: Vec<_> = if start_node == end_node {
+            // Both offsets count children of the same node. Avoid a second sibling search.
+            siblings.take((self.end_offset() - self.start_offset()) as usize).collect()
+        } else {
+            let stop = last_partially_contained_child.clone().or_else(|| after(self.end_offset()));
+            siblings.take_while(|child| Some(child) != stop.as_ref()).collect()
+        };
 
         // Step 12.
         if contained_children.iter().any(|n| n.is_doctype()) {
@@ -217,6 +195,11 @@ impl Range {
             self.report_change();
         }
         if self.start().node() != node {
+            // The start container determines the range's root, including when
+            // setting an end in a different tree collapses both endpoints there.
+            if let Some(selection) = self.associated_selection.get() && !selection.is_in_document(node) {
+                selection.clear_range();
+            }
             if self.start().node() == self.end().node() {
                 node.ranges().push(WeakRef::new(self));
             } else if self.end().node() == node {
@@ -250,17 +233,12 @@ impl Range {
     /// <https://dom.spec.whatwg.org/#dom-range-comparepointnode-offset>
     fn compare_point(&self, node: &Node, offset: u32) -> Fallible<Ordering> {
         let start_node = self.start_container();
-        let start_node_root = start_node
-            .inclusive_ancestors(ShadowIncluding::No)
-            .last()
-            .unwrap();
-        let node_root = node
-            .inclusive_ancestors(ShadowIncluding::No)
-            .last()
-            .unwrap();
-        if start_node_root != node_root {
-            // Step 1.
-            return Err(Error::WrongDocument(None));
+        // Step 1. Identical nodes already share a root.
+        if &*start_node != node {
+            let start_root = start_node.inclusive_ancestors(ShadowIncluding::No).last();
+            if start_root != node.inclusive_ancestors(ShadowIncluding::No).last() {
+                return Err(Error::WrongDocument(None));
+            }
         }
         if node.is_doctype() {
             // Step 2.
@@ -286,23 +264,17 @@ impl Range {
     }
 
     pub(crate) fn associate_selection(&self, selection: &Selection) {
-        let mut selections = self.associated_selections.borrow_mut();
-        if !selections.iter().any(|s| &**s == selection) {
-            selections.push(Dom::from_ref(selection));
-        }
+        self.associated_selection.set(Some(selection));
     }
 
-    pub(crate) fn disassociate_selection(&self, selection: &Selection) {
-        self.associated_selections
-            .borrow_mut()
-            .retain(|s| &**s != selection);
+    pub(crate) fn disassociate_selection(&self) {
+        self.associated_selection.set(None);
     }
 
     fn report_change(&self) {
-        self.associated_selections
-            .borrow()
-            .iter()
-            .for_each(|s| s.queue_selectionchange_task());
+        if let Some(selection) = self.associated_selection.get() {
+            selection.queue_selectionchange_task();
+        }
     }
 
     fn abstract_range(&self) -> &AbstractRange {
@@ -337,18 +309,156 @@ impl Range {
         self.abstract_range().Collapsed()
     }
 
+    fn text_rects(window: &Window, text: &Text, from: u32, to: u32) -> layout_api::CSSPixelRectVec {
+        let node = text.upcast::<Node>();
+        let length = node.len();
+        let range = if from == 0 && to == length {
+            None
+        } else if text.upcast::<CharacterData>().data().len() == length as usize {
+            // Only ASCII has equal UTF-8 byte and UTF-16 code unit counts.
+            Some(from as usize..to as usize)
+        } else {
+            let data = text.upcast::<CharacterData>().data();
+            // A boundary inside a surrogate pair includes the entire character.
+            let mut units = 0;
+            let mut begin = 0;
+            let mut finish = 0;
+            for ch in data.chars() {
+                if units >= to {
+                    break;
+                }
+                units += ch.len_utf16() as u32;
+                if units <= from {
+                    begin += 1;
+                }
+                finish += 1;
+            }
+            Some(begin..finish)
+        };
+        window.layout().query_text_rects(node.to_trusted_node_address(), range)
+    }
+
+    pub(crate) fn caret_rect(cx: &mut JSContext, node: &Node, offset: u32) -> DomRoot<DOMRect> {
+        let window = node.owner_window();
+        let rects = if let Some(text) = node.downcast::<Text>() {
+            window.layout_reflow(QueryMsg::BoxAreas);
+            Self::text_rects(&window, text, offset, offset)
+        } else {
+            Vec::new()
+        };
+        Self::bounding_rect(cx, &window, rects.into_iter())
+    }
+
+    pub(crate) fn after_boundary(root: &Node, node: &Node, offset: u32) -> Option<DomRoot<Node>> {
+        node.child_at(offset).or_else(|| {
+            node.following_nodes(root, ShadowIncluding::No).next_skipping_children()
+        })
+    }
+
+    /// Yield the outermost fully contained nodes matching the predicate.
+    /// Descend through partial wrappers. Collect before mutating the tree.
+    pub(crate) fn contained_subtrees(
+        &self,
+        eligible: impl Fn(&Node) -> bool,
+    ) -> impl Iterator<Item = DomRoot<Node>> {
+        let root = self.CommonAncestorContainer();
+        let end = self.end_container();
+        let mut next = Self::after_boundary(&root, &self.start_container(), self.start_offset());
+        let stop = Self::after_boundary(&root, &end, self.end_offset());
+        iter::from_fn(move || {
+            while let Some(node) = next.take() {
+                if stop.as_ref() == Some(&node) {
+                    break;
+                }
+                let mut following = node.following_nodes(&root, ShadowIncluding::No);
+                // Only the end boundary's ancestors can still be partially selected.
+                if eligible(&node) && !node.is_inclusive_ancestor_of(&end) {
+                    next = following.next_skipping_children();
+                    return Some(node);
+                }
+                next = following.next();
+            }
+            None
+        })
+    }
+
     fn client_rects(&self) -> impl Iterator<Item = Rect<Au, CSSPixel>> {
-        // FIXME: For text nodes that are only partially selected, this should return the client
-        // rect of the selected part, not the whole text node.
         let start = self.start_container();
         let end = self.end_container();
-        let document = start.owner_doc();
-        let end_clone = end.clone();
-        start
-            .following_nodes(document.upcast::<Node>(), ShadowIncluding::No)
-            .take_while(move |node| node != &end)
-            .chain(iter::once(end_clone))
-            .flat_map(move |node| node.border_boxes())
+        let root = if start == end {
+            start.clone()
+        } else {
+            self.CommonAncestorContainer()
+        };
+        let first = if !start.is_connected_with_browsing_context()
+            || (self.collapsed() && !start.is::<Text>())
+        {
+            None
+        } else if start.is::<Text>() {
+            Some(start.clone())
+        } else {
+            Self::after_boundary(&root, &start, self.start_offset())
+        };
+        let stop = if first.is_none() || end.is::<Text>() {
+            None
+        } else {
+            Self::after_boundary(&root, &end, self.end_offset())
+        };
+        // All nodes share a document and the synchronous walk runs no author script.
+        let window = start.owner_window();
+        if first.is_some() && first != stop {
+            window.layout_reflow(QueryMsg::BoxAreas);
+        }
+        let mut covered: Option<DomRoot<Node>> = None;
+        let mut next = first;
+        iter::from_fn(move || {
+            let node = next.take()?;
+            if Some(&node) == stop.as_ref() {
+                return None;
+            }
+            let rects = if let Some(text) = node.downcast::<Text>() {
+                let from = if node == start {
+                    self.start_offset()
+                } else {
+                    0
+                };
+                let to = if node == end {
+                    self.end_offset()
+                } else {
+                    node.len()
+                };
+                Self::text_rects(&window, text, from, to)
+            } else if node.is::<Element>() && !node.is_inclusive_ancestor_of(&end) {
+                let rects = window
+                    .layout()
+                    .query_box_areas(node.to_trusted_node_address(), BoxAreaType::Border);
+                if !rects.is_empty() {
+                    covered = Some(node.clone());
+                }
+                rects
+            } else {
+                Vec::new()
+            };
+            // Inside a fully selected box only text contributes independently,
+            // including lines that overflow it. Neither boundary is inside it.
+            next = if let Some(parent) = covered.as_ref() {
+                if let Some(text) = node.next_text_in_subtree(parent) {
+                    Some(text)
+                } else {
+                    let following = parent
+                        .following_nodes(&root, ShadowIncluding::No)
+                        .next_skipping_children();
+                    covered = None;
+                    following
+                }
+            } else if node == end && node.is::<Text>() {
+                None
+            } else {
+                node.following_nodes(&root, ShadowIncluding::No).next()
+            };
+            Some(rects)
+        })
+        .flatten()
     }
 
     /// <https://dom.spec.whatwg.org/#concept-range-bp-set>
@@ -991,17 +1101,16 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         // Step 4. Let nodesToRemove be a list of all the nodes that are contained in this,
         // in tree order, omitting any node whose parent is also contained in this.
         rooted_vec!(let mut contained_children);
-        let ancestor = self.CommonAncestorContainer();
-
-        let mut iter = start_node.following_nodes(&ancestor, ShadowIncluding::No);
-
-        let mut next = iter.next();
-        while let Some(child) = next {
-            if self.contains(&child) {
+        if start_node == end_node {
+            // Both offsets count siblings. The length supplies the stop without a second lookup.
+            let first = start_node.child_at(start_offset);
+            let siblings = iter::successors(first, |child| child.GetNextSibling());
+            for child in siblings.take((end_offset - start_offset) as usize) {
                 contained_children.push(Dom::from_ref(&*child));
-                next = iter.next_skipping_children();
-            } else {
-                next = iter.next();
+            }
+        } else {
+            for child in self.contained_subtrees(|_| true) {
+                contained_children.push(Dom::from_ref(&*child));
             }
         }
 
@@ -1031,8 +1140,9 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         };
 
         // Step 8. Set this’s start and end to (newNode, newOffset).
-        self.SetStart(&new_node, new_offset).unwrap();
-        self.SetEnd(&new_node, new_offset).unwrap();
+        // The collapse point is valid by construction. Don't compare it with the old end.
+        self.set_start(&new_node, new_offset);
+        self.set_end(&new_node, new_offset);
 
         // Step 9. If originalStartNode is a CharacterData node,
         // then replace data of originalStartNode with originalStartOffset,
@@ -1048,8 +1158,10 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         }
 
         // Step 10. For each node of nodesToRemove, in tree order: remove node.
+        // Only the first same-container removal is guaranteed to precede any tree mutation.
+        let mut first_index = (start_node == end_node).then_some(start_offset);
         for child in &*contained_children {
-            child.remove_self(cx);
+            child.remove_self_with_index(cx, first_index.take());
         }
 
         // Step 11. If originalEndNode is a CharacterData node,
@@ -1105,59 +1217,7 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
 
     /// <https://dom.spec.whatwg.org/#dom-range-stringifier>
     fn Stringifier(&self) -> DOMString {
-        let start_node = self.start_container();
-        let end_node = self.end_container();
-
-        // Step 1. Let string be the empty string.
-        let mut s = DOMString::new();
-
-        if let Some(text_node) = start_node.downcast::<Text>() {
-            let char_data = text_node.upcast::<CharacterData>();
-
-            // Step 2. If this’s start node is this’s end node and it is a Text node,
-            // then return the substring of that Text node’s data beginning at
-            // this’s start offset and ending at this’s end offset.
-            if start_node == end_node {
-                return char_data
-                    .SubstringData(self.start_offset(), self.end_offset() - self.start_offset())
-                    .unwrap();
-            }
-
-            // Step 3. If this’s start node is a Text node, then append the substring of
-            // that node’s data from this’s start offset until the end to string.
-            s.push_str(
-                &char_data
-                    .SubstringData(
-                        self.start_offset(),
-                        char_data.Length() - self.start_offset(),
-                    )
-                    .unwrap()
-                    .str(),
-            );
-        }
-
-        // Step 4. Append the concatenation of the data of all Text nodes that are contained in this,
-        // in tree order, to string.
-        let ancestor = self.CommonAncestorContainer();
-        let iter = start_node
-            .following_nodes(&ancestor, ShadowIncluding::No)
-            .filter_map(DomRoot::downcast::<Text>);
-
-        for child in iter {
-            if self.contains(child.upcast()) {
-                s.push_str(&child.upcast::<CharacterData>().Data().str());
-            }
-        }
-
-        // Step 5. If this’s end node is a Text node, then append the substring of
-        // that node’s data from its start until this’s end offset to string.
-        if let Some(text_node) = end_node.downcast::<Text>() {
-            let char_data = text_node.upcast::<CharacterData>();
-            s.push_str(&char_data.SubstringData(0, self.end_offset()).unwrap().str());
-        }
-
-        // Step 6. Return string.
-        s
+        self.text_for_nodes(|_| true)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-range-createcontextualfragment>
@@ -1222,44 +1282,74 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         let start = self.start_container();
         let window = start.owner_window();
 
-        let client_rects = self
-            .client_rects()
-            .map(|rect| {
-                DOMRect::new(
-                    cx,
-                    window.upcast(),
-                    rect.origin.x.to_f64_px(),
-                    rect.origin.y.to_f64_px(),
-                    rect.size.width.to_f64_px(),
-                    rect.size.height.to_f64_px(),
-                )
-            })
-            .collect();
-
-        DOMRectList::new(cx, &window, client_rects)
+        DOMRectList::new(cx, &window, self.client_rects())
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-range-getboundingclientrect>
     fn GetBoundingClientRect(&self, cx: &mut JSContext) -> DomRoot<DOMRect> {
         let window = self.start_container().owner_window();
 
-        // Step 1. Let list be the result of invoking getClientRects() on the same range this method was invoked on.
-        let list = self.client_rects();
+        Self::bounding_rect(cx, &window, self.client_rects())
+    }
+}
 
+impl Range {
+    /// DOM Range includes all text; Selection may exclude individual text nodes.
+    pub(crate) fn text_for_nodes(&self, include: impl Fn(&Node) -> bool) -> DOMString {
+        if self.collapsed() {
+            return DOMString::new();
+        }
+        let start = self.start_container();
+        let end = self.end_container();
+        let mut text = TextBuffer::default();
+        if let Some(first) = start.downcast::<Text>() {
+            let data = first.upcast::<CharacterData>();
+            let from = self.start_offset();
+            if start == end {
+                return if include(&start) {
+                    data.SubstringData(from, self.end_offset() - from).unwrap()
+                } else {
+                    DOMString::new()
+                };
+            }
+            if include(&start) {
+                text.append_substring(data.SubstringData(from, data.Length() - from).unwrap());
+            }
+        }
+        start.append_contained_text(
+            self.start_offset(),
+            &end,
+            self.end_offset(),
+            &include,
+            &mut text,
+        );
+        if let Some(last) = end.downcast::<Text>() && include(&end) {
+            let data = last.upcast::<CharacterData>();
+            text.append_substring(data.SubstringData(0, self.end_offset()).unwrap());
+        }
+        text.into_dom_string()
+    }
+
+    fn bounding_rect(
+        cx: &mut JSContext,
+        window: &Window,
+        list: impl Iterator<Item = Rect<Au, CSSPixel>>,
+    ) -> DomRoot<DOMRect> {
         // Step 2. If list is empty return a DOMRect object whose x, y, width and height members are zero.
         // Step 3. If all rectangles in list have zero width or height, return the first rectangle in list.
         // Step 4. Otherwise, return a DOMRect object describing the smallest rectangle that includes all
         // of the rectangles in list of which the height or width is not zero.
-        let bounding_rect = list.fold(euclid::Rect::zero(), |acc, rect| acc.union(&rect));
+        let bounding_rect = list
+            .reduce(|acc, rect| {
+                if rect.is_empty() {
+                    acc
+                } else {
+                    acc.union(&rect)
+                }
+            })
+            .unwrap_or_else(Rect::zero);
 
-        DOMRect::new(
-            cx,
-            window.upcast(),
-            bounding_rect.origin.x.to_f64_px(),
-            bounding_rect.origin.y.to_f64_px(),
-            bounding_rect.size.width.to_f64_px(),
-            bounding_rect.size.height.to_f64_px(),
-        )
+        DOMRect::from_layout(cx, window.upcast(), bounding_rect)
     }
 }
 
@@ -1280,6 +1370,16 @@ impl WeakRangeVec {
     /// Whether that vector of ranges is empty.
     pub(crate) fn is_empty(&self) -> bool {
         self.cell.borrow().is_empty()
+    }
+
+    /// Removing a shadow host disconnects its selection, but a script holding
+    /// the Range must still see the original boundary points in the shadow tree.
+    pub(crate) fn clear_associated_selection(&self) {
+        self.cell.borrow_mut().update(|entry| {
+            if let Some(selection) = entry.root().unwrap().associated_selection.get() {
+                selection.clear_range();
+            }
+        });
     }
 
     /// Used for steps 2.1-2. when inserting a node.
@@ -1358,9 +1458,6 @@ impl WeakRangeVec {
         child: &Node,
         new_offset: u32,
     ) {
-        let child_ranges = child.ranges();
-        let mut child_ranges = child_ranges.cell.borrow_mut();
-
         self.cell.borrow_mut().update(|entry| {
             let range = entry.root().unwrap();
 
@@ -1379,10 +1476,10 @@ impl WeakRangeVec {
             if remove_from_node {
                 let ref_ = entry.remove();
                 if push_to_child {
-                    child_ranges.push(ref_);
+                    child.ranges().push(ref_);
                 }
             } else if push_to_child {
-                child_ranges.push(WeakRef::new(&range));
+                child.ranges().push(WeakRef::new(&range));
             }
 
             if move_start {
@@ -1396,6 +1493,11 @@ impl WeakRangeVec {
         });
     }
 
+    /// Replacing all character data or removing all children resets offsets to zero.
+    pub(crate) fn reset_offsets(&self, node: &Node) {
+        self.map_offset_above(node, 0, |_| 0);
+    }
+
     /// Used for steps 8-11. when replacing character data.
     /// <https://dom.spec.whatwg.org/#concept-cd-replace>
     pub(crate) fn replace_code_units(
@@ -1406,10 +1508,10 @@ impl WeakRangeVec {
         added_code_units: u32,
     ) {
         self.map_offset_above(node, offset, |range_offset| {
-            if range_offset <= offset + removed_code_units {
+            if range_offset - offset <= removed_code_units {
                 offset
             } else {
-                range_offset + added_code_units - removed_code_units
+                range_offset - removed_code_units + added_code_units
             }
         });
     }

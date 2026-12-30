@@ -8,6 +8,7 @@ use script_bindings::inheritance::Castable;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::RangeBinding::RangeMethods;
+use crate::dom::bindings::codegen::Bindings::SelectionBinding::SelectionMethods;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
@@ -33,7 +34,7 @@ fn is_command_listed_in_miscellaneous_section(command_name: CommandName) -> bool
 }
 
 /// <https://w3c.github.io/editing/docs/execCommand/#dfn-map-an-edit-command-to-input-type-value>
-fn mapped_value_of_command(command: CommandName) -> DOMString {
+pub(crate) fn mapped_value_of_command(command: CommandName) -> DOMString {
     match command {
         CommandName::BackColor => "formatBackColor",
         CommandName::Bold => "formatBold",
@@ -66,7 +67,7 @@ fn mapped_value_of_command(command: CommandName) -> DOMString {
 }
 
 impl Node {
-    fn is_in_plaintext_only_state(&self) -> bool {
+    pub(crate) fn is_in_plaintext_only_state(&self) -> bool {
         self.downcast::<HTMLElement>()
             .is_some_and(|el| el.ContentEditable().str() == "plaintext-only")
     }
@@ -80,6 +81,11 @@ impl Document {
         command_name: CommandName,
     ) -> Option<DomRoot<Selection>> {
         let selection = self.GetSelection(cx)?;
+        if matches!(command_name, CommandName::StyleWithCss | CommandName::DefaultParagraphSeparator) &&
+            selection.active_range().is_some_and(|range| !range.start_container().is_editable_or_editing_host())
+        {
+            return None;
+        }
         // > Among commands defined in this specification, those listed in Miscellaneous commands are always enabled,
         // > except for the cut command and the paste command.
         //
@@ -89,6 +95,10 @@ impl Document {
         }
         // > The other commands defined here are enabled if the active range is not null,
         let range = selection.active_range()?;
+        // A script can create a selection that a user could not start.
+        if self.may_have_inert_subtrees() && selection.GetAnchorNode()?.is_inert() {
+            return None;
+        }
         // > its start node is either editable or an editing host,
         let start_container_editing_host = range.start_container().editing_host_of()?;
         // > the editing host of its start node is not an EditContext editing host,
@@ -98,7 +108,12 @@ impl Document {
         // > the editing host of its end node is not an EditContext editing host,
         // TODO
         // > and there is some editing host that is an inclusive ancestor of both its start node and its end node.
-        // TODO
+        if command_name == CommandName::InsertLineBreak &&
+            (!start_container_editing_host.is_connected() ||
+                start_container_editing_host != end_container_editing_host)
+        {
+            return None;
+        }
 
         // Some commands are only enabled if the editing host is *not* in plaintext-only state.
         if !command_name.is_enabled_in_plaintext_only_state() &&
@@ -124,10 +139,14 @@ impl Document {
             "fontname" => CommandName::FontName,
             "fontsize" => CommandName::FontSize,
             "forecolor" => CommandName::ForeColor,
+            "forwarddelete" => CommandName::ForwardDelete,
             "hilitecolor" => CommandName::HiliteColor,
+            "insertlinebreak" => CommandName::InsertLineBreak,
             "insertparagraph" => CommandName::InsertParagraph,
+            "inserttext" => CommandName::InsertText,
             "italic" => CommandName::Italic,
             "removeformat" => CommandName::RemoveFormat,
+            "selectall" => CommandName::SelectAll,
             "strikethrough" => CommandName::Strikethrough,
             "stylewithcss" => CommandName::StyleWithCss,
             "subscript" => CommandName::Subscript,
@@ -260,7 +279,11 @@ impl DocumentExecCommandSupport for Document {
                 0,
                 None,
                 false,
-                "".into(),
+                if command == CommandName::InsertLineBreak {
+                    mapped_value_of_command(command)
+                } else {
+                    "".into()
+                },
             );
             let event = event.upcast::<Event>();
             // Step 4.3. If the value returned by the previous step is false, return false.
@@ -272,6 +295,13 @@ impl DocumentExecCommandSupport for Document {
             let Some(new_selection) = self.selection_if_command_is_enabled(cx, command) else {
                 return false;
             };
+            if command == CommandName::InsertLineBreak &&
+                new_selection
+                    .active_range()
+                    .and_then(|r| r.start_container().editing_host_of()) != Some(affected_editing_host)
+            {
+                return false;
+            }
             selection = new_selection;
 
             // Step 4.5. Let affected editing host be the editing host that is an inclusive ancestor
@@ -287,6 +317,11 @@ impl DocumentExecCommandSupport for Document {
         };
 
         // Step 5. Take the action for command, passing value to the instructions as an argument.
+        let data = (command == CommandName::InsertText).then(|| value.clone());
+        let version = affected_editing_host
+            .as_ref()
+            .filter(|_| command == CommandName::InsertLineBreak)
+            .map(|host| host.inclusive_descendants_version());
         let result = command.execute(cx, self, &selection, value);
         // Step 6. If the previous step returned false, return false.
         if !result {
@@ -295,7 +330,9 @@ impl DocumentExecCommandSupport for Document {
         // Step 7. If the action modified DOM tree, then fire an event named "input" at affected editing
         // host using InputEvent, with its isTrusted and bubbles attributes initialized to true,
         // inputType attribute initialized to the mapped value of command, and its data attribute initialized to null.
-        if let Some(affected_editing_host) = affected_editing_host {
+        if let Some(affected_editing_host) = affected_editing_host &&
+            version.is_none_or(|old| old != affected_editing_host.inclusive_descendants_version())
+        {
             let event = InputEvent::new(
                 cx,
                 window,
@@ -305,7 +342,7 @@ impl DocumentExecCommandSupport for Document {
                 false,
                 Some(window),
                 0,
-                None,
+                data,
                 false,
                 mapped_value_of_command(command),
             );

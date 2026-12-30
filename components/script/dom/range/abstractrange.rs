@@ -11,6 +11,7 @@ use script_bindings::reflector::Reflector;
 
 use crate::dom::bindings::codegen::Bindings::AbstractRangeBinding::AbstractRangeMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{NodeConstants, NodeMethods};
+use crate::dom::bindings::inheritance::NodeTypeId;
 use crate::dom::bindings::root::{DomRoot, MutDom};
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::Node;
@@ -136,17 +137,20 @@ pub(crate) fn bp_position(
         // Step 1.
         return Some(a_offset.cmp(&b_offset));
     }
+    // An attribute is its own tree root. CompareDocumentPosition would instead
+    // use its owner element, which is not a DOM parent.
+    if a_node.type_id() == NodeTypeId::Attr || b_node.type_id() == NodeTypeId::Attr {
+        return None;
+    }
     let position = b_node.CompareDocumentPosition(a_node);
     if position & NodeConstants::DOCUMENT_POSITION_DISCONNECTED != 0 {
         // No order is defined for nodes not in the same tree.
         None
+    } else if position & NodeConstants::DOCUMENT_POSITION_CONTAINED_BY != 0 {
+        // Only an ancestor's offset can reverse the order of distinct nodes.
+        bp_position(b_node, b_offset, a_node, a_offset).map(Ordering::reverse)
     } else if position & NodeConstants::DOCUMENT_POSITION_FOLLOWING != 0 {
-        // Step 2.
-        match bp_position(b_node, b_offset, a_node, a_offset).unwrap() {
-            Ordering::Less => Some(Ordering::Greater),
-            Ordering::Greater => Some(Ordering::Less),
-            Ordering::Equal => unreachable!(),
-        }
+        Some(Ordering::Greater)
     } else if position & NodeConstants::DOCUMENT_POSITION_CONTAINS != 0 {
         // Step 3-1, 3-2.
         let mut b_ancestors = b_node.inclusive_ancestors(ShadowIncluding::No);

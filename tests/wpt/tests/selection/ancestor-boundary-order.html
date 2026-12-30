@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Selection order when one endpoint is in an ancestor</title>
+<link rel="help" href="https://w3c.github.io/selection-api/#dom-selection-extend">
+<link rel="help" href="https://w3c.github.io/selection-api/#dom-selection-setbaseandextent">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="host">foo<b>bar</b>baz</div>
+<script>
+const parentNode = document.getElementById('host');
+const text = parentNode.querySelector('b').firstChild;
+for (const method of ['extend', 'setBaseAndExtent']) {
+  for (const offset of [1, 2]) {
+    for (const backwards of [false, true]) {
+      test(t => {
+        const selection = getSelection();
+        t.add_cleanup(() => selection.removeAllRanges());
+        const start = offset === 1 ? [parentNode, 1] : [text, 1];
+        const end = offset === 1 ? [text, 1] : [parentNode, 2];
+        const [anchor, focus] = backwards ? [end, start] : [start, end];
+        if (method === 'extend') {
+          selection.collapse(...anchor);
+          selection.extend(...focus);
+        } else {
+          selection.setBaseAndExtent(...anchor, ...focus);
+        }
+        assert_equals(selection.anchorNode, anchor[0]);
+        assert_equals(selection.focusNode, focus[0]);
+        const range = selection.getRangeAt(0);
+        assert_equals(range.startContainer, start[0]);
+        assert_equals(range.endContainer, end[0]);
+        assert_equals(range.toString(), offset === 1 ? 'b' : 'ar');
+      }, `${method}: parent offset ${offset}, backwards=${backwards}`);
+    }
+  }
+}
+</script>

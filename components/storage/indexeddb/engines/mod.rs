@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use malloc_size_of::MallocSizeOf;
 use malloc_size_of_derive::MallocSizeOf;
 use storage_traits::indexeddb::{
-    AsyncOperation, CreateObjectResult, IndexedDBIndex, IndexedDBTxnMode, KeyPath,
+    AsyncOperation, CreateObjectResult, IndexedDBObjectStore, IndexedDBTxnMode, KeyPath,
 };
 
 pub use self::sqlite::SqliteEngine;
@@ -40,24 +40,27 @@ pub trait KvsEngine: MallocSizeOf {
 
     fn delete_store(&self, store_name: &str) -> Result<(), Self::Error>;
 
+    fn rename_store(&self, old_name: &str, new_name: &str) -> Result<(), Self::Error>;
+
     #[expect(dead_code)]
     fn close_store(&self, store_name: &str) -> Result<(), Self::Error>;
 
     fn process_transaction(
-        &self,
+        &mut self,
+        txn: u64,
         transaction: KvsTransaction,
         on_complete: Box<dyn FnOnce() + Send + 'static>,
     );
 
+    fn begin_upgrade(&mut self, txn: u64, version: u64) -> Result<(), Self::Error>;
+    fn active_upgrade(&self) -> Option<u64>;
+    fn commit_transaction(&mut self, txn: u64) -> Result<(), Self::Error>;
+    fn abort_transaction(&mut self, txn: u64);
+
+    #[cfg(test)]
     fn key_generator_current_number(&self, store_name: &str) -> Option<i64>;
-    fn set_key_generator_current_number(
-        &self,
-        store_name: &str,
-        current_number: i64,
-    ) -> Result<(), Self::Error>;
-    fn key_path(&self, store_name: &str) -> Option<KeyPath>;
+    fn store_definition(&self, store_name: &str) -> Result<IndexedDBObjectStore, Self::Error>;
     fn object_store_names(&self) -> Result<Vec<String>, Self::Error>;
-    fn indexes(&self, store_name: &str) -> Result<Vec<IndexedDBIndex>, Self::Error>;
 
     fn create_index(
         &self,
@@ -68,6 +71,12 @@ pub trait KvsEngine: MallocSizeOf {
         multi_entry: bool,
     ) -> Result<CreateObjectResult, Self::Error>;
     fn delete_index(&self, store_name: &str, index_name: String) -> Result<(), Self::Error>;
+    fn rename_index(
+        &self,
+        store_name: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(), Self::Error>;
 
     fn version(&self) -> Result<u64, Self::Error>;
     fn set_version(&self, version: u64) -> Result<(), Self::Error>;

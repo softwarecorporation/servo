@@ -1,0 +1,51 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>DOMMatrix typed array factories use the supplied view</title>
+<link rel=help href="https://drafts.fxtf.org/geometry-1/#dom-dommatrixreadonly-fromfloat32array">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+for (const Matrix of [DOMMatrix, DOMMatrixReadOnly]) {
+  for (const T of [Float32Array, Float64Array]) {
+    const method = `from${T.name}`;
+    const label = `${Matrix.name}.${method}`;
+    for (const n of [6, 16]) {
+      const storage = new T(n + 3).fill(999);
+      const view = storage.subarray(1, n + 1);
+      const values = Array.from({length: n}, (_, i) => i - 2.25);
+      const [a,b,c,d,e,f] = values;
+      const expected = n === 6 ? [a,b,0,0,c,d,0,0,0,0,1,0,e,f,0,1] : values;
+      test(() => {
+        view.set(values);
+        const m = Matrix[method](view);
+        view.fill(888);
+        assert_equals(Object.getPrototypeOf(m), Matrix.prototype);
+        assert_equals(m.is2D, n === 6);
+        assert_array_equals(expected.map((_, i) => m[`m${1 + (i >> 2)}${1 + i % 4}`]), expected);
+      }, `${label} snapshots ${n} elements at nonzero offset`);
+      test(() => {
+        const m = new Matrix(values);
+        const out = m[`to${T.name}`]();
+        assert_equals(Object.getPrototypeOf(out), T.prototype);
+        assert_array_equals(out, expected);
+        out[0] = 777;
+        assert_array_equals(m[`to${T.name}`](), expected);
+      }, `${Matrix.name}.to${T.name} returns independent values for ${n} elements`);
+    }
+    for (const n of [0, 5, 7, 15, 17]) {
+      test(() => {
+        const view = new T(n + 1).subarray(1);
+        assert_throws_js(TypeError, () => Matrix[method](view));
+      }, `${label} rejects length ${n} at nonzero offset`);
+    }
+    test(() => {
+      assert_throws_js(TypeError, () => Matrix[method](new (T === Float32Array ? Float64Array : Float32Array)(6)));
+    }, `${label} rejects the other float type`);
+    test(() => {
+      const buffer = new ArrayBuffer(8 * T.BYTES_PER_ELEMENT, {maxByteLength: 256});
+      const view = new T(buffer, T.BYTES_PER_ELEMENT, 6);
+      assert_throws_js(TypeError, () => Matrix[method](view));
+    }, `${label} rejects a fixed subview of a resizable buffer`);
+  }
+}
+</script>

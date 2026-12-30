@@ -4,6 +4,7 @@
 
 //! Common handling of keyboard input and state management for text input controls
 
+use std::cell::Cell;
 use std::default::Default;
 use std::ops::Range;
 
@@ -12,7 +13,6 @@ use keyboard_types::{Key, KeyState, Modifiers, NamedKey, ShortcutMatcher};
 use script_bindings::codegen::GenericBindings::MouseEventBinding::MouseEventMethods;
 use script_bindings::codegen::GenericBindings::UIEventBinding::UIEventMethods;
 use script_bindings::match_domstring_ascii;
-use script_bindings::trace::CustomTraceable;
 use servo_base::text::{Utf8CodeUnitLength, Utf16CodeUnitLength};
 use servo_base::{Rope, RopeIndex, RopeMovement, RopeSlice};
 
@@ -71,6 +71,13 @@ pub enum Lines {
     Multiple,
 }
 
+fn unpaired_units(value: &DOMString) -> Option<Box<[u16]>> {
+    let units = value.wide_units()?;
+    char::decode_utf16(units.iter().copied())
+        .any(|c| c.is_err())
+        .then(|| Box::from(&*units))
+}
+
 impl Lines {
     fn normalize(&self, contents: impl Into<String>) -> String {
         let contents = contents.into().replace("\r\n", "\n");
@@ -89,8 +96,8 @@ impl Lines {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct SelectionState {
-    start: RopeIndex,
-    end: RopeIndex,
+    start: (RopeIndex, bool),
+    end: (RopeIndex, bool),
     direction: SelectionDirection,
 }
 
@@ -115,6 +122,16 @@ pub struct TextInput<T: ClipboardProvider> {
     #[no_trace]
     selection_origin: Option<RopeIndex>,
     selection_direction: SelectionDirection,
+    /// DOM offsets can fall between surrogate halves. Keep the rope on scalar
+    /// boundaries for rendering and native movement, and retain the missing unit.
+    split_start: bool,
+    split_end: bool,
+    /// A line join can leave a native insertion point between surrogate halves.
+    joined_line_caret: bool,
+    /// Clamped DOM offsets. Native edits leave them unknown until first read;
+    /// usize::MAX cannot be a position in an allocated string.
+    start_utf16: Cell<usize>,
+    end_utf16: Cell<usize>,
 
     #[no_trace = "Clipboard provider is not JS-managed"]
     #[ignore_malloc_size_of = "Can't easily measure this generic type"]
@@ -125,11 +142,16 @@ pub struct TextInput<T: ClipboardProvider> {
     /// <https://html.spec.whatwg.org/multipage/#attr-fe-maxlength>
     #[custom_trace]
     max_length: Option<Utf16CodeUnitLength>,
-    #[custom_trace]
-    min_length: Option<Utf16CodeUnitLength>,
 
     /// Was last change made by set_content?
     was_last_change_by_set_content: bool,
+
+    /// Capture only on the first user edit. Script writes in input listeners
+    /// must not replace the value we compare against when focus leaves.
+    before_user_edit: Option<Box<DOMString>>,
+    /// Only when the value cannot round-trip through the UTF-8 rope.
+    /// U+FFFD in the rope occupies the same UTF-16 width as a lone surrogate.
+    exact: Option<Box<[u16]>>,
 
     /// Whether or not we are currently dragging in this [`TextInput`].
     currently_dragging: bool,
@@ -242,10 +264,10 @@ pub(crate) const CMD_OR_CONTROL: Modifiers = Modifiers::CONTROL;
 /// The length in bytes of the first n code units in a string when encoded in UTF-16.
 ///
 /// If the string is fewer than n code units, returns the length of the whole string.
-fn len_of_first_n_code_units(text: &DOMString, n: Utf16CodeUnitLength) -> Utf8CodeUnitLength {
+fn len_of_first_n_code_units(text: &str, n: Utf16CodeUnitLength) -> Utf8CodeUnitLength {
     let mut utf8_len = Utf8CodeUnitLength::zero();
     let mut utf16_len = Utf16CodeUnitLength::zero();
-    for c in text.str().chars() {
+    for c in text.chars() {
         utf16_len += Utf16CodeUnitLength(c.len_utf16());
         if utf16_len > n {
             break;
@@ -259,15 +281,21 @@ impl<T: ClipboardProvider> TextInput<T> {
     /// Instantiate a new text input control
     pub fn new(lines: Lines, initial: DOMString, clipboard_provider: T) -> TextInput<T> {
         Self {
+            exact: unpaired_units(&initial),
             rope: Rope::new(initial),
             mode: lines,
             edit_point: Default::default(),
             selection_origin: None,
             clipboard_provider,
             max_length: Default::default(),
-            min_length: Default::default(),
+            start_utf16: Cell::new(0),
+            end_utf16: Cell::new(0),
             selection_direction: SelectionDirection::None,
+            split_start: false,
+            split_end: false,
+            joined_line_caret: false,
             was_last_change_by_set_content: true,
+            before_user_edit: None,
             currently_dragging: Default::default(),
         }
     }
@@ -294,13 +322,44 @@ impl<T: ClipboardProvider> TextInput<T> {
         self.max_length = length;
     }
 
-    pub fn set_min_length(&mut self, length: Option<Utf16CodeUnitLength>) {
-        self.min_length = length;
-    }
-
     /// Was last edit made by set_content?
     pub(crate) fn was_last_change_by_set_content(&self) -> bool {
         self.was_last_change_by_set_content
+    }
+
+    pub(crate) fn clone_content_from(&mut self, other: &Self) {
+        self.set_content(other.get_content());
+        self.was_last_change_by_set_content = other.was_last_change_by_set_content;
+    }
+
+    /// None means no edit. An edit undone before blur still establishes user
+    /// validity, but does not fire change.
+    pub(crate) fn take_user_change(&mut self) -> Option<bool> {
+        let old = self.before_user_edit.take()?;
+        // get_content returns wide storage only for values containing lone surrogates.
+        Some(match (self.exact.as_deref(), old.wide_units()) {
+            (Some(current), Some(previous)) => current != &*previous,
+            (None, None) => !self.rope.contents_equal(&old.as_bytes()),
+            _ => true,
+        })
+    }
+
+    fn remember_user_value(&mut self) {
+        if self.before_user_edit.is_none() {
+            self.before_user_edit = Some(Box::new(self.get_content()));
+        }
+    }
+
+    pub(crate) fn set_segmented_value(&mut self, value: DOMString) -> bool {
+        self.remember_user_value();
+        let changed = self.set_content(value);
+        self.was_last_change_by_set_content = false;
+        changed
+    }
+
+    fn replace_from_user(&mut self, insert: &DOMString) {
+        self.remember_user_value();
+        self.replace_selection(insert);
     }
 
     /// If there is an uncollapsed selection, delete it, otherwise do nothing. Returns
@@ -309,7 +368,7 @@ impl<T: ClipboardProvider> TextInput<T> {
         if self.selection_start() == self.selection_end() {
             return false;
         }
-        self.replace_selection(&DOMString::new());
+        self.replace_from_user(&DOMString::new());
         true
     }
 
@@ -334,7 +393,7 @@ impl<T: ClipboardProvider> TextInput<T> {
         if self.selection_origin.is_none() {
             self.selection_origin = Some(self.edit_point);
         }
-        self.replace_selection(&DOMString::from(string.into()));
+        self.replace_from_user(&DOMString::from(string.into()));
     }
 
     /// The start of the selection (or the edit point, if there is no selection). Always less than
@@ -348,8 +407,20 @@ impl<T: ClipboardProvider> TextInput<T> {
         }
     }
 
+    fn endpoint_utf16(&self, offset: &Cell<usize>, index: RopeIndex) -> Utf16CodeUnitLength {
+        if offset.get() == usize::MAX {
+            let units = self.rope.index_to_utf16_offset(index);
+            offset.set(units.0);
+            if !self.has_uncollapsed_selection() {
+                self.start_utf16.set(units.0);
+                self.end_utf16.set(units.0);
+            }
+        }
+        Utf16CodeUnitLength(offset.get())
+    }
+
     pub(crate) fn selection_start_utf16(&self) -> Utf16CodeUnitLength {
-        self.rope.index_to_utf16_offset(self.selection_start())
+        self.endpoint_utf16(&self.start_utf16, self.selection_start())
     }
 
     /// The byte offset of the selection_start()
@@ -367,7 +438,7 @@ impl<T: ClipboardProvider> TextInput<T> {
     }
 
     pub(crate) fn selection_end_utf16(&self) -> Utf16CodeUnitLength {
-        self.rope.index_to_utf16_offset(self.selection_end())
+        self.endpoint_utf16(&self.end_utf16, self.selection_end())
     }
 
     /// The byte offset of the selection_end()
@@ -401,8 +472,8 @@ impl<T: ClipboardProvider> TextInput<T> {
     /// The state of the current selection. Can be used to compare whether selection state has changed.
     pub(crate) fn selection_state(&self) -> SelectionState {
         SelectionState {
-            start: self.selection_start(),
-            end: self.selection_end(),
+            start: (self.selection_start(), self.split_start),
+            end: (self.selection_end(), self.split_end),
             direction: self.selection_direction,
         }
     }
@@ -452,23 +523,112 @@ impl<T: ClipboardProvider> TextInput<T> {
         )
     }
 
-    /// Replace the current selection with the given [`DOMString`]. If the [`Rope`] is in
-    /// single line mode this *will* strip newlines, as opposed to [`Self::set_content`],
-    /// which does not.
+    /// Script replacements sanitize newlines and ignore the user-only length limit.
+    pub(crate) fn replace_dom_range(
+        &mut self,
+        start: Utf16CodeUnitLength,
+        end: Utf16CodeUnitLength,
+        mut insert: DOMString,
+    ) {
+        self.set_selection_range_utf16(start, end, SelectionDirection::None);
+        match self.mode {
+            Lines::Single => insert.strip_newlines(),
+            Lines::Multiple => insert.normalize_newlines(),
+        }
+        // Script replacements use the requested units, even inside a scalar.
+        if self.exact.is_some() || insert.wide_units().is_some() || self.split_start || self.split_end
+        {
+            self.splice_units(start.0..end.0, &insert, None);
+        } else {
+            self.replace_rope_selection(String::from(insert));
+        }
+    }
+
+    fn splice_units(
+        &mut self,
+        range: Range<usize>,
+        insert: &DOMString,
+        limit: Option<Utf16CodeUnitLength>,
+    ) {
+        fn splits_pair(units: &[u16], pos: usize) -> bool {
+            pos > 0 && pos < units.len() && matches!(units[pos - 1], 0xd800..=0xdbff) &&
+                matches!(units[pos], 0xdc00..=0xdfff)
+        }
+
+        let mut units = self.exact.take().map_or_else(
+            || self.rope.contents().encode_utf16().collect::<Vec<_>>(),
+            |units| units.into_vec(),
+        );
+        let mut replacement = match insert.wide_units() {
+            Some(wide) => wide.to_vec(),
+            None => insert.str().encode_utf16().collect(),
+        };
+        if matches!(self.mode, Lines::Single) {
+            for unit in &mut replacement {
+                if *unit == 10 {
+                    *unit = 32;
+                }
+            }
+        }
+        if let Some(Utf16CodeUnitLength(n)) = limit {
+            replacement.truncate(n - usize::from(splits_pair(&replacement, n)));
+        }
+        let cursor = Utf16CodeUnitLength(range.start + replacement.len());
+        let joined_lines =
+            replacement.is_empty() && self.selection_start().line != self.selection_end().line;
+        units.splice(range, replacement);
+        self.rope = Rope::new(String::from_utf16_lossy(&units));
+        self.exact = char::decode_utf16(units.iter().copied())
+            .any(|c| c.is_err())
+            .then(|| units.into_boxed_slice());
+        self.was_last_change_by_set_content = false;
+        self.set_selection_range_utf16(cursor, cursor, SelectionDirection::None);
+        if joined_lines && self.split_start {
+            self.joined_line_caret = true;
+            self.selection_origin = None;
+        } else {
+            self.clear_selection();
+        }
+    }
+
+    fn insertion_limit(&self) -> Option<Utf16CodeUnitLength> {
+        self.max_length.map(|max| {
+            max.saturating_sub(self.len_utf16().saturating_sub(self.selection_utf16_len()))
+        })
+    }
+
+    /// User edits turn single-line breaks into spaces before applying maxlength.
     pub fn replace_selection(&mut self, insert: &DOMString) {
-        let string_to_insert = if let Some(max_length) = self.max_length {
-            let utf16_length_without_selection =
-                self.len_utf16().saturating_sub(self.selection_utf16_len());
-            let utf16_length_that_can_be_inserted =
-                max_length.saturating_sub(utf16_length_without_selection);
-            let Utf8CodeUnitLength(last_char_index) =
-                len_of_first_n_code_units(insert, utf16_length_that_can_be_inserted);
+        self.replace_with_limit(insert, self.insertion_limit());
+    }
+
+    fn replace_with_limit(&mut self, insert: &DOMString, limit: Option<Utf16CodeUnitLength>) {
+        if self.joined_line_caret ||
+            self.exact.is_some() ||
+            insert.wide_units().is_some() ||
+            (limit.is_some() && insert.str().contains("\r\n"))
+        {
+            let mut normalized = insert.clone();
+            normalized.normalize_newlines();
+            let range = if self.joined_line_caret {
+                self.selection_start_utf16().0..self.selection_end_utf16().0
+            } else {
+                self.rope.index_to_utf16_offset(self.selection_start()).0..
+                    self.rope.index_to_utf16_offset(self.selection_end()).0
+            };
+            self.splice_units(range, &normalized, limit);
+            return;
+        }
+        let string_to_insert = if let Some(limit) = limit {
+            let Utf8CodeUnitLength(last_char_index) = len_of_first_n_code_units(&insert.str(), limit);
             &insert.str()[..last_char_index]
         } else {
             &insert.str()
         };
-        let string_to_insert = self.mode.normalize(string_to_insert);
+        self.replace_rope_selection(self.mode.normalize(string_to_insert));
+    }
 
+    fn replace_rope_selection(&mut self, string_to_insert: String) {
         let start = self.selection_start();
         let end = self.selection_end();
         let end_index_of_insertion = self.rope.replace_range(start..end, string_to_insert);
@@ -530,6 +690,7 @@ impl<T: ClipboardProvider> TextInput<T> {
     /// When the edit_point (or focus) is before the selection_origin (or anchor)
     /// you have a backward selection. Otherwise you have a forward selection.
     fn update_selection_direction(&mut self) {
+        self.invalidate_dom_offsets();
         debug!(
             "edit_point: {:?}, selection_origin: {:?}",
             self.edit_point, self.selection_origin
@@ -558,14 +719,24 @@ impl<T: ClipboardProvider> TextInput<T> {
 
     /// Select all text in the input control.
     pub fn select_all(&mut self) {
+        self.invalidate_dom_offsets();
         self.selection_origin = Some(RopeIndex::default());
         self.edit_point = self.rope.last_index();
         self.selection_direction = SelectionDirection::Forward;
         self.assert_ok_selection();
     }
 
+    fn invalidate_dom_offsets(&mut self) {
+        self.split_start = false;
+        self.split_end = false;
+        self.joined_line_caret = false;
+        self.start_utf16.set(usize::MAX);
+        self.end_utf16.set(usize::MAX);
+    }
+
     /// Remove the current selection.
     pub fn clear_selection(&mut self) {
+        self.invalidate_dom_offsets();
         self.selection_origin = None;
         self.selection_direction = SelectionDirection::None;
     }
@@ -582,10 +753,34 @@ impl<T: ClipboardProvider> TextInput<T> {
     }
 
     /// Process a given `KeyboardEvent` and return an action for the caller to execute.
-    pub(crate) fn handle_keydown(&mut self, event: &KeyboardEvent) -> KeyReaction {
+    pub(crate) fn handle_keydown(&mut self, event: &KeyboardEvent, mutable: bool) -> KeyReaction {
         let key = event.key();
         let mods = event.modifiers();
+        if !mutable {
+            // Keep selection and single-line submission, but never fall through to
+            // character insertion or report a copy as a value change.
+            match &key {
+                Key::Named(
+                    NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::ArrowUp |
+                    NamedKey::ArrowDown | NamedKey::Home | NamedKey::End |
+                    NamedKey::PageUp | NamedKey::PageDown,
+                ) => {},
+                Key::Named(NamedKey::Enter) if matches!(self.mode, Lines::Single) => {},
+                Key::Character(c) if mods == CMD_OR_CONTROL && c.eq_ignore_ascii_case("a") => {},
+                Key::Character(c) if mods == CMD_OR_CONTROL && c.eq_ignore_ascii_case("c") => {
+                    self.copy_selection();
+                    return KeyReaction::Nothing;
+                },
+                _ => return KeyReaction::Nothing,
+            }
+        }
         self.handle_keydown_aux(key, mods, cfg!(target_os = "macos"))
+    }
+
+    fn copy_selection(&mut self) {
+        if let Some(text) = self.get_selection_text() {
+            self.clipboard_provider.set_text(text);
+        }
     }
 
     // This function exists for easy unit testing.
@@ -647,9 +842,7 @@ impl<T: ClipboardProvider> TextInput<T> {
             })
             .shortcut(CMD_OR_CONTROL, 'C', || {
                 // TODO(stevennovaryo): we should not provide text to clipboard for type=password
-                if let Some(text) = self.get_selection_text() {
-                    self.clipboard_provider.set_text(text);
-                }
+                self.copy_selection();
                 KeyReaction::DispatchInput(None, IsComposing::NotComposing, InputType::Nothing)
             })
             .shortcut(CMD_OR_CONTROL, 'V', || {
@@ -807,9 +1000,21 @@ impl<T: ClipboardProvider> TextInput<T> {
             })
             .otherwise(|| {
                 if let Key::Character(ref character) = key {
-                    self.insert(character);
+                    let mut text = &character[..];
+                    if let Some(limit) = self.insertion_limit() {
+                        // Reject before capturing a user edit or dirtying the control. Replacing
+                        // a selection still edits it, even when only deletion fits.
+                        text = &text[..len_of_first_n_code_units(text, limit).0];
+                        if text.is_empty() && !self.has_uncollapsed_selection() {
+                            return KeyReaction::Nothing;
+                        }
+                        self.remember_user_value();
+                        self.replace_with_limit(&DOMString::from(text), None);
+                    } else {
+                        self.insert(character);
+                    }
                     return KeyReaction::DispatchInput(
-                        Some(character.to_string()),
+                        Some(text.to_owned()),
                         IsComposing::NotComposing,
                         InputType::InsertText,
                     );
@@ -959,29 +1164,33 @@ impl<T: ClipboardProvider> TextInput<T> {
 
     /// Get the current contents of the text input. Multiple lines are joined by \n.
     pub fn get_content(&self) -> DOMString {
+        if let Some(units) = &self.exact {
+            return DOMString::from_code_units(units);
+        }
         self.rope.contents().into()
     }
 
-    /// Set the current contents of the text input. If this is control supports multiple lines,
-    /// any \n encountered will be stripped and force a new logical line.
+    /// Set the contents and report whether the normalized text changed.
     ///
     /// Note that when the [`Rope`] is in single line mode, this will **not** strip newlines.
     /// Newline stripping only happens for incremental updates to the [`Rope`] as `<input>`
     /// elements currently need to store unsanitized values while being created.
-    pub fn set_content(&mut self, content: DOMString) {
-        self.rope = Rope::new(
-            content
-                .str()
-                .to_string()
-                .replace("\r\n", "\n")
-                .replace("\r", "\n"),
-        );
+    pub fn set_content(&mut self, mut content: DOMString) -> bool {
+        content.normalize_newlines();
         self.was_last_change_by_set_content = true;
+        let exact = unpaired_units(&content);
+        if self.exact == exact && self.rope.contents_equal(&content.as_bytes()) {
+            return false;
+        }
+        self.exact = exact;
+        self.rope = Rope::new(String::from(content));
+        self.invalidate_dom_offsets();
 
         self.edit_point = self.rope.normalize_index(self.edit_point());
         self.selection_origin = self
             .selection_origin
             .map(|selection_origin| self.rope.normalize_index(selection_origin));
+        true
     }
 
     pub fn set_selection_range_utf16(
@@ -990,27 +1199,30 @@ impl<T: ClipboardProvider> TextInput<T> {
         end: Utf16CodeUnitLength,
         direction: SelectionDirection,
     ) {
-        self.set_selection_range_utf8(
-            self.rope.utf16_offset_to_utf8_offset(start),
-            self.rope.utf16_offset_to_utf8_offset(end),
-            direction,
-        );
+        let start = start.min(end);
+        let (last, end) = self.rope.utf16_boundary(end);
+        let (first, start) = if start >= end {
+            (last.clone(), end)
+        } else {
+            self.rope.utf16_boundary(start)
+        };
+        // Native typing uses the trailing boundary. DOM getters retain the exact offset.
+        self.set_selection_range_utf8(first.end, last.end, direction);
+        self.split_start = !first.is_empty();
+        self.split_end = !last.is_empty();
+        self.start_utf16.set(start.0);
+        self.end_utf16.set(end.0);
     }
 
     pub fn set_selection_range_utf8(
         &mut self,
-        mut start: Utf8CodeUnitLength,
-        mut end: Utf8CodeUnitLength,
+        start: Utf8CodeUnitLength,
+        end: Utf8CodeUnitLength,
         direction: SelectionDirection,
     ) {
-        let text_end = self.get_content().len_utf8();
-        if end > text_end {
-            end = text_end;
-        }
-        if start > end {
-            start = end;
-        }
-
+        // utf8_offset_to_rope_index already clamps to last_index().
+        let start = start.min(end);
+        self.invalidate_dom_offsets();
         self.selection_direction = direction;
 
         match direction {
@@ -1055,12 +1267,8 @@ impl<T: ClipboardProvider> TextInput<T> {
         match_domstring_ascii!(event_type,
             "copy" => {
                 // These steps are from <https://www.w3.org/TR/clipboard-apis/#copy-action>:
-                let selection = self.get_selection_text();
-
                 // Step 3.1 Copy the selected contents, if any, to the clipboard
-                if let Some(text) = selection {
-                    self.clipboard_provider.set_text(text);
-                }
+                self.copy_selection();
 
                 // Step 3.2 Fire a clipboard event named clipboardchange
                 ClipboardEventReaction::new(ClipboardEventFlags::FireClipboardChangedEvent)
@@ -1111,7 +1319,7 @@ impl<T: ClipboardProvider> TextInput<T> {
                     drag_data_store
                         .iter_item_list()
                         .find_map(|item| match item {
-                            Kind::Text { data, .. } => Some(data.to_string()),
+                            Kind::Text { data, .. } => Some(data.clone()),
                             _ => None,
                         })
                 else {
@@ -1121,12 +1329,12 @@ impl<T: ClipboardProvider> TextInput<T> {
                     return ClipboardEventReaction::empty();
                 }
 
-                self.insert(&text_content);
+                self.replace_from_user(&text_content);
 
                 // Step 3.1.2: Queue tasks to fire any events that should fire due to the
                 // modification, see § 5.3 Integration with other scripts and events for details.
                 ClipboardEventReaction::new(ClipboardEventFlags::QueueInputEvent)
-                    .with_text(text_content)
+                    .with_text(text_content.to_string())
                     .with_input_type(InputType::InsertFromPaste)
             },
         _ => ClipboardEventReaction::empty(),)

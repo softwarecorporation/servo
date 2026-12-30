@@ -130,7 +130,7 @@ impl HTMLOptionsCollectionMethods<crate::DomTypeHolder> for HTMLOptionsCollectio
                 let child = self.upcast().IndexedGetter(cx, index).unwrap();
                 let child_node = child.upcast::<Node>();
 
-                root.ReplaceChild(cx, node, child_node).map(|_| ())
+                child_node.GetParentNode().unwrap().ReplaceChild(cx, node, child_node).map(|_| ())
             }
         } else {
             // Step 1

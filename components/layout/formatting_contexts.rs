@@ -58,7 +58,8 @@ pub(crate) enum IndependentFormattingContextContents {
     Flow(BlockFormattingContext),
     Flex(FlexContainer),
     Grid(TaffyContainer),
-    Table(Table),
+    // Keep the table's track and slot vectors out of ordinary block allocations.
+    Table(Box<Table>),
     // Other layout modes go here
 }
 
@@ -119,7 +120,7 @@ impl IndependentFormattingContext {
         layout_context: &LayoutContext,
         node_and_style_info: &NodeAndStyleInfo,
     ) {
-        let contents = Contents::for_element(node_and_style_info.node, layout_context);
+        let contents = Contents::for_element(node_and_style_info, layout_context);
         let display = match Display::from(node_and_style_info.style.get_box().display) {
             Display::None | Display::Contents => {
                 unreachable!("Should never try to rebuild IndependentFormattingContext with no box")
@@ -256,13 +257,13 @@ impl IndependentFormattingContext {
                         &node_and_style_info.style,
                     );
                 base_fragment_info.flags.insert(FragmentFlags::DO_NOT_PAINT);
-                IndependentFormattingContextContents::Table(Table::construct(
+                IndependentFormattingContextContents::Table(Box::new(Table::construct(
                     context,
                     node_and_style_info,
                     table_grid_style,
                     non_replaced_contents,
                     propagated_data,
-                ))
+                )))
             },
         }
     }
@@ -391,7 +392,7 @@ impl IndependentFormattingContext {
                 taffy_container.repair_style(new_style)
             },
             IndependentFormattingContextContents::Table(table) => {
-                table.repair_style(context, new_style)
+                table.repair_style(context, new_style, &self.base)
             },
         }
     }
@@ -497,11 +498,15 @@ impl IndependentFormattingContext {
         preferred_aspect_ratio: Option<AspectRatio>,
         lazy_block_size: &LazySize,
     ) -> (IndependentFormattingContextLayoutResult, bool) {
+        // Layout may resolve an intrinsic size. Only a size known on entry is an input.
+        let resolved_block_size = lazy_block_size.resolved();
         if let Some(cached_layout_result) = self
             .base
             .cached_independent_formatting_context_layout_if_applicable(
                 positioning_context,
                 containing_block_for_children,
+                resolved_block_size,
+                preferred_aspect_ratio.filter(|_| self.is_replaced()),
             )
         {
             return (cached_layout_result, true);
@@ -523,6 +528,7 @@ impl IndependentFormattingContext {
         );
         self.base.cache_independent_formatting_context_layout(
             containing_block_for_children,
+            resolved_block_size,
             &child_positioning_context,
             &result,
         );

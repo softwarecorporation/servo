@@ -4,6 +4,7 @@
 
 //! Utilities for querying the layout, as needed by layout.
 use std::cell::LazyCell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -17,16 +18,18 @@ use layout_api::{
     ScrollContainerQueryFlags, ScrollContainerResponse,
 };
 use paint_api::display_list::ScrollTree;
+use rustc_hash::FxHashSet;
 use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
 use servo_geometry::{FastLayoutTransform, au_rect_to_f32_rect, f32_rect_to_au_rect};
 use servo_url::ServoUrl;
+use style::Zero;
 use style::computed_values::display::T as Display;
 use style::computed_values::position::T as Position;
 use style::computed_values::visibility::T as Visibility;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapseValue;
 use style::context::{QuirksMode, SharedStyleContext, StyleContext, ThreadLocalStyleContext};
-use style::dom::NodeInfo;
+use style::dom::{NodeInfo, OpaqueNode};
 use style::properties::style_structs::Font;
 use style::properties::{
     ComputedValues, Importance, LonghandId, PropertyDeclarationBlock, PropertyDeclarationId,
@@ -42,38 +45,35 @@ use style::values::computed::{Float, Size};
 use style::values::generics::font::LineHeight;
 use style::values::generics::position::AspectRatio;
 use style::values::specified::GenericGridTemplateComponent;
-use style::values::specified::box_::DisplayInside;
+use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style::values::specified::text::TextTransformCase;
 use style_traits::{CSSPixel, ParsingMode, ToCss};
+use web_atoms::{local_name, ns};
 
 use crate::cell::RefOrAtomicRef;
 use crate::display_list::{StackingContextTree, au_rect_to_length_rect};
-use crate::dom::NodeExt;
+use crate::dom::{LayoutBox, NodeExt};
 use crate::flow::inline::construct::{TextTransformation, WhitespaceCollapse, capitalize_string};
+use crate::flow::inline::text_run::TextRunItem;
 use crate::fragment_tree::{
-    BoxFragment, Fragment, FragmentFlags, FragmentTree, SpecificLayoutInfo, TextFragment,
+    BoxFragment, ContainingBlockCalculation, Fragment, FragmentFlags, FragmentTree,
+    SpecificLayoutInfo, TextFragment,
 };
 use crate::layout_impl::LayoutThread;
 use crate::style_ext::ComputedValuesExt;
 use crate::taffy::SpecificTaffyGridInfo;
 
-/// Get a scroll node that would represents this [`ServoLayoutNode`]'s transform and
-/// calculate its cumulative transform from its root scroll node to the scroll node.
-fn root_transform_for_layout_node(
+fn root_transform_for_fragments(
     scroll_tree: &ScrollTree,
-    node: ServoLayoutNode<'_>,
+    fragments: &[Fragment],
 ) -> Option<FastLayoutTransform> {
-    let fragments = node.fragments_for_pseudo(None);
-    let box_fragment = fragments
-        .first()
-        .and_then(Fragment::retrieve_box_fragment)?;
+    let box_fragment = fragments.first()?.retrieve_box_fragment()?;
     let scroll_tree_node_id = box_fragment.spatial_tree_node()?;
     Some(scroll_tree.cumulative_node_to_root_transform(scroll_tree_node_id))
 }
 
 pub(crate) fn process_padding_request(node: ServoLayoutNode<'_>) -> Option<PhysicalSides> {
-    let fragments = node.fragments_for_pseudo(None);
-    let fragment = fragments.first()?;
+    let fragment = first_fragment(node)?;
     Some(
         fragment
             .retrieve_box_fragment()
@@ -90,6 +90,25 @@ pub(crate) fn process_padding_request(node: ServoLayoutNode<'_>) -> Option<Physi
     )
 }
 
+pub(crate) fn mouse_offset_origin(
+    layout: &LayoutThread,
+    tree: &StackingContextTree,
+    node: ServoLayoutNode<'_>,
+) -> Option<Point2D<Au, CSSPixel>> {
+    if let Some(inline) = first_fragment(node)?.retrieve_box_fragment() &&
+        inline.with_style().is_inline_box()
+    {
+        // A non-atomic inline has no independent coordinate space. Its border
+        // inset is relative to the containing block, not the first line box.
+        let block = containing_block_for_node(node)?;
+        let mut origin = process_box_area_request(layout, tree, block, BoxAreaType::Border, false)?.origin;
+        origin.x += inline.border.left;
+        origin.y += inline.border.top;
+        return Some(origin);
+    }
+    Some(process_box_area_request(layout, tree, node, BoxAreaType::Padding, false)?.origin)
+}
+
 pub(crate) fn process_box_area_request(
     layout_thread: &LayoutThread,
     stacking_context_tree: &StackingContextTree,
@@ -97,32 +116,33 @@ pub(crate) fn process_box_area_request(
     area: BoxAreaType,
     exclude_transform_and_inline: bool,
 ) -> Option<Rect<Au, CSSPixel>> {
-    let fragments = node.fragments_for_pseudo(None);
-    let mut rects = fragments
-        .iter()
-        .filter(|fragment| {
-            !exclude_transform_and_inline ||
-                fragment
-                    .retrieve_box_fragment()
-                    .is_none_or(|fragment| !fragment.with_style().is_inline_box())
-        })
-        .filter_map(|node| node.cumulative_box_area_rect(area, layout_thread.into()))
-        .peekable();
+    node.query_fragments(None, |fragments| {
+        let mut rects = fragments
+            .iter()
+            .filter(|fragment| {
+                !exclude_transform_and_inline ||
+                    fragment
+                        .retrieve_box_fragment()
+                        .is_none_or(|fragment| !fragment.with_style().is_inline_box())
+            })
+            .filter_map(|node| node.cumulative_box_area_rect(area, layout_thread.into()))
+            .peekable();
 
-    rects.peek()?;
-    let rect_union = rects.fold(Rect::zero(), |unioned_rect, rect| rect.union(&unioned_rect));
+        rects.peek()?;
+        let rect_union = rects.fold(Rect::zero(), |unioned_rect, rect| rect.union(&unioned_rect));
 
-    if exclude_transform_and_inline {
-        return Some(rect_union);
-    }
+        if exclude_transform_and_inline {
+            return Some(rect_union);
+        }
 
-    let Some(transform) =
-        root_transform_for_layout_node(&stacking_context_tree.paint_info.scroll_tree, node)
-    else {
-        return Some(Rect::new(rect_union.origin, Size2D::zero()));
-    };
+        let Some(transform) =
+            root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, fragments)
+        else {
+            return Some(Rect::new(rect_union.origin, Size2D::zero()));
+        };
 
-    transform_au_rectangle(rect_union, transform)
+        transform_au_rectangle(rect_union, transform)
+    })
 }
 
 pub(crate) fn process_box_areas_request(
@@ -131,28 +151,500 @@ pub(crate) fn process_box_areas_request(
     node: ServoLayoutNode<'_>,
     area: BoxAreaType,
 ) -> CSSPixelRectVec {
-    let fragments = node
-        .fragments_for_pseudo(None)
-        .into_iter()
-        .filter_map(move |fragment| fragment.cumulative_box_area_rect(area, layout_thread.into()));
+    node.query_fragments(None, |fragments| {
+        let rects = fragments
+            .iter()
+            .filter_map(|fragment| fragment.cumulative_box_area_rect(area, layout_thread.into()));
 
-    let Some(transform) =
-        root_transform_for_layout_node(&stacking_context_tree.paint_info.scroll_tree, node)
-    else {
-        return fragments
-            .map(|rect| Rect::new(rect.origin, Size2D::zero()))
-            .collect();
+        let Some(transform) =
+            root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, fragments)
+        else {
+            return rects
+                .map(|rect| Rect::new(rect.origin, Size2D::zero()))
+                .collect();
+        };
+
+        rects
+            .filter_map(|rect| transform_au_rectangle(rect, transform))
+            .collect()
+    })
+}
+
+fn rendered_prefix(
+    text: &str,
+    offset: usize,
+    style: &ComputedValues,
+    trim: bool,
+    boundary: bool,
+) -> usize {
+    let chars = WhitespaceCollapse::new(
+        text.chars().take(offset),
+        style.clone_white_space_collapse(),
+        trim,
+    );
+    let case = style.clone_text_transform().case();
+    if case == TextTransformCase::Capitalize {
+        capitalize_string(&chars.collect::<String>(), boundary)
+            .chars()
+            .count()
+    } else {
+        TextTransformation::new(chars, case).count()
+    }
+}
+
+/// The fragment tag identifies the first text node of a possibly merged run.
+/// Resolve the source only on demand, without retaining an offset table per run.
+#[expect(unsafe_code)]
+pub(crate) fn caret_source(
+    node: ServoLayoutNode<'_>,
+    hit: layout_api::CaretHit,
+) -> Option<(style::dom::OpaqueNode, u32)> {
+    let data = node.inner_layout_data()?;
+    let slot = data.self_box.borrow();
+    let LayoutBox::Text(run, range, ..) = slot.as_ref()? else {
+        return None;
+    };
+    let source = if range.contains(&hit.character) {
+        node
+    } else {
+        // Layout has finished and script cannot mutate the flat tree during this query.
+        let parent = unsafe { node.dangerous_flat_tree_parent() }?;
+        parent.flat_tree_children().find(|child| {
+            let Some(data) = child.inner_layout_data() else {
+                return false;
+            };
+            let slot = data.self_box.borrow();
+            matches!(slot.as_ref(), Some(LayoutBox::Text(other, range, ..))
+                if run.ptr_eq(other) && range.contains(&hit.character))
+        })?
+    };
+    let data = source.inner_layout_data()?;
+    let slot = data.self_box.borrow();
+    let LayoutBox::Text(_, range, trim, boundary) = slot.as_ref()? else {
+        return None;
+    };
+    let target = hit.boundary.clamp(range.start, range.end) - range.start;
+    let text = source.text_content();
+    let run = run.borrow();
+    let style = run.inline_styles.style.borrow();
+    if range.len() == text.len() && style.clone_text_transform().case() == TextTransformCase::None {
+        return Some((source.opaque(), target.try_into().ok()?));
+    }
+    let mut low = 0;
+    let mut high = text.chars().count();
+    if range.len() == high && style.clone_text_transform().case() == TextTransformCase::None {
+        low = target;
+    } else {
+        // The leading edge of a glyph after collapsed spaces belongs to the
+        // last source boundary at this advance, not the first collapsed space.
+        let leading = hit.boundary == hit.character;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let prefix =
+                rendered_prefix(&text, mid + usize::from(leading), &style, *trim, *boundary);
+            if prefix < target || (leading && prefix == target) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+    }
+    let units: usize = text.chars().take(low).map(char::len_utf16).sum();
+    Some((source.opaque(), units.try_into().ok()?))
+}
+
+pub(crate) fn process_text_rects_request(
+    tree: &StackingContextTree,
+    node: ServoLayoutNode<'_>,
+    range: Option<Range<usize>>,
+) -> CSSPixelRectVec {
+    let Some(data) = node.inner_layout_data() else {
+        return Vec::new();
+    };
+    let slot = data.self_box.borrow();
+    let Some(LayoutBox::Text(run, node_range, trim, boundary)) = slot.as_ref() else {
+        return Vec::new();
+    };
+    let run = run.borrow();
+    let Some(parent) = run.parent_box.as_ref().and_then(|parent| parent.upgrade()) else {
+        return Vec::new();
     };
 
-    fragments
-        .filter_map(move |rect| transform_au_rectangle(rect, transform))
-        .collect()
+    let style = run.inline_styles.style.borrow();
+    let collapse = style.clone_white_space_collapse();
+    let (start, end) = if let Some(Range { start, end }) = range {
+        // Replay only partial selections. WhitespaceCollapse::count counts the input.
+        let text = node.text_content();
+        // Without case conversion, collapsing can only shorten the source.
+        // Equality with the byte length proves every boundary maps directly.
+        if node_range.len() == text.len() && style.clone_text_transform().case() == TextTransformCase::None {
+            (node_range.start + start, node_range.start + end)
+        } else {
+            let to_ifc = |offset| {
+                let length = rendered_prefix(&text, offset, &style, *trim, *boundary);
+                (node_range.start + length).min(node_range.end)
+            };
+            let from = to_ifc(start);
+            (from, if start == end { from } else { to_ifc(end) })
+        }
+    } else {
+        (node_range.start, node_range.end)
+    };
+    let caret = start == end;
+    let breaks: Vec<_> = run.items.iter().filter_map(|item| match item {
+        TextRunItem::LineBreak { character_index } if (start..end).contains(character_index) => {
+            Some(*character_index)
+        },
+        _ => None,
+    }).collect();
+    let mut nearest = None;
+    let mut line_breaks = Vec::new();
+
+    // Text boxes don't own a fragment list. Their parent's fragments contain
+    // text directly (inline boxes) or in a single layer of anonymous line boxes.
+    let mut results = Vec::new();
+    parent.with_base(|base| {
+        for fragment in base.fragments().iter() {
+            let Some(container) = fragment.retrieve_box_fragment() else {
+                continue;
+            };
+            let Some(spatial) = container
+                .generated_scroll_tree_node_id()
+                .or_else(|| container.spatial_tree_node())
+            else {
+                continue;
+            };
+            let transform = tree
+                .paint_info
+                .scroll_tree
+                .cumulative_node_to_root_transform(spatial);
+            let content = container.cumulative_content_box_rect(
+                ContainingBlockCalculation::AlreadyDoneWithStackingContextTree,
+            );
+            // Shaping splits a line at font changes and soft wrap opportunities.
+            // Join touching pieces before applying the viewport transform.
+            let mut pending: Option<(usize, bool, Rect<Au, CSSPixel>)> = None;
+            let mut flush = |pending: &mut Option<(usize, bool, Rect<Au, CSSPixel>)>| {
+                if let Some((offset, _, rect)) = pending.take() &&
+                    let Some(rect) = transform_au_rectangle(rect, transform)
+                {
+                    results.push((offset, rect));
+                }
+            };
+            let mut visit = |child: &Fragment, origin: Point2D<Au, CSSPixel>, new_line: bool| {
+                if new_line {
+                    flush(&mut pending);
+                }
+                let Fragment::Text(text) = child else { return };
+                if text.base.tag != run.base_fragment_info.tag || text.is_empty_for_text_cursor {
+                    return;
+                }
+                let first = text.character_start;
+                let last = first + text.glyphs.iter().map(|s| s.character_count()).sum::<usize>();
+                if !breaks.is_empty() || collapse == WhiteSpaceCollapseValue::Collapse {
+                    let caret_at = |offset| {
+                        let rect = text_range_rect(text, offset, offset)?;
+                        transform_au_rectangle(rect.translate(origin.to_vector()), transform)
+                    };
+                    if breaks.binary_search(&last).is_ok() && let Some(rect) = caret_at(last) {
+                        line_breaks.push((last, rect));
+                    }
+                    // A selection wholly in trimmed spaces has no glyphs. Use
+                    // the closest rendered caret if no other fragment matches.
+                    let point = start.clamp(first, last);
+                    let distance = start.abs_diff(point);
+                    if collapse == WhiteSpaceCollapseValue::Collapse &&
+                        (end <= first || start >= last) &&
+                        nearest.is_none_or(|(best, _)| distance < best) &&
+                        let Some(rect) = caret_at(point)
+                    {
+                        nearest = Some((distance, rect));
+                    }
+                }
+                // Layout already included shaping and justification in a complete
+                // fragment's box. Only boundary fragments need glyph positions.
+                let rect = if !caret && start <= first && last <= end && first < last {
+                    text.base.rect()
+                } else if let Some(rect) = text_range_rect(text, start, end) {
+                    rect
+                } else {
+                    return;
+                };
+                let rect = rect.translate(origin.to_vector());
+                if !caret && let Some((offset, rtl, previous)) = &mut pending &&
+                    *rtl == text.is_rtl &&
+                    (if text.base.style().writing_mode.is_horizontal() {
+                        previous.max_x() == rect.min_x() || previous.min_x() == rect.max_x()
+                    } else {
+                        previous.max_y() == rect.min_y() || previous.min_y() == rect.max_y()
+                    })
+                {
+                    *offset = (*offset).min(text.character_start);
+                    *previous = previous.union(&rect);
+                    return;
+                }
+                flush(&mut pending);
+                pending = Some((text.character_start, text.is_rtl, rect));
+            };
+            for child in &container.children {
+                if let Fragment::Positioning(line) = child &&
+                    line.is_line_box()
+                {
+                    let origin = content.origin + line.base.rect().origin.to_vector();
+                    for (index, item) in line.children.iter().enumerate() {
+                        visit(item, origin, index == 0);
+                    }
+                } else {
+                    visit(child, content.origin, false);
+                }
+            }
+            flush(&mut pending);
+        }
+    });
+    results.extend(line_breaks);
+    if results.is_empty() && let Some((_, rect)) = nearest {
+        return vec![rect];
+    }
+    // Visual order can differ from content order. At a shared boundary return
+    // just the upstream caret, not a second one on the next line.
+    results.sort_unstable_by_key(|&(offset, _)| offset);
+    if caret {
+        results.truncate(1);
+    }
+    results.into_iter().map(|(_, rect)| rect).collect()
+}
+
+// A cluster's continuation glyphs affect its advance, not its source length.
+fn cluster_advances(
+    slice: &fonts::ShapedTextSlice,
+    adjustment: Au,
+) -> impl Iterator<Item = (usize, Au)> + '_ {
+    let mut glyphs = slice.glyphs().peekable();
+    std::iter::from_fn(move || {
+        let mut glyph = glyphs.next()?;
+        let count = glyph.character_count();
+        let mut width = Au::zero();
+        loop {
+            width += glyph.advance();
+            if glyph.char_is_word_separator() {
+                width += adjustment;
+            }
+            let Some(extra) = glyphs.next_if(|g| g.character_count() == 0) else {
+                break;
+            };
+            glyph = extra;
+        }
+        Some((count, width))
+    })
+}
+
+/// A box hit can land in trailing whitespace or over a non-pointer-target
+/// descendant. Stay inside the containing child before choosing a text line.
+pub(crate) fn nearest_caret(
+    mut children: &[Fragment],
+    mut point: Point2D<Au, CSSPixel>,
+) -> Option<(style::dom::OpaqueNode, layout_api::CaretHit)> {
+    loop {
+        let (_, child, rect) = children
+            .iter()
+            .rev()
+            .filter_map(|child| {
+                let base = child.base()?;
+                let rect = base.rect();
+                match child {
+                    Fragment::Text(text)
+                        if text.offsets.is_none()
+                            && base.tag?.pseudo_element_chain.primary.is_none()
+                            && base.style().get_inherited_box().visibility
+                                == Visibility::Visible => {},
+                    Fragment::Positioning(_) => {},
+                    Fragment::Box(b) | Fragment::Float(b)
+                        if !b.style().clone_position().is_absolutely_positioned()
+                            && (b.with_style().is_inline_box()
+                                || (b.border_rect().min_x()..b.border_rect().max_x())
+                                    .contains(&point.x)) => {},
+                    _ => return None,
+                }
+                let dx = (rect.min_x() - point.x)
+                    .max(point.x - rect.max_x())
+                    .max(Au::zero());
+                let dy = (rect.min_y() - point.y)
+                    .max(point.y - rect.max_y())
+                    .max(Au::zero());
+                Some(((dy, dx), child, rect))
+            })
+            .min_by_key(|(distance, ..)| *distance)?;
+        point -= rect.origin.to_vector();
+        children = match child {
+            Fragment::Text(text) => {
+                let offset = caret_at_point(text, point.map(Au::to_f32_px))?;
+                return Some((text.base.tag?.node, offset));
+            },
+            Fragment::Box(b) | Fragment::Float(b) => &b.children,
+            Fragment::Positioning(line) => {
+                if line.is_line_box() && line.base.style().writing_mode.is_horizontal() {
+                    // Above or below the line, prefer its logical start or end.
+                    let rtl = !line.base.style().writing_mode.is_bidi_ltr();
+                    if point.y < Au::zero() || point.y >= rect.height() {
+                        point.x = if (point.y < Au::zero()) != rtl {
+                            Au::zero()
+                        } else {
+                            rect.width()
+                        };
+                    }
+                }
+                &line.children
+            },
+            _ => return None,
+        };
+    }
+}
+
+pub(crate) fn caret_at_point(
+    text: &TextFragment,
+    point: Point2D<f32, CSSPixel>,
+) -> Option<layout_api::CaretHit> {
+    let distance = Au::from_f32_px(if text.base.style().writing_mode.is_horizontal() {
+        point.x
+    } else {
+        point.y
+    });
+    let mut advance = Au::zero();
+    let mut index = text.character_start;
+    let mut trailing = None;
+    for slice in &text.glyphs {
+        let next = index + slice.character_count();
+        let mut cursor = if text.is_rtl { next } else { index };
+        for (count, width) in cluster_advances(slice, text.justification_adjustment) {
+            let before = cursor;
+            advance += width;
+            cursor = if text.is_rtl {
+                cursor - count
+            } else {
+                cursor + count
+            };
+            let hit = layout_api::CaretHit {
+                character: before.min(cursor),
+                boundary: if distance < advance - width / 2 {
+                    before
+                } else {
+                    cursor
+                },
+            };
+            if distance < advance {
+                return Some(hit);
+            }
+            trailing = Some(hit);
+        }
+        index = next;
+    }
+    trailing
+}
+
+fn text_range_rect(text: &TextFragment, start: usize, end: usize) -> Option<Rect<Au, CSSPixel>> {
+    let mut index = text.character_start;
+    if end < index || (end == index && start != end) {
+        return None;
+    }
+    let mut advance = Au::zero();
+    let mut bounds: Option<(Au, Au)> = None;
+    for slice in &text.glyphs {
+        let next = index + slice.character_count();
+        let slice_width = || {
+            slice.total_advance() +
+                text.justification_adjustment
+                    .scale_by(slice.total_word_separators() as f32)
+        };
+        if start > next || (start == next && start != end) {
+            advance += slice_width();
+            index = next;
+            continue;
+        }
+        // Start from the cached right edge for short LTR suffixes. A cluster's
+        // continuation glyphs precede its character count when walking backward.
+        if !text.is_rtl && start < end && end <= next && start > index + (next - index) / 2 {
+            let mut right = advance + slice_width();
+            let mut left = right;
+            let mut cursor = next;
+            for glyph in slice.glyphs().rev() {
+                left -= glyph.advance();
+                if glyph.char_is_word_separator() {
+                    left -= text.justification_adjustment;
+                }
+                let count = glyph.character_count();
+                if count == 0 {
+                    continue;
+                }
+                cursor -= count;
+                if cursor < end {
+                    let (min, max) = bounds.unwrap_or((right, right));
+                    bounds = Some((min.min(left), max.max(left)));
+                }
+                if cursor <= start {
+                    break;
+                }
+                right = left;
+            }
+            break;
+        }
+        // Slices are in logical order, but glyphs within a slice are stored
+        // left-to-right. Include every glyph of a partially selected cluster.
+        let mut cursor = if text.is_rtl { next } else { index };
+        for (count, width) in cluster_advances(slice, text.justification_adjustment) {
+            let before = advance;
+            advance += width;
+            let (low, high) = if text.is_rtl {
+                cursor -= count;
+                (cursor, cursor + count)
+            } else {
+                cursor += count;
+                (cursor - count, cursor)
+            };
+            if start == end && (low..=high).contains(&start) {
+                // A ligature has no interior caret positions in ShapedText.
+                let point = if (start == high) != text.is_rtl {
+                    advance
+                } else {
+                    before
+                };
+                bounds = Some((point, point));
+                break;
+            }
+            if start < high && end > low {
+                let (left, right) = bounds.unwrap_or((before, before));
+                bounds = Some((
+                    left.min(before).min(advance),
+                    right.max(before).max(advance),
+                ));
+                // Stop after the last selected cluster. For RTL we still need
+                // the full advance if the selection continues into another slice.
+                let reached_edge = if text.is_rtl { low <= start } else { high >= end };
+                if reached_edge && end <= next {
+                    break;
+                }
+            }
+        }
+        if end <= next {
+            break;
+        }
+        index = next;
+    }
+    let (left, right) = bounds?;
+    let mut rect = text.base.rect();
+    if text.base.style().writing_mode.is_horizontal() {
+        rect.origin.x += left;
+        rect.size.width = right - left;
+    } else {
+        rect.origin.y += left;
+        rect.size.height = right - left;
+    }
+    Some(rect)
 }
 
 pub fn process_client_rect_request(node: ServoLayoutNode<'_>) -> Rect<i32, CSSPixel> {
-    node.fragments_for_pseudo(None)
-        .first()
-        .map(Fragment::client_rect)
+    first_fragment(node)
+        .as_ref()
+        .map(|fragment| fragment.client_rect(node.clips_to_inline_content_box()))
         .unwrap_or_default()
 }
 
@@ -186,9 +678,7 @@ pub fn process_node_scroll_area_request(
     };
 
     let rect = match requested_node {
-        Some(node) => node
-            .fragments_for_pseudo(None)
-            .first()
+        Some(node) => first_fragment(node)
             .map(|fragment| fragment.scrolling_area(layout_thread))
             .unwrap_or_default(),
         None => tree
@@ -196,11 +686,13 @@ pub fn process_node_scroll_area_request(
             .union(&tree.initial_containing_block),
     };
 
+    // Note that with `Rect::round()`, the resulting size would depend on
+    // the position (and change when both the origin and size are not whole
+    // integers). To avoid that, round origin and size separately.
     Rect::new(
-        rect.origin.map(Au::to_f32_px),
-        rect.size.to_vector().map(Au::to_f32_px).to_size(),
+        rect.origin.map(Au::to_f32_px).round(),
+        rect.size.to_vector().map(Au::to_f32_px).to_size().round(),
     )
-    .round()
     .to_i32()
 }
 
@@ -213,35 +705,18 @@ pub fn process_resolved_style_request(
     pseudo: &Option<PseudoElement>,
     property: &PropertyId,
 ) -> String {
-    if node
-        .as_element()
-        .is_none_or(|element| element.style_data().is_none())
-    {
-        return process_resolved_style_request_for_unstyled_node(context, node, pseudo, property);
-    }
-
-    // We call process_resolved_style_request after performing a whole-document
-    // traversal, so in the common case, the element is styled.
-    let layout_element = node.as_element().unwrap();
-    let layout_element = match pseudo {
-        Some(pseudo_element_type) => {
-            match layout_element.with_pseudo(*pseudo_element_type) {
-                Some(layout_element) => layout_element,
-                None => {
-                    // The pseudo doesn't exist, return nothing.  Chrome seems to query
-                    // the element itself in this case, Firefox uses the resolved value.
-                    // https://www.w3.org/Bugs/Public/show_bug.cgi?id=29006
-                    return String::new();
-                },
-            }
-        },
-        None => layout_element,
+    let Some(style) = computed_style(context, node, *pseudo) else {
+        return String::new();
     };
-
-    let style = &*layout_element.style(context);
+    let style = &*style;
+    if node.as_element().is_some_and(|el| el.style_data().is_none()) {
+        return resolved_style_without_box(style, property);
+    }
     let longhand_id = match *property {
         PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
             Ok(longhand_id) => longhand_id,
+            // This legacy shorthand only changes parsing, not the resolved value.
+            Err(ShorthandId::WebkitTransform) => LonghandId::Transform,
             Err(shorthand_id) => return shorthand_to_css_string(shorthand_id, style),
         },
         PropertyId::Custom(ref name) => {
@@ -267,17 +742,15 @@ pub fn process_resolved_style_request(
         // > 2. Post-multiply all <transform-function>s in <transform-list> to transform.
         let length_rect = box_fragment
             .map(|box_fragment| au_rect_to_length_rect(&box_fragment.border_rect()).to_untyped());
-        let (transform, is_3d) = transform_list.to_transform_3d_matrix(length_rect.as_ref())?;
+        let (transform, _) = transform_list.to_transform_3d_matrix(length_rect.as_ref())?;
 
         // > 3. Chose between <matrix()> or <matrix3d()> serialization:
         // >   ↪ If transform is a 2D matrix: Serialize transform to a <matrix()> function.
-        // >   ↪ Otherwise: Serialize transform to a <matrix3d()> function. Chose between
-        // >     <matrix()> or <matrix3d()> serialization:
+        // >   ↪ Otherwise: Serialize transform to a <matrix3d()> function.
         let matrix = Matrix3D::from(transform);
-        if !is_3d {
-            Ok(matrix.into_2d()?.to_css_string())
-        } else {
-            Ok(matrix.to_css_string())
+        match matrix.into_2d() {
+            Ok(planar) => Ok(planar.to_css_string()),
+            Err(()) => Ok(matrix.to_css_string()),
         }
     };
 
@@ -330,12 +803,34 @@ pub fn process_resolved_style_request(
     }
 
     let resolve_for_fragment = |fragment: &Fragment| {
-        if let Some(box_fragment) = fragment.retrieve_box_fragment() &&
-            style.get_box().position != Position::Static
-        {
+        if let Some(box_fragment) = fragment.retrieve_box_fragment() {
             let resolved_insets =
                 || box_fragment.calculate_resolved_insets_if_positioned(layout_thread.into());
             match longhand_id {
+                LonghandId::TransformOrigin | LonghandId::PerspectiveOrigin => {
+                    let size = box_fragment.border_rect().size;
+                    let (x, y, depth) = if longhand_id == LonghandId::TransformOrigin {
+                        let origin = &style.get_box().transform_origin;
+                        (&origin.horizontal, &origin.vertical, Some(origin.depth))
+                    } else {
+                        let origin = &style.get_box().perspective_origin;
+                        (&origin.horizontal, &origin.vertical, None)
+                    };
+                    let mut value = x.percentage_relative_to(size.width.into()).to_css_string();
+                    value.push(' ');
+                    value.push_str(&y.percentage_relative_to(size.height.into()).to_css_string());
+                    if let Some(z) = depth.filter(|z| z.px() != 0.0) {
+                        value.push(' ');
+                        value.push_str(&z.to_css_string());
+                    }
+                    return value;
+                },
+                LonghandId::Transform => {
+                    if let Ok(string) = serialize_transform_value(Some(&box_fragment)) {
+                        return string;
+                    }
+                },
+                _ if style.get_box().position == Position::Static => {},
                 LonghandId::Top => return resolved_insets().top.to_css_string(),
                 LonghandId::Right => {
                     return resolved_insets().right.to_css_string();
@@ -345,13 +840,6 @@ pub fn process_resolved_style_request(
                 },
                 LonghandId::Left => {
                     return resolved_insets().left.to_css_string();
-                },
-                LonghandId::Transform => {
-                    // If we can compute the string do it, but otherwise fallback to a cruder serialization
-                    // of the value.
-                    if let Ok(string) = serialize_transform_value(Some(&box_fragment)) {
-                        return string;
-                    }
                 },
                 _ => {},
             }
@@ -420,9 +908,7 @@ pub fn process_resolved_style_request(
         .to_css_string()
     };
 
-    node.fragments_for_pseudo(*pseudo)
-        .first()
-        .map(resolve_for_fragment)
+    node.query_fragments(*pseudo, |fragments| fragments.first().map(resolve_for_fragment))
         .unwrap_or_else(|| computed_style(None))
 }
 
@@ -518,15 +1004,24 @@ fn resolve_grid_template(
 }
 
 #[expect(unsafe_code)]
-pub fn process_resolved_style_request_for_unstyled_node(
+pub(crate) fn computed_style(
     context: &SharedStyleContext,
     node: ServoLayoutNode<'_>,
-    pseudo: &Option<PseudoElement>,
-    property: &PropertyId,
-) -> String {
-    // In a display: none subtree. No pseudo-element exists.
-    if pseudo.is_some() {
-        return String::new();
+    pseudo: Option<PseudoElement>,
+) -> Option<ServoArc<ComputedValues>> {
+    let element = node.as_element()?;
+    if element.style_data().is_some() {
+        let Some(pseudo) = pseudo else {
+            return Some(element.style(context));
+        };
+        if let Some(target) = element.with_pseudo(pseudo) {
+            return Some(target.style(context));
+        }
+    }
+    // Layout may discard ::before and ::after when they generate no box.
+    // Resolve their declarations only if CSSOM asks for them.
+    if pseudo.is_some_and(|p| !p.is_before_or_after()) {
+        return None;
     }
 
     let mut tlc = ThreadLocalStyleContext::new();
@@ -535,15 +1030,42 @@ pub fn process_resolved_style_request_for_unstyled_node(
         thread_local: &mut tlc,
     };
 
-    let element = node.as_element().unwrap();
+    let style_element = unsafe { element.dangerous_style_element() };
     let styles = resolve_style(
         &mut context,
-        unsafe { element.dangerous_style_element() },
+        style_element,
         RuleInclusion::All,
         pseudo.as_ref(),
         None,
     );
-    let style = styles.primary();
+    let Some(pseudo) = pseudo else {
+        return Some(styles.primary().clone());
+    };
+    // Forced resolution skips normal traversal, including the script animation overlay.
+    if let Some(animated) = style_element.animated_pseudo_style(
+        context.shared,
+        styles.primary(),
+        pseudo,
+        styles.pseudos.get(&pseudo).map(|style| &**style),
+    ) {
+        return Some(animated);
+    }
+    if let Some(style) = styles.pseudos.get(&pseudo) {
+        return Some(style.clone());
+    }
+    // With no matching rules the pseudo still inherits from its originating
+    // element, with its own initial values for non-inherited properties.
+    let stylist = &context.shared.stylist;
+    Some(stylist.compute_pseudo_element_style_with_inputs(
+        Default::default(),
+        &pseudo,
+        &context.shared.guards,
+        Some(styles.primary()),
+        Some(style_element),
+    ))
+}
+
+fn resolved_style_without_box(style: &ComputedValues, property: &PropertyId) -> String {
     let longhand_id = match *property {
         PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
             Ok(longhand_id) => longhand_id,
@@ -579,7 +1101,7 @@ fn shorthand_to_css_string(
                 longhand,
                 Some(&mut Context {
                     style,
-                    for_property: PropertyId::NonCustom(longhand.into()),
+                    for_property: PropertyId::NonCustom(id.into()),
                     current_longhand: None,
                 }),
             ),
@@ -604,15 +1126,37 @@ impl OffsetParentFragments {
             .and_then(|grandparent| grandparent.retrieve_box_fragment())
     }
 }
-/// <https://www.w3.org/TR/2016/WD-cssom-view-1-20160317/#dom-htmlelement-offsetparent>
+
+// Walk the flat tree for positioning, but only expose shadow-including ancestors.
+// At a slot, wait for the DOM parent (the host). At a shadow root, the flat
+// parent already is the host. Advance even for boxless elements.
 #[expect(unsafe_code)]
-fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFragments> {
+fn advance_dom_parent<'a>(
+    dom_parent: &mut Option<ServoLayoutNode<'a>>,
+    ancestor: ServoLayoutNode<'a>,
+) -> bool {
+    if dom_parent.is_some_and(|dom| dom == ancestor || !dom.is_element()) {
+        *dom_parent = unsafe { ancestor.dangerous_dom_parent() };
+        return true;
+    }
+    false
+}
+
+// A first-box query should not copy every line of a fragmented inline.
+fn first_fragment(node: ServoLayoutNode<'_>) -> Option<Fragment> {
+    node.query_fragments(None, |fragments| fragments.first().cloned())
+}
+
+/// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetparent>
+#[expect(unsafe_code)]
+fn offset_parent_fragments(
+    node: ServoLayoutNode<'_>,
+    fragment: &Fragment,
+) -> Option<OffsetParentFragments> {
     // 1. If any of the following holds true return null and terminate this algorithm:
     //  * The element does not have an associated CSS layout box.
     //  * The element is the root element.
     //  * The element is the HTML body element.
-    //  * The element’s computed value of the position property is fixed.
-    let fragment = node.fragments_for_pseudo(None).first().cloned()?;
     let flags = fragment.base()?.flags;
     if flags.intersects(
         FragmentFlags::IS_ROOT_ELEMENT | FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT,
@@ -620,49 +1164,47 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
         return None;
     }
 
-    if fragment
+    let mut needs_fixed_container = fragment
         .retrieve_box_fragment()
-        .is_some_and(|fragment| fragment.style().get_box().position == Position::Fixed)
-    {
-        return None;
-    }
+        .is_some_and(|fragment| fragment.style().get_box().position == Position::Fixed);
 
-    // 2.  Return the nearest ancestor element of the element for which at least one of
-    //     the following is true and terminate this algorithm if such an ancestor is found:
-    //  * The computed value of the position property is not static.
-    //  * It is the HTML body element.
-    //  * The computed value of the position property of the element is static and the
-    //    ancestor is one of the following HTML elements: td, th, or table.
-    let mut maybe_parent_node = unsafe { node.dangerous_dom_parent() };
-    while let Some(parent_node) = maybe_parent_node {
-        maybe_parent_node = unsafe { parent_node.dangerous_dom_parent() };
+    let mut current = node;
+    let mut dom_parent = unsafe { node.dangerous_dom_parent() };
+    while let Some(parent) = unsafe { current.dangerous_flat_tree_parent() } {
+        current = parent;
+        let visible = advance_dom_parent(&mut dom_parent, parent);
 
-        if let Some(parent_fragment) = parent_node.fragments_for_pseudo(None).first() {
-            let Some(parent_fragment) = parent_fragment.retrieve_box_fragment() else {
-                continue;
-            };
-
-            let grandparent_fragment =
-                maybe_parent_node.and_then(|node| node.fragments_for_pseudo(None).first().cloned());
-
-            if parent_fragment.style().get_box().position != Position::Static {
-                return Some(OffsetParentFragments {
-                    parent: parent_fragment.clone(),
-                    grandparent: grandparent_fragment,
-                });
-            }
-
-            let flags = parent_fragment.base.flags;
-            if flags.intersects(
-                FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT |
-                    FragmentFlags::IS_TABLE_TH_OR_TD_ELEMENT,
-            ) {
-                return Some(OffsetParentFragments {
-                    parent: parent_fragment.clone(),
-                    grandparent: grandparent_fragment,
-                });
-            }
+        let first = first_fragment(parent);
+        let Some(parent_fragment) = first.as_ref().and_then(|f| f.retrieve_box_fragment()) else {
+            continue;
+        };
+        let style = parent_fragment.style();
+        let flags = parent_fragment.base.flags;
+        let qualifies = if needs_fixed_container {
+            style.establishes_containing_block_for_all_descendants(flags)
+        } else {
+            style.establishes_containing_block_for_absolute_descendants(flags) ||
+                flags.intersects(
+                    FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT |
+                        FragmentFlags::IS_TABLE_TH_OR_TD_ELEMENT,
+                )
+        };
+        if !qualifies {
+            continue;
         }
+
+        if visible {
+            return Some(OffsetParentFragments {
+                parent: parent_fragment.clone(),
+                grandparent: dom_parent
+                    .filter(|node| node.is_element())
+                    .and_then(first_fragment),
+            });
+        }
+
+        // Continue from the skipped box. If it is fixed to the viewport, no
+        // ordinary positioned ancestor above the host can be the offset parent.
+        needs_fixed_container = style.get_box().position == Position::Fixed;
     }
 
     None
@@ -690,7 +1232,7 @@ pub fn process_offset_parent_query(
     // [1]: https://github.com/w3c/csswg-drafts/issues/4541
     // > 1. If the element is the HTML body element or does not have any associated CSS
     //      layout box return zero and terminate this algorithm.
-    let fragment = node.fragments_for_pseudo(None).first().cloned()?;
+    let fragment = first_fragment(node)?;
     let mut border_box =
         fragment.cumulative_box_area_rect(BoxAreaType::Border, layout_thread.into())?;
     let cumulative_sticky_offsets = fragment
@@ -708,7 +1250,7 @@ pub fn process_offset_parent_query(
     //     border edge of the first CSS layout box associated with the element, relative to
     //     the initial containing block origin, ignoring any transforms that apply to the
     //     element and its ancestors, and terminate this algorithm.
-    let Some(offset_parent_fragment) = offset_parent_fragments(node) else {
+    let Some(offset_parent_fragment) = offset_parent_fragments(node, &fragment) else {
         return Some(OffsetParentResponse {
             node_address: None,
             rect: border_box,
@@ -808,6 +1350,7 @@ fn containing_block_for_node<'a>(node: ServoLayoutNode<'a>) -> Option<ServoLayou
 
     #[expect(unsafe_code)]
     while let Some(ancestor) = unsafe { current_ancestor.dangerous_flat_tree_parent() } {
+        current_ancestor = ancestor;
         let Some((ancestor_style, ancestor_flags)) = style_and_flags_for_node(&ancestor) else {
             continue;
         };
@@ -818,7 +1361,6 @@ fn containing_block_for_node<'a>(node: ServoLayoutNode<'a>) -> Option<ServoLayou
         }
 
         current_position_value = ancestor_style.clone_position();
-        current_ancestor = ancestor;
     }
     None
 }
@@ -841,14 +1383,9 @@ pub(crate) fn process_scroll_container_query(
     let (style, flags) = style_and_flags_for_node(&node)?;
 
     // - The element is the root element.
-    // - The element is the body element.
-    //
-    // Note: We only do this for `scrollParent`, which needs to be null. But `scrollIntoView` on the
-    // `<body>` or root element should still bring it into view by scrolling the viewport.
+    // `scrollIntoView` on the root should still scroll the viewport.
     if query_flags.contains(ScrollContainerQueryFlags::ForScrollParent) &&
-        flags.intersects(
-            FragmentFlags::IS_ROOT_ELEMENT | FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT,
-        )
+        flags.contains(FragmentFlags::IS_ROOT_ELEMENT)
     {
         return None;
     }
@@ -880,13 +1417,17 @@ pub(crate) fn process_scroll_container_query(
     //
     // Notes: We don't follow the specification exactly below, but we follow the spirit.
     //
-    // TODO: Handle the situation where the ancestor is "closed-shadow-hidden" from the element.
+    // scrollIntoView must still scroll boxes that scrollParent cannot expose.
+    let for_scroll_parent = query_flags.contains(ScrollContainerQueryFlags::ForScrollParent);
+    #[expect(unsafe_code)]
+    let mut dom_parent = if for_scroll_parent { unsafe { node.dangerous_dom_parent() } } else { None };
     let mut current_position_value = style.clone_position();
     let mut current_ancestor = node;
 
     #[expect(unsafe_code)]
     while let Some(ancestor) = unsafe { current_ancestor.dangerous_flat_tree_parent() } {
         current_ancestor = ancestor;
+        let visible = !for_scroll_parent || advance_dom_parent(&mut dom_parent, ancestor);
 
         let Some((ancestor_style, ancestor_flags)) = style_and_flags_for_node(&ancestor) else {
             continue;
@@ -900,7 +1441,7 @@ pub(crate) fn process_scroll_container_query(
             continue;
         }
 
-        if ancestor_style.establishes_scroll_container(ancestor_flags) {
+        if visible && ancestor_style.establishes_scroll_container(ancestor_flags) {
             return Some(ScrollContainerResponse::Element(
                 ancestor.opaque().into(),
                 ancestor_style.effective_overflow(ancestor_flags),
@@ -917,7 +1458,10 @@ pub(crate) fn process_scroll_container_query(
 }
 
 /// <https://html.spec.whatwg.org/multipage/#get-the-text-steps>
-pub fn get_the_text_steps(node: ServoLayoutNode<'_>) -> String {
+pub fn get_the_text_steps(
+    node: ServoLayoutNode<'_>,
+    excluded: Option<&FxHashSet<OpaqueNode>>,
+) -> String {
     // Step 1: If element is not being rendered or if the user agent is a non-CSS user agent, then
     // return element's descendant text content.
     // This is taken care of in HTMLElement code
@@ -928,12 +1472,7 @@ pub fn get_the_text_steps(node: ServoLayoutNode<'_>) -> String {
 
     // Step 3: For each child node node of element:
     let mut state = Default::default();
-    for child in node.dom_children() {
-        // Step 1: Let current be the list resulting in running the rendered text collection steps with node.
-        let mut current = rendered_text_collection_steps(child, &mut state);
-        // Step 2: For each item item in current, append item to results.
-        results.append(&mut current);
-    }
+    collect_rendered_children(node, &mut state, &mut results, excluded);
 
     let mut output = String::new();
     for item in results {
@@ -1004,18 +1543,58 @@ impl Default for RenderedTextCollectionState {
     }
 }
 
+fn collect_rendered_children(
+    node: ServoLayoutNode<'_>,
+    state: &mut RenderedTextCollectionState,
+    items: &mut Vec<InnerOrOuterTextItem>,
+    excluded: Option<&FxHashSet<OpaqueNode>>,
+) {
+    // Direct text inherits the details element's style even when its content slot
+    // is closed. Only the first direct HTML summary is in the visible slot.
+    if node.as_html_element().is_some_and(|element| {
+        element.local_name() == &local_name!("details") &&
+            element.attribute(&ns!(), &local_name!("open")).is_none()
+    }) {
+        if let Some(summary) = node.dom_children().find(|child| {
+            child
+                .as_html_element()
+                .is_some_and(|element| element.local_name() == &local_name!("summary"))
+        }) {
+            rendered_text_collection_steps(summary, state, items, excluded);
+        }
+        return;
+    }
+    for child in node.dom_children() {
+        rendered_text_collection_steps(child, state, items, excluded);
+    }
+}
+
 /// <https://html.spec.whatwg.org/multipage/#rendered-text-collection-steps>
 #[expect(unsafe_code)]
 fn rendered_text_collection_steps(
     node: ServoLayoutNode<'_>,
     state: &mut RenderedTextCollectionState,
-) -> Vec<InnerOrOuterTextItem> {
-    // Step 1. Let items be the result of running the rendered text collection
-    // steps with each child node of node in tree order,
-    // and then concatenating the results to a single list.
-    let mut items = vec![];
+    items: &mut Vec<InnerOrOuterTextItem>,
+    excluded: Option<&FxHashSet<OpaqueNode>>,
+) {
+    // Step 1: Append directly in tree order instead of concatenating subtree lists.
     if !node.is_connected() || !(node.is_element() || node.is_text_node()) {
-        return items;
+        return;
+    }
+    if excluded.is_some_and(|nodes| nodes.contains(&node.opaque())) {
+        // Visible but unselectable inline content separates two whitespace runs.
+        node.with_layout_box_base(|base| {
+            if base.style.get_box().display.is_inline_flow() &&
+                base.style.get_inherited_box().visibility == Visibility::Visible
+            {
+                if state.did_truncate_trailing_white_space {
+                    items.push(InnerOrOuterTextItem::Text(String::from(" ")));
+                    state.did_truncate_trailing_white_space = false;
+                }
+                state.may_start_with_whitespace = false;
+            }
+        });
+        return;
     }
 
     match node.type_id() {
@@ -1032,7 +1611,7 @@ fn rendered_text_collection_steps(
                         LayoutNodeType::Element(LayoutElementType::HTMLTextAreaElement) |
                         LayoutNodeType::Element(LayoutElementType::HTMLMediaElement),
                     ) => {
-                        return items;
+                        return;
                     },
                     // Select/Option/OptGroup elements are handled a bit differently.
                     // Basically: a Select can only contain Options or OptGroups, while
@@ -1047,14 +1626,14 @@ fn rendered_text_collection_steps(
                                     LayoutElementType::HTMLSelectElement
                                 ))
                             ) {
-                                return items;
+                                return;
                             }
                         } else {
-                            return items;
+                            return;
                         }
                     },
                     Some(LayoutNodeType::Element(LayoutElementType::HTMLSelectElement)) => {
-                        return items;
+                        return;
                     },
                     _ => {},
                 }
@@ -1063,19 +1642,19 @@ fn rendered_text_collection_steps(
                 // content within TableCell or TableCaption elements once
                 // we're inside a Table.
                 if state.within_table && !state.within_table_content {
-                    return items;
+                    return;
                 }
 
                 let Some(parent_element) = parent_node.as_element() else {
-                    return items;
+                    return;
                 };
                 let Some(style_data) = parent_element.style_data() else {
-                    return items;
+                    return;
                 };
 
                 let element_data = style_data.element_data.borrow();
                 let Some(style) = element_data.styles.get_primary() else {
-                    return items;
+                    return;
                 };
 
                 // Step 2: If node's computed value of 'visibility' is not 'visible', then return items.
@@ -1084,7 +1663,7 @@ fn rendered_text_collection_steps(
                 // just skipped rendering all child nodes then there'd be no way to override the
                 // visibility in a child node.
                 if style.get_inherited_box().visibility != Visibility::Visible {
-                    return items;
+                    return;
                 }
 
                 // Step 3: If node is not being rendered, then return items. For the purpose of this step,
@@ -1100,15 +1679,22 @@ fn rendered_text_collection_steps(
                             LayoutNodeType::Element(LayoutElementType::HTMLOptionElement),
                         ) => {},
                         _ => {
-                            return items;
+                            return;
                         },
                     }
                 }
 
                 let text_content = node.text_content();
+                // An empty Text node cannot consume a pending collapsed separator.
+                if text_content.is_empty() {
+                    return;
+                }
 
                 let white_space_collapse = style.clone_white_space_collapse();
-                let preserve_whitespace = white_space_collapse == WhiteSpaceCollapseValue::Preserve;
+                let preserve_whitespace = matches!(
+                    white_space_collapse,
+                    WhiteSpaceCollapseValue::Preserve | WhiteSpaceCollapseValue::BreakSpaces
+                );
                 let is_inline = matches!(
                     display,
                     Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
@@ -1118,11 +1704,6 @@ fn rendered_text_collection_steps(
                 // property.
                 let trim_beginning_white_space =
                     !preserve_whitespace && (state.may_start_with_whitespace || is_inline);
-                let with_white_space_rules_applied = WhitespaceCollapse::new(
-                    text_content.chars(),
-                    white_space_collapse,
-                    trim_beginning_white_space,
-                );
 
                 // Step 4: If node is a Text node, then for each CSS text box produced by node, in
                 // content order, compute the text of the box after application of the CSS
@@ -1132,9 +1713,20 @@ fn rendered_text_collection_steps(
                 // collapsed, but they are only removed if the line is the last line of the block,
                 // or it ends with a br element. Soft hyphens should be preserved.
                 let text_transform = style.clone_text_transform().case();
-                let mut transformed_text: String =
-                    TextTransformation::new(with_white_space_rules_applied, text_transform)
-                        .collect();
+                let mut transformed_text: String = if text_transform == TextTransformCase::None &&
+                    text_content.bytes().min().is_some_and(|byte| byte > b' ')
+                {
+                    // All document whitespace is ASCII at or below space. The byte minimum
+                    // lets the compiler check a vector at a time without decoding UTF-8.
+                    text_content.into_owned()
+                } else {
+                    let collapsed = WhitespaceCollapse::new(
+                        text_content.chars(),
+                        white_space_collapse,
+                        trim_beginning_white_space,
+                    );
+                    TextTransformation::new(collapsed, text_transform).collect()
+                };
 
                 // Since iterator for capitalize not doing anything, we must handle it outside here
                 // FIXME: This assumes the element always start at a word boundary. But can fail:
@@ -1142,9 +1734,6 @@ fn rendered_text_collection_steps(
                 if TextTransformCase::Capitalize == text_transform {
                     transformed_text = capitalize_string(&transformed_text, true);
                 }
-
-                let is_preformatted_element =
-                    white_space_collapse == WhiteSpaceCollapseValue::Preserve;
 
                 let is_final_character_whitespace = transformed_text
                     .chars()
@@ -1166,9 +1755,8 @@ fn rendered_text_collection_steps(
                 };
 
                 if !transformed_text.is_empty() {
-                    // Here we decide whether to keep or truncate the final white
-                    // space character, if there is one.
-                    if is_final_character_whitespace && !is_preformatted_element {
+                    // WhitespaceCollapse emits a space for collapsible runs. A pre-line LF is text.
+                    if !preserve_whitespace && transformed_text.ends_with(' ') {
                         state.may_start_with_whitespace = false;
                         state.did_truncate_trailing_white_space = true;
                         transformed_text.pop();
@@ -1185,25 +1773,29 @@ fn rendered_text_collection_steps(
             }
         },
         Some(LayoutNodeType::Element(LayoutElementType::HTMLBRElement)) => {
-            // Step 5: If node is a br element, then append a string containing a single U+000A
-            // LF code point to items.
-            state.did_truncate_trailing_white_space = false;
-            state.may_start_with_whitespace = true;
-            items.push(InnerOrOuterTextItem::Text(String::from("\u{000A}")));
+            // Steps 2–5: Only a visible br with its own box contributes a break.
+            // A suppressed or display:contents br must not consume a pending space.
+            node.with_layout_box_base(|base| {
+                if base.style.get_inherited_box().visibility == Visibility::Visible {
+                    state.did_truncate_trailing_white_space = false;
+                    state.may_start_with_whitespace = true;
+                    items.push(InnerOrOuterTextItem::Text(String::from("\u{000A}")));
+                }
+            });
         },
         _ => {
             // First we need to gather some infos to setup the various flags
             // before rendering the child nodes
             let Some(element) = node.as_element() else {
-                return items;
+                return;
             };
             let Some(style_data) = element.style_data() else {
-                return items;
+                return;
             };
 
             let element_data = style_data.element_data.borrow();
             let Some(style) = element_data.styles.get_primary() else {
-                return items;
+                return;
             };
             let inherited_box = style.get_inherited_box();
 
@@ -1211,10 +1803,8 @@ fn rendered_text_collection_steps(
                 // If the element is not visible, then we'll immediately render all children,
                 // skipping all other processing.
                 // We can't just stop here since a child can override a parents visibility.
-                for child in node.dom_children() {
-                    items.append(&mut rendered_text_collection_steps(child, state));
-                }
-                return items;
+                collect_rendered_children(node, state, items, excluded);
+                return;
             }
 
             let style_box = style.get_box();
@@ -1266,6 +1856,9 @@ fn rendered_text_collection_steps(
                 // Step 9: If node's used value of 'display' is block-level or 'table-caption',
                 // then append 1 (a required line break count) at the beginning and end of items.
                 Display::Block => {
+                    surrounding_line_breaks = 1;
+                },
+                _ if display.is_list_item() && display.outside() == DisplayOutside::Block => {
                     surrounding_line_breaks = 1;
                 },
                 Display::TableCaption => {
@@ -1331,11 +1924,7 @@ fn rendered_text_collection_steps(
                     state.may_start_with_whitespace = false;
                 },
                 _ => {
-                    // Now we can finally iterate over all children, appending whatever
-                    // they produce to items.
-                    for child in node.dom_children() {
-                        items.append(&mut rendered_text_collection_steps(child, state));
-                    }
+                    collect_rendered_children(node, state, items, excluded);
                 },
             }
 
@@ -1364,7 +1953,6 @@ fn rendered_text_collection_steps(
             }
         },
     };
-    items
 }
 
 struct ClosestFragment {
@@ -1442,13 +2030,15 @@ pub fn find_character_offset_in_fragment_descendants(
     }
 
     let mut closest_relative_fragment = None;
-    for fragment in &node.fragments_for_pseudo(None) {
-        if let Some(point_in_fragment) =
-            stacking_context_tree.offset_in_fragment(fragment, point_in_viewport)
-        {
-            collect_relevant_children(fragment, point_in_fragment, &mut closest_relative_fragment);
+    node.query_fragments(None, |fragments| {
+        for fragment in fragments {
+            if let Some(point_in_fragment) =
+                stacking_context_tree.offset_in_fragment(fragment, point_in_viewport)
+            {
+                collect_relevant_children(fragment, point_in_fragment, &mut closest_relative_fragment);
+            }
         }
-    }
+    });
 
     closest_relative_fragment.and_then(|closest_fragment| {
         closest_fragment
@@ -1591,8 +2181,8 @@ pub(crate) fn transform_au_rectangle(
 }
 
 pub(crate) fn process_effective_overflow_query(node: ServoLayoutNode<'_>) -> Option<AxesOverflow> {
-    let fragments = node.fragments_for_pseudo(None);
-    let box_fragment = fragments.first()?.retrieve_box_fragment()?;
+    let fragment = first_fragment(node)?;
+    let box_fragment = fragment.retrieve_box_fragment()?;
 
     Some(
         box_fragment

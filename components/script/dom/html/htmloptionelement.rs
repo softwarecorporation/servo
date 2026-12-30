@@ -12,7 +12,6 @@ use js::rust::HandleObject;
 use style::str::{split_html_space_chars, str_join};
 use stylo_dom::ElementState;
 
-use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterDataMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLOptionElementBinding::HTMLOptionElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLSelectElementBinding::HTMLSelectElement_Binding::HTMLSelectElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
@@ -21,7 +20,7 @@ use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
-use crate::dom::characterdata::CharacterData;
+use crate::dom::characterdata::{CharacterData, TextBuffer};
 use crate::dom::document::Document;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, CustomElementCreationMode, Element, ElementCreator};
@@ -88,22 +87,25 @@ impl HTMLOptionElement {
     }
 
     pub(crate) fn set_selectedness(&self, selected: bool) {
-        self.selectedness.set(selected);
-        // Bump the tree version so that any live HTMLCollection (e.g. selectedOptions)
-        // rooted at an ancestor invalidates its cached length and cursor.
-        self.upcast::<Node>().rev_version();
+        if self.selectedness.replace(selected) != selected &&
+            let Some(select) = self.owner_select_element()
+        {
+            select.invalidate_selected_options();
+        }
     }
 
     pub(crate) fn set_dirtiness(&self, dirtiness: bool) {
         self.dirtiness.set(dirtiness);
     }
 
-    fn pick_if_selected_and_reset(&self, no_gc: &NoGC) {
+    fn pick_if_selected_and_reset(&self, cx: &mut JSContext, selection_changed: bool) {
         if let Some(select) = self.owner_select_element() {
             if self.Selected() {
-                select.pick_option(no_gc, self);
+                select.pick_option(cx.no_gc(), self);
             }
-            select.ask_for_reset(no_gc);
+            if select.ask_for_reset(cx.no_gc()) || selection_changed {
+                select.update_shadow_tree(cx);
+            }
         }
     }
 
@@ -113,7 +115,7 @@ impl HTMLOptionElement {
             return 0;
         };
 
-        let Some(position) = owner_select.list_of_options(no_gc).position(|n| *n == self) else {
+        let Some(position) = owner_select.option_index(self, no_gc) else {
             // An option should always be in it's owner's list of options, but it's not worth a browser panic
             warn!("HTMLOptionElement called index_in_select at a select that did not contain it");
             return 0;
@@ -123,13 +125,15 @@ impl HTMLOptionElement {
     }
 
     fn owner_select_element(&self) -> Option<DomRoot<HTMLSelectElement>> {
-        let parent = self.upcast::<Node>().GetParentNode()?;
+        self.nearest_ancestor_select()
+    }
 
-        if parent.is::<HTMLOptGroupElement>() {
-            DomRoot::downcast::<HTMLSelectElement>(parent.GetParentNode()?)
-        } else {
-            DomRoot::downcast::<HTMLSelectElement>(parent)
-        }
+    pub(crate) fn blocks_select(element: &Element) -> bool {
+        element.is_html_element() && matches!(
+            element.local_name(),
+            &local_name!("datalist") | &local_name!("hr") | &local_name!("option") |
+            &local_name!("selectedcontent")
+        )
     }
 
     fn update_select_validity(&self, cx: &mut JSContext) {
@@ -159,26 +163,34 @@ impl HTMLOptionElement {
 
     /// <https://html.spec.whatwg.org/multipage/#option-element-nearest-ancestor-select>
     pub(crate) fn nearest_ancestor_select(&self) -> Option<DomRoot<HTMLSelectElement>> {
+        Self::select_in(self.upcast::<Node>().ancestors())
+    }
+
+    pub(crate) fn previous_select(&self, parent: &Node) -> Option<DomRoot<HTMLSelectElement>> {
+        // The removed root is detached, but its descendants are still linked.
+        let ancestors = self
+            .upcast::<Node>()
+            .ancestors()
+            .chain(parent.inclusive_ancestors(ShadowIncluding::No));
+        Self::select_in(ancestors)
+            .filter(|select| select.upcast::<Node>().is_inclusive_ancestor_of(parent))
+    }
+
+    fn select_in(
+        ancestors: impl Iterator<Item = DomRoot<Node>>,
+    ) -> Option<DomRoot<HTMLSelectElement>> {
         // Step 1. Let ancestorOptgroup be null.
         // NOTE: We only care whether the value is non-null, so a boolean is enough
         let mut did_see_ancestor_optgroup = false;
 
         // Step 2. For each ancestor of option's ancestors, in reverse tree order:
-        for ancestor in self
-            .upcast::<Node>()
-            .ancestors()
-            .filter_map(DomRoot::downcast::<Element>)
-        {
-            // Step 2.1 If ancestor is a datalist, hr, or option element, then return null.
-            if matches!(
-                ancestor.local_name(),
-                &local_name!("datalist") | &local_name!("hr") | &local_name!("option")
-            ) {
+        for ancestor in ancestors.filter_map(DomRoot::downcast::<Element>) {
+            if Self::blocks_select(&ancestor) {
                 return None;
             }
 
             // Step 2.2 If ancestor is an optgroup element
-            if ancestor.local_name() == &local_name!("optgroup") {
+            if ancestor.is::<HTMLOptGroupElement>() {
                 // Step 2.1 If ancestorOptgroup is not null, then return null.
                 if did_see_ancestor_optgroup {
                     return None;
@@ -288,7 +300,7 @@ impl HTMLOptionElementMethods<crate::DomTypeHolder> for HTMLOptionElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-option-text>
     fn Text(&self) -> DOMString {
-        let mut content = DOMString::new();
+        let mut content = TextBuffer::default();
 
         let mut iterator = self.upcast::<Node>().traverse_preorder(ShadowIncluding::No);
         while let Some(node) = iterator.peek() {
@@ -302,15 +314,33 @@ impl HTMLOptionElementMethods<crate::DomTypeHolder> for HTMLOptionElement {
                 }
             }
 
-            if node.is::<Text>() {
-                let characterdata = node.downcast::<CharacterData>().unwrap();
-                content.push_str(&characterdata.Data().str());
+            if let Some(text) = node.downcast::<Text>() {
+                text.upcast::<CharacterData>().append_to(&mut content);
             }
 
             iterator.next();
         }
 
-        DOMString::from(str_join(split_html_space_chars(&content.str()), " "))
+        match content {
+            TextBuffer::Utf8(text) => DOMString::from(str_join(split_html_space_chars(&text), " ")),
+            TextBuffer::Wide(mut units) => {
+                // Collapse only ASCII whitespace. A surrogate pair can span text nodes.
+                let mut previous_space = true;
+                units.retain_mut(|unit| {
+                    let space = matches!(*unit, 9 | 10 | 12 | 13 | 32);
+                    if space {
+                        *unit = 32;
+                    }
+                    let keep = !space || !previous_space;
+                    previous_space = space;
+                    keep
+                });
+                if units.last() == Some(&32) {
+                    units.pop();
+                }
+                DOMString::from_owned_units(units)
+            },
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-option-text>
@@ -321,15 +351,7 @@ impl HTMLOptionElementMethods<crate::DomTypeHolder> for HTMLOptionElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-option-form>
     fn GetForm(&self) -> Option<DomRoot<HTMLFormElement>> {
-        let parent = self.upcast::<Node>().GetParentNode().and_then(|p| {
-            if p.is::<HTMLOptGroupElement>() {
-                p.upcast::<Node>().GetParentNode()
-            } else {
-                Some(p)
-            }
-        });
-
-        parent.and_then(|p| p.downcast::<HTMLSelectElement>().and_then(|s| s.GetForm()))
+        self.nearest_ancestor_select().and_then(|select| select.GetForm())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#attr-option-value>
@@ -375,7 +397,7 @@ impl HTMLOptionElementMethods<crate::DomTypeHolder> for HTMLOptionElement {
     fn SetSelected(&self, cx: &mut JSContext, selected: bool) {
         self.dirtiness.set(true);
         self.set_selectedness(selected);
-        self.pick_if_selected_and_reset(cx.no_gc());
+        self.pick_if_selected_and_reset(cx, true);
         self.update_select_validity(cx);
     }
 
@@ -435,15 +457,12 @@ impl VirtualMethods for HTMLOptionElement {
                 }
 
                 if selectedness_changed {
-                    self.pick_if_selected_and_reset(cx.no_gc());
-
-                    if let Some(select_element) = self.owner_select_element() {
-                        select_element.update_shadow_tree(cx);
-                    }
+                    self.pick_if_selected_and_reset(cx, true);
                 }
 
                 self.update_select_validity(cx);
             },
+            local_name!("value") if self.Selected() => self.update_select_validity(cx),
             local_name!("label") => {
                 // The label of the selected option is displayed inside the select element, so we need to repaint
                 // when it changes
@@ -463,22 +482,42 @@ impl VirtualMethods for HTMLOptionElement {
         self.upcast::<Element>()
             .check_parent_disabled_state_for_option();
 
-        self.pick_if_selected_and_reset(cx.no_gc());
+        // The whole subtree is linked before binding starts. Resetting at the first
+        // option would clear selectedness on later options before they bind.
+        let node = self.upcast::<Node>();
+        if let Some(root) = node.ancestors().take_while(|n| &**n != context.parent).last() {
+            let Some(select) = self.owner_select_element() else {
+                return;
+            };
+            if !select.upcast::<Node>().is_inclusive_ancestor_of(context.parent) {
+                return;
+            }
+            let belongs = |option: &DomRoot<Self>| option.owner_select_element().as_ref() == Some(&select);
+            if node.following_nodes(&root, ShadowIncluding::No)
+                .filter_map(DomRoot::downcast::<Self>)
+                .any(|option| belongs(&option))
+            {
+                return;
+            }
+            if !select.Multiple() && !self.Selected() &&
+                let Some(winner) = node.preceding_nodes(&root)
+                    .filter_map(DomRoot::downcast::<Self>)
+                    .find(|option| option.Selected() && belongs(option))
+            {
+                winner.pick_if_selected_and_reset(cx, true);
+                self.update_select_validity(cx);
+                return;
+            }
+        }
+        self.pick_if_selected_and_reset(cx, self.Selected());
         self.update_select_validity(cx);
     }
 
     fn unbind_from_tree(&self, cx: &mut js::context::JSContext, context: &UnbindContext) {
         self.super_type().unwrap().unbind_from_tree(cx, context);
 
-        if let Some(select) = context
-            .parent
-            .inclusive_ancestors(ShadowIncluding::No)
-            .find_map(DomRoot::downcast::<HTMLSelectElement>)
-        {
-            select
-                .validity_state(cx)
-                .perform_validation_and_update(cx, ValidationFlags::all());
-            select.ask_for_reset(cx.no_gc());
+        if let Some(select) = self.previous_select(context.parent) {
+            select.option_removed(cx, self.Selected());
         }
 
         let node = self.upcast::<Node>();
@@ -495,11 +534,16 @@ impl VirtualMethods for HTMLOptionElement {
             super_type.children_changed(cx, mutation);
         }
 
-        // Changing the descendants of a selected option can change it's displayed label
-        // if it does not have a label attribute
-        if !self
+        // Without a value attribute, the text determines placeholder status even with a label.
+        if self.Selected() && !self.upcast::<Element>().has_attribute(&local_name!("value")) {
+            self.update_select_validity(cx);
+        }
+
+        // Both a missing and an empty label fall back to the option text.
+        if self
             .upcast::<Element>()
-            .has_attribute(&local_name!("label")) &&
+            .with_attribute(&ns!(), &local_name!("label"), |attr| attr.value().is_empty())
+            .unwrap_or(true) &&
             let Some(owner_select) = self.owner_select_element() &&
             owner_select
                 .selected_option(cx.no_gc())
@@ -517,28 +561,9 @@ impl VirtualMethods for HTMLOptionElement {
 
         // The option HTML element moving steps, given movedNode and oldParent, are to run update an
         // option's nearest ancestor select given movedNode.
-        let element = self.upcast::<Element>();
-        if let Some(old_parent) = context.old_parent {
-            if let Some(select) = old_parent
-                .inclusive_ancestors(ShadowIncluding::No)
-                .find_map(DomRoot::downcast::<HTMLSelectElement>)
-            {
-                select
-                    .validity_state(cx)
-                    .perform_validation_and_update(cx, ValidationFlags::all());
-                select.ask_for_reset(cx.no_gc());
-            }
-
-            if self.upcast::<Node>().GetParentNode().is_some() {
-                element.check_parent_disabled_state_for_option();
-            } else {
-                element.check_disabled_attribute();
-            }
-        }
-
-        element.check_parent_disabled_state_for_option();
-
-        self.pick_if_selected_and_reset(cx.no_gc());
+        self.upcast::<Element>()
+            .check_parent_disabled_state_for_option();
+        self.pick_if_selected_and_reset(cx, false);
         self.update_select_validity(cx);
     }
 }

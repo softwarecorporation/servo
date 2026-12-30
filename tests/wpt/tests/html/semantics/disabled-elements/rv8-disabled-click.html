@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Native clicks use the disabled state of the target control</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-disabled">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/resources/testdriver.js"></script>
+<script src="/resources/testdriver-vendor.js"></script>
+<fieldset disabled>
+  <legend><input id="exception"></legend>
+  <input id="inherited">
+</fieldset>
+<input id="direct" disabled>
+<textarea id="multiline" disabled></textarea>
+<button id="dynamic">Disable on mouseup</button>
+<script>
+for (const id of ['inherited', 'direct', 'multiline']) {
+  promise_test(async t => {
+    const control = document.getElementById(id);
+    const owner = control.closest('fieldset') || control;
+    t.add_cleanup(() => { owner.disabled = true; });
+    const clicks = [];
+    control.onclick = e => clicks.push(e.isTrusted);
+    assert_true(control.matches(':disabled'));
+    await test_driver.click(control);
+    assert_array_equals(clicks, [], 'disabled');
+    owner.disabled = false;
+    await test_driver.click(control);
+    assert_array_equals(clicks, [true], 'enabled');
+  }, `Native click on ${id} is suppressed only while disabled`);
+}
+
+promise_test(async () => {
+  const control = document.getElementById('exception');
+  const clicks = [];
+  control.onclick = e => clicks.push(e.isTrusted);
+  await test_driver.click(control);
+  assert_array_equals(clicks, [true]);
+}, 'First legend controls still receive native clicks inside a disabled fieldset');
+
+promise_test(async () => {
+  const button = document.getElementById('dynamic');
+  button.onmouseup = () => button.disabled = true;
+  const clicks = [];
+  button.onclick = e => clicks.push(e.isTrusted);
+  await test_driver.click(button);
+  assert_true(button.disabled);
+  assert_array_equals(clicks, []);
+}, 'A mouseup handler can disable a button before click dispatch');
+</script>

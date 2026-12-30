@@ -712,13 +712,15 @@ impl Framebuffer {
 
         // flip image vertically (texture is upside down)
         let source_rectangle = source_rectangle.to_usize();
-        let orig_pixels = pixels.clone();
         let stride = source_rectangle.width() * 4;
-        for y in 0..source_rectangle.height() {
-            let dst_start = y * stride;
-            let src_start = (source_rectangle.height() - y - 1) * stride;
-            let src_slice = &orig_pixels[src_start..src_start + stride];
-            pixels[dst_start..dst_start + stride].clone_from_slice(&src_slice[..stride]);
+        if stride != 0 {
+            let (top, bottom) = pixels.split_at_mut(source_rectangle.height() / 2 * stride);
+            for (a, b) in top
+                .chunks_exact_mut(stride)
+                .zip(bottom.rchunks_exact_mut(stride))
+            {
+                a.swap_with_slice(b);
+            }
         }
 
         RgbaImage::from_raw(

@@ -16,6 +16,7 @@ use embedder_traits::resources::{self, Resource};
 use encoding_rs::{Encoding, UTF_8};
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::{EndTag, StartTag};
 use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::{Attribute, ExpandedName, LocalName, QualName, local_name, ns};
 use hyper_serde::Serde;
@@ -32,6 +33,7 @@ use profile_traits::time::{
     ProfilerCategory, ProfilerChan, TimerMetadata, TimerMetadataFrameType, TimerMetadataReflowType,
 };
 use profile_traits::time_profile;
+use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::script_runtime::temp_cx;
@@ -65,7 +67,7 @@ use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::characterdata::CharacterData;
 use crate::dom::comment::Comment;
 use crate::dom::csp::{Violation, parse_csp_list_from_metadata};
-use crate::dom::customelementregistry::CustomElementReactionStack;
+use crate::dom::customelementregistry::{CustomElementReactionStack, CustomElementRegistry, upgrade_element};
 use crate::dom::document::{Document, DocumentSource, HasBrowsingContext, IsHTMLDocument};
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::documenttype::DocumentType;
@@ -76,8 +78,8 @@ use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult};
 use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
 use crate::dom::iterators::ShadowIncluding;
-use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::vtable_for;
+use crate::dom::node::{Node, NodeFlags, NodeTraits};
 use crate::dom::performance::performanceentry::PerformanceEntry;
 use crate::dom::performance::performancenavigationtiming::PerformanceNavigationTiming;
 use crate::dom::processinginstruction::ProcessingInstruction;
@@ -88,6 +90,7 @@ use crate::dom::reporting::reportingendpoint::ReportingEndpoint;
 use crate::dom::security::csp::CspReporting;
 use crate::dom::security::xframeoptions::check_a_navigation_response_adherence_to_x_frame_options;
 use crate::dom::shadowroot::IsUserAgentWidget;
+use crate::dom::svg::svgscriptelement::SVGScriptElement;
 use crate::dom::text::Text;
 use crate::dom::types::{HTMLElement, HTMLMediaElement, HTMLOptionElement};
 use crate::navigation::determine_the_origin;
@@ -164,9 +167,31 @@ pub(crate) struct ServoParser {
     content_for_devtools: Option<DomRefCell<String>>,
 }
 
+#[derive(MallocSizeOf)]
 pub(crate) struct ElementAttribute {
     name: QualName,
     value: DOMString,
+}
+
+#[derive(Default, JSTraceable, MallocSizeOf)]
+struct ParserRegistry {
+    resolve_parent: Cell<bool>,
+    pending_element: MutNullableDom<Element>,
+    #[no_trace]
+    pending_attributes: DomRefCell<Vec<ElementAttribute>>,
+    pending_duplicates: Cell<bool>,
+    // html5ever keeps its original handle on the open element stack. An
+    // autonomous constructor can return a different node (including on error).
+    constructed: DomRefCell<FxHashMap<Dom<Node>, Dom<Node>>>,
+}
+
+impl ParserRegistry {
+    fn constructed_node(&self, handle: &Node) -> Option<DomRoot<Node>> {
+        if !self.resolve_parent.get() {
+            return None;
+        }
+        self.constructed.borrow().get(&Dom::from_ref(handle)).map(|n| DomRoot::from_ref(&**n))
+    }
 }
 
 #[derive(Clone, Copy, JSTraceable, MallocSizeOf, PartialEq)]
@@ -232,12 +257,12 @@ impl ServoParser {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#parsing-html-fragments>
-    pub(crate) fn parse_html_fragment<'el>(
+    pub(crate) fn parse_html_fragment(
         cx: &mut JSContext,
-        context: &'el Element,
+        context: &Element,
         input: DOMString,
         allow_declarative_shadow_roots: bool,
-    ) -> impl Iterator<Item = DomRoot<Node>> + use<'el> {
+    ) -> DomRoot<Element> {
         let context_node = context.upcast::<Node>();
         let context_document = context_node.owner_doc();
         let window = context_document.window();
@@ -259,7 +284,7 @@ impl ServoParser {
             None,
             None,
             DocumentActivity::Inactive,
-            DocumentSource::FromParser,
+            DocumentSource::FromFragmentParser,
             loader,
             None,
             None,
@@ -311,10 +336,7 @@ impl ServoParser {
         parser.parse_complete_string_chunk(cx, String::from(input));
 
         // Step 14.
-        let root_element = document.GetDocumentElement().expect("no document element");
-        FragmentParsingResult {
-            inner: root_element.upcast::<Node>().children(),
-        }
+        document.GetDocumentElement().expect("no document element")
     }
 
     pub(crate) fn parse_html_script_input(document: &Document, url: ServoUrl) {
@@ -387,7 +409,7 @@ impl ServoParser {
     pub(crate) fn resume_with_pending_parsing_blocking_script(
         &self,
         cx: &mut JSContext,
-        script: &HTMLScriptElement,
+        script: &Element,
         result: ScriptResult,
     ) {
         assert!(self.suspended.get());
@@ -402,7 +424,7 @@ impl ServoParser {
         assert_eq!(script_nesting_level, 0);
 
         self.script_nesting_level.set(script_nesting_level + 1);
-        script.execute(cx, result);
+        script.execute_script(cx, result);
         self.script_nesting_level.set(script_nesting_level);
 
         if !self.suspended.get() && !self.aborted.get() {
@@ -699,7 +721,7 @@ impl ServoParser {
 
     fn tokenize<F>(&self, cx: &mut JSContext, feed: F)
     where
-        F: Fn(&mut JSContext, &Tokenizer) -> TokenizerResult<DomRoot<HTMLScriptElement>>,
+        F: Fn(&mut JSContext, &Tokenizer) -> TokenizerResult<DomRoot<Element>>,
     {
         loop {
             assert!(!self.suspended.get());
@@ -725,10 +747,14 @@ impl ServoParser {
             let script_nesting_level = self.script_nesting_level.get();
 
             self.script_nesting_level.set(script_nesting_level + 1);
-            script.set_initial_script_text();
-            let introduction_type_override =
-                (script_nesting_level > 0).then_some(IntroductionType::INJECTED_SCRIPT);
-            script.prepare(cx, introduction_type_override);
+            if let Some(html) = script.downcast::<HTMLScriptElement>() {
+                html.set_initial_script_text();
+                let introduction_type_override =
+                    (script_nesting_level > 0).then_some(IntroductionType::INJECTED_SCRIPT);
+                html.prepare(cx, introduction_type_override);
+            } else if let Some(svg) = script.downcast::<SVGScriptElement>() {
+                svg.prepare(cx, &self.document);
+            }
             self.script_nesting_level.set(script_nesting_level);
 
             if self.document.has_pending_parsing_blocking_script() {
@@ -772,7 +798,7 @@ impl ServoParser {
         // Step 4. Pop all the nodes off the stack of open elements.
         self.document.set_current_parser(None);
         // Step 5. While the list of scripts that will execute when the document has finished parsing is not empty:
-        self.document.start_the_end_loading_phase();
+        self.document.start_the_end_loading_phase(cx);
         let url = self.tokenizer.url().clone();
         self.document.finish_load(LoadType::PageSource(url), cx);
 
@@ -790,34 +816,6 @@ impl ServoParser {
                 content_for_devtools,
             ));
         }
-    }
-}
-
-struct FragmentParsingResult<I>
-where
-    I: Iterator<Item = DomRoot<Node>>,
-{
-    inner: I,
-}
-
-impl<I> Iterator for FragmentParsingResult<I>
-where
-    I: Iterator<Item = DomRoot<Node>>,
-{
-    type Item = DomRoot<Node>;
-
-    #[expect(unsafe_code)]
-    fn next(&mut self) -> Option<DomRoot<Node>> {
-        let mut cx = unsafe { script_bindings::script_runtime::temp_cx() };
-        let cx = &mut cx;
-
-        let next = self.inner.next()?;
-        next.remove_self(cx);
-        Some(next)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
     }
 }
 
@@ -842,7 +840,7 @@ impl Tokenizer {
         input: &BufferQueue,
         profiler_chan: ProfilerChan,
         profiler_metadata: TimerMetadata,
-    ) -> TokenizerResult<DomRoot<HTMLScriptElement>> {
+    ) -> TokenizerResult<DomRoot<Element>> {
         match *self {
             Tokenizer::Html(ref tokenizer) => time_profile!(
                 ProfilerCategory::ScriptParseHTML,
@@ -1079,6 +1077,10 @@ impl ParserContext {
             MediaType::Html => self.load_html_document(parser),
             // Return the result of loading an XML document given navigationParams and type.
             MediaType::Xml => self.load_xml_document(parser),
+            // SVG is an image for subresource fetches, but navigation uses the XML tokenizer.
+            MediaType::Image if mime_type.suffix() == Some(mime::XML) => {
+                self.load_xml_document(parser)
+            },
             // Return the result of loading a text document given navigationParams and type.
             MediaType::JavaScript | MediaType::Text | MediaType::Css => {
                 self.load_text_document(cx, parser)
@@ -1146,6 +1148,8 @@ impl ParserContext {
         parser.push_string_input_chunk(page);
         parser.parse_sync(cx);
         parser.tokenizer.set_plaintext_state();
+        // Step 3. Set document's mode to "no-quirks".
+        parser.document.set_quirks_mode(ServoQuirksMode::NoQuirks);
         // The first task that the networking task source places on the task queue while fetching
         // runs must process link headers given document, navigationParams's response, and "media",
         // after the task has been processed by the HTML parser.
@@ -1170,6 +1174,8 @@ impl ParserContext {
         let page = "<html><body></body></html>".into();
         parser.push_string_input_chunk(page);
         parser.parse_sync(cx);
+        // Step 2. Set document's mode to "no-quirks".
+        parser.document.set_quirks_mode(ServoQuirksMode::NoQuirks);
 
         let doc = &parser.document;
         // Step 5. Set the appropriate attribute of the element host element, as described below,
@@ -1641,9 +1647,63 @@ fn insert(
     child: NodeOrText<Dom<Node>>,
     parsing_algorithm: ParsingAlgorithm,
     custom_element_reaction_stack: &CustomElementReactionStack,
+    registry_state: &ParserRegistry,
 ) {
+    let constructed_parent = registry_state.constructed_node(parent);
+    let parent = constructed_parent.as_deref().unwrap_or(parent);
     match child {
-        NodeOrText::AppendNode(node) => {
+        NodeOrText::AppendNode(mut node) => {
+            // Only now does the tree builder supply the actual insertion parent,
+            // including template contents, declarative roots and foster parents.
+            if registry_state.resolve_parent.get() &&
+                let Some(element) = node.downcast::<Element>() &&
+                !node.get_flag(NodeFlags::KEEP_CUSTOM_ELEMENT_REGISTRY_NULL) &&
+                !node.has_parent()
+            {
+                let registry = CustomElementRegistry::lookup_a_custom_element_registry(parent);
+                element.set_custom_element_registry(registry.as_deref());
+                if registry_state.pending_element.get().as_deref() == Some(element) {
+                    registry_state.pending_element.set(None);
+                    let attrs = std::mem::take(&mut *registry_state.pending_attributes.borrow_mut());
+                    let definition = registry.as_ref().and_then(|registry| {
+                        registry.lookup_definition(element.local_name(), element.get_is().as_ref())
+                    });
+                    let document = element.owner_document();
+                    let construct = definition.is_some();
+                    let mut target = DomRoot::from_ref(element);
+                    if let Some(definition) = definition {
+                        document.increment_throw_on_dynamic_markup_insertion_counter();
+                        if is_execution_stack_empty() {
+                            document.window().perform_a_microtask_checkpoint(cx);
+                        }
+                        custom_element_reaction_stack.push_new_element_queue();
+                        if definition.is_autonomous() {
+                            let name = QualName::new(element.prefix().clone(), ns!(html), element.local_name().clone());
+                            target = Element::create_with_registry(
+                                cx, name, None, &document, ElementCreator::ScriptCreated,
+                                CustomElementCreationMode::Synchronous, None, registry.as_deref(),
+                            );
+                            registry_state.constructed.borrow_mut().insert(node.clone(), Dom::from_ref(target.upcast()));
+                            node = Dom::from_ref(target.upcast());
+                        } else {
+                            upgrade_element(cx, definition, element);
+                        }
+                    }
+                    target.attrs().reserve_for_parser(attrs.len());
+                    for attr in attrs {
+                        target.set_attribute_from_parser(cx, attr.name, attr.value);
+                    }
+                    if registry_state.pending_duplicates.get() {
+                        target.set_had_duplicate_attributes();
+                    }
+                    if construct {
+                        custom_element_reaction_stack.pop_current_element_queue(cx);
+                        document.decrement_throw_on_dynamic_markup_insertion_counter();
+                    }
+                    reset_parser_element(cx, &target);
+                }
+            }
+
             // This encompasses two parts of the specification:
             //  - https://html.spec.whatwg.org/multipage/#insert-a-foreign-element
             //  - https://html.spec.whatwg.org/multipage/#insert-a-comment
@@ -1685,7 +1745,14 @@ pub(crate) struct Sink {
     document: Dom<Document>,
     current_line: Cell<u64>,
     script: MutNullableDom<HTMLScriptElement>,
+    svg_script_probe: html::SvgScriptProbe<Dom<Node>>,
+    // XML already calls TreeSink::pop for foreign elements.
+    pending_svg_styles: Option<DomRefCell<Vec<Dom<Node>>>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "Transient xml5ever attributes"]
+    xml_declarations: RefCell<Vec<Attribute>>,
     parsing_algorithm: ParsingAlgorithm,
+    registry_state: ParserRegistry,
     #[conditional_malloc_size_of]
     custom_element_reaction_stack: Rc<CustomElementReactionStack>,
 }
@@ -1740,10 +1807,12 @@ impl TreeSink for Sink {
         let elem = target
             .downcast::<Element>()
             .expect("tried to get name of non-Element in HTML parsing");
-        ExpandedName {
+        let name = ExpandedName {
             ns: elem.namespace(),
             local: elem.local_name(),
-        }
+        };
+        self.svg_script_probe.observe(EndTag, name, target);
+        name
     }
 
     #[expect(unsafe_code)]
@@ -1756,10 +1825,14 @@ impl TreeSink for Sink {
         // TODO: https://github.com/servo/servo/issues/42839
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;
-        let attrs = attrs
-            .into_iter()
-            .map(|attr| ElementAttribute::new(attr.name, DOMString::from(String::from(attr.value))))
-            .collect();
+        let convert = |attr: Attribute| {
+            ElementAttribute::new(attr.name, DOMString::from(String::from(attr.value)))
+        };
+        let attrs = if self.xml_declarations.borrow().is_empty() {
+            attrs.into_iter().map(convert).collect()
+        } else {
+            self.xml_declarations.borrow_mut().drain(..).chain(attrs).map(convert).collect()
+        };
         let parsing_algorithm = if flags.template {
             ParsingAlgorithm::Fragment
         } else {
@@ -1774,8 +1847,24 @@ impl TreeSink for Sink {
             parsing_algorithm,
             &self.custom_element_reaction_stack,
             flags.had_duplicate_attributes,
+            &self.registry_state,
         );
-        Dom::from_ref(element.upcast())
+        if element.local_name() == &local_name!("style")
+            && element.namespace() == &ns!(svg)
+            && let Some(pending) = &self.pending_svg_styles
+        {
+            pending.borrow_mut().push(Dom::from_ref(element.upcast()));
+        }
+        let node = Dom::from_ref(element.upcast());
+        self.svg_script_probe.observe(
+            StartTag,
+            ExpandedName {
+                ns: element.namespace(),
+                local: element.local_name(),
+            },
+            &node,
+        );
+        node
     }
 
     #[expect(unsafe_code)]
@@ -1859,6 +1948,7 @@ impl TreeSink for Sink {
             new_node,
             self.parsing_algorithm,
             &self.custom_element_reaction_stack,
+            &self.registry_state,
         );
     }
 
@@ -1882,13 +1972,16 @@ impl TreeSink for Sink {
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;
 
+        // Unlike html5ever, xml5ever supplies the template itself as parent.
+        let contents = parent.downcast::<HTMLTemplateElement>().map(|t| t.Content(cx));
         insert(
             cx,
-            parent,
+            contents.as_deref().map(|fragment| fragment.upcast::<Node>()).unwrap_or(parent),
             None,
             child,
             self.parsing_algorithm,
             &self.custom_element_reaction_stack,
+            &self.registry_state,
         );
     }
 
@@ -1944,7 +2037,6 @@ impl TreeSink for Sink {
                 cx,
                 attr.name,
                 DOMString::from(String::from(attr.value)),
-                None,
             );
         }
     }
@@ -2021,7 +2113,8 @@ impl TreeSink for Sink {
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;
 
-        attach_declarative_shadow_inner(cx, host, template, attributes)
+        let constructed = self.registry_state.constructed_node(host);
+        attach_declarative_shadow_inner(cx, constructed.as_deref().unwrap_or(host), template, attributes)
     }
 
     #[expect(unsafe_code)]
@@ -2055,6 +2148,7 @@ fn create_element_for_token(
     parsing_algorithm: ParsingAlgorithm,
     custom_element_reaction_stack: &CustomElementReactionStack,
     had_duplicate_attributes: bool,
+    registry_state: &ParserRegistry,
 ) -> DomRoot<Element> {
     // Step 1. If the active speculative HTML parser is not null, then return the result
     // of creating a speculative mock element given namespace, token's tag name, and
@@ -2073,22 +2167,40 @@ fn create_element_for_token(
 
     // Step 5. Let is be the value of the "is" attribute in token, if such an attribute
     // exists; otherwise null.
-    let is = attrs
-        .iter()
-        .find(|attr| attr.name.local.eq_str_ignore_ascii_case("is"))
-        .map(|attr| LocalName::from(&attr.value));
+    let mut is = None;
+    let mut keep_null = false;
+    for attr in &attrs {
+        if attr.name.ns != ns!() {
+            continue;
+        }
+        if &*attr.name.local == "customelementregistry" {
+            keep_null = true;
+        } else if attr.name.local.eq_str_ignore_ascii_case("is") && is.is_none() {
+            is = Some(LocalName::from(&attr.value));
+        }
+    }
 
     // Step 6. Let registry be the result of looking up a custom element registry given intendedParent.
-    // TODO: Implement registries other than `Document`.
+    // html5ever creates elements before computing the insertion point, and not
+    // all stack removals call pop(). After the first possible registry change,
+    // defer defined elements to insertion rather than run a wrong constructor.
+    if keep_null || (name.ns == ns!(html) && name.local == local_name!("template")) {
+        registry_state.resolve_parent.set(true);
+    }
 
     // Step 7. Let definition be the result of looking up a custom element definition
     // given registry, namespace, localName, and is.
-    let definition = document.lookup_custom_element_definition(&name.ns, &name.local, is.as_ref());
+    let has_definition = !keep_null &&
+        document
+            .lookup_custom_element_definition(&name.ns, &name.local, is.as_ref())
+            .is_some();
+    let defer = registry_state.resolve_parent.get() && has_definition &&
+        parsing_algorithm != ParsingAlgorithm::Fragment;
 
     // Step 8. Let willExecuteScript be true if definition is non-null and the parser was
     // not created as part of the HTML fragment parsing algorithm; otherwise false.
     let will_execute_script =
-        definition.is_some() && parsing_algorithm != ParsingAlgorithm::Fragment;
+        has_definition && !defer && parsing_algorithm != ParsingAlgorithm::Fragment;
 
     // Step 9. If willExecuteScript is true:
     if will_execute_script {
@@ -2111,16 +2223,40 @@ fn create_element_for_token(
     } else {
         CustomElementCreationMode::Asynchronous
     };
-    let element = Element::create(cx, name, is, document, creator, creation_mode, None);
+    let element = if keep_null || defer {
+        Element::create_with_registry(cx, name, is, document, creator, creation_mode, None, None)
+    } else {
+        Element::create(cx, name, is, document, creator, creation_mode, None)
+    };
+    if keep_null {
+        element
+            .upcast::<Node>()
+            .set_flag(NodeFlags::KEEP_CUSTOM_ELEMENT_REGISTRY_NULL, true);
+    }
 
-    // Step 11. Append each attribute in the given token to element.
-    for attr in attrs {
-        element.set_attribute_from_parser(cx, attr.name, attr.value, None);
+    // The tree builder provides the insertion parent in its next append operation.
+    // A constructor must see neither the parser attributes nor a connected element.
+    if defer {
+        registry_state.pending_element.set(Some(&element));
+        registry_state.pending_duplicates.set(had_duplicate_attributes);
+        *registry_state.pending_attributes.borrow_mut() = attrs;
+    } else {
+        element.attrs().reserve_for_parser(attrs.len());
+        // html5ever already dropped duplicate HTML attributes. Keep checking
+        // foreign names, XML and elements that could run a constructor.
+        let unique = attrs.len() > 1 && !has_definition && element.html_element_in_html_document();
+        for (index, attr) in attrs.into_iter().enumerate() {
+            if unique && element.attrs().borrow().len() == index {
+                element.append_attribute_from_parser(cx, attr.name, attr.value);
+            } else {
+                element.set_attribute_from_parser(cx, attr.name, attr.value);
+            }
+        }
     }
 
     // Record if the tokenizer saw duplicate attributes on this element,
     // used for CSP nonce validation (step 3 of "is element nonceable").
-    if had_duplicate_attributes {
+    if !defer && had_duplicate_attributes {
         element.set_had_duplicate_attributes();
     }
 
@@ -2144,11 +2280,8 @@ fn create_element_for_token(
     // Step 14. If element is a resettable element and not a form-associated custom
     // element, then invoke its reset algorithm. (This initializes the element's value and
     // checkedness based on the element's attributes.)
-    if let Some(html_element) = element.downcast::<HTMLElement>() &&
-        element.is_resettable() &&
-        !html_element.is_form_associated_custom_element()
-    {
-        element.reset(cx);
+    if !defer {
+        reset_parser_element(cx, &element);
     }
 
     // Step 15. If element is a form-associated element and not a form-associated custom
@@ -2161,6 +2294,15 @@ fn create_element_for_token(
 
     // Step 16. Return element.
     element
+}
+
+fn reset_parser_element(cx: &mut JSContext, element: &Element) {
+    if let Some(html_element) = element.downcast::<HTMLElement>() &&
+        element.is_resettable() &&
+        !html_element.is_form_associated_custom_element()
+    {
+        element.reset(cx);
+    }
 }
 
 fn attach_declarative_shadow_inner(
@@ -2191,6 +2333,7 @@ fn attach_declarative_shadow_inner(
     let mut clonable = false;
     let mut delegatesfocus = false;
     let mut serializable = false;
+    let mut keep_null = false;
 
     attributes
         .iter()
@@ -2218,12 +2361,20 @@ fn attach_declarative_shadow_inner(
                     slot_assignment_mode = SlotAssignmentMode::Manual;
                 }
             },
+            ref name if attr.name.ns == ns!() && &**name == "shadowrootcustomelementregistry" => {
+                keep_null = true;
+            },
             _ => {},
         });
 
     // Step 8.1. Attach a shadow root with declarative shadow host element,
     // mode, clonable, serializable, delegatesFocus, and "named".
-    match host_element.attach_shadow(
+    let registry = if keep_null {
+        None
+    } else {
+        host.owner_doc().custom_element_registry()
+    };
+    match host_element.attach_shadow_with_registry(
         cx,
         IsUserAgentWidget::No,
         shadow_root_mode,
@@ -2231,8 +2382,14 @@ fn attach_declarative_shadow_inner(
         serializable,
         delegatesfocus,
         slot_assignment_mode,
+        registry.as_deref(),
     ) {
         Ok(shadow_root) => {
+            if keep_null {
+                shadow_root
+                    .upcast::<Node>()
+                    .set_flag(NodeFlags::KEEP_CUSTOM_ELEMENT_REGISTRY_NULL, true);
+            }
             // Step 8.3. Set shadow's declarative to true.
             shadow_root.set_declarative(true);
 

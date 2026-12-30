@@ -8,11 +8,12 @@ use js::JSCLASS_IS_GLOBAL;
 use js::context::JSContext;
 use js::gc::{HandleObject, MutableHandleObject};
 use js::glue::SetProxyReservedSlot;
-use js::jsapi::{JS_SetReservedSlot, JSAutoRealm, JSClass, JSObject};
+use js::jsapi::{JS_SetReservedSlot, JSClass, JSObject};
 use js::jsval::{PrivateValue, UndefinedValue};
+use js::realm::AutoRealm;
 use js::rust::wrappers2::{
     JS_CopyOwnPropertiesAndPrivateFields, JS_InitializePropertiesFromCompatibleNativeObject,
-    JS_NewObjectWithGivenProto, JS_WrapObject, NewProxyObject,
+    JS_WrapObject, NewProxyObject,
 };
 use js::rust::{Handle, get_context_realm, get_object_class, get_object_realm};
 
@@ -29,6 +30,7 @@ type ProtoObjectFn = fn(&mut js::context::JSContext, HandleObject, MutableHandle
 
 /// TODO: unforgeable is missing
 pub(crate) struct WrapConfig {
+    pub(crate) exception_message: Option<String>,
     pub(crate) is_maybe_cross_origin_object: bool,
     pub(crate) is_proxy: bool,
     pub(crate) weak_referenceable: bool,
@@ -55,7 +57,8 @@ pub(crate) unsafe fn wrap<T: MutDomObject, D: DomTypes>(
         let scope = scope.reflector().get_jsobject();
         assert!(!scope.get().is_null());
         assert!(((*get_object_class(scope.get())).flags & JSCLASS_IS_GLOBAL) != 0);
-        let _ac = JSAutoRealm::new(cx.raw_cx(), scope.get());
+        let _realm = (scope.get() != js::v8_glue::current_global_object())
+            .then(|| AutoRealm::new(&mut *cx, scope));
 
         rooted!(&in(cx) let mut canonical_proto = ptr::null_mut::<JSObject>());
         (config.proto_object_fn)(cx, scope, canonical_proto.handle_mut());
@@ -92,6 +95,9 @@ pub(crate) unsafe fn wrap<T: MutDomObject, D: DomTypes>(
                 0,
                 &PrivateValue(raw.as_ptr() as *const libc::c_void),
             );
+            if config.weak_referenceable {
+                JS_SetReservedSlot(obj.get(), DOM_WEAK_SLOT, &PrivateValue(ptr::null()));
+            }
         } else {
             rooted!(&in(cx) let mut proto = ptr::null_mut::<JSObject>());
             if let Some(given) = given_proto {
@@ -102,23 +108,38 @@ pub(crate) unsafe fn wrap<T: MutDomObject, D: DomTypes>(
             } else {
                 proto.set(*canonical_proto);
             }
-            obj.set(JS_NewObjectWithGivenProto(
-                cx,
-                config.class.unwrap(),
-                proto.handle(),
-            ));
+            let class = config.class.unwrap();
+            // Publish both slots with the new record before exposing its handle.
+            let mut slots = [UndefinedValue(); 2];
+            slots[DOM_OBJECT_SLOT as usize] = PrivateValue(raw.as_ptr().cast());
+            if config.weak_referenceable {
+                slots[DOM_WEAK_SLOT as usize] = PrivateValue(ptr::null());
+            }
+            obj.set(if given_proto.is_none() &&
+                config.exception_message.is_none() &&
+                matches!(
+                    config.prototype_id,
+                    PrototypeList::ID::Text | PrototypeList::ID::Attr | PrototypeList::ID::Comment
+                )
+            {
+                js::v8_glue::new_native_node(class, proto.get(), slots)
+            } else if given_proto.is_none() &&
+                config.exception_message.is_none() &&
+                !config.is_global &&
+                !config.is_maybe_cross_origin_object &&
+                !config.has_legacy_unforgeable_members
+            {
+                js::v8_glue::new_canonical_wrapper(class, proto.get(), slots)
+            } else {
+                js::v8_glue::new_dom_wrapper(
+                    class,
+                    proto.get(),
+                    config.exception_message.as_deref(),
+                    slots,
+                )
+            });
             assert!(!obj.is_null());
-            JS_SetReservedSlot(
-                obj.get(),
-                DOM_OBJECT_SLOT,
-                &PrivateValue(raw.as_ptr() as *const libc::c_void),
-            );
         };
-
-        if config.weak_referenceable {
-            let val = PrivateValue(ptr::null());
-            JS_SetReservedSlot(obj.get(), DOM_WEAK_SLOT, &val);
-        }
 
         let root = raw.reflect_with(obj.get());
         root.reflector().set_proto_id(config.prototype_id as u16);

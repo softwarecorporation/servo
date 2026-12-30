@@ -102,7 +102,13 @@ impl XPathEvaluatorMethods<crate::DomTypeHolder> for XPathEvaluator {
             resolver,
             self.window.Document().is_html_document(),
         )?;
-        let expression = XPathExpression::new(cx, &self.window, None, parsed_expression);
-        expression.evaluate_internal(cx, context_node, result_type, result)
+        XPathExpression::evaluate_internal(
+            cx,
+            &self.window,
+            &parsed_expression,
+            context_node,
+            result_type,
+            result,
+        )
     }
 }

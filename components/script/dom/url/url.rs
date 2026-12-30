@@ -7,14 +7,10 @@ use std::default::Default;
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::rust::HandleObject;
-use net_traits::CoreResourceMsg;
 use net_traits::blob_url_store::parse_blob_url;
-use net_traits::filemanager_thread::FileManagerThreadMsg;
-use profile_traits::generic_channel;
 use script_bindings::cell::DomRefCell;
 use script_bindings::cformat;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx};
-use servo_base::generic_channel::GenericSend;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use url::Url;
 use uuid::Uuid;
@@ -74,16 +70,9 @@ impl URL {
         self.url.borrow().origin()
     }
 
-    pub(crate) fn set_query_pairs(&self, pairs: &[(String, String)]) {
-        let mut url = self.url.borrow_mut();
-
-        if pairs.is_empty() {
-            url.as_mut_url().set_query(None);
-        } else {
-            url.as_mut_url()
-                .query_pairs_mut()
-                .clear()
-                .extend_pairs(pairs);
+    fn sync_query(&self) {
+        if let Some(params) = self.search_params.get() && params.query_dirty() {
+            params.write_query(self.url.borrow_mut().as_mut_url());
         }
     }
 
@@ -122,19 +111,7 @@ impl URLMethods<crate::DomTypeHolder> for URL {
         base: Option<USVString>,
     ) -> Fallible<DomRoot<URL>> {
         // Step 1. Parse url with base.
-        let parsed_base = match base {
-            None => None,
-            Some(base) => {
-                match ServoUrl::parse(&base.0) {
-                    Ok(base) => Some(base),
-                    Err(error) => {
-                        // Step 2. Throw a TypeError if URL parsing fails.
-                        return Err(Error::Type(cformat!("could not parse base: {}", error)));
-                    },
-                }
-            },
-        };
-        let parsed_url = match ServoUrl::parse_with_base(parsed_base.as_ref(), &url.0) {
+        let parsed_url = match run_api_url_parser(url, base) {
             Ok(url) => url,
             Err(error) => {
                 // Step 2. Throw a TypeError if URL parsing fails.
@@ -152,7 +129,7 @@ impl URLMethods<crate::DomTypeHolder> for URL {
         // Step 7. Set this’s query object’s URL object to this.
 
         // Step 4. Set this’s URL to parsedURL.
-        Ok(URL::new(cx, global, proto, parsed_url))
+        Ok(URL::new(cx, global, proto, ServoUrl::from_url(parsed_url)))
     }
 
     /// <https://url.spec.whatwg.org/#dom-url-canparse>
@@ -191,7 +168,7 @@ impl URLMethods<crate::DomTypeHolder> for URL {
         //      and should not be trusted. See issue https://github.com/servo/servo/issues/11722
         let origin = global.origin();
 
-        let id = blob.get_blob_url_id();
+        let id = global.create_object_url_id(blob);
 
         DOMString::from(URL::unicode_serialization_blob_url(origin.immutable(), &id))
     }
@@ -201,18 +178,11 @@ impl URLMethods<crate::DomTypeHolder> for URL {
         // If the value provided for the url argument is not a Blob URL OR
         // if the value provided for the url argument does not have an entry in the Blob URL Store,
         // this method call does nothing. User agents may display a message on the error console.
-        let origin = global.origin().immutable().clone();
-
         if let Ok(url) = ServoUrl::parse(&url.str()) &&
             url.fragment().is_none() &&
             let Ok((id, _)) = parse_blob_url(&url)
         {
-            let resource_threads = global.resource_threads();
-            let (tx, rx) = generic_channel::channel(global.time_profiler_chan().clone()).unwrap();
-            let msg = FileManagerThreadMsg::RevokeBlobURL(id, origin, tx);
-            let _ = resource_threads.send(CoreResourceMsg::ToFileManager(msg));
-
-            let _ = rx.recv().unwrap();
+            global.revoke_object_url(id);
         }
     }
 
@@ -223,6 +193,8 @@ impl URLMethods<crate::DomTypeHolder> for URL {
 
     /// <https://url.spec.whatwg.org/#dom-url-hash>
     fn SetHash(&self, value: USVString) {
+        // Removing a fragment can strip trailing spaces from a queryless opaque path.
+        self.sync_query();
         UrlHelper::SetHash(&mut self.url.borrow_mut(), value);
     }
 
@@ -248,15 +220,20 @@ impl URLMethods<crate::DomTypeHolder> for URL {
 
     /// <https://url.spec.whatwg.org/#dom-url-href>
     fn Href(&self) -> USVString {
+        self.sync_query();
         UrlHelper::Href(&self.url.borrow())
     }
 
     /// <https://url.spec.whatwg.org/#dom-url-href>
     fn SetHref(&self, value: USVString) -> ErrorResult {
-        match ServoUrl::parse(&value.0) {
+        match run_api_url_parser(value, None) {
             Ok(url) => {
-                *self.url.borrow_mut() = url;
-                self.search_params.set(None); // To be re-initialized in the SearchParams getter.
+                if let Some(params) = self.search_params.get() &&
+                    (params.query_dirty() || self.url.borrow().query() != url.query())
+                {
+                    params.set_list(url.query_pairs().into_owned().collect());
+                }
+                *self.url.borrow_mut() = ServoUrl::from_url(url);
                 Ok(())
             },
             Err(error) => Err(Error::Type(cformat!("could not parse URL: {}", error))),
@@ -275,6 +252,7 @@ impl URLMethods<crate::DomTypeHolder> for URL {
 
     /// <https://url.spec.whatwg.org/#dom-url-pathname>
     fn Pathname(&self) -> USVString {
+        self.sync_query();
         UrlHelper::Pathname(&self.url.borrow())
     }
 
@@ -310,6 +288,7 @@ impl URLMethods<crate::DomTypeHolder> for URL {
 
     /// <https://url.spec.whatwg.org/#dom-url-search>
     fn Search(&self) -> USVString {
+        self.sync_query();
         UrlHelper::Search(&self.url.borrow())
     }
 
@@ -352,5 +331,62 @@ fn run_api_url_parser(url: USVString, base: Option<USVString>) -> Result<Url, ur
     let parsed_base = base.map(|base| Url::parse(&base.0)).transpose()?;
 
     // Step 3. Return the result of running the basic URL parser on url with parsedBase.
-    Url::options().base_url(parsed_base.as_ref()).parse(&url.0)
+    parse_url(&url.0, parsed_base.as_ref(), None)
+}
+
+pub(crate) fn parse_url(
+    input: &str,
+    base: Option<&Url>,
+    encoding: url::EncodingOverride<'_>,
+) -> Result<Url, url::ParseError> {
+    let options = Url::options().base_url(base).encoding_override(encoding);
+    // For non-special schemes a backslash is path data. A neutral dot
+    // segment keeps the relative parser from treating it as an authority.
+    if let Some(base) = base && !base.is_special() && !base.cannot_be_a_base() {
+        let path = input.trim_start_matches(|c: char| c <= ' ');
+        if path.starts_with('\\') {
+            return options.parse(&format!("./{path}"));
+        }
+        if let Some(rest) = path.strip_prefix('/') &&
+            rest.trim_start_matches(['\t', '\n', '\r']).starts_with('\\')
+        {
+            return options.parse(&format!("/.{path}"));
+        }
+    }
+    let result = options.parse(input);
+    // The relative parser consumes only two leading slashes. For special
+    // network schemes the authority parser must skip the entire run.
+    let mut parsed = if let Err(url::ParseError::EmptyHost) = result &&
+        let Some(base) = base && base.is_special() && base.scheme() != "file" &&
+        let Some(rest) = input.trim_start_matches(|c: char| c <= ' ').strip_prefix('/')
+    {
+        Url::options().encoding_override(encoding).parse(&format!("{}:/{rest}", base.scheme()))?
+    } else {
+        result?
+    };
+    // In the file and file slash states a drive can replace the path but
+    // not the base host. Only two separators enter the file host state.
+    if parsed.scheme() == "file" && !parsed.has_host() &&
+        let Some(base) = base && base.scheme() == "file" &&
+        let Some(host) = base.host_str()
+    {
+        // Inspect at most the scheme and two separators after preprocessing.
+        let prefix: String = input.trim_start_matches(|c: char| c <= ' ')
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+            .take(7)
+            .map(|c| if c == '\\' { '/' } else { c.to_ascii_lowercase() })
+            .collect();
+        if !prefix.starts_with("//") && !prefix.starts_with("file://") {
+            parsed.set_host(Some(host))?;
+        }
+    }
+    // The URL parser leaves the last opaque-path space before '?' or '#' literal.
+    // Encode it before a later search/hash mutation can strip the whole run.
+    if parsed.cannot_be_a_base() && (parsed.query().is_some() || parsed.fragment().is_some()) &&
+        let Some(prefix) = parsed.path().strip_suffix(' ')
+    {
+        parsed.set_path(&format!("{prefix}%20"));
+    }
+    Ok(parsed)
 }

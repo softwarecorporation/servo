@@ -9,22 +9,19 @@ use dom_struct::dom_struct;
 use embedder_traits::{EmbedderControlRequest, InputMethodRequest, RgbColor, SelectedFile};
 use encoding_rs::Encoding;
 use fonts::{ByteIndex, TextByteRange};
-use html5ever::{LocalName, Prefix, local_name};
+use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::JSContext;
-use js::jsapi::{ClippedTime, JSObject, RegExpFlag_UnicodeSets, RegExpFlags};
-use js::jsval::UndefinedValue;
-use js::rust::wrappers2::{
-    CheckRegExpSyntax, DateGetMsecSinceEpoch, ExecuteRegExpNoStatics, JS_ClearPendingException,
-    NewDateObject, NewUCRegExpObject, ObjectIsDate, ObjectIsRegExp,
-};
+use js::jsapi::JSObject;
 use js::rust::{HandleObject, MutableHandleObject};
-use layout_api::{ScriptSelection, SharedSelection};
+use keyboard_types::{Key, Modifiers, NamedKey};
+use layout_api::{BoxAreaType, ScriptSelection, SharedSelection};
 use num_traits::ToPrimitive;
 use script_bindings::cell::{DomRefCell, Ref};
 use script_bindings::domstring::parse_floating_point_number;
 use servo_base::generic_channel::GenericSender;
 use servo_base::text::Utf16CodeUnitLength;
-use style::attr::AttrValue;
+use servo_constellation_traits::BlobImpl;
+use style::attr::{AttrValue, parse_unsigned_integer};
 use style::str::split_commas;
 use stylo_atoms::Atom;
 use stylo_dom::ElementState;
@@ -34,10 +31,10 @@ use webdriver::error::ErrorStatus;
 
 use crate::clipboard_provider::EmbedderClipboardProvider;
 use crate::dom::activation::Activatable;
-use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
 use crate::dom::bindings::codegen::Bindings::FileListBinding::FileListMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLFormElementBinding::SelectionMode;
+use crate::dom::bindings::codegen::Bindings::HTMLImageElementBinding::HTMLImageElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLInputElementBinding::HTMLInputElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
 use crate::dom::bindings::error::{Error, ErrorResult};
@@ -54,18 +51,18 @@ use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::event::Event;
 use crate::dom::event::event::{EventBubbles, EventCancelable, EventComposed};
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::file::File;
 use crate::dom::filelist::FileList;
+use crate::dom::form::autocomplete::autocomplete;
 use crate::dom::html::htmldatalistelement::HTMLDataListElement;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlfieldsetelement::HTMLFieldSetElement;
 use crate::dom::html::htmlformelement::{
-    FormControl, FormDatum, FormDatumValue, FormSubmitterElement, HTMLFormElement, SubmittedFrom,
+    FormControl, FormDatum, FormDatumValue, FormSubmitterElement, HTMLFormElement,
 };
-use crate::dom::htmlinputelement::radio_input_type::{
-    broadcast_radio_checked, perform_radio_group_validation,
-};
-use crate::dom::input_element::input_type::{InputActivationType, InputType};
-use crate::dom::iterators::ShadowIncluding;
+use crate::dom::html::htmlimageelement::HTMLImageElement;
+use crate::dom::input_element::input_type::{InputActivationType, InputType, SpecificInputType};
+use crate::dom::input_element::temporal_editor::{TemporalEditor, TemporalKind, TemporalReaction};
 use crate::dom::keyboardevent::KeyboardEvent;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
@@ -76,7 +73,6 @@ use crate::dom::textcontrol::{TextControlElement, TextControlSelection};
 use crate::dom::types::{FocusEvent, MouseEvent};
 use crate::dom::validation::{Validatable, is_barred_by_datalist_ancestor};
 use crate::dom::validitystate::{ValidationFlags, ValidityState};
-use crate::realms::enter_auto_realm;
 use crate::script_runtime::CanGc;
 use crate::textinput::{ClipboardEventFlags, IsComposing, KeyReaction, Lines, TextInput};
 
@@ -97,8 +93,10 @@ pub(crate) mod radio_input_type;
 pub(crate) mod range_input_type;
 pub(crate) mod reset_input_type;
 pub(crate) mod search_input_type;
+mod step;
 pub(crate) mod submit_input_type;
 pub(crate) mod tel_input_type;
+mod temporal_editor;
 pub(crate) mod text_input_type;
 pub(crate) mod text_input_widget;
 pub(crate) mod text_value_widget;
@@ -138,12 +136,16 @@ pub(crate) struct HTMLInputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-input-checked-dirty-flag>
     checked_changed: Cell<bool>,
+    /// The IDL flag survives type changes and is independent of radio group state.
+    indeterminate: Cell<bool>,
     placeholder: DomRefCell<DOMString>,
     size: Cell<u32>,
     maxlength: Cell<i32>,
     minlength: Cell<i32>,
     #[no_trace = "TextInput rope state is not JS-managed"]
     textinput: DomRefCell<TextInput<EmbedderClipboardProvider>>,
+    /// Partial date and time segments are visible but never exposed as the HTML value.
+    temporal_editor: DomRefCell<Option<Box<TemporalEditor>>>,
     /// <https://html.spec.whatwg.org/multipage/#concept-input-value-dirty-flag>
     value_dirty: Cell<bool>,
     /// A [`SharedSelection`] that is shared with layout. This can be updated dyanmnically
@@ -163,13 +165,40 @@ pub(crate) struct HTMLInputElement {
 }
 
 #[derive(JSTraceable)]
-pub(crate) struct InputActivationState {
-    indeterminate: bool,
-    checked: bool,
-    checked_radio: Option<DomRoot<HTMLInputElement>>,
-    was_radio: bool,
-    was_checkbox: bool,
-    // was_mutable is implied: pre-activation would return None if it wasn't
+pub(crate) enum InputActivationState {
+    Checkbox { checked: bool, indeterminate: bool },
+    Radio(Option<DomRoot<HTMLInputElement>>),
+}
+
+impl InputActivationState {
+    /// <https://html.spec.whatwg.org/multipage/#the-input-element:legacy-canceled-activation-behavior>
+    pub(crate) fn restore(self, cx: &mut JSContext, input: &HTMLInputElement) {
+        match self {
+            Self::Checkbox {
+                checked,
+                indeterminate,
+            } => {
+                input.SetIndeterminate(cx, indeterminate);
+                input.SetChecked(cx, checked);
+            },
+            Self::Radio(Some(previous)) if &*previous == input => input.SetChecked(cx, true),
+            Self::Radio(previous) => {
+                input.SetChecked(cx, false);
+                if let Some(previous) = previous {
+                    let root = input.upcast::<Node>().GetRootNode(&GetRootNodeOptions::empty());
+                    if radio_input_type::in_same_group(
+                        &previous,
+                        input.form_owner().as_deref(),
+                        input.radio_group_name().as_ref(),
+                        Some(&root),
+                    ) {
+                        previous.SetChecked(cx, true);
+                    }
+                }
+            },
+        }
+        input.value_changed(cx);
+    }
 }
 
 static DEFAULT_INPUT_SIZE: u32 = 20;
@@ -196,9 +225,11 @@ impl HTMLInputElement {
                 document,
             ),
             input_type: DomRefCell::new(InputType::new_text()),
+            temporal_editor: Default::default(),
             is_textual_or_password: Cell::new(true),
             placeholder: DomRefCell::new(DOMString::new()),
             checked_changed: Cell::new(false),
+            indeterminate: Cell::new(false),
             maxlength: Cell::new(DEFAULT_MAX_LENGTH),
             minlength: Cell::new(DEFAULT_MIN_LENGTH),
             size: Cell::new(DEFAULT_INPUT_SIZE),
@@ -301,6 +332,19 @@ impl HTMLInputElement {
     #[inline]
     pub(crate) fn input_type(&self) -> Ref<'_, InputType> {
         self.input_type.borrow()
+    }
+
+    fn replace_input_type(&self, cx: &mut JSContext, new_type: InputType) {
+        let loader = self.image_loader();
+        self.temporal_editor.borrow_mut().take();
+        *self.input_type.borrow_mut() = new_type;
+        self.is_textual_or_password
+            .set(self.input_type().is_textual_or_password());
+        if let Some(loader) = loader {
+            loader.detach_loader(cx);
+            self.upcast::<Node>().dirty(NodeDamage::Other);
+        }
+        self.upcast::<Element>().update_control_read_write_state();
     }
 
     /// <https://w3c.github.io/webdriver/#dfn-non-typeable-form-control>
@@ -692,25 +736,25 @@ impl HTMLInputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-input-list>
     fn suggestions_source_element(&self) -> Option<DomRoot<HTMLDataListElement>> {
-        let list_string = self
-            .upcast::<Element>()
-            .get_string_attribute(&local_name!("list"));
-        if list_string.is_empty() {
+        if matches!(
+            *self.input_type(),
+            InputType::Hidden(_) |
+                InputType::Password(_) |
+                InputType::Checkbox(_) |
+                InputType::Radio(_) |
+                InputType::File(_) |
+                InputType::Submit(_) |
+                InputType::Image(_) |
+                InputType::Reset(_) |
+                InputType::Button(_)
+        ) {
             return None;
         }
-        let ancestor = self
-            .upcast::<Node>()
-            .GetRootNode(&GetRootNodeOptions::empty());
-        let first_with_id = &ancestor
-            .traverse_preorder(ShadowIncluding::No)
-            .find(|node| {
-                node.downcast::<Element>()
-                    .is_some_and(|e| e.Id() == list_string)
-            });
-        first_with_id
-            .as_ref()
-            .and_then(|el| el.downcast::<HTMLDataListElement>())
-            .map(DomRoot::from_ref)
+        self.upcast::<Element>()
+            .with_attribute(&ns!(), &local_name!("list"), |attr| {
+                self.upcast::<Node>().resolve_id_reference(attr)
+            })?
+            .and_then(DomRoot::downcast::<HTMLDataListElement>)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#suffering-from-being-missing>
@@ -732,36 +776,28 @@ impl HTMLInputElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#suffering-from-a-pattern-mismatch>
-    fn suffers_from_pattern_mismatch(&self, cx: &mut JSContext, value: &DOMString) -> bool {
-        // https://html.spec.whatwg.org/multipage/#the-pattern-attribute%3Asuffering-from-a-pattern-mismatch
-        // https://html.spec.whatwg.org/multipage/#the-pattern-attribute%3Asuffering-from-a-pattern-mismatch-2
-        let pattern_str = self.Pattern();
-        if value.is_empty() || pattern_str.is_empty() || !self.does_pattern_apply() {
+    fn suffers_from_pattern_mismatch(&self, value: &DOMString) -> bool {
+        if value.is_empty() || !self.does_pattern_apply() {
             return false;
         }
-
-        let mut realm = enter_auto_realm(cx, self);
-        let cx = &mut realm;
-
-        // Rust's regex is not compatible, we need to use mozjs RegExp.
-        rooted!(&in(cx) let mut pattern = ptr::null_mut::<JSObject>());
-        if compile_pattern(cx, &pattern_str.str(), pattern.handle_mut()) {
-            if self.Multiple() && self.does_multiple_apply() {
-                !split_commas(&value.str())
-                    .all(|s| matches_js_regex(cx, pattern.handle(), s).unwrap_or(true))
-            } else {
-                !matches_js_regex(cx, pattern.handle(), &value.str()).unwrap_or(true)
-            }
+        let Some(pattern) = self
+            .upcast::<Element>()
+            .get_attribute_string_value(&local_name!("pattern"))
+        else {
+            return false;
+        };
+        let value = value.str();
+        if self.does_multiple_apply() && self.Multiple() {
+            js::v8_glue::pattern_mismatch(&pattern, split_commas(&value))
         } else {
-            // Element doesn't suffer from pattern mismatch if pattern is invalid.
-            false
+            js::v8_glue::pattern_mismatch(&pattern, std::iter::once(&*value))
         }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#suffering-from-bad-input>
     fn suffers_from_bad_input(&self, value: &DOMString) -> bool {
         if value.is_empty() {
-            return false;
+            return self.temporal_editor.borrow().as_deref().is_some_and(TemporalEditor::has_input);
         }
 
         self.input_type()
@@ -842,14 +878,10 @@ impl HTMLInputElement {
         }
 
         // https://html.spec.whatwg.org/multipage/#the-step-attribute%3Asuffering-from-a-step-mismatch
-        if let Some(step) = self.allowed_value_step() {
-            // TODO: Spec has some issues here, see https://github.com/whatwg/html/issues/5207.
-            // Chrome and Firefox parse values as decimals to get exact results,
-            // we probably should too.
-            let diff = (self.step_base() - value_as_number) % step / value_as_number;
-            if diff.abs() > 1e-12 {
-                failed_flags.insert(ValidationFlags::STEP_MISMATCH);
-            }
+        if let Some(step) = self.allowed_value_step() &&
+            step::step_mismatch(value_as_number, self.step_base(), step)
+        {
+            failed_flags.insert(ValidationFlags::STEP_MISMATCH);
         }
 
         failed_flags
@@ -865,10 +897,79 @@ impl HTMLInputElement {
         matches!(*self.input_type(), InputType::Color(_)) && !el.disabled_state()
     }
 
+    fn temporal_kind(&self) -> Option<TemporalKind> {
+        match *self.input_type() {
+            InputType::Date(_) => Some(TemporalKind::Date),
+            InputType::Time(_) => Some(TemporalKind::Time),
+            InputType::DatetimeLocal(_) => Some(TemporalKind::DatetimeLocal),
+            _ => None,
+        }
+    }
+
+    fn edit_temporal(&self, cx: &mut JSContext, kind: TemporalKind, key: &KeyboardEvent) {
+        let event = key.upcast::<Event>();
+        if !event.IsTrusted() || !self.is_mutable() ||
+            !(key.modifiers() - Modifiers::SHIFT).is_empty()
+        {
+            return;
+        }
+        let pressed = key.key();
+        let key_name = match &pressed {
+            Key::Named(NamedKey::Tab) => "Tab",
+            Key::Named(NamedKey::Backspace) => "Backspace",
+            Key::Named(NamedKey::Delete) => "Delete",
+            Key::Named(NamedKey::Enter) => {
+                self.implicit_submission(cx, key);
+                event.mark_as_handled();
+                return;
+            },
+            Key::Character(text) => text,
+            _ => return,
+        };
+        let candidate = {
+            let mut state = self.temporal_editor.borrow_mut();
+            let fresh = state.is_none();
+            let editor = state.get_or_insert_with(|| {
+                Box::new(TemporalEditor::new(kind, &self.Value().str()))
+            });
+            match editor.handle_key(key_name, key.modifiers().contains(Modifiers::SHIFT)) {
+                TemporalReaction::Unhandled => {
+                    if fresh {
+                        state.take();
+                    }
+                    return;
+                },
+                TemporalReaction::Navigate => None,
+                TemporalReaction::Edit => Some(DOMString::from(editor.candidate())),
+            }
+        };
+        event.mark_as_handled();
+        if let Some(mut value) = candidate {
+            self.sanitize_value(&mut value);
+            self.value_dirty.set(true);
+            let changed = self.textinput.borrow_mut().set_segmented_value(value);
+            self.value_changed(cx);
+            if changed {
+                self.validity_state(cx).set_user_validity(true);
+                self.textinput.borrow().queue_input_event(
+                    self.upcast(),
+                    None,
+                    IsComposing::NotComposing,
+                    crate::textinput::InputType::Nothing,
+                );
+            }
+        } else {
+            self.maybe_update_shared_selection();
+            self.input_type().as_specific().update_shadow_tree(cx, self);
+        }
+    }
+
     fn handle_key_reaction(&self, cx: &mut JSContext, action: KeyReaction, event: &Event) {
         match action {
             KeyReaction::TriggerDefaultAction => {
-                self.implicit_submission(cx);
+                if let Some(key) = event.downcast::<KeyboardEvent>() {
+                    self.implicit_submission(cx, key);
+                }
                 event.mark_as_handled();
             },
             KeyReaction::DispatchInput(text, is_composing, input_type) => {
@@ -882,6 +983,7 @@ impl HTMLInputElement {
                 }
                 self.value_dirty.set(true);
                 self.update_placeholder_shown_state();
+                self.value_changed(cx);
                 self.upcast::<Node>().dirty(NodeDamage::Other);
                 event.mark_as_handled();
             },
@@ -954,7 +1056,74 @@ impl HTMLInputElement {
     }
 }
 
+impl HTMLInputElement {
+    fn image_loader(&self) -> Option<DomRoot<HTMLImageElement>> {
+        match &*self.input_type() {
+            InputType::Image(image) => image.loader.get(),
+            _ => None,
+        }
+    }
+
+    fn update_image_source(&self, cx: &mut JSContext) {
+        let element = self.upcast::<Element>();
+        let kind = self.input_type();
+        let InputType::Image(image) = &*kind else {
+            return;
+        };
+        if let Some(src) = element.get_attribute_string_value(&local_name!("src")) {
+            let loader = image.loader.or_init(|| HTMLImageElement::new_for_owner(cx, element));
+            drop(kind);
+            loader.upcast::<Element>().set_string_attribute(cx, &local_name!("src"), src.into());
+        } else if let Some(loader) = image.loader.take() {
+            drop(kind);
+            loader.detach_loader(cx);
+        }
+        self.upcast::<Node>().dirty(NodeDamage::Other);
+    }
+
+    fn image_dimension(&self, name: &LocalName) -> u32 {
+        if !matches!(*self.input_type(), InputType::Image(_)) {
+            return 0;
+        }
+        let node = self.upcast::<Node>();
+        // IDL dimensions measure the CSS content box before transforms.
+        if node.is_connected() &&
+            let Some(rect) = self.owner_window().box_area_query(node, BoxAreaType::Content, true)
+        {
+            return if name == &local_name!("width") {
+                rect.size.width.to_px() as u32
+            } else {
+                rect.size.height.to_px() as u32
+            };
+        }
+        self.upcast::<Element>()
+            .with_attribute(&ns!(), name, |attr| parse_unsigned_integer(attr.value().chars()).ok())
+            .flatten()
+            .unwrap_or_else(|| {
+                self.image_loader().map_or(0, |image| {
+                    if name == &local_name!("width") {
+                        image.NaturalWidth()
+                    } else {
+                        image.NaturalHeight()
+                    }
+                })
+            })
+    }
+}
+
 impl<'dom> LayoutDom<'dom, HTMLInputElement> {
+    #[expect(unsafe_code)]
+    pub(crate) fn image_loader(self) -> Option<LayoutDom<'dom, HTMLImageElement>> {
+        // SAFETY: Script cannot change the input type or its loader during layout.
+        let kind = unsafe { self.unsafe_get().input_type.borrow_for_layout() };
+        let InputType::Image(image) = kind else {
+            return None;
+        };
+        let loader: LayoutDom<'dom, HTMLImageElement> = unsafe { image.loader.get_inner_as_layout()? };
+        // A broken resource uses the input's existing alt text widget.
+        (!loader.showing_broken_image_icon()).then_some(loader)
+    }
+
     /// Textual input, specifically text entry and domain specific input has
     /// a default preferred size.
     ///
@@ -966,6 +1135,22 @@ impl<'dom> LayoutDom<'dom, HTMLInputElement> {
     //               textual input correctly.
     pub(crate) fn size_for_layout(self) -> u32 {
         self.unsafe_get().size.get()
+    }
+
+    #[expect(unsafe_code)]
+    pub(crate) fn clips_to_inline_content_box(self) -> bool {
+        // SAFETY: Script cannot change the input type during this layout query.
+        let kind = unsafe { self.unsafe_get().input_type.borrow_for_layout() };
+        matches!(
+            kind,
+            InputType::Text(_) |
+                InputType::Search(_) |
+                InputType::Tel(_) |
+                InputType::Url(_) |
+                InputType::Email(_) |
+                InputType::Password(_) |
+                InputType::Number(_)
+        )
     }
 
     pub(crate) fn selection_for_layout(self) -> Option<SharedSelection> {
@@ -997,7 +1182,7 @@ impl TextControlElement for HTMLInputElement {
     // Types omitted which could theoretically be included if they were
     // rendered as a text control: file
     fn has_selectable_text(&self) -> bool {
-        self.is_textual_or_password() && !self.textinput.borrow().get_content().is_empty()
+        self.is_textual_or_password() && !self.textinput.borrow().is_empty()
     }
 
     fn has_uncollapsed_selection(&self) -> bool {
@@ -1014,6 +1199,19 @@ impl TextControlElement for HTMLInputElement {
     }
 
     fn maybe_update_shared_selection(&self) {
+        if let Some(editor) = self.temporal_editor.borrow().as_ref() {
+            let (_, active) = editor.display();
+            let selection = ScriptSelection {
+                range: TextByteRange::new(ByteIndex(active.start), ByteIndex(active.end)),
+                character_range: active,
+                enabled: self.upcast::<Element>().focus_state(),
+            };
+            if *self.shared_selection.borrow() != selection {
+                *self.shared_selection.borrow_mut() = selection;
+                self.owner_window().layout().set_needs_new_display_list();
+            }
+            return;
+        }
         let offsets = self.textinput.borrow().sorted_selection_offsets_range();
         let (start, end) = (offsets.start.0, offsets.end.0);
         let range = TextByteRange::new(ByteIndex(start), ByteIndex(end));
@@ -1053,11 +1251,27 @@ impl TextControlElement for HTMLInputElement {
     }
 
     fn value_text(&self) -> DOMString {
+        if let Some(editor) = self.temporal_editor.borrow().as_ref() {
+            return editor.display().0.into();
+        }
         self.Value()
     }
 }
 
 impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+
+    fn Width(&self) -> u32 {
+        self.image_dimension(&local_name!("width"))
+    }
+    make_dimension_uint_setter!(SetWidth, "width");
+
+    fn Height(&self) -> u32 {
+        self.image_dimension(&local_name!("height"))
+    }
+    make_dimension_uint_setter!(SetHeight, "height");
+
     // https://html.spec.whatwg.org/multipage/#dom-input-accept
     make_getter!(Accept, "accept");
 
@@ -1075,6 +1289,17 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
 
     // https://html.spec.whatwg.org/multipage/#dom-input-alt
     make_setter!(SetAlt, "alt");
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete>
+    fn Autocomplete(&self) -> DOMString {
+        autocomplete(
+            self.upcast::<Element>(),
+            matches!(*self.input_type(), InputType::Hidden(_)),
+        )
+    }
+
+    // https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete
+    make_setter!(SetAutocomplete, "autocomplete");
 
     // https://html.spec.whatwg.org/multipage/#dom-input-dirName
     make_getter!(DirName, "dirname");
@@ -1095,17 +1320,16 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-files>
     fn GetFiles(&self) -> Option<DomRoot<FileList>> {
-        self.input_type()
-            .as_specific()
-            .get_files()
-            .as_ref()
-            .cloned()
+        self.input_type().as_specific().get_files()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-files>
-    fn SetFiles(&self, _cx: &mut JSContext, files: Option<&FileList>) {
-        if let Some(files) = files {
-            self.input_type().as_specific().set_files(files)
+    fn SetFiles(&self, cx: &mut JSContext, files: Option<&FileList>) {
+        if let Some(files) = files &&
+            let InputType::File(file) = &*self.input_type()
+        {
+            file.set_files(files);
+            self.value_changed(cx);
         }
     }
 
@@ -1124,7 +1348,7 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-checked>
     fn SetChecked(&self, cx: &mut JSContext, checked: bool) {
-        self.update_checked_state(cx, checked, true);
+        self.update_checked_state(checked, true);
         self.value_changed(cx);
     }
 
@@ -1164,16 +1388,11 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
     fn Value(&self) -> DOMString {
         match self.value_mode() {
             ValueMode::Value => self.textinput.borrow().get_content(),
-            ValueMode::Default => self
-                .upcast::<Element>()
-                .get_attribute_string_value(&local_name!("value"))
-                .map(|value| value.into())
-                .unwrap_or_default(),
+            ValueMode::Default => self.DefaultValue(),
             ValueMode::DefaultOn => self
                 .upcast::<Element>()
-                .get_attribute_string_value(&local_name!("value"))
-                .map(|value| value.into())
-                .unwrap_or(DOMString::from("on")),
+                .get_nullable_string_attribute(&local_name!("value"))
+                .unwrap_or_else(|| DOMString::from("on")),
             ValueMode::Filename => {
                 let mut path = DOMString::from("");
                 match self.input_type().as_specific().get_files() {
@@ -1193,6 +1412,7 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-value>
     fn SetValue(&self, cx: &mut JSContext, mut value: DOMString) -> ErrorResult {
+        self.temporal_editor.borrow_mut().take();
         match self.value_mode() {
             ValueMode::Value => {
                 {
@@ -1204,16 +1424,24 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
                     self.sanitize_value(&mut value);
 
                     let mut textinput = self.textinput.borrow_mut();
+                    let was_user_edit = !textinput.was_last_change_by_set_content();
 
                     // Step 5. If the element's value (after applying the value sanitization algorithm)
                     // is different from oldValue, and the element has a text entry cursor position,
                     // move the text entry cursor position to the end of the text control,
                     // unselecting any selected text and resetting the selection direction to "none".
-                    if textinput.get_content() != value {
-                        // Step 2. Set the element's value to the new value.
-                        textinput.set_content(value);
-
+                    if textinput.set_content(value) {
                         textinput.clear_selection_to_end();
+                    } else if matches!(*self.input_type(), InputType::Text(_) | InputType::Password(_)) {
+                        // Only length limits distinguish a user edit from an equal script write.
+                        drop(textinput);
+                        if was_user_edit {
+                            self.validity_state(cx).perform_validation_and_update(
+                                cx,
+                                ValidationFlags::TOO_LONG | ValidationFlags::TOO_SHORT,
+                            );
+                        }
+                        return Ok(());
                     }
                 }
 
@@ -1221,7 +1449,6 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
                 // scope to prevent the borrow checker issue. This is normally
                 // being done in the attributed mutated.
                 self.update_placeholder_shown_state();
-                self.maybe_update_shared_selection();
             },
             ValueMode::Default | ValueMode::DefaultOn => {
                 self.upcast::<Element>()
@@ -1261,51 +1488,35 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
     }
 
     // https://html.spec.whatwg.org/multipage/#dom-input-valueasdate
-    #[expect(unsafe_code)]
-    fn GetValueAsDate(&self, cx: &mut JSContext, mut return_value: MutableHandleObject) {
-        if let Some(date_time) = self
+    fn GetValueAsDate(&self, _cx: &mut JSContext, mut return_value: MutableHandleObject) {
+        let date = self
             .input_type()
             .as_specific()
             .convert_string_to_naive_datetime(self.Value())
-        {
-            let time = ClippedTime {
-                t: (date_time - OffsetDateTime::UNIX_EPOCH).whole_milliseconds() as f64,
-            };
-            return_value.set(unsafe { NewDateObject(cx, time) });
-        }
+            .map(|date_time| {
+                let ms = (date_time - OffsetDateTime::UNIX_EPOCH).whole_milliseconds();
+                js::v8_glue::new_date_object(ms as f64)
+            });
+        return_value.set(date.unwrap_or(ptr::null_mut()));
     }
 
     // https://html.spec.whatwg.org/multipage/#dom-input-valueasdate
-    #[expect(unsafe_code)]
     fn SetValueAsDate(&self, cx: &mut JSContext, value: *mut JSObject) -> ErrorResult {
-        rooted!(&in(cx) let value = value);
         if !self.does_value_as_date_apply() {
             return Err(Error::InvalidState(None));
         }
         if value.is_null() {
             return self.SetValue(cx, DOMString::from(""));
         }
-        let mut msecs: f64 = 0.0;
-        // We need to go through unsafe code to interrogate jsapi about a Date.
-        // To minimize the amount of unsafe code to maintain, this just gets the milliseconds,
-        // which we then reinflate into a NaiveDate for use in safe code.
-        unsafe {
-            let mut is_date = false;
-            if !ObjectIsDate(cx, value.handle(), &mut is_date) {
-                return Err(Error::JSFailed);
-            }
-            if !is_date {
-                return Err(Error::Type(c"Value was not a date".to_owned()));
-            }
-            if !DateGetMsecSinceEpoch(cx, value.handle(), &mut msecs) {
-                return Err(Error::JSFailed);
-            }
-            if !msecs.is_finite() {
-                return self.SetValue(cx, DOMString::from(""));
-            }
+        let msecs = js::v8_glue::date_value(value)
+            .ok_or_else(|| Error::Type(c"Value was not a date".to_owned()))?;
+        if !msecs.is_finite() {
+            return self.SetValue(cx, DOMString::from(""));
         }
 
-        let Ok(date_time) = OffsetDateTime::from_unix_timestamp_nanos((msecs * 1e6) as i128) else {
+        // Date stores whole milliseconds. Scaling in floating point can lose a millisecond.
+        let nanos = msecs as i128 * 1_000_000;
+        let Ok(date_time) = OffsetDateTime::from_unix_timestamp_nanos(nanos) else {
             return self.SetValue(cx, DOMString::from(""));
         };
         self.SetValue(
@@ -1449,15 +1660,16 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-indeterminate>
     fn Indeterminate(&self) -> bool {
-        self.upcast::<Element>()
-            .state()
-            .contains(ElementState::INDETERMINATE)
+        self.indeterminate.get()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-indeterminate>
     fn SetIndeterminate(&self, _cx: &mut JSContext, val: bool) {
-        self.upcast::<Element>()
-            .set_state(ElementState::INDETERMINATE, val)
+        self.indeterminate.set(val);
+        if matches!(*self.input_type(), InputType::Checkbox(_)) {
+            self.upcast::<Element>()
+                .set_state(ElementState::INDETERMINATE, val);
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-lfe-labels>
@@ -1478,8 +1690,8 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea/input-select>
-    fn Select(&self) {
-        self.selection().dom_select();
+    fn Select(&self, cx: &mut JSContext) {
+        self.selection().dom_select(cx);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea/input-selectionstart>
@@ -1528,14 +1740,17 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea/input-setrangetext>
-    fn SetRangeText(&self, replacement: DOMString) -> ErrorResult {
+    fn SetRangeText(&self, cx: &mut JSContext, replacement: DOMString) -> ErrorResult {
         self.selection()
-            .set_dom_range_text(replacement, None, None, Default::default())
+            .set_dom_range_text(replacement, None, None, Default::default())?;
+        self.value_changed(cx);
+        Ok(())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea/input-setrangetext>
     fn SetRangeText_(
         &self,
+        cx: &mut JSContext,
         replacement: DOMString,
         start: u32,
         end: u32,
@@ -1546,7 +1761,9 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
             Some(Utf16CodeUnitLength::from(start)),
             Some(Utf16CodeUnitLength::from(end)),
             selection_mode,
-        )
+        )?;
+        self.value_changed(cx);
+        Ok(())
     }
 
     /// Select the files based on filepaths passed in, enabled by
@@ -1605,6 +1822,7 @@ impl HTMLInputElement {
         &self,
         submitter: Option<FormSubmitterElement>,
         encoding: Option<&'static Encoding>,
+        can_gc: CanGc,
     ) -> (Vec<FormDatum>, bool) {
         let ty = self.Type();
         let name = self.Name();
@@ -1626,7 +1844,28 @@ impl HTMLInputElement {
             },
 
             // Step 5.2: If the field element is an input element whose type attribute is in the Image Button state:
-            InputType::Image(_) => return (vec![], true), // Unimplemented
+            InputType::Image(ref image) => {
+                if !is_submitter {
+                    return (vec![], true);
+                }
+                let mut prefix = name;
+                if !prefix.is_empty() {
+                    prefix.push_str(".");
+                }
+                let entries = [("x", image.selected_x.get()), ("y", image.selected_y.get())]
+                    .into_iter()
+                    .map(|(axis, coordinate)| {
+                        let mut name = prefix.clone();
+                        name.push_str(axis);
+                        FormDatum {
+                            ty: ty.clone(),
+                            name,
+                            value: FormDatumValue::String(DOMString::from(coordinate.to_string())),
+                        }
+                    })
+                    .collect();
+                return (entries, true);
+            },
 
             // Step 5.4: If either the field element does not have a name attribute specified, or its name attribute's value is the empty string, then continue.
             _ => {
@@ -1658,27 +1897,29 @@ impl HTMLInputElement {
             InputType::File(_) => {
                 let mut datums = vec![];
 
-                // Step 5.2-5.7
-                let name = self.Name();
-
-                match self.GetFiles() {
-                    // Step 5.8.1: If there are no selected files, then create an entry with name and a new File object with an empty name, application/octet-stream as type, and an empty body, and append it to entry list.
+                match self.GetFiles().filter(|list| list.Length() != 0) {
+                    // Step 5.8.1: Create a fresh empty File without changing the input's FileList.
                     None => {
+                        let file = File::new(
+                            self.owner_window().upcast(),
+                            BlobImpl::new_from_bytes(Vec::new(), "application/octet-stream".into()),
+                            DOMString::new(),
+                            None,
+                            can_gc,
+                        );
                         datums.push(FormDatum {
-                            // XXX(izgzhen): Spec says 'application/octet-stream' as the type,
-                            // but this is _type_ of element rather than content right?
                             ty,
                             name,
-                            value: FormDatumValue::String(DOMString::from("")),
+                            value: FormDatumValue::File(file),
                         })
                     },
                     // Step 5.8.2: Otherwise, for each file in selected files, create an entry with name and a File object representing the file, and append it to entry list.
                     Some(fl) => {
-                        for f in fl.iter_files() {
+                        for f in fl.rooted_files() {
                             datums.push(FormDatum {
                                 ty: ty.clone(),
                                 name: name.clone(),
-                                value: FormDatumValue::File(DomRoot::from_ref(f)),
+                                value: FormDatumValue::File(f),
                             });
                         }
                     },
@@ -1719,7 +1960,7 @@ impl HTMLInputElement {
             .filter(|name| !name.is_empty())
     }
 
-    fn update_checked_state(&self, cx: &mut JSContext, checked: bool, dirty: bool) {
+    fn update_checked_state(&self, checked: bool, dirty: bool) {
         self.upcast::<Element>()
             .set_state(ElementState::CHECKED, checked);
 
@@ -1727,11 +1968,13 @@ impl HTMLInputElement {
             self.checked_changed.set(true);
         }
 
-        if matches!(*self.input_type(), InputType::Radio(_)) && checked {
-            broadcast_radio_checked(cx, self, self.radio_group_name().as_ref());
+        if checked {
+            self.uncheck_radio_peers();
         }
-
-        self.upcast::<Node>().dirty(NodeDamage::Other);
+        // Checkedness affects style, but changing it doesn't mutate the DOM tree.
+        if self.upcast::<Node>().is_connected() {
+            self.upcast::<Element>().restyle(NodeDamage::Other);
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/#concept-fe-mutable
@@ -1751,16 +1994,22 @@ impl HTMLInputElement {
     /// > then invoke the value sanitization algorithm, if the type attribute's current
     /// > state defines one.
     pub(crate) fn reset(&self, cx: &mut JSContext) {
+        self.temporal_editor.borrow_mut().take();
+        self.textinput.borrow_mut().take_user_change();
         self.value_dirty.set(false);
 
         // We set the value and sanitize all in one go.
         let mut value = self.DefaultValue();
         self.sanitize_value(&mut value);
-        self.textinput.borrow_mut().set_content(value);
+        let mut textinput = self.textinput.borrow_mut();
+        if textinput.set_content(value) {
+            textinput.clear_selection_to_end();
+        }
+        drop(textinput);
 
         let input_type = &*self.input_type();
         if matches!(input_type, InputType::Radio(_) | InputType::Checkbox(_)) {
-            self.update_checked_state(cx, self.DefaultChecked(), false);
+            self.update_checked_state(self.DefaultChecked(), false);
             self.checked_changed.set(false);
         }
 
@@ -1772,19 +2021,21 @@ impl HTMLInputElement {
             ));
         }
 
+        self.update_placeholder_shown_state();
         self.value_changed(cx);
     }
 
     /// <https://w3c.github.io/webdriver/#ref-for-dfn-clear-algorithm-3>
     /// Used by WebDriver to clear the input element.
     pub(crate) fn clear(&self, cx: &mut JSContext) {
+        self.temporal_editor.borrow_mut().take();
         // Step 1. Reset dirty value and dirty checkedness flags.
         self.value_dirty.set(false);
         self.checked_changed.set(false);
         // Step 2. Set value to empty string.
         self.textinput.borrow_mut().set_content(DOMString::from(""));
         // Step 3. Set checkedness based on presence of content attribute.
-        self.update_checked_state(cx, self.DefaultChecked(), false);
+        self.update_checked_state(self.DefaultChecked(), false);
         // Step 4. Empty selected files
         if self.input_type().as_specific().get_files().is_some() {
             let window = self.owner_window();
@@ -1805,14 +2056,22 @@ impl HTMLInputElement {
     }
 
     fn update_placeholder_shown_state(&self) {
-        if !self.input_type().is_textual_or_password() {
-            self.upcast::<Element>().set_placeholder_shown_state(false);
-        } else {
-            let has_placeholder = !self.placeholder.borrow().is_empty();
-            let has_value = !self.textinput.borrow().is_empty();
-            self.upcast::<Element>()
-                .set_placeholder_shown_state(has_placeholder && !has_value);
-        }
+        let element = self.upcast::<Element>();
+        let supports_placeholder = matches!(
+            *self.input_type(),
+            InputType::Text(_) |
+                InputType::Search(_) |
+                InputType::Url(_) |
+                InputType::Tel(_) |
+                InputType::Email(_) |
+                InputType::Password(_) |
+                InputType::Number(_)
+        );
+        element.set_placeholder_shown_state(
+            supports_placeholder &&
+                self.textinput.borrow().is_empty() &&
+                element.has_attribute(&local_name!("placeholder")),
+        );
     }
 
     pub(crate) fn select_files_for_webdriver(
@@ -1838,71 +2097,16 @@ impl HTMLInputElement {
         self.input_type().as_specific().sanitize_value(self, value);
     }
 
-    fn selection(&self) -> TextControlSelection<'_, Self> {
+    pub(crate) fn selection(&self) -> TextControlSelection<'_, Self> {
         TextControlSelection::new(self, &self.textinput)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#implicit-submission>
-    fn implicit_submission(&self, cx: &mut JSContext) {
-        let doc = self.owner_document();
-        let node = doc.upcast::<Node>();
-        let owner = self.form_owner();
-        let form = match owner {
-            None => return,
-            Some(ref f) => f,
-        };
-
-        if self.upcast::<Element>().click_in_progress() {
-            return;
-        }
-        let submit_button = node
-            .traverse_preorder(ShadowIncluding::No)
-            .filter_map(DomRoot::downcast::<HTMLInputElement>)
-            .filter(|input| matches!(*input.input_type(), InputType::Submit(_)))
-            .find(|r| r.form_owner() == owner);
-        match submit_button {
-            Some(ref button) => {
-                if button.is_instance_activatable() {
-                    // spec does not actually say to set the not trusted flag,
-                    // but we can get here from synthetic keydown events
-                    button
-                        .upcast::<Node>()
-                        .fire_synthetic_pointer_event_not_trusted(cx, atom!("click"));
-                }
-            },
-            None => {
-                let mut inputs = node
-                    .traverse_preorder(ShadowIncluding::No)
-                    .filter_map(DomRoot::downcast::<HTMLInputElement>)
-                    .filter(|input| {
-                        input.form_owner() == owner &&
-                            matches!(
-                                *input.input_type(),
-                                InputType::Text(_) |
-                                    InputType::Search(_) |
-                                    InputType::Url(_) |
-                                    InputType::Tel(_) |
-                                    InputType::Email(_) |
-                                    InputType::Password(_) |
-                                    InputType::Date(_) |
-                                    InputType::Month(_) |
-                                    InputType::Week(_) |
-                                    InputType::Time(_) |
-                                    InputType::DatetimeLocal(_) |
-                                    InputType::Number(_)
-                            )
-                    });
-
-                if inputs.nth(1).is_some() {
-                    // lazily test for > 1 submission-blocking inputs
-                    return;
-                }
-                form.submit(
-                    cx,
-                    SubmittedFrom::NotFromForm,
-                    FormSubmitterElement::Form(form),
-                );
-            },
+    fn implicit_submission(&self, cx: &mut JSContext, key: &KeyboardEvent) {
+        if !self.upcast::<Element>().click_in_progress() &&
+            let Some(form) = self.form_owner()
+        {
+            form.implicit_submission(cx, key);
         }
     }
 
@@ -1923,7 +2127,7 @@ impl HTMLInputElement {
     fn update_related_validity_states(&self, cx: &mut JSContext) {
         match *self.input_type() {
             InputType::Radio(_) => {
-                perform_radio_group_validation(cx, self, self.radio_group_name().as_ref())
+                self.update_radio_group_state(cx);
             },
             _ => {
                 self.validity_state(cx)
@@ -1972,6 +2176,13 @@ impl HTMLInputElement {
         if let InputType::File(ref file_input_type) = *self.input_type() {
             file_input_type.handle_file_picker_response(cx, self, response)
         }
+    }
+
+    pub(crate) fn take_user_change(&self) -> Option<bool> {
+        self.textinput
+            .borrow_mut()
+            .take_user_change()
+            .filter(|_| self.is_textual_or_password())
     }
 
     fn handle_focus_event(&self, event: &FocusEvent) {
@@ -2055,11 +2266,6 @@ impl VirtualMethods for HTMLInputElement {
                 el.set_disabled_state(disabled_state);
                 el.set_enabled_state(!disabled_state);
                 el.check_ancestors_disabled_state_for_form_control();
-
-                if self.input_type().is_textual() {
-                    let read_write = !(self.ReadOnly() || el.disabled_state());
-                    el.set_read_write_state(read_write);
-                }
             },
             local_name!("checked") if !self.checked_changed.get() => {
                 let checked_state = match mutation {
@@ -2070,20 +2276,23 @@ impl VirtualMethods for HTMLInputElement {
                     },
                     AttributeMutation::Removed => false,
                 };
-                self.update_checked_state(cx, checked_state, false);
+                self.update_checked_state(checked_state, false);
             },
             local_name!("size") => {
                 let size = mutation.new_value(attr).map(|value| value.as_uint());
                 self.size.set(size.unwrap_or(DEFAULT_INPUT_SIZE));
             },
             local_name!("type") => {
+                let was_radio = matches!(*self.input_type(), InputType::Radio(_));
                 match mutation {
-                    AttributeMutation::Set(previous_value, _) => {
+                    AttributeMutation::Set(..) => {
                         // https://html.spec.whatwg.org/multipage/#input-type-change
 
-                        // Ensure there was actually a change in type
-                        if previous_value
-                            .is_some_and(|previous_value| **previous_value == **attr.value())
+                        // Case changes and invalid text aliases must not discard the
+                        // current widget, selection or selected files.
+                        let new_type = InputType::new_from_atom(attr.value().as_atom());
+                        if std::mem::discriminant(&new_type) ==
+                            std::mem::discriminant(&*self.input_type())
                         {
                             return;
                         }
@@ -2091,21 +2300,10 @@ impl VirtualMethods for HTMLInputElement {
                         let (old_value_mode, old_idl_value) = (self.value_mode(), self.Value());
                         let previously_selectable = self.selection_api_applies();
 
-                        *self.input_type.borrow_mut() =
-                            InputType::new_from_atom(attr.value().as_atom());
-                        self.is_textual_or_password
-                            .set(self.input_type().is_textual_or_password());
-
-                        let element = self.upcast::<Element>();
-                        if self.input_type().is_textual() {
-                            let read_write = !(self.ReadOnly() || element.disabled_state());
-                            element.set_read_write_state(read_write);
-                        } else {
-                            element.set_read_write_state(false);
-                        }
+                        self.replace_input_type(cx, new_type);
 
                         let new_value_mode = self.value_mode();
-                        match (&old_value_mode, old_idl_value.is_empty(), new_value_mode) {
+                        match (&old_value_mode, old_idl_value.is_empty(), &new_value_mode) {
                             // Step 1
                             (&ValueMode::Value, false, ValueMode::Default) |
                             (&ValueMode::Value, false, ValueMode::DefaultOn) => {
@@ -2115,14 +2313,7 @@ impl VirtualMethods for HTMLInputElement {
 
                             // Step 2
                             (_, _, ValueMode::Value) if old_value_mode != ValueMode::Value => {
-                                self.SetValue(
-                                    cx,
-                                    self.upcast::<Element>()
-                                        .get_attribute_string_value(&local_name!("value"))
-                                        .unwrap_or_default()
-                                        .into(),
-                                )
-                                .expect(
+                                self.SetValue(cx, self.DefaultValue()).expect(
                                     "Failed to set input value on type change to ValueMode::Value.",
                                 );
                                 self.value_dirty.set(false);
@@ -2139,25 +2330,26 @@ impl VirtualMethods for HTMLInputElement {
                         }
 
                         // Step 5
-                        self.input_type().as_specific().signal_type_change(cx, self);
-
+                        self.uncheck_radio_peers();
                         // Step 6
                         let mut textinput = self.textinput.borrow_mut();
-                        let mut value = textinput.get_content();
+                        // A clean value still follows the content attribute, not the
+                        // previous type's sanitized fallback (e.g. black for color).
+                        let mut value =
+                            match (old_value_mode, new_value_mode, self.value_dirty.get()) {
+                                (ValueMode::Value, ValueMode::Value, false) => self.DefaultValue(),
+                                _ => textinput.get_content(),
+                            };
                         self.sanitize_value(&mut value);
                         textinput.set_content(value);
                         self.upcast::<Node>().dirty(NodeDamage::Other);
 
-                        // Set or remove the length restrictions depending on whether they apply
+                        // Only maxlength restricts editing. Validation reads minlength directly.
                         if self.does_minmaxlength_apply() {
-                            textinput.set_min_length(
-                                self.MinLength().to_usize().map(Utf16CodeUnitLength),
-                            );
                             textinput.set_max_length(
                                 self.MaxLength().to_usize().map(Utf16CodeUnitLength),
                             );
                         } else {
-                            textinput.set_min_length(None);
                             textinput.set_max_length(None);
                         }
 
@@ -2167,31 +2359,53 @@ impl VirtualMethods for HTMLInputElement {
                         }
                     },
                     AttributeMutation::Removed => {
-                        self.input_type().as_specific().signal_type_change(cx, self);
-                        *self.input_type.borrow_mut() = InputType::new_text();
-                        self.is_textual_or_password
-                            .set(self.input_type().is_textual_or_password());
-
-                        let element = self.upcast::<Element>();
-                        let read_write = !(self.ReadOnly() || element.disabled_state());
-                        element.set_read_write_state(read_write);
+                        if matches!(*self.input_type(), InputType::Text(_)) {
+                            return;
+                        }
+                        self.replace_input_type(cx, InputType::new_text());
                     },
                 }
 
+                if was_radio {
+                    self.update_previous_radio_group(
+                        cx,
+                        self.radio_group_name().as_ref(),
+                        self.form_owner().as_deref(),
+                    );
+                }
+                if !matches!(*self.input_type(), InputType::Radio(_)) {
+                    self.upcast::<Element>().set_state(
+                        ElementState::INDETERMINATE,
+                        matches!(*self.input_type(), InputType::Checkbox(_))
+                            && self.Indeterminate(),
+                    );
+                }
                 self.update_placeholder_shown_state();
                 self.input_type()
                     .as_specific()
                     .update_placeholder_contents(cx, self);
             },
             local_name!("value") if !self.value_dirty.get() => {
+                self.temporal_editor.borrow_mut().take();
                 // This is only run when the `value` or `defaultValue` attribute is set. It
                 // has a different behavior than `SetValue` which is triggered by setting the
                 // value property in script.
-                let value = mutation.new_value(attr).map(|value| (**value).to_owned());
-                let mut value = value.map_or(DOMString::new(), DOMString::from);
+                let mut value = if mutation.is_removal() {
+                    DOMString::new()
+                } else {
+                    attr.to_dom_string()
+                };
 
                 self.sanitize_value(&mut value);
-                self.textinput.borrow_mut().set_content(value);
+                // Clamp the old UTF-16 offsets, not byte positions in the previous rope.
+                let mut textinput = self.textinput.borrow_mut();
+                let start = textinput.selection_start_utf16();
+                let end = textinput.selection_end_utf16();
+                if textinput.set_content(value) && end.0 != 0 && self.selection_api_applies() {
+                    let direction = textinput.selection_direction();
+                    textinput.set_selection_range_utf16(start, end, direction);
+                }
+                drop(textinput);
                 self.update_placeholder_shown_state();
             },
             local_name!("maxlength") if self.does_minmaxlength_apply() => match *attr.value() {
@@ -2202,18 +2416,6 @@ impl VirtualMethods for HTMLInputElement {
                         textinput.set_max_length(None);
                     } else {
                         textinput.set_max_length(Some(Utf16CodeUnitLength(value as usize)))
-                    }
-                },
-                _ => panic!("Expected an AttrValue::Int"),
-            },
-            local_name!("minlength") if self.does_minmaxlength_apply() => match *attr.value() {
-                AttrValue::Int(_, value) => {
-                    let mut textinput = self.textinput.borrow_mut();
-
-                    if value < 0 {
-                        textinput.set_min_length(None);
-                    } else {
-                        textinput.set_min_length(Some(Utf16CodeUnitLength(value as usize)))
                     }
                 },
                 _ => panic!("Expected an AttrValue::Int"),
@@ -2233,17 +2435,7 @@ impl VirtualMethods for HTMLInputElement {
                     .update_placeholder_contents(cx, self);
             },
             local_name!("readonly") => {
-                if self.input_type().is_textual() {
-                    let el = self.upcast::<Element>();
-                    match mutation {
-                        AttributeMutation::Set(..) => {
-                            el.set_read_write_state(false);
-                        },
-                        AttributeMutation::Removed => {
-                            el.set_read_write_state(!el.disabled_state());
-                        },
-                    }
-                }
+                self.upcast::<Element>().update_control_read_write_state();
             },
             local_name!("form") => {
                 self.form_attribute_mutated(cx, mutation);
@@ -2255,6 +2447,12 @@ impl VirtualMethods for HTMLInputElement {
             },
         }
 
+        if matches!(*attr.local_name(), local_name!("src") | local_name!("type")) {
+            self.update_image_source(cx);
+        }
+        if *attr.local_name() == local_name!("name") {
+            self.uncheck_radio_peers();
+        }
         self.value_changed(cx);
 
         if could_have_had_embedder_control && !self.may_have_embedder_control() {
@@ -2264,8 +2462,16 @@ impl VirtualMethods for HTMLInputElement {
         }
     }
 
+    fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
+        match *attr.local_name() {
+            local_name!("width") | local_name!("height") | local_name!("type") => true,
+            _ => self.super_type().unwrap().attribute_affects_presentational_hints(attr),
+        }
+    }
+
     fn parse_plain_attribute(&self, name: &LocalName, value: DOMString) -> AttrValue {
         match *name {
+            local_name!("width") | local_name!("height") => AttrValue::from_dimension(value.into()),
             local_name!("accept") => AttrValue::from_comma_separated_tokenlist(value.into()),
             local_name!("size") => AttrValue::from_limited_u32(value.into(), DEFAULT_INPUT_SIZE),
             local_name!("type") => AttrValue::from_atomic(value.into()),
@@ -2282,6 +2488,13 @@ impl VirtualMethods for HTMLInputElement {
         }
     }
 
+    fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {
+        self.super_type().unwrap().adopting_steps(cx, old_doc);
+        if let Some(loader) = self.image_loader() {
+            Node::adopt(cx, loader.upcast(), &self.owner_document());
+        }
+    }
+
     fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
         if let Some(s) = self.super_type() {
             s.bind_to_tree(cx, context);
@@ -2293,6 +2506,12 @@ impl VirtualMethods for HTMLInputElement {
             .as_specific()
             .bind_to_tree(cx, self, context);
 
+        // The fragment parser's temporary document is not the insertion destination.
+        if self.Checked() && self.upcast::<Node>().is_connected() &&
+            !self.owner_document().is_fragment_parser_document()
+        {
+            self.uncheck_radio_peers();
+        }
         self.value_changed(cx);
     }
 
@@ -2329,19 +2548,39 @@ impl VirtualMethods for HTMLInputElement {
             self.handle_mouse_event(mouse_event);
             event.mark_as_handled();
         } else if event.type_() == atom!("keydown") &&
-            !event.DefaultPrevented() &&
-            self.input_type().is_textual_or_password()
+            event.IsTrusted() && !event.DefaultPrevented() &&
+            matches!(*self.input_type(), InputType::Radio(_)) &&
+            let Some(key) = event.downcast::<KeyboardEvent>()
         {
-            if let Some(keyevent) = event.downcast::<KeyboardEvent>() {
-                // This can't be inlined, as holding on to textinput.borrow_mut()
-                // during self.implicit_submission will cause a panic.
-                let action = self.textinput.borrow_mut().handle_keydown(keyevent);
-                self.handle_key_reaction(cx, action, event);
+            self.navigate_radio_group(cx, key);
+        } else if (event.type_() == atom!("keydown") || event.type_() == atom!("keypress")) &&
+            !event.DefaultPrevented() &&
+            self.is_textual_or_password() &&
+            let Some(keyevent) = event.downcast::<KeyboardEvent>()
+        {
+            // Enter submits only after listeners have had a chance to cancel keypress.
+            let enter = keyevent.key() == Key::Named(NamedKey::Enter);
+            let keydown = event.type_() == atom!("keydown");
+            if enter && keydown {
+                event.mark_as_handled();
+            } else if keydown || (enter && event.IsTrusted()) {
+                if let Some(kind) = self.temporal_kind() {
+                    self.edit_temporal(cx, kind, keyevent);
+                } else {
+                    // Release the borrow before implicit submission can run script.
+                    let action = self
+                        .textinput
+                        .borrow_mut()
+                        .handle_keydown(keyevent, self.is_mutable());
+                    self.handle_key_reaction(cx, action, event);
+                }
             }
         } else if (event.type_() == atom!("compositionstart") ||
             event.type_() == atom!("compositionupdate") ||
             event.type_() == atom!("compositionend")) &&
-            self.input_type().is_textual_or_password()
+            self.input_type().is_textual_or_password() &&
+            self.temporal_kind().is_none() &&
+            self.is_mutable()
         {
             if let Some(compositionevent) = event.downcast::<CompositionEvent>() {
                 if event.type_() == atom!("compositionend") {
@@ -2366,7 +2605,9 @@ impl VirtualMethods for HTMLInputElement {
                 }
                 event.mark_as_handled();
             }
-        } else if let Some(clipboard_event) = event.downcast::<ClipboardEvent>() {
+        } else if let Some(clipboard_event) = event.downcast::<ClipboardEvent>() &&
+            self.temporal_kind().is_none() && (self.is_mutable() || event.Type() == "copy")
+        {
             let reaction = self
                 .textinput
                 .borrow_mut()
@@ -2386,16 +2627,16 @@ impl VirtualMethods for HTMLInputElement {
                     IsComposing::NotComposing,
                     reaction.input_type,
                 );
+                self.value_changed(cx);
             }
             if !flags.is_empty() {
                 event.mark_as_handled();
                 self.upcast::<Node>().dirty(NodeDamage::ContentOrHeritage);
             }
         } else if let Some(event) = event.downcast::<FocusEvent>() {
-            self.handle_focus_event(event)
+            self.handle_focus_event(event);
+            self.maybe_update_shared_selection();
         }
-
-        self.value_changed(cx);
 
         if let Some(super_type) = self.super_type() {
             super_type.handle_event(cx, event);
@@ -2420,12 +2661,11 @@ impl VirtualMethods for HTMLInputElement {
             .set_state(ElementState::CHECKED, self.Checked());
         // The spec does not mention cloning the indeterminate state, but other browsers
         // do it and there are WPT tests expecting cloned nodes to preserve this attribute.
-        elem.upcast::<Element>()
-            .set_state(ElementState::INDETERMINATE, self.Indeterminate());
+        elem.SetIndeterminate(cx, self.Indeterminate());
         elem.textinput
             .borrow_mut()
-            .set_content(self.textinput.borrow().get_content());
-        self.value_changed(cx);
+            .clone_content_from(&self.textinput.borrow());
+        elem.value_changed(cx);
     }
 }
 
@@ -2434,8 +2674,18 @@ impl FormControl for HTMLInputElement {
         self.form_owner.get()
     }
 
-    fn set_form_owner(&self, form: Option<&HTMLFormElement>) {
+    fn set_form_owner(&self, cx: &mut JSContext, form: Option<&HTMLFormElement>) {
+        let old_owner = self.form_owner();
         self.form_owner.set(form);
+        if matches!(*self.input_type(), InputType::Radio(_)) && old_owner.as_deref() != form {
+            self.update_previous_radio_group(
+                cx,
+                self.radio_group_name().as_ref(),
+                old_owner.as_deref(),
+            );
+            self.uncheck_radio_peers();
+            self.update_radio_group_state(cx);
+        }
     }
 
     fn to_element(&self) -> &Element {
@@ -2472,9 +2722,27 @@ impl Validatable for HTMLInputElement {
 
     fn perform_validation(
         &self,
-        cx: &mut JSContext,
+        _cx: &mut JSContext,
         validate_flags: ValidationFlags,
     ) -> ValidationFlags {
+        if matches!(*self.input_type(), InputType::Text(_)) {
+            let text = self.textinput.borrow();
+            // Empty text is exempt from pattern and length constraints, even after an edit.
+            if text.is_empty() {
+                if validate_flags.contains(ValidationFlags::VALUE_MISSING) &&
+                    self.Required() && self.is_mutable()
+                {
+                    return ValidationFlags::VALUE_MISSING;
+                }
+                return ValidationFlags::empty();
+            }
+            // Nonempty text can only fail a pattern or a user-edit length limit.
+            if text.was_last_change_by_set_content() &&
+                !self.upcast::<Element>().has_attribute(&local_name!("pattern"))
+            {
+                return ValidationFlags::empty();
+            }
+        }
         let mut failed_flags = ValidationFlags::empty();
         let value = self.Value();
 
@@ -2491,7 +2759,7 @@ impl Validatable for HTMLInputElement {
         }
 
         if validate_flags.contains(ValidationFlags::PATTERN_MISMATCH) &&
-            self.suffers_from_pattern_mismatch(cx, &value)
+            self.suffers_from_pattern_mismatch(&value)
         {
             failed_flags.insert(ValidationFlags::PATTERN_MISMATCH);
         }
@@ -2558,37 +2826,6 @@ impl Activatable for HTMLInputElement {
         activation_state
     }
 
-    /// <https://dom.spec.whatwg.org/#eventtarget-legacy-canceled-activation-behavior>
-    fn legacy_canceled_activation_behavior(
-        &self,
-        cx: &mut JSContext,
-        cache: Option<InputActivationState>,
-    ) {
-        // Step 1
-        let ty = self.input_type();
-        let cache = match cache {
-            Some(cache) => {
-                if (cache.was_radio && !matches!(*ty, InputType::Radio(_))) ||
-                    (cache.was_checkbox && !matches!(*ty, InputType::Checkbox(_)))
-                {
-                    // Type changed, abandon ship
-                    // https://www.w3.org/Bugs/Public/show_bug.cgi?id=27414
-                    return;
-                }
-                cache
-            },
-            None => {
-                return;
-            },
-        };
-
-        // Step 2 and 3
-        ty.as_specific()
-            .legacy_canceled_activation_behavior(cx, self, cache);
-
-        self.value_changed(cx);
-    }
-
     /// <https://html.spec.whatwg.org/multipage/#input-activation-behavior>
     fn activation_behavior(&self, cx: &mut JSContext, event: &Event, target: &EventTarget) {
         let input_activation_type = {
@@ -2597,106 +2834,15 @@ impl Activatable for HTMLInputElement {
         };
 
         if let Some(input_activation_type) = input_activation_type {
+            if matches!(input_activation_type, InputActivationType::Checkbox(_) | InputActivationType::Radio(_)) &&
+                event.IsTrusted() && self.upcast::<Node>().is_connected()
+            {
+                self.validity_state(cx).set_user_validity(true);
+            }
             input_activation_type
                 .as_specific()
                 .activation_behavior(cx, self, event, target);
         }
-    }
-}
-
-/// This is used to compile JS-compatible regex provided in pattern attribute
-/// that matches only the entirety of string.
-/// <https://html.spec.whatwg.org/multipage/#compiled-pattern-regular-expression>
-fn compile_pattern(cx: &mut JSContext, pattern_str: &str, out_regex: MutableHandleObject) -> bool {
-    // First check if pattern compiles...
-    if check_js_regex_syntax(cx, pattern_str) {
-        // ...and if it does make pattern that matches only the entirety of string
-        let pattern_str = format!("^(?:{})$", pattern_str);
-        let flags = RegExpFlags {
-            flags_: RegExpFlag_UnicodeSets,
-        };
-        new_js_regex(cx, &pattern_str, flags, out_regex)
-    } else {
-        false
-    }
-}
-
-#[expect(unsafe_code)]
-/// Check if the pattern by itself is valid first, and not that it only becomes
-/// valid once we add ^(?: and )$.
-fn check_js_regex_syntax(cx: &mut JSContext, pattern: &str) -> bool {
-    let pattern: Vec<u16> = pattern.encode_utf16().collect();
-    rooted!(&in(cx) let mut exception = UndefinedValue());
-
-    let valid = unsafe {
-        CheckRegExpSyntax(
-            cx,
-            pattern.as_ptr(),
-            pattern.len(),
-            RegExpFlags {
-                flags_: RegExpFlag_UnicodeSets,
-            },
-            exception.handle_mut(),
-        )
-    };
-
-    if !valid {
-        unsafe { JS_ClearPendingException(cx) };
-        return false;
-    }
-
-    // TODO(cybai): report `exception` to devtools
-    // exception will be `undefined` if the regex is valid
-    exception.is_undefined()
-}
-
-#[expect(unsafe_code)]
-fn new_js_regex(
-    cx: &mut JSContext,
-    pattern: &str,
-    flags: RegExpFlags,
-    mut out_regex: MutableHandleObject,
-) -> bool {
-    let pattern: Vec<u16> = pattern.encode_utf16().collect();
-    out_regex.set(unsafe {
-        NewUCRegExpObject(&mut *cx, pattern.as_ptr(), pattern.len(), flags)
-    });
-
-    if out_regex.is_null() {
-        unsafe { JS_ClearPendingException(cx) };
-        return false;
-    }
-    true
-}
-
-#[expect(unsafe_code)]
-fn matches_js_regex(cx: &mut JSContext, regex_obj: HandleObject, value: &str) -> Result<bool, ()> {
-    let mut value: Vec<u16> = value.encode_utf16().collect();
-
-    let mut is_regex = false;
-    assert!(unsafe { ObjectIsRegExp(cx, regex_obj, &mut is_regex) });
-    assert!(is_regex);
-
-    rooted!(&in(cx) let mut rval = UndefinedValue());
-    let mut index = 0;
-
-    let ok = unsafe {
-        ExecuteRegExpNoStatics(
-            cx,
-            regex_obj,
-            value.as_mut_ptr(),
-            value.len(),
-            &mut index,
-            true,
-            rval.handle_mut(),
-        )
-    };
-
-    if ok {
-        Ok(!rval.is_null())
-    } else {
-        unsafe { JS_ClearPendingException(cx) };
-        Err(())
     }
 }
 

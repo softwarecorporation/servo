@@ -1,0 +1,82 @@
+<!doctype html>
+<title>Mutation records preserve old values and node list snapshots</title>
+<link rel=help href="https://dom.spec.whatwg.org/#queue-a-mutation-record">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const kind of ["attributes", "characterData"]) {
+  test(t => {
+    const parent = document.createElement("div");
+    const attribute = kind === "attributes";
+    const target = parent.appendChild(attribute ? document.createElement("span") : new Text());
+    const set = value => {
+      if (attribute) target.setAttribute("data-value", value);
+      else target.data = value;
+    };
+    const option = attribute ? "attributeOldValue" : "characterDataOldValue";
+    const observers = [0, 1, 2, 3].map(flags => {
+      const observer = new MutationObserver(t.unreached_func("records already taken"));
+      t.add_cleanup(() => observer.disconnect());
+      observer.observe(target, {[kind]: true, [option]: !!(flags & 1)});
+      observer.observe(parent, {[kind]: true, [option]: !!(flags & 2), subtree: true});
+      return observer;
+    });
+    const original = "\uD800a\uDC00";
+    set(original);
+    set("");
+    set("last");
+    const batches = observers.map(observer => observer.takeRecords());
+    observers.forEach(observer => observer.disconnect());
+    set("after disconnect");
+    for (const [index, records] of batches.entries()) {
+      assert_array_equals(records.map(r => r.oldValue),
+        index ? [attribute ? null : "", original, ""] : [null, null, null]);
+      for (const record of records) assert_equals(record.target, target);
+    }
+  }, `${kind}: either registration may request the pre-edit value, once per observer`);
+}
+
+test(t => {
+  const root = document.createElement("div");
+  const branch = root.appendChild(document.createElement("div"));
+  const target = branch.appendChild(document.createElement("span"));
+  target.style.width = "13px";
+  const observer = new MutationObserver(t.unreached_func("records already taken"));
+  t.add_cleanup(() => observer.disconnect());
+  observer.observe(root, {subtree: true, attributeOldValue: true, attributeFilter: ["style"]});
+  branch.remove();
+  target.style.width = "14px";
+  target.style.width = "15px";
+  assert_array_equals(observer.takeRecords().map(record => record.oldValue),
+                      ["width: 13px;", "width: 14px;"]);
+}, "A detached subtree keeps independent old style values until delivery");
+
+async_test(t => {
+  const frame = document.createElement("iframe");
+  t.add_cleanup(() => frame.remove());
+  frame.onload = t.step_func_done(() => {
+    const source = frame.contentWindow;
+    const target = source.document.createElement("div");
+    const child = source.document.createTextNode("first");
+    const observer = new source.MutationObserver(t.unreached_func("records already taken"));
+    observer.observe(target, {childList: true});
+    target.appendChild(child);
+    const [record] = observer.takeRecords();
+    observer.disconnect();
+
+    document.adoptNode(target);
+    target.replaceChildren("second");
+    assert_equals(record.target.ownerDocument, document);
+    assert_equals(Object.getPrototypeOf(record), source.MutationRecord.prototype);
+    for (const key of ["addedNodes", "removedNodes"]) {
+      const list = record[key];
+      assert_equals(Object.getPrototypeOf(list), source.NodeList.prototype, key);
+      assert_array_equals(Array.from(list), key === "addedNodes" ? [child] : []);
+      assert_equals(record[key], list);
+    }
+  });
+  frame.src = "/common/blank.html";
+  document.body.appendChild(frame);
+}, "Node lists first read after adoption keep the record's realm and original children");
+</script>

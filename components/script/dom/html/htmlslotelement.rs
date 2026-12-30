@@ -10,12 +10,13 @@ use js::context::JSContext;
 use js::gc::RootedVec;
 use js::rust::HandleObject;
 use script_bindings::codegen::InheritTypes::{CharacterDataTypeId, NodeTypeId};
+use script_bindings::reflector::DomObject;
 
 use crate::ScriptThread;
 use crate::dom::bindings::codegen::Bindings::HTMLSlotElementBinding::{
     AssignedNodesOptions, HTMLSlotElementMethods,
 };
-use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
+use crate::dom::bindings::codegen::Bindings::NodeBinding::{NodeConstants, NodeMethods};
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
     ShadowRootMode, SlotAssignmentMode,
@@ -30,8 +31,7 @@ use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
-    BindContext, ForceSlottableNodeReconciliation, IsShadowTree, Node, NodeDamage, NodeTraits,
-    UnbindContext,
+    BindContext, IsShadowTree, Node, NodeDamage, NodeTraits, UnbindContext,
 };
 
 /// <https://html.spec.whatwg.org/multipage/#the-slot-element>
@@ -60,25 +60,8 @@ impl HTMLSlotElementMethods<crate::DomTypeHolder> for HTMLSlotElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-slot-assignednodes>
     fn AssignedNodes(&self, cx: &JSContext, options: &AssignedNodesOptions) -> Vec<DomRoot<Node>> {
-        // Step 1. If options["flatten"] is false, then return this's assigned nodes.
-        if !options.flatten {
-            return self
-                .assigned_nodes
-                .borrow()
-                .iter()
-                .map(|slottable| slottable.node())
-                .map(DomRoot::from_ref)
-                .collect();
-        }
-
-        // Step 2. Return the result of finding flattened slottables with this.
-        rooted_vec!(let mut flattened_slottables);
-        self.find_flattened_slottables(cx, &mut flattened_slottables);
-
-        flattened_slottables
-            .iter()
-            .map(|slottable| DomRoot::from_ref(slottable.node()))
-            .collect()
+        self.direct_assigned_roots(options, |node| Some(node))
+            .unwrap_or_else(|| self.find_flattened_slottables(cx))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-slot-assignedelements>
@@ -87,9 +70,12 @@ impl HTMLSlotElementMethods<crate::DomTypeHolder> for HTMLSlotElement {
         cx: &JSContext,
         options: &AssignedNodesOptions,
     ) -> Vec<DomRoot<Element>> {
-        self.AssignedNodes(cx, options)
+        if let Some(elements) = self.direct_assigned_roots(options, |node| node.downcast::<Element>()) {
+            return elements;
+        }
+        self.find_flattened_slottables(cx)
             .into_iter()
-            .flat_map(|node| node.downcast::<Element>().map(DomRoot::from_ref))
+            .filter_map(DomRoot::downcast::<Element>)
             .collect()
     }
 
@@ -102,6 +88,8 @@ impl HTMLSlotElementMethods<crate::DomTypeHolder> for HTMLSlotElement {
 
         // Step 2. Let nodesSet be a new ordered set.
         rooted_vec!(let mut nodes_set);
+        rooted_vec!(let mut affected_slots);
+        affected_slots.push(Dom::from_ref(self));
 
         // Step 3. For each node of nodes:
         for element_or_text in nodes.into_iter() {
@@ -120,6 +108,10 @@ impl HTMLSlotElementMethods<crate::DomTypeHolder> for HTMLSlotElement {
                 {
                     manually_assigned_nodes.remove(position);
                 }
+                let previous_slot = Dom::from_ref(&*slot);
+                if !affected_slots.contains(&previous_slot) {
+                    affected_slots.push(previous_slot);
+                }
             }
 
             // Step 3.2 Set node's manual slot assignment to this.
@@ -134,10 +126,26 @@ impl HTMLSlotElementMethods<crate::DomTypeHolder> for HTMLSlotElement {
         // Step 4. Set this's manually assigned nodes to nodesSet.
         *self.manually_assigned_nodes.borrow_mut() = nodes_set.iter().cloned().collect();
 
-        // Step 5. Run assign slottables for a tree for this's root.
-        self.upcast::<Node>()
-            .GetRootNode(&GetRootNodeOptions::empty())
-            .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Force);
+        Self::reconcile_slots(cx, &mut affected_slots);
+    }
+}
+
+impl HTMLSlotElement {
+    // Signal changes in tree order, regardless of how the affected slots were found.
+    fn reconcile_slots(cx: &JSContext, affected_slots: &mut [Dom<Self>]) {
+        affected_slots.sort_by(|a, b| {
+            let position = a.upcast::<Node>().CompareDocumentPosition(b.upcast());
+            if position & NodeConstants::DOCUMENT_POSITION_FOLLOWING != 0 {
+                std::cmp::Ordering::Less
+            } else if position & NodeConstants::DOCUMENT_POSITION_PRECEDING != 0 {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        });
+        for slot in affected_slots.iter() {
+            slot.assign_slottables(cx);
+        }
     }
 }
 
@@ -201,54 +209,59 @@ impl HTMLSlotElement {
         !self.assigned_nodes.borrow().is_empty()
     }
 
-    /// <https://dom.spec.whatwg.org/#find-flattened-slotables>
-    fn find_flattened_slottables(&self, cx: &JSContext, result: &mut RootedVec<Slottable>) {
-        // Step 1. Let result be an empty list.
-        // NOTE: In our case "result" is not necessarily empty, because it contains
-        // the results of multiple successive calls to "find_flattened_slottables". This method
-        // only appends to it, so that doesn't matter.
+    fn direct_assigned_roots<T: DomObject>(
+        &self,
+        options: &AssignedNodesOptions,
+        select: impl Fn(&Node) -> Option<&T>,
+    ) -> Option<Vec<DomRoot<T>>> {
+        // Assigned nodes share a host. Outside a shadow tree none can expand.
+        let assigned = self.assigned_nodes();
+        if options.flatten && assigned.first().is_none_or(|item| item.node().is_in_a_shadow_tree()) {
+            return None;
+        }
 
-        // Step 2. If slot’s root is not a shadow root, then return result.
-        if !self.upcast::<Node>().is_in_a_shadow_tree() {
-            return;
-        };
-
-        // Step 3. Let slottables be the result of finding slottables given slot.
-        rooted_vec!(let mut slottables);
-        self.find_slottables(cx, &mut slottables);
-
-        // Step 4. If slottables is the empty list, then append each slottable
-        // child of slot, in tree order, to slottables.
-        if slottables.is_empty() {
-            for child in self.upcast::<Node>().children_unrooted(cx) {
-                let is_slottable = matches!(
-                    child.type_id(),
-                    NodeTypeId::Element(_) |
-                        NodeTypeId::CharacterData(CharacterDataTypeId::Text(_))
-                );
-                if is_slottable {
-                    slottables.push(Slottable(Dom::from_ref(&*child)));
-                }
+        // RootCollection searches from the end, while Vec drops in forward order.
+        // Register in reverse so each drop finds the newest root first.
+        let mut roots = Vec::with_capacity(assigned.len());
+        for item in assigned.iter().rev() {
+            if let Some(node) = select(item.node()) {
+                roots.push(DomRoot::from_ref(node));
             }
         }
+        roots.reverse();
+        Some(roots)
+    }
 
-        // Step 5. For each node in slottables:
-        for slottable in slottables.iter() {
-            // Step 5.1 If node is a slot whose root is a shadow root:
-            match slottable.0.downcast::<HTMLSlotElement>() {
-                Some(slot_element) if slot_element.upcast::<Node>().is_in_a_shadow_tree() => {
-                    // Step 5.1.1 Let temporaryResult be the result of finding flattened slottables given node.
-                    // Step 5.1.2 Append each slottable in temporaryResult, in order, to result.
-                    slot_element.find_flattened_slottables(cx, result);
-                },
-                // Step 5.2 Otherwise, append node to result.
-                _ => {
-                    result.push(slottable.clone());
-                },
-            };
+    /// <https://dom.spec.whatwg.org/#find-flattened-slotables>
+    fn find_flattened_slottables(&self, cx: &JSContext) -> Vec<DomRoot<Node>> {
+        let mut result = Vec::new();
+        if !self.upcast::<Node>().is_in_a_shadow_tree() {
+            return result;
         }
 
-        // Step 6. Return result.
+        // Mutations synchronously maintain each assigned list. Expand nested slots
+        // in tree order without rescanning the host or recursing through fallback.
+        let mut pending = vec![DomRoot::from_ref(self.upcast::<Node>())];
+        while let Some(node) = pending.pop() {
+            let Some(slot) = node.downcast::<HTMLSlotElement>().filter(|_| node.is_in_a_shadow_tree()) else {
+                result.push(node);
+                continue;
+            };
+            let assigned = slot.assigned_nodes();
+            if assigned.is_empty() {
+                let start = pending.len();
+                for child in node.children_unrooted(cx) {
+                    if matches!(child.type_id(), NodeTypeId::Element(_) |
+                        NodeTypeId::CharacterData(CharacterDataTypeId::Text(_))) {
+                        pending.push(DomRoot::from_ref(&*child));
+                    }
+                }
+                pending[start..].reverse();
+            } else {
+                pending.extend(assigned.iter().rev().map(|item| DomRoot::from_ref(item.node())));
+            }
+        }
+        result
     }
 
     /// <https://dom.spec.whatwg.org/#find-slotables>
@@ -287,26 +300,48 @@ impl HTMLSlotElement {
         }
         // Step 6. Otherwise, for each slottable child slottable of host, in tree order:
         else {
+            // All children share this host. Only the first slot of this name can match.
+            let name = self.Name();
+            if root.slot_for_name(&name).as_deref() != Some(self) {
+                return;
+            }
             for child in host.upcast::<Node>().children_unrooted(cx) {
-                let is_slottable = matches!(
-                    child.type_id(),
-                    NodeTypeId::Element(_) |
-                        NodeTypeId::CharacterData(CharacterDataTypeId::Text(_))
-                );
-                if is_slottable {
-                    rooted!(&in(cx) let slottable = Slottable(Dom::from_ref(&*child)));
-                    // Step 6.1 Let foundSlot be the result of finding a slot given slottable.
-                    let found_slot = slottable.find_a_slot(false);
-
-                    // Step 6.2 If foundSlot is slot, then append slottable to result.
-                    if found_slot.is_some_and(|found_slot| &*found_slot == self) {
-                        result.push(slottable.clone());
-                    }
+                let matches = if let Some(element) = child.downcast::<Element>() {
+                    element
+                        .with_attribute(&ns!(), &local_name!("slot"), |attr| {
+                            name.str() == &**attr.value()
+                        })
+                        .unwrap_or_else(|| name.is_empty())
+                } else {
+                    name.is_empty() &&
+                        matches!(child.type_id(), NodeTypeId::CharacterData(CharacterDataTypeId::Text(_)))
+                };
+                if matches {
+                    result.push(Slottable(Dom::from_ref(&*child)));
                 }
             }
         }
 
         // Step 7. Return result.
+    }
+
+    /// Removing one light child leaves the other named assignments in tree order.
+    pub(crate) fn remove_assigned_node(&self, cx: &JSContext, node: &Node, parent: &Node) {
+        if let Some(root) = self.upcast::<Node>().containing_shadow_root() &&
+            root.SlotAssignment() == SlotAssignmentMode::Named &&
+            root.Host().upcast::<Node>() == parent
+        {
+            let index = self.assigned_nodes().iter().position(|item| item.node() == node);
+            if let Some(index) = index {
+                node.remove_style_and_layout_data_from_subtree(cx);
+                node.dirty(NodeDamage::Other);
+                self.signal_a_slot_change();
+                node.set_assigned_slot(None);
+                self.assigned_nodes.borrow_mut().remove(index);
+                return;
+            }
+        }
+        self.assign_slottables(cx);
     }
 
     /// <https://dom.spec.whatwg.org/#assign-slotables>
@@ -381,7 +416,7 @@ impl HTMLSlotElement {
         mutation_observers.add_signal_slot(self);
 
         // Step 2. Queue a mutation observer microtask.
-        mutation_observers.queue_mutation_observer_microtask(ScriptThread::microtask_queue());
+        mutation_observers.queue_mutation_observer_microtask();
     }
 
     pub(crate) fn remove_from_signal_slots(&self) {
@@ -416,12 +451,27 @@ impl Slottable {
         // Step 5. If shadow’s slot assignment is "manual", then return the slot in shadow’s descendants whose
         // manually assigned nodes contains slottable, if any; otherwise null.
         if shadow_root.SlotAssignment() == SlotAssignmentMode::Manual {
-            return self.assigned_slot();
+            let slot = self.manual_slot_assignment()?;
+            let slot_root = slot.upcast::<Node>().containing_shadow_root()?;
+            return (&*slot_root == &*shadow_root).then_some(slot);
         }
 
         // Step 6. Return the first slot in tree order in shadow’s descendants whose
         // name is slottable’s name, if any; otherwise null.
         shadow_root.slot_for_name(&self.name())
+    }
+
+    /// A new last child in named mode extends the matching list without
+    /// changing any existing slottable's position or assigned slot.
+    pub(crate) fn assign_appended_slot(&self, cx: &JSContext) {
+        let Some(slot) = self.find_a_slot(false) else {
+            return;
+        };
+        slot.signal_a_slot_change();
+        slot.assigned_nodes.borrow_mut().push(self.clone());
+        self.set_assigned_slot(Some(&slot));
+        self.node().remove_style_and_layout_data_from_subtree(cx);
+        self.node().dirty(NodeDamage::Other);
     }
 
     /// <https://dom.spec.whatwg.org/#assign-a-slot>
@@ -489,21 +539,37 @@ impl VirtualMethods for HTMLSlotElement {
             if let Some(shadow_root) = self.containing_shadow_root() {
                 // Shadow roots keep a list of slot descendants, so we need to tell it
                 // about our name change
-                let old_value = match mutation {
+                let old_value: DOMString = match mutation {
                     AttributeMutation::Set(old, _) => old
                         .map(|value| value.to_string().into())
                         .unwrap_or_default(),
                     AttributeMutation::Removed => attr.value().to_string().into(),
                 };
 
-                shadow_root.unregister_slot(old_value, self);
+                let name = self.Name();
+                if name == old_value {
+                    return;
+                }
+                let previous = shadow_root.slot_for_name(&name);
+                shadow_root.unregister_slot(old_value.clone(), self);
                 shadow_root.register_slot(self);
+                if shadow_root.SlotAssignment() == SlotAssignmentMode::Named {
+                    // Only this slot and the first slots losing or gaining children can change.
+                    rooted_vec!(let mut affected_slots);
+                    affected_slots.push(Dom::from_ref(self));
+                    if !self.assigned_nodes.borrow().is_empty() &&
+                        let Some(next) = shadow_root.slot_for_name(&old_value)
+                    {
+                        affected_slots.push(Dom::from_ref(&*next));
+                    }
+                    if let Some(previous) = previous &&
+                        shadow_root.slot_for_name(&name).as_deref() == Some(self)
+                    {
+                        affected_slots.push(Dom::from_ref(&*previous));
+                    }
+                    Self::reconcile_slots(cx, &mut affected_slots);
+                }
             }
-
-            // Changing the name might cause slot assignments to change
-            self.upcast::<Node>()
-                .GetRootNode(&GetRootNodeOptions::empty())
-                .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
         }
     }
 

@@ -1,0 +1,30 @@
+<!doctype html>
+<title>RTL flex line and relative positioning offsets</title>
+<link rel="help" href="https://drafts.csswg.org/css-flexbox/#algo-cross-align">
+<link rel="help" href="https://drafts.csswg.org/css-position/#relative-positioning">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  #flex { display: flex; direction: rtl; width: 200px; height: 100px;
+          flex-direction: column; align-content: flex-start; gap: 10px; }
+  #flex > div { width: 40px; height: 55px; flex: none; }
+</style>
+<div id="flex"><div></div><div></div><div></div></div>
+<script>
+const flex = document.getElementById('flex');
+for (const [wrap, expected] of [['wrap', [160, 110, 60]], ['wrap-reverse', [0, 50, 100]]]) {
+  test(() => {
+    flex.style.flexWrap = wrap;
+    const left = flex.getBoundingClientRect().left;
+    assert_array_equals(Array.from(flex.children, item => item.getBoundingClientRect().left - left),
+                        expected);
+  }, `RTL column lines with ${wrap} and a gap`);
+}
+test(() => {
+  const item = flex.firstElementChild;
+  const before = item.getBoundingClientRect();
+  item.style.cssText = 'position: relative; left: 13px; top: 7px';
+  const after = item.getBoundingClientRect();
+  assert_array_equals([after.left - before.left, after.top - before.top], [13, 7]);
+}, 'Physical left and top insets move a flex item right and down in RTL');
+</script>

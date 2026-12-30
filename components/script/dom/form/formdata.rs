@@ -40,8 +40,8 @@ impl FormData {
     fn new_inherited(form_datums: Option<Vec<FormDatum>>) -> FormData {
         let data = match form_datums {
             Some(data) => data
-                .iter()
-                .map(|datum| (NoTrace(LocalName::from(&datum.name)), datum.clone()))
+                .into_iter()
+                .map(|datum| (NoTrace(LocalName::from(&datum.name)), datum))
                 .collect::<Vec<(NoTrace<LocalName>, FormDatum)>>(),
             None => Vec::new(),
         };
@@ -222,42 +222,46 @@ impl FormDataMethods<crate::DomTypeHolder> for FormData {
 
     /// <https://xhr.spec.whatwg.org/#dom-formdata-set>
     fn Set(&self, name: USVString, str_value: USVString) {
-        let mut data = self.data.borrow_mut();
-        let local_name = LocalName::from(name.0.clone());
-
-        data.retain(|(datum_name, _)| datum_name.0 != local_name);
-
-        data.push((
-            NoTrace(local_name),
-            FormDatum {
-                ty: DOMString::from("string"),
-                name: DOMString::from(name.0),
-                value: FormDatumValue::String(DOMString::from(str_value.0)),
-            },
-        ));
+        self.set_entry(FormDatum {
+            ty: DOMString::from("string"),
+            name: DOMString::from(name.0),
+            value: FormDatumValue::String(DOMString::from(str_value.0)),
+        });
     }
 
     /// <https://xhr.spec.whatwg.org/#dom-formdata-set>
     fn Set_(&self, name: USVString, blob: &Blob, filename: Option<USVString>) {
         let file = self.create_an_entry(blob, filename, CanGc::deprecated_note());
-
-        let mut data = self.data.borrow_mut();
-        let local_name = LocalName::from(name.0.clone());
-
-        data.retain(|(datum_name, _)| datum_name.0 != local_name);
-
-        data.push((
-            NoTrace(LocalName::from(name.0.clone())),
-            FormDatum {
-                ty: DOMString::from("file"),
-                name: DOMString::from(name.0),
-                value: FormDatumValue::File(file),
-            },
-        ));
+        self.set_entry(FormDatum {
+            ty: DOMString::from("file"),
+            name: DOMString::from(name.0),
+            value: FormDatumValue::File(file),
+        });
     }
 }
 
 impl FormData {
+    /// <https://xhr.spec.whatwg.org/#dom-formdata-set>
+    fn set_entry(&self, entry: FormDatum) {
+        let name = LocalName::from(&entry.name);
+        let mut replacement = Some(entry);
+        let mut data = self.data.borrow_mut();
+        // Keep the first matching position for live iterators and remove later duplicates.
+        data.retain_mut(|(key, datum)| {
+            if key.0 != name {
+                return true;
+            }
+            let Some(first) = replacement.take() else {
+                return false;
+            };
+            *datum = first;
+            true
+        });
+        if let Some(entry) = replacement {
+            data.push((NoTrace(name), entry));
+        }
+    }
+
     /// <https://xhr.spec.whatwg.org/#create-an-entry>
     fn create_an_entry(
         &self,

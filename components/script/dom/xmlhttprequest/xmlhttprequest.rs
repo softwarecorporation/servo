@@ -23,11 +23,11 @@ use hyper_serde::Serde;
 use js::context::JSContext;
 use js::jsapi::Heap;
 use js::jsval::{JSVal, NullValue};
-use js::rust::wrappers2::{JS_ClearPendingException, JS_ParseJSON};
+use js::rust::wrappers2::JS_ClearPendingException;
 use js::rust::{HandleObject, MutableHandleValue};
 use js::typedarray::{ArrayBufferU8, HeapArrayBuffer};
 use net_traits::blob_url_store::UrlWithBlobClaim;
-use net_traits::fetch::headers::extract_mime_type_as_dataurl_mime;
+use net_traits::fetch::headers::{extract_mime_type_as_dataurl_mime, get_value_from_header_list};
 use net_traits::http_status::HttpStatus;
 use net_traits::request::{CredentialsMode, Referrer, RequestBuilder, RequestId, RequestMode};
 use net_traits::{
@@ -45,7 +45,7 @@ use servo_url::ServoUrl;
 use stylo_atoms::Atom;
 use url::Position;
 
-use crate::body::{BodySource, Extractable, ExtractedBody, decode_to_utf16_with_bom_removal};
+use crate::body::{BodySource, Extractable, ExtractedBody, parse_json_bytes};
 use crate::document_loader::DocumentLoader;
 use crate::dom::bindings::buffer_source::HeapBufferSource;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
@@ -65,7 +65,7 @@ use crate::dom::document::{Document, DocumentSource, HasBrowsingContext, IsHTMLD
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::headers::is_forbidden_request_header;
+use crate::dom::headers::{is_forbidden_request_header, is_forbidden_response_header};
 use crate::dom::node::Node;
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::progressevent::ProgressEvent;
@@ -425,6 +425,13 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
                 self.send_flag.set(false);
                 self.upload_listener.set(false);
                 *self.status.borrow_mut() = HttpStatus::new_error();
+                self.response_url.borrow_mut().clear();
+                self.response_headers.borrow_mut().clear();
+                self.response.borrow_mut().clear();
+                self.response_xml.set(None);
+                self.response_blob.set(None);
+                self.response_json.set(NullValue());
+                self.response_arraybuffer.clear();
 
                 // Step 13
                 if self.ready_state.get() != XMLHttpRequestState::Opened {
@@ -452,9 +459,10 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
 
         // Step 4: If name is not a header name or value is not a header value, then throw a
         // "SyntaxError" DOMException.
-        if !is_token(&name) || !is_field_value(value) {
+        if !is_token(&name) {
             return Err(Error::Syntax(None));
         }
+        let field = HeaderValue::from_bytes(value).map_err(|_| Error::Syntax(None))?;
 
         let name_str = name.as_str().ok_or(Error::Syntax(None))?;
 
@@ -477,15 +485,12 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
                 let mut buf = raw.to_vec();
                 buf.extend_from_slice(b", ");
                 buf.extend_from_slice(value);
-                buf
+                HeaderValue::from_bytes(&buf).map_err(|_| Error::Syntax(None))?
             },
-            None => value.into(),
+            None => field,
         };
 
-        headers.insert(
-            HeaderName::from_str(name_str).unwrap(),
-            HeaderValue::from_bytes(&value).unwrap(),
-        );
+        headers.insert(HeaderName::from_str(name_str).unwrap(), value);
         Ok(())
     }
 
@@ -843,49 +848,34 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
 
     /// <https://xhr.spec.whatwg.org/#the-getresponseheader()-method>
     fn GetResponseHeader(&self, name: ByteString) -> Option<ByteString> {
-        let headers = self.filter_response_headers();
-        let headers = headers.get_all(HeaderName::from_str(&name.as_str()?.to_lowercase()).ok()?);
-        let mut first = true;
-        let s = headers.iter().fold(Vec::new(), |mut vec, value| {
-            if !first {
-                vec.extend(", ".as_bytes());
-            }
-            if let Ok(v) = str::from_utf8(value.as_bytes()).map(|s| s.trim().as_bytes()) {
-                vec.extend(v);
-                first = false;
-            }
-            vec
-        });
-
-        // There was no header with that name so we never got to change that value
-        if first {
-            None
-        } else {
-            Some(ByteString::new(s))
+        let name = name.as_str()?;
+        if is_forbidden_response_header(name) {
+            return None;
         }
+        get_value_from_header_list(name, &self.response_headers.borrow()).map(ByteString::new)
     }
 
     /// <https://xhr.spec.whatwg.org/#the-getallresponseheaders()-method>
     fn GetAllResponseHeaders(&self) -> ByteString {
-        let headers = self.filter_response_headers();
-        let keys = headers.keys();
-        let v = keys.fold(Vec::new(), |mut vec, k| {
-            let values = headers.get_all(k);
-            vec.extend(k.as_str().as_bytes());
-            vec.extend(": ".as_bytes());
-            let mut first = true;
-            for value in values {
-                if !first {
-                    vec.extend(", ".as_bytes());
-                    first = false;
+        let headers = self.response_headers.borrow();
+        let mut names: Vec<_> = headers.keys()
+            .filter(|name| !is_forbidden_response_header(name.as_str()))
+            .collect();
+        // XHR sorts by uppercase names but serializes lowercase names.
+        names.sort_by_cached_key(|name| name.as_str().to_ascii_uppercase());
+        let mut result = Vec::new();
+        for name in names {
+            result.extend_from_slice(name.as_str().as_bytes());
+            result.extend_from_slice(b": ");
+            for (index, value) in headers.get_all(name).iter().enumerate() {
+                if index != 0 {
+                    result.extend_from_slice(b", ");
                 }
-                vec.extend(value.as_bytes());
+                result.extend_from_slice(value.as_bytes());
             }
-            vec.extend("\r\n".as_bytes());
-            vec
-        });
-
-        ByteString::new(v)
+            result.extend_from_slice(b"\r\n");
+        }
+        ByteString::new(result)
     }
 
     /// <https://xhr.spec.whatwg.org/#the-overridemimetype()-method>
@@ -960,7 +950,9 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
                 }
             },
             // Step 1
-            _ if self.ready_state.get() != XMLHttpRequestState::Done => {
+            _ if self.ready_state.get() != XMLHttpRequestState::Done ||
+                self.response_status.get().is_err() =>
+            {
                 rval.set(NullValue());
             },
             // Step 2
@@ -1217,9 +1209,10 @@ impl XMLHttpRequest {
                 self.send_flag.set(false);
                 *self.status.borrow_mut() = HttpStatus::new_error();
                 self.response_headers.borrow_mut().clear();
-                // XXXManishearth set response to NetworkError
+                // DONE handlers can inspect the failed response and start another send.
+                self.response.borrow_mut().clear();
+                self.response_url.borrow_mut().clear();
                 self.change_ready_state(cx, XMLHttpRequestState::Done);
-                return_if_fetch_was_terminated!();
 
                 let errormsg = match e {
                     Error::Abort(None) => "abort",
@@ -1227,19 +1220,17 @@ impl XMLHttpRequest {
                     _ => "error",
                 };
 
-                let upload_complete = &self.upload_complete;
-                if !upload_complete.get() {
-                    upload_complete.set(true);
+                // A readystatechange handler may have started another upload. Leave its
+                // flags alone, but finish the current request's terminal events even
+                // if a handler calls open(). Request errors always report zero bytes.
+                if msg_id == self.generation_id.get() && !self.upload_complete.replace(true) {
                     if self.upload_listener.get() {
                         self.dispatch_upload_progress_event(cx, Atom::from(errormsg), Err(()));
-                        return_if_fetch_was_terminated!();
                         self.dispatch_upload_progress_event(cx, atom!("loadend"), Err(()));
-                        return_if_fetch_was_terminated!();
                     }
                 }
-                self.dispatch_response_progress_event(cx, Atom::from(errormsg));
-                return_if_fetch_was_terminated!();
-                self.dispatch_response_progress_event(cx, atom!("loadend"));
+                self.dispatch_progress_event(cx, false, Atom::from(errormsg), 0, None);
+                self.dispatch_progress_event(cx, false, atom!("loadend"), 0, None);
             },
         }
     }
@@ -1445,6 +1436,7 @@ impl XMLHttpRequest {
             if has_no_child_nodes {
                 return None;
             }
+            temp_doc.complete_xhr_xml_document();
         }
 
         // Step 7: If charset is null, then set charset to UTF-8.
@@ -1484,18 +1476,12 @@ impl XMLHttpRequest {
         // https://encoding.spec.whatwg.org/#utf-8-decode which means
         // that the encoding is always UTF-8 and the UTF-8 BOM is removed,
         // if present, but UTF-16BE/LE BOM must not be honored.
-        let json_text = decode_to_utf16_with_bom_removal(&bytes, UTF_8);
         // Step 5
-        unsafe {
-            if !JS_ParseJSON(
-                cx,
-                json_text.as_ptr(),
-                json_text.len() as u32,
-                rval.reborrow(),
-            ) {
+        if !parse_json_bytes(cx, &bytes, rval.reborrow()) {
+            unsafe {
                 JS_ClearPendingException(cx);
-                return rval.set(NullValue());
             }
+            return rval.set(NullValue());
         }
         // Step 6
         self.response_json.set(rval.get());
@@ -1544,6 +1530,7 @@ impl XMLHttpRequest {
         let base = wr.get_url();
         let parsed_url = base.join(&self.ResponseURL().0).ok();
         let content_type = Some(self.final_mime_type());
+        let last_modified = Document::last_modified_from_headers(&self.response_headers.borrow());
         Document::new(
             cx,
             win,
@@ -1553,7 +1540,7 @@ impl XMLHttpRequest {
             doc.origin().clone(),
             is_html_document,
             content_type,
-            None,
+            last_modified,
             DocumentActivity::Inactive,
             DocumentSource::FromParser,
             docloader,
@@ -1569,15 +1556,6 @@ impl XMLHttpRequest {
             doc.pipeline_id(),
             doc.image_cache(),
         )
-    }
-
-    fn filter_response_headers(&self) -> HeaderMap {
-        // https://fetch.spec.whatwg.org/#concept-response-header-list
-        let mut headers = self.response_headers.borrow().clone();
-        headers.remove(header::SET_COOKIE);
-        headers.remove(HeaderName::from_static("set-cookie2"));
-        // XXXManishearth additional CORS filtering goes here
-        headers
     }
 
     fn discard_subsequent_responses(&self) {
@@ -1713,63 +1691,4 @@ fn serialize_document(doc: &Document) -> Fallible<DOMString> {
         Ok(_) => Ok(DOMString::from(String::from_utf8(writer).unwrap())),
         Err(_) => Err(Error::InvalidState(None)),
     }
-}
-
-/// Returns whether `bs` is a `field-value`, as defined by
-/// [RFC 2616](http://tools.ietf.org/html/rfc2616#page-32).
-pub(crate) fn is_field_value(slice: &[u8]) -> bool {
-    // Classifications of characters necessary for the [CRLF] (SP|HT) rule
-    #[derive(PartialEq)]
-    #[expect(clippy::upper_case_acronyms)]
-    enum PreviousCharacter {
-        Other,
-        CR,
-        LF,
-        SPHT, // SP or HT
-    }
-    let mut prev = PreviousCharacter::Other; // The previous character
-    slice.iter().all(|&x| {
-        // http://tools.ietf.org/html/rfc2616#section-2.2
-        match x {
-            13 if (prev == PreviousCharacter::Other || prev == PreviousCharacter::SPHT) => {
-                // CR
-                prev = PreviousCharacter::CR;
-                true
-            },
-            10 if prev == PreviousCharacter::CR => {
-                // LF
-                prev = PreviousCharacter::LF;
-                true
-            },
-            10 => false,
-            32 => {
-                // SP
-                if prev == PreviousCharacter::LF || prev == PreviousCharacter::SPHT {
-                    prev = PreviousCharacter::SPHT;
-                    true
-                } else if prev == PreviousCharacter::Other {
-                    // Counts as an Other here, since it's not preceded by a CRLF
-                    // SP is not a CTL, so it can be used anywhere
-                    // though if used immediately after a CR the CR is invalid
-                    // We don't change prev since it's already Other
-                    true
-                } else {
-                    false
-                }
-            },
-            9 if prev == PreviousCharacter::LF || prev == PreviousCharacter::SPHT => {
-                // HT
-                prev = PreviousCharacter::SPHT;
-                true
-            },
-            9 => false,
-            0..=31 | 127 => false, // CTLs
-            x if x > 127 => false, // non ASCII
-            _ if prev == PreviousCharacter::Other || prev == PreviousCharacter::SPHT => {
-                prev = PreviousCharacter::Other;
-                true
-            },
-            _ => false, // Previous character was a CR/LF but not part of the [CRLF] (SP|HT) rule
-        }
-    })
 }

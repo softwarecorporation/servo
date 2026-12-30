@@ -66,9 +66,6 @@ fn html_constructor(
     let window = global.downcast::<Window>().unwrap();
     let document = window.Document();
 
-    // Step 1. Let registry be current global object's custom element registry.
-    let registry = window.CustomElements(cx);
-
     // Step 2 https://html.spec.whatwg.org/multipage/#htmlconstructor
     // The custom element definition cannot use an element interface as its constructor
 
@@ -89,6 +86,10 @@ fn html_constructor(
     // Step 3. Let definition be the item in registry's custom element definition set with constructor
     // equal to NewTarget. If there is no such item, then throw a TypeError.
     rooted!(&in(cx) let new_target = call_args.new_target().to_object());
+    let registry = document
+        .custom_element_reaction_stack()
+        .active_registry(new_target.handle())
+        .unwrap_or_else(|| window.CustomElements(cx));
     let definition = match registry.lookup_definition_by_constructor(new_target.handle()) {
         Some(definition) => definition,
         None => {
@@ -174,6 +175,7 @@ fn html_constructor(
 
             // Step 7.6 Set element's custom element state to "custom".
             element.set_custom_element_state(CustomElementState::Custom);
+            element.set_custom_element_registry(Some(&registry));
 
             // Step 7.7 Set element's custom element definition to definition.
             element.set_custom_element_definition(definition);

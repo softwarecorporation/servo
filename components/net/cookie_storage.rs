@@ -170,6 +170,11 @@ impl CookieStorage {
             cookie.creation_time = old_cookie.creation_time;
         }
 
+        // Any matching cookie was removed above. A deletion needs no quota.
+        if is_cookie_expired(&cookie) {
+            return;
+        }
+
         // Step 12
         let domain = reg_host(cookie.cookie.domain().as_ref().unwrap_or(&""));
         let cookies = self.cookies_map.entry(domain).or_default();

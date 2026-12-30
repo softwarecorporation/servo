@@ -1,0 +1,19 @@
+<!doctype html>
+<title>A retained VisualViewport reflects its frame's current size</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#the-visualviewport-interface">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<iframe width="231" height="178" srcdoc="<!doctype html>"></iframe>
+<script>
+promise_test(async t => {
+  await new Promise(resolve => window.addEventListener('load', resolve, {once: true}));
+  const frame = document.querySelector('iframe');
+  const viewport = frame.contentWindow.visualViewport;
+  assert_equals(viewport.width, 231);
+  frame.width = 319;
+  assert_equals(viewport.width, 319);
+  frame.height = 143;
+  assert_equals(viewport.height, 143);
+  assert_equals(frame.contentWindow.visualViewport, viewport);
+}, 'Reading cached viewport dimensions flushes pending parent layout');
+</script>

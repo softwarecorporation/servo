@@ -15,8 +15,10 @@ use crate::dom::bindings::codegen::Bindings::CompositionEventBinding::{
 };
 use crate::dom::bindings::codegen::Bindings::UIEventBinding::UIEvent_Binding::UIEventMethods;
 use crate::dom::bindings::error::Fallible;
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
+use crate::dom::event::Event;
 use crate::dom::uievent::UIEvent;
 use crate::dom::window::Window;
 
@@ -108,6 +110,7 @@ impl CompositionEventMethods<crate::DomTypeHolder> for CompositionEvent {
             init.parent.detail,
             init.data.clone(),
         );
+        event.upcast::<Event>().set_composed(init.parent.parent.composed);
         Ok(event)
     }
 

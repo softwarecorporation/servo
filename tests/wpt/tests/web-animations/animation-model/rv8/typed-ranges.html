@@ -1,0 +1,83 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Typed timeline offsets on a document timeline</title>
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<body>
+<script>
+const range = (rangeName, offset) => ({rangeName, offset});
+function check(frame, name, value) {
+  assert_equals(frame.offset.rangeName, name);
+  assert_true(frame.offset.offset instanceof CSSUnitValue);
+  assert_equals(frame.offset.offset.unit, 'percent');
+  assert_equals(frame.offset.offset.value, value);
+}
+test(() => {
+  const e = new KeyframeEffect(null, [{offset:'cover 25%', opacity:0.5}]);
+  const before = e.getKeyframes();
+  e.setKeyframes(before);
+  before[0].offset.offset.value = 88;
+  const after = e.getKeyframes();
+  check(after[0], 'cover', 25);
+  assert_equals(after[0].opacity, '0.5');
+  assert_not_equals(after[0].offset.offset, before[0].offset.offset);
+}, 'getKeyframes output round trips through setKeyframes and snapshots native percentages');
+test(() => {
+  const e = new KeyframeEffect(null, {opacity:[0,1], offset:[
+    range('entry-crossing', CSS.percent(-25)), range('exit', new CSSUnitValue(125,'percent'))]});
+  const frames = e.getKeyframes();
+  check(frames[0], 'entry-crossing', -25);
+  check(frames[1], 'exit', 125);
+  e.setKeyframes({opacity:[1], offset:range('scroll', CSS.percent(50))});
+  check(e.getKeyframes()[0], 'scroll', 50);
+}, 'Property indexed sequence and scalar accept out-of-range named percentages');
+test(() => {
+  const calls = [], percent = CSS.percent(15);
+  const dict = Object.create({get offset(){calls.push('offset');return percent},
+    get rangeName(){calls.push('rangeName');return 'contain'}});
+  const e = new KeyframeEffect(null, [{offset:dict}, {get offset(){percent.value=45;return 1}}]);
+  assert_array_equals(calls, ['offset','rangeName']);
+  check(e.getKeyframes()[0], 'contain', 45);
+}, 'Inherited dictionary members are read in IDL order before resolving the percentage');
+test(() => {
+  const percent = CSS.percent(37.5);
+  for (const key of ['unit','value','to','toString'])
+    Object.defineProperty(percent, key, {get(){throw new Error(key)}});
+  const e = new KeyframeEffect(null, [{offset:range('entry',percent)}]);
+  check(e.getKeyframes()[0], 'entry', 37.5);
+}, 'A real percent uses native state even with shadowed JS properties');
+test(() => {
+  const e = new KeyframeEffect(null,[{offset:'cover 50%',opacity:0.5}]);
+  const px = CSS.px(25);
+  Object.defineProperty(px,'unit',{value:'percent'});
+  const fake = Object.create(CSSUnitValue.prototype);
+  Object.defineProperties(fake,{unit:{value:'percent'}, value:{value:25}});
+  for (const bad of [{}, {rangeName:'entry'}, CSS.percent(25), range('entry',px),
+      range('cover',fake), range('cover',{unit:'percent',value:25}), range('cover',25),
+      range('cover','25%'), range('COVER',CSS.percent(25)), range(null,CSS.percent(25)),
+      {toString(){return 'cover 25%'}}]) {
+    assert_throws_js(TypeError, () => e.setKeyframes([{offset:0},{offset:bad}]));
+    assert_equals(e.getKeyframes().length,1);
+    check(e.getKeyframes()[0],'cover',50);
+  }
+}, 'Wrong brands, units, enum names and coercible objects fail without replacing existing frames');
+test(() => {
+  const e = new KeyframeEffect(null,[{offset:0.5}]);
+  const sentinel = new Error('sentinel');
+  const bad = {get offset(){throw sentinel}, get rangeName(){assert_unreached()}};
+  assert_throws_exactly(sentinel, () => e.setKeyframes({opacity:[0],offset:[bad]}));
+  assert_equals(e.getKeyframes()[0].offset,0.5);
+}, 'A throwing dictionary getter preserves the exception and previous frames');
+test(() => {
+  const e = new KeyframeEffect(null,[{offset:{offset:CSS.percent(25)}},
+    {offset:range('none',CSS.percent(75))}]);
+  assert_array_equals(e.getKeyframes().map(f=>f.offset),[0.25,0.75]);
+  assert_throws_js(TypeError,()=>e.setKeyframes([{offset:{offset:CSS.percent(125)}}]));
+  assert_array_equals(e.getKeyframes().map(f=>f.offset),[0.25,0.75]);
+}, 'Chromium: absent and none range names yield ordinary bounded offsets');
+test(() => {
+  const sum = new CSSMathSum(CSS.percent(25),CSS.percent(30));
+  const e = new KeyframeEffect(null,[{offset:range('exit',sum)}]);
+  check(e.getKeyframes()[0],'exit',55);
+}, 'Chromium: resolvable native percentage math is accepted');
+</script>

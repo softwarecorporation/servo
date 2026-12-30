@@ -41,7 +41,7 @@ use js::conversions::{ConversionBehavior, ConversionResult, FromJSValConvertible
 use js::jsapi::{Heap, JSObject};
 use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
-use js::rust::wrappers2::JS_ParseJSON;
+use js::rust::wrappers2::{JS_ParseJSON, JsonText};
 use js::rust::{HandleObject, MutableHandleValue, Trace};
 use js::typedarray::{ArrayBufferU8, HeapUint8Array};
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
@@ -4225,7 +4225,6 @@ trait JsonWebKeyExt {
 
 impl JsonWebKeyExt for JsonWebKey {
     /// <https://w3c.github.io/webcrypto/#concept-parse-a-jwk>
-    #[expect(unsafe_code)]
     fn parse(cx: &mut js::context::JSContext, data: &[u8]) -> Result<JsonWebKey, Error> {
         // Step 1. Let data be the sequence of bytes to be parsed.
         // (It is given as a method paramter.)
@@ -4240,10 +4239,8 @@ impl JsonWebKeyExt for JsonWebKey {
         // internal function in the context of a new global object, with text argument set to a
         // JavaScript String containing json.
         rooted!(&in(cx) let mut result = UndefinedValue());
-        unsafe {
-            if !JS_ParseJSON(cx, json.as_ptr(), json.len() as u32, result.handle_mut()) {
-                return Err(Error::JSFailed);
-            }
+        if !JS_ParseJSON(cx, JsonText::Utf16(&json), result.handle_mut()) {
+            return Err(Error::JSFailed);
         }
 
         // Step 5. Let key be the result of converting result to the IDL dictionary type of JsonWebKey.

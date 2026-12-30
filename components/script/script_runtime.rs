@@ -10,7 +10,7 @@
 use core::ffi::c_char;
 use std::cell::Cell;
 use std::ffi::{CStr, CString};
-use std::io::{Write, stdout};
+use std::io::{Write, stderr};
 use std::ops::{Deref, DerefMut};
 use std::os::raw::c_void;
 use std::ptr::NonNull;
@@ -23,36 +23,31 @@ use background_hang_monitor_api::ScriptHangAnnotation;
 use js::conversions::jsstr_to_string;
 use js::gc::StackGCVector;
 use js::glue::{
-    CreateJobQueue, DeleteJobQueue, DispatchablePointer, JS_GetReservedSlot, JobQueueTraps,
-    RUST_js_GetErrorMessage, RegisterScriptEnvironmentPreparer,
+    DispatchablePointer, RUST_js_GetErrorMessage, RegisterScriptEnvironmentPreparer,
     RunScriptEnvironmentPreparerClosure, SetBuildId, StreamConsumerConsumeChunk,
     StreamConsumerNoteResponseURLs, StreamConsumerStreamEnd, StreamConsumerStreamError,
 };
 use js::jsapi::{
-    AsmJSOption, BuildIdCharVector, CompilationType, Dispatchable_MaybeShuttingDown, GCDescription,
-    GCOptions, GCProgress, GCReason, GetPromiseUserInputEventHandlingState, Handle as RawHandle,
-    HandleObject, HandleString, HandleValue as RawHandleValue, Heap, JS_NewStringCopyUTF8N,
-    JS_SetReservedSlot, JSCLASS_RESERVED_SLOTS_MASK, JSCLASS_RESERVED_SLOTS_SHIFT, JSClass,
-    JSClassOps, JSContext as RawJSContext, JSGCParamKey, JSGCStatus, JSJitCompilerOption, JSObject,
-    JSSecurityCallbacks, JSString, JSTracer, JobQueue, MimeType, MutableHandleObject,
-    MutableHandleString, PromiseRejectionHandlingState, PromiseUserInputEventHandlingState,
-    RuntimeCode, ScriptEnvironmentPreparer_Closure, SetProcessBuildIdOp,
-    StreamConsumer as JSStreamConsumer,
+    AsmJSOption, BuildIdCharVector, CompilationType, Dispatchable_MaybeShuttingDown,
+    Handle as RawHandle, HandleObject, HandleString, HandleValue as RawHandleValue, Heap,
+    JS_NewStringCopyUTF8N, JSContext as RawJSContext, JSGCParamKey, JSJitCompilerOption, JSObject,
+    JSSecurityCallbacks, JSString, JSTracer, MimeType, MutableHandleString,
+    PromiseRejectionHandlingState, RuntimeCode, ScriptEnvironmentPreparer_Closure,
+    SetProcessBuildIdOp, StreamConsumer as JSStreamConsumer,
 };
-use js::jsval::{JSVal, ObjectValue, UndefinedValue};
+use js::jsval::{JSVal, UndefinedValue};
 use js::panic::wrap_panic;
 use js::realm::CurrentRealm;
 pub(crate) use js::rust::ThreadSafeJSContext;
 use js::rust::wrappers2::{
     CollectServoSizes, ContextOptionsRef, DispatchableRun, InitConsumeStreamCallback,
     JS_AddExtraGCRootsTracer, JS_GetPromiseResult, JS_InitDestroyPrincipalsCallback,
-    JS_InitReadPrincipalsCallback, JS_NewObject, JS_SetGCCallback, JS_SetGCParameter,
-    JS_SetGlobalJitCompilerOption, JS_SetOffthreadIonCompilationEnabled, JS_SetSecurityCallbacks,
-    SetDOMCallbacks, SetGCSliceCallback, SetJobQueue, SetPreserveWrapperCallbacks,
-    SetPromiseRejectionTrackerCallback, SetUpEventLoopDispatch,
+    JS_InitReadPrincipalsCallback, JS_SetGCParameter, JS_SetGlobalJitCompilerOption,
+    JS_SetOffthreadIonCompilationEnabled, JS_SetSecurityCallbacks, SetDOMCallbacks,
+    SetPreserveWrapperCallbacks, SetPromiseRejectionTrackerCallback, SetUpEventLoopDispatch,
 };
 use js::rust::{
-    Handle, HandleObject as RustHandleObject, HandleValue, IntoHandle, JSEngine, JSEngineHandle,
+    Handle, HandleObject as RustHandleObject, HandleValue, JSEngine, JSEngineHandle,
     ParentRuntime, Runtime as RustRuntime, Trace,
 };
 use malloc_size_of::MallocSizeOfOps;
@@ -67,7 +62,6 @@ use servo_config::opts::{self, DiagnosticsLoggingOption};
 use servo_config::pref;
 use style::thread_state::{self, ThreadState};
 
-use crate::dom::bindings::codegen::Bindings::PromiseBinding::PromiseJobCallback;
 use crate::dom::bindings::codegen::Bindings::ResponseBinding::Response_Binding::ResponseMethods;
 use crate::dom::bindings::codegen::Bindings::ResponseBinding::ResponseType as DOMResponseType;
 use crate::dom::bindings::codegen::UnionTypes::TrustedScriptOrString;
@@ -94,21 +88,11 @@ use crate::dom::promiserejectionevent::PromiseRejectionEvent;
 use crate::dom::response::Response;
 use crate::dom::trustedtypes::trustedscript::TrustedScript;
 use crate::messaging::{CommonScriptMsg, ScriptEventLoopSender};
-use crate::microtask::{EnqueuedPromiseCallback, Microtask, MicrotaskQueue};
+use crate::microtask::MicrotaskQueue;
 use crate::realms::enter_auto_realm;
-use crate::script_module::EnsureModuleHooksInitialized;
+use crate::script_module::initialize_module_hooks;
 use crate::task_source::TaskSourceName;
 use crate::{DomTypeHolder, ScriptThread};
-
-static JOB_QUEUE_TRAPS: JobQueueTraps = JobQueueTraps {
-    getHostDefinedData: Some(get_host_defined_data),
-    enqueuePromiseJob: Some(enqueue_promise_job),
-    runJobs: Some(run_jobs),
-    empty: Some(empty),
-    pushNewInterruptQueue: Some(push_new_interrupt_queue),
-    popInterruptQueue: Some(pop_interrupt_queue),
-    dropInterruptQueues: Some(drop_interrupt_queues),
-};
 
 static SECURITY_CALLBACKS: JSSecurityCallbacks = JSSecurityCallbacks {
     contentSecurityPolicyAllows: Some(content_security_policy_allows),
@@ -249,187 +233,6 @@ impl From<ScriptThreadEventCategory> for ScriptHangAnnotation {
             ScriptThreadEventCategory::WebGPUMsg => ScriptHangAnnotation::WebGPUMsg,
         }
     }
-}
-
-static HOST_DEFINED_DATA: JSClassOps = JSClassOps {
-    addProperty: None,
-    delProperty: None,
-    enumerate: None,
-    newEnumerate: None,
-    resolve: None,
-    mayResolve: None,
-    finalize: None,
-    call: None,
-    construct: None,
-    trace: None,
-};
-
-static HOST_DEFINED_DATA_CLASS: JSClass = JSClass {
-    name: c"HostDefinedData".as_ptr(),
-    flags: (HOST_DEFINED_DATA_SLOTS & JSCLASS_RESERVED_SLOTS_MASK) << JSCLASS_RESERVED_SLOTS_SHIFT,
-    cOps: &HOST_DEFINED_DATA,
-    spec: ptr::null(),
-    ext: ptr::null(),
-    oOps: ptr::null(),
-};
-
-const INCUMBENT_SETTING_SLOT: u32 = 0;
-const HOST_DEFINED_DATA_SLOTS: u32 = 1;
-
-/// <https://searchfox.org/mozilla-central/rev/2a8a30f4c9b918b726891ab9d2d62b76152606f1/xpcom/base/CycleCollectedJSContext.cpp#316>
-#[expect(unsafe_code)]
-unsafe extern "C" fn get_host_defined_data(
-    _: *const c_void,
-    cx: *mut RawJSContext,
-    mut data: MutableHandleObject,
-) -> bool {
-    let mut cx = unsafe {
-        // SAFETY: We are in SM hook
-        js::context::JSContext::from_ptr(
-            NonNull::new(cx).expect("JSContext should not be null in SM hook"),
-        )
-    };
-    wrap_panic(&mut || {
-        let Some(incumbent_global) = GlobalScope::incumbent() else {
-            data.set(ptr::null_mut());
-            return;
-        };
-
-        let mut realm = enter_auto_realm(&mut cx, &*incumbent_global);
-        let cx = &mut realm.current_realm();
-
-        rooted!(&in(cx) let result = unsafe { JS_NewObject(cx, &HOST_DEFINED_DATA_CLASS)});
-        assert!(!result.is_null());
-
-        unsafe {
-            JS_SetReservedSlot(
-                *result,
-                INCUMBENT_SETTING_SLOT,
-                &ObjectValue(*incumbent_global.reflector().get_jsobject()),
-            )
-        };
-
-        data.set(result.get());
-    });
-    true
-}
-
-#[expect(unsafe_code)]
-unsafe extern "C" fn run_jobs(microtask_queue: *const c_void, cx: *mut RawJSContext) {
-    let mut cx = unsafe {
-        // SAFETY: We are in SM hook
-        js::context::JSContext::from_ptr(
-            NonNull::new(cx).expect("JSContext should not be null in SM hook"),
-        )
-    };
-    wrap_panic(&mut || {
-        let microtask_queue = unsafe { &*(microtask_queue as *const MicrotaskQueue) };
-        // TODO: run Promise- and User-variant Microtasks, and do #notify-about-rejected-promises.
-        // Those will require real `target_provider` and `globalscopes` values.
-        microtask_queue.checkpoint(&mut cx, |_| None, vec![]);
-    });
-}
-
-#[expect(unsafe_code)]
-unsafe extern "C" fn empty(extra: *const c_void) -> bool {
-    let mut result = false;
-    wrap_panic(&mut || {
-        let microtask_queue = unsafe { &*(extra as *const MicrotaskQueue) };
-        result = microtask_queue.empty()
-    });
-    result
-}
-
-#[expect(unsafe_code)]
-unsafe extern "C" fn push_new_interrupt_queue(interrupt_queues: *mut c_void) -> *const c_void {
-    let mut result = std::ptr::null();
-    wrap_panic(&mut || {
-        let mut interrupt_queues =
-            unsafe { Box::from_raw(interrupt_queues as *mut Vec<Rc<MicrotaskQueue>>) };
-        let new_queue = Rc::new(MicrotaskQueue::default());
-        result = Rc::as_ptr(&new_queue) as *const c_void;
-        interrupt_queues.push(new_queue);
-        std::mem::forget(interrupt_queues);
-    });
-    result
-}
-
-#[expect(unsafe_code)]
-unsafe extern "C" fn pop_interrupt_queue(interrupt_queues: *mut c_void) -> *const c_void {
-    let mut result = std::ptr::null();
-    wrap_panic(&mut || {
-        let mut interrupt_queues =
-            unsafe { Box::from_raw(interrupt_queues as *mut Vec<Rc<MicrotaskQueue>>) };
-        let popped_queue: Rc<MicrotaskQueue> =
-            interrupt_queues.pop().expect("Guaranteed by SpiderMonkey?");
-        // Dangling, but jsglue.cpp will only use this for pointer comparison.
-        result = Rc::as_ptr(&popped_queue) as *const c_void;
-        std::mem::forget(interrupt_queues);
-    });
-    result
-}
-
-#[expect(unsafe_code)]
-unsafe extern "C" fn drop_interrupt_queues(interrupt_queues: *mut c_void) {
-    wrap_panic(&mut || {
-        let interrupt_queues =
-            unsafe { Box::from_raw(interrupt_queues as *mut Vec<Rc<MicrotaskQueue>>) };
-        drop(interrupt_queues);
-    });
-}
-
-/// <https://searchfox.org/mozilla-central/rev/2a8a30f4c9b918b726891ab9d2d62b76152606f1/xpcom/base/CycleCollectedJSContext.cpp#355>
-/// SM callback for promise job resolution. Adds a promise callback to the current
-/// global's microtask queue.
-#[expect(unsafe_code)]
-unsafe extern "C" fn enqueue_promise_job(
-    extra: *const c_void,
-    cx: *mut RawJSContext,
-    promise: HandleObject,
-    job: HandleObject,
-    _allocation_site: HandleObject,
-    host_defined_data: HandleObject,
-) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { js::context::JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let cx = &mut cx;
-
-    let mut result = false;
-    wrap_panic(&mut || {
-        let microtask_queue = unsafe { &*(extra as *const MicrotaskQueue) };
-        let global = if !host_defined_data.is_null() {
-            let mut incumbent_global = UndefinedValue();
-            unsafe {
-                JS_GetReservedSlot(
-                    host_defined_data.get(),
-                    INCUMBENT_SETTING_SLOT,
-                    &mut incumbent_global,
-                );
-                GlobalScope::from_object(incumbent_global.to_object())
-            }
-        } else {
-            let realm = CurrentRealm::assert(&mut *cx);
-            GlobalScope::from_current_realm(&realm)
-        };
-        let pipeline = global.pipeline_id();
-        let interaction = if promise.get().is_null() {
-            PromiseUserInputEventHandlingState::DontCare
-        } else {
-            unsafe { GetPromiseUserInputEventHandlingState(&promise) }
-        };
-        let is_user_interacting =
-            interaction == PromiseUserInputEventHandlingState::HadUserInteractionAtCreation;
-        microtask_queue.enqueue(
-            Microtask::Promise(EnqueuedPromiseCallback {
-                callback: unsafe { PromiseJobCallback::new(cx, job.get()) },
-                pipeline,
-                is_user_interacting,
-            }),
-            cx.into(),
-        );
-        result = true
-    });
-    result
 }
 
 #[expect(unsafe_code)]
@@ -730,11 +533,9 @@ struct RuntimeCallbackData {
 pub(crate) struct Runtime {
     #[ignore_malloc_size_of = "Type from mozjs"]
     rt: RustRuntime,
-    /// Our actual microtask queue, which is preserved and untouched by the debugger when running debugger scripts.
+    /// Servo's host microtasks. V8 queues promise reactions directly.
     #[conditional_malloc_size_of]
     pub(crate) microtask_queue: Rc<MicrotaskQueue>,
-    #[ignore_malloc_size_of = "Type from mozjs"]
-    job_queue: *mut JobQueue,
     /// The data that is set on the SpiderMonkey runtime callbacks as a pointer.
     runtime_callback_data: Box<RuntimeCallbackData>,
 }
@@ -803,18 +604,10 @@ impl Runtime {
 
             JS_InitDestroyPrincipalsCallback(&cx, Some(principals::destroy_servo_jsprincipal));
             JS_InitReadPrincipalsCallback(&cx, Some(principals::read_jsprincipal));
+        }
 
-            // Needed for debug assertions about whether GC is running.
-            if cfg!(debug_assertions) {
-                JS_SetGCCallback(&cx, Some(debug_gc_callback), ptr::null_mut::<c_void>());
-            }
-
-            if opts::get()
-                .debug
-                .is_enabled(DiagnosticsLoggingOption::GcProfile)
-            {
-                SetGCSliceCallback(&cx, Some(gc_slice_callback));
-            }
+        if cfg!(debug_assertions) || opts::get().debug.is_enabled(DiagnosticsLoggingOption::GcProfile) {
+            js::v8_glue::set_gc_observer(observe_gc);
         }
 
         unsafe extern "C" fn empty_wrapper_callback(_: *mut RawJSContext, _: HandleObject) -> bool {
@@ -875,23 +668,9 @@ impl Runtime {
             InitConsumeStreamCallback(&cx, Some(consume_stream), Some(report_stream_error));
         }
 
-        let microtask_queue = Rc::new(MicrotaskQueue::default());
-
-        // Extra queues for debugger scripts (“interrupts”) via AutoDebuggerJobQueueInterruption and saveJobQueue().
-        // Moved indefinitely to mozjs via CreateJobQueue(), borrowed from mozjs via JobQueueTraps, and moved back from
-        // mozjs for dropping via DeleteJobQueue().
-        let interrupt_queues: Box<Vec<Rc<MicrotaskQueue>>> = Box::default();
-
         let cx_opts;
-        let job_queue;
         unsafe {
             let mut cx = runtime.cx();
-            job_queue = CreateJobQueue(
-                &JOB_QUEUE_TRAPS,
-                &*microtask_queue as *const _ as *const c_void,
-                Box::into_raw(interrupt_queues) as *mut c_void,
-            );
-            SetJobQueue(&cx, job_queue);
             SetPromiseRejectionTrackerCallback(
                 &cx,
                 Some(promise_rejection_tracker),
@@ -903,7 +682,7 @@ impl Runtime {
                 Some(invoke_script_environment_preparer),
             );
 
-            EnsureModuleHooksInitialized(runtime.rt());
+            initialize_module_hooks();
 
             let mut cx = runtime.cx();
 
@@ -1025,8 +804,7 @@ impl Runtime {
         }
         Runtime {
             rt: runtime,
-            microtask_queue,
-            job_queue,
+            microtask_queue: Rc::default(),
             runtime_callback_data: unsafe { Box::from_raw(runtime_callback_data) },
         }
     }
@@ -1043,15 +821,8 @@ impl Runtime {
 }
 
 impl Drop for Runtime {
-    #[expect(unsafe_code)]
     fn drop(&mut self) {
-        // Clear our main microtask_queue.
         self.microtask_queue.clear();
-
-        // Delete the RustJobQueue in mozjs, which will destroy our interrupt queues.
-        unsafe {
-            DeleteJobQueue(self.job_queue);
-        }
         LiveDOMReferences::destruct();
         mark_runtime_dead();
     }
@@ -1162,57 +933,22 @@ unsafe extern "C" fn get_size(obj: *mut JSObject) -> usize {
     }
 }
 
-thread_local!(static GC_CYCLE_START: Cell<Option<Instant>> = const { Cell::new(None) });
-thread_local!(static GC_SLICE_START: Cell<Option<Instant>> = const { Cell::new(None) });
-
-#[expect(unsafe_code)]
-unsafe extern "C" fn gc_slice_callback(
-    _cx: *mut RawJSContext,
-    progress: GCProgress,
-    desc: *const GCDescription,
-) {
-    match progress {
-        GCProgress::GC_CYCLE_BEGIN => GC_CYCLE_START.with(|start| {
-            start.set(Some(Instant::now()));
-            println!("GC cycle began");
-        }),
-        GCProgress::GC_SLICE_BEGIN => GC_SLICE_START.with(|start| {
-            start.set(Some(Instant::now()));
-            println!("GC slice began");
-        }),
-        GCProgress::GC_SLICE_END => GC_SLICE_START.with(|start| {
-            let duration = start.get().unwrap().elapsed();
-            start.set(None);
-            println!("GC slice ended: duration={:?}", duration);
-        }),
-        GCProgress::GC_CYCLE_END => GC_CYCLE_START.with(|start| {
-            let duration = start.get().unwrap().elapsed();
-            start.set(None);
-            println!("GC cycle ended: duration={:?}", duration);
-        }),
-    };
-    if !desc.is_null() {
-        let desc: &GCDescription = unsafe { &*desc };
-        let options = match desc.options_ {
-            GCOptions::Normal => "Normal",
-            GCOptions::Shrink => "Shrink",
-            GCOptions::Shutdown => "Shutdown",
-        };
-        println!("  isZone={}, options={}", desc.isZone_, options);
-    }
-    let _ = stdout().flush();
-}
-
-#[expect(unsafe_code)]
-unsafe extern "C" fn debug_gc_callback(
-    _cx: *mut RawJSContext,
-    status: JSGCStatus,
-    _reason: GCReason,
-    _data: *mut os::raw::c_void,
-) {
-    match status {
-        JSGCStatus::JSGC_BEGIN => thread_state::enter(ThreadState::IN_GC),
-        JSGCStatus::JSGC_END => thread_state::exit(ThreadState::IN_GC),
+fn observe_gc(begin: bool) {
+    thread_local!(static START: Cell<Option<Instant>> = const { Cell::new(None) });
+    if begin {
+        if cfg!(debug_assertions) {
+            thread_state::enter(ThreadState::IN_GC);
+        }
+        if opts::get().debug.is_enabled(DiagnosticsLoggingOption::GcProfile) {
+            START.set(Some(Instant::now()));
+        }
+    } else {
+        if cfg!(debug_assertions) {
+            thread_state::exit(ThreadState::IN_GC);
+        }
+        if let Some(start) = START.take() {
+            let _ = writeln!(stderr(), "V8 GC duration={:?}", start.elapsed());
+        }
     }
 }
 
@@ -1566,11 +1302,6 @@ impl IntroductionType {
     /// - `var s = document.createElement("script"); s.text = "code";`
     pub const INJECTED_SCRIPT: &CStr = c"injectedScript";
     pub const INJECTED_SCRIPT_STR: &str = "injectedScript";
-
-    /// `introductionType` for code that was loaded indirectly by being imported by another script
-    /// using ESM static or dynamic imports.
-    pub const IMPORTED_MODULE: &CStr = c"importedModule";
-    pub const IMPORTED_MODULE_STR: &str = "importedModule";
 
     /// `introductionType` for code presented in `javascript:` URLs.
     pub const JAVASCRIPT_URL: &CStr = c"javascriptURL";

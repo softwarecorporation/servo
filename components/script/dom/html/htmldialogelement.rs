@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 use std::borrow::Borrow;
+use std::cell::Cell;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
@@ -18,20 +19,27 @@ use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
-use crate::dom::element::Element;
+use crate::dom::element::attributes::storage::AttrRef;
+use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::htmlbuttonelement::{CommandState, HTMLButtonElement};
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeTraits};
+use crate::dom::node::{Node, NodeTraits, UnbindContext};
 use crate::dom::toggleevent::ToggleEvent;
 
 #[dom_struct]
 pub(crate) struct HTMLDialogElement {
     htmlelement: HTMLElement,
     return_value: DomRefCell<DOMString>,
+    requesting_close: Cell<bool>,
+    /// <https://html.spec.whatwg.org/multipage/#dialog-toggle-task-tracker>
+    toggle_counter: Cell<u64>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "Static str"]
+    pending_toggle_old_state: Cell<Option<&'static str>>,
 }
 
 impl HTMLDialogElement {
@@ -43,6 +51,9 @@ impl HTMLDialogElement {
         HTMLDialogElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
             return_value: DomRefCell::new(DOMString::new()),
+            requesting_close: Cell::new(false),
+            toggle_counter: Cell::new(0),
+            pending_toggle_old_state: Cell::new(None),
         }
     }
 
@@ -133,14 +144,11 @@ impl HTMLDialogElement {
 
         // Step 11. Add an open attribute to subject, whose value is the empty string.
         subject.set_bool_attribute(cx, &local_name!("open"), true);
-        subject.set_open_state(true);
 
         // TODO: Step 12. Assert: subject's close watcher is not null.
 
-        // Step 13. Set is modal of subject to true.
-        self.upcast::<Element>().set_modal_state(true);
-
-        // TODO: Step 14. Set subject's node document to be blocked by the modal dialog subject.
+        // Steps 13–14. Block the document before looking for a focus delegate.
+        self.owner_document().set_dialog_modal(subject, true);
 
         // TODO: Step 15. If subject's node document's top layer does not already contain subject, then add an element to the top layer given subject.
 
@@ -165,6 +173,33 @@ impl HTMLDialogElement {
         // Step 22. Run the dialog focusing steps given subject.
         self.run_dialog_focusing_steps(cx);
         Ok(())
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dialog-request-close>
+    fn request_close(
+        &self,
+        cx: &mut JSContext,
+        result: Option<DOMString>,
+        source: Option<DomRoot<Element>>,
+    ) {
+        let element = self.upcast::<Element>();
+        if !element.has_attribute(&local_name!("open")) ||
+            !element.is_connected() ||
+            !element.owner_document().is_fully_active() ||
+            self.requesting_close.replace(true)
+        {
+            return;
+        }
+
+        // A programmatic request is cancelable regardless of closedby. Removing
+        // the dialog or its open attribute during cancel retires this request.
+        if self.upcast::<EventTarget>().fire_cancelable_event(cx, "cancel".into()) &&
+            self.requesting_close.get() &&
+            element.owner_document().is_fully_active()
+        {
+            self.close_the_dialog(cx, result, source);
+        }
+        self.requesting_close.set(false);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#close-the-dialog>
@@ -204,7 +239,6 @@ impl HTMLDialogElement {
 
         // Step 5. Remove subject's open attribute.
         subject.remove_attribute(cx, &ns!(), &local_name!("open"));
-        subject.set_open_state(false);
 
         // TODO: Step 6. If is modal of subject is true, then request an element to be removed from the top layer given subject.
 
@@ -212,16 +246,14 @@ impl HTMLDialogElement {
         let was_modal = subject.state().contains(ElementState::MODAL);
 
         // Step 8. Set is modal of subject to false.
-        self.upcast::<Element>().set_modal_state(false);
+        if was_modal {
+            self.owner_document().set_dialog_modal(subject, false);
+        }
 
         // Step 9. If result is not null, then set subject's returnValue attribute to result.
         if let Some(new_value) = result {
             *self.return_value.borrow_mut() = new_value;
         }
-
-        // TODO: Step 10. Set subject's request close return value to null.
-
-        // TODO: Step 11. Set subject's request close source element to null.
 
         // Step 12. If subject's previously focused element is not null, then:
         if let Some(element) = self.upcast::<HTMLElement>().previously_focused_element() {
@@ -258,18 +290,19 @@ impl HTMLDialogElement {
     /// <https://html.spec.whatwg.org/multipage/#queue-a-dialog-toggle-event-task>
     pub fn queue_dialog_toggle_event_task(
         &self,
-        old_state: &str,
-        new_state: &str,
+        old_state: &'static str,
+        new_state: &'static str,
         source: Option<DomRoot<Element>>,
     ) {
-        // TODO: Step 1. If element's dialog toggle task tracker is not null, then:
-        // TODO: Step 1.1. Set oldState to element's dialog toggle task tracker's old state.
-        // TODO: Step 1.2. Remove element's dialog toggle task tracker's task from its task queue.
-        // TODO: Step 1.3. Set element's dialog toggle task tracker to null.
+        // Steps 1 and 3. Invalidate the previous task but keep its original state.
+        let counter = self.toggle_counter.get().wrapping_add(1);
+        self.toggle_counter.set(counter);
+        if self.pending_toggle_old_state.get().is_none() {
+            self.pending_toggle_old_state.set(Some(old_state));
+        }
+
         // Step 2. Queue an element task given the DOM manipulation task source and element to run the following steps:
         let this = Trusted::new(self);
-        let old_state = old_state.to_string();
-        let new_state = new_state.to_string();
 
         let trusted_source = source
             .as_ref()
@@ -280,6 +313,11 @@ impl HTMLDialogElement {
             .dom_manipulation_task_source()
             .queue(task!(fire_toggle_event: move |cx| {
                 let this = this.root();
+                if counter != this.toggle_counter.get() {
+                    return;
+                }
+                // Clear before dispatch so a listener can start a new transition.
+                let old_state = this.pending_toggle_old_state.take().unwrap();
 
                 let source = trusted_source.as_ref().map(|s| {
                     DomRoot::from_ref(s.root().downcast::<Element>().unwrap())
@@ -298,10 +336,7 @@ impl HTMLDialogElement {
                 );
                 let event = event.upcast::<Event>();
                 event.fire(cx, this.upcast::<EventTarget>());
-
-                // TODO: Step 2.2. Set element's dialog toggle task tracker to null.
             }));
-        // TODO: Step 3. Set element's dialog toggle task tracker to a struct with task set to the just-queued task and old state set to oldState.
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dialog-focusing-steps>
@@ -331,6 +366,8 @@ impl HTMLDialogElement {
         if let Some(control) = control {
             let document = self.owner_document();
             document.focus_handler().focus(cx, control);
+        } else if self.upcast::<Element>().state().contains(ElementState::MODAL) {
+            self.owner_document().focus_handler().perform_focus_fixup_rule(cx);
         }
 
         // TODO: Step 7. Let topDocument be control's node navigable's top-level traversable's active document.
@@ -401,7 +438,6 @@ impl HTMLDialogElementMethods<crate::DomTypeHolder> for HTMLDialogElement {
 
         // Step 6. Add an open attribute to this, whose value is the empty string.
         element.set_bool_attribute(cx, &local_name!("open"), true);
-        element.set_open_state(true);
 
         // Step 7. Set this's previously focused element to the focused element.
         self.upcast::<HTMLElement>().set_previously_focused_element(
@@ -438,6 +474,11 @@ impl HTMLDialogElementMethods<crate::DomTypeHolder> for HTMLDialogElement {
         // Step 2. Close the dialog this with returnValue and null.
         self.close_the_dialog(cx, return_value, None);
     }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-dialog-requestclose>
+    fn RequestClose(&self, cx: &mut JSContext, return_value: Option<DOMString>) {
+        self.request_close(cx, return_value, None);
+    }
 }
 
 impl VirtualMethods for HTMLDialogElement {
@@ -445,15 +486,28 @@ impl VirtualMethods for HTMLDialogElement {
         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
     }
 
+    fn attribute_mutated(&self, cx: &mut JSContext, attr: AttrRef<'_>, mutation: AttributeMutation) {
+        if *attr.namespace() == ns!() && attr.local_name() == &local_name!("open") {
+            self.upcast::<Element>().set_open_state(self.Open());
+            if matches!(mutation, AttributeMutation::Removed) {
+                self.requesting_close.set(false);
+            }
+        }
+        self.super_type().unwrap().attribute_mutated(cx, attr, mutation);
+    }
+
+    fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
+        self.requesting_close.set(false);
+        let element = self.upcast::<Element>();
+        if element.state().contains(ElementState::MODAL) {
+            self.owner_document().set_dialog_modal(element, false);
+        }
+        self.super_type().unwrap().unbind_from_tree(cx, context);
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#the-dialog-element:is-valid-command-steps>
     fn is_valid_command_steps(&self, command: CommandState) -> bool {
-        // Step 1. If command is in the Close state, the Request Close state (TODO), or the
-        // ShowModal state, then return true.
-        if command == CommandState::Close || command == CommandState::ShowModal {
-            return true;
-        }
-        // Step 2. Return false.
-        false
+        matches!(command, CommandState::Close | CommandState::RequestClose | CommandState::ShowModal)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-dialog-element:command-steps>
@@ -474,16 +528,18 @@ impl VirtualMethods for HTMLDialogElement {
         // TODO Step 1. If element is in the popover showing state, then return.
         let element = self.upcast::<Element>();
 
-        // Step 2. If command is in the Close state and element has an open attribute, then
-        // close the dialog element with source's optional value and source.
-        if command == CommandState::Close && element.has_attribute(&local_name!("open")) {
-            let button_element = DomRoot::from_ref(source.upcast::<Element>());
-            self.close_the_dialog(cx, source.optional_value(), Some(button_element));
+        // Steps 2–3. Both commands forward the button's optional value and source.
+        if matches!(command, CommandState::Close | CommandState::RequestClose) &&
+            element.has_attribute(&local_name!("open"))
+        {
+            let button = Some(DomRoot::from_ref(source.upcast::<Element>()));
+            if command == CommandState::RequestClose {
+                self.request_close(cx, source.optional_value(), button);
+            } else {
+                self.close_the_dialog(cx, source.optional_value(), button);
+            }
             return true;
         }
-
-        // TODO Step 3. If command is in the Request Close state and element has an open attribute,
-        // then request to close the dialog element with source's optional value and source.
 
         // Step 4. If command is the Show Modal state and element does not have an open attribute,
         // then show a modal dialog given element and source.

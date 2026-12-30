@@ -16,6 +16,7 @@ impl Document {
     pub(crate) fn create_element(&self, cx: &mut JSContext, name: &str) -> DomRoot<Element> {
         let element_options =
             StringOrElementCreationOptions::ElementCreationOptions(ElementCreationOptions {
+                customElementRegistry: None,
                 is: None,
             });
         self.CreateElement(cx, name.into(), element_options)

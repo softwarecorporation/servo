@@ -8,8 +8,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CStr;
 use std::mem;
-use std::ops::{Deref, Index};
-use std::ptr::NonNull;
+use std::ops::{Deref, Range};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,11 +31,11 @@ use js::jsapi::{
 use js::jsval::UndefinedValue;
 use js::panic::maybe_resume_unwind;
 use js::realm::CurrentRealm;
-use js::rust::wrappers2::Compile1;
 use js::rust::{
     CustomAutoRooter, CustomAutoRooterGuard, HandleValue, MutableHandleValue, ParentRuntime,
-    Runtime, get_object_class, transform_str_to_source_text,
+    Runtime, get_object_class,
 };
+use js::v8_glue::{BoundScript, ScriptReply};
 use js::{JSCLASS_IS_DOMJSCLASS, JSCLASS_IS_GLOBAL};
 use net_traits::blob_url_store::BlobBuf;
 use net_traits::filemanager_thread::{
@@ -100,8 +99,7 @@ use crate::dom::bindings::error::{
 };
 use crate::dom::bindings::frozenarray::CachedFrozenArray;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
-use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::settings_stack::{entry_global, incumbent_global};
 use crate::dom::bindings::str::DOMString;
@@ -119,15 +117,11 @@ use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventsource::EventSource;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::file::File;
-use crate::dom::globalscope::script_execution::{
-    ErrorReporting, evaluate_script, fill_compile_options,
-};
 use crate::dom::idbfactory::IDBFactory;
 use crate::dom::messageport::MessagePort;
 use crate::dom::paintworkletglobalscope::PaintWorkletGlobalScope;
 use crate::dom::performance::performance::Performance;
 use crate::dom::performance::performanceentry::EntryType;
-use crate::dom::promise::Promise;
 use crate::dom::readablestream::{CrossRealmTransformReadable, ReadableStream};
 use crate::dom::serviceworker::ServiceWorker;
 use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
@@ -149,9 +143,7 @@ use crate::messaging::{CommonScriptMsg, ScriptEventLoopReceiver, ScriptEventLoop
 use crate::microtask::Microtask;
 use crate::network_listener::{FetchResponseListener, NetworkListener};
 use crate::realms::enter_auto_realm;
-use crate::script_module::{
-    ImportMap, ModuleRequest, ModuleStatus, ResolvedModule, ScriptFetchOptions,
-};
+use crate::script_module::{ImportMap, ModuleRequest, ModuleStatus, ResolvedModule};
 use crate::script_runtime::{CanGc, JSContext as SafeJSContext, ThreadSafeJSContext};
 use crate::script_thread::{ScriptThread, with_script_thread};
 use crate::task_manager::TaskManager;
@@ -230,6 +222,10 @@ pub(crate) struct GlobalScope {
 
     /// The blobs managed by this global, if any.
     blob_state: DomRefCell<HashMapTracedValues<BlobId, BlobInfo, FxBuildHasher>>,
+
+    /// A URL belongs to its creator, which can differ from the Blob's realm.
+    #[no_trace]
+    object_urls: DomRefCell<HashSet<Uuid>>,
 
     /// <https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-registration-object-map>
     registration_map: DomRefCell<
@@ -386,6 +382,10 @@ pub(crate) struct GlobalScope {
     /// <https://html.spec.whatwg.org/multipage/#import-maps>
     import_map: DomRefCell<ImportMap>,
 
+    /// Share a parsed base across consecutive import.meta.resolve calls, never their results.
+    #[no_trace]
+    last_module_base: DomRefCell<Option<ServoUrl>>,
+
     /// <https://html.spec.whatwg.org/multipage/#resolved-module-set>
     resolved_module_set: DomRefCell<HashSet<ResolvedModule>>,
 
@@ -413,26 +413,11 @@ struct BroadcastListener {
     context: Trusted<GlobalScope>,
 }
 
-type FileListenerCallback =
-    Box<dyn Fn(&mut js::context::JSContext, Rc<Promise>, Fallible<Vec<u8>>) + Send>;
-
 /// A wrapper for the handling of file data received by the ipc router
 struct FileListener {
-    /// State should progress as either of:
-    /// - Some(Empty) => Some(Receiving) => None
-    /// - Some(Empty) => None
-    state: Option<FileListenerState>,
+    stream: Trusted<ReadableStream>,
+    remaining: Range<usize>,
     task_source: SendableTaskSource,
-}
-
-enum FileListenerTarget {
-    Promise(TrustedPromise, FileListenerCallback),
-    Stream(Trusted<ReadableStream>),
-}
-
-enum FileListenerState {
-    Empty(FileListenerTarget),
-    Receiving(Vec<u8>, FileListenerTarget),
 }
 
 #[derive(JSTraceable, MallocSizeOf)]
@@ -452,9 +437,6 @@ pub(crate) struct BlobInfo {
     /// The data and logic backing the DOM object.
     #[no_trace]
     blob_impl: BlobImpl,
-    /// Whether this blob has an outstanding URL,
-    /// <https://w3c.github.io/FileAPI/#url>.
-    has_url: bool,
 }
 
 /// The result of looking-up the data for a Blob,
@@ -462,7 +444,7 @@ pub(crate) struct BlobInfo {
 /// or the file-id.
 enum BlobResult {
     Bytes(Vec<u8>),
-    File(Uuid, usize),
+    File(Uuid, Range<usize>),
 }
 
 /// Data representing a message-port managed by this global.
@@ -612,119 +594,39 @@ impl MessageListener {
     }
 }
 
-/// Callback used to enqueue file chunks to streams as part of FileListener.
-fn stream_handle_incoming(
-    cx: &mut js::context::JSContext,
-    stream: &ReadableStream,
-    bytes: Fallible<Vec<u8>>,
-) {
-    match bytes {
-        Ok(b) => {
-            stream.enqueue_native(cx, b);
-        },
-        Err(e) => {
-            stream.error_native(cx, e);
-        },
-    }
-}
-
-/// Callback used to close streams as part of FileListener.
-fn stream_handle_eof(cx: &mut js::context::JSContext, stream: &ReadableStream) {
-    stream.controller_close_native(cx);
-}
-
 impl FileListener {
+    fn enqueue(&mut self, mut bytes: Vec<u8>) {
+        let remaining = &mut self.remaining;
+        let len = bytes.len();
+        bytes.truncate(remaining.end);
+        bytes.drain(..remaining.start.min(bytes.len()));
+        remaining.start = remaining.start.saturating_sub(len);
+        remaining.end = remaining.end.saturating_sub(len);
+        if bytes.is_empty() {
+            return;
+        }
+        let trusted = self.stream.clone();
+        self.task_source
+            .queue(task!(enqueue_stream_chunk: move |cx| {
+                trusted.root().enqueue_native(cx, bytes);
+            }));
+    }
+
     fn handle(&mut self, msg: FileManagerResult<ReadFileProgress>) {
         match msg {
-            Ok(ReadFileProgress::Meta(blob_buf)) => match self.state.take() {
-                Some(FileListenerState::Empty(target)) => {
-                    let bytes = if let FileListenerTarget::Stream(ref trusted_stream) = target {
-                        let trusted = trusted_stream.clone();
-
-                        let task = task!(enqueue_stream_chunk: move |cx| {
-                            let stream = trusted.root();
-                            stream_handle_incoming(cx, &stream, Ok(blob_buf.bytes));
-                        });
-                        self.task_source.queue(task);
-
-                        Vec::with_capacity(0)
-                    } else {
-                        blob_buf.bytes
-                    };
-
-                    self.state = Some(FileListenerState::Receiving(bytes, target));
-                },
-                _ => panic!(
-                    "Unexpected FileListenerState when receiving ReadFileProgress::Meta msg."
-                ),
+            Ok(ReadFileProgress::Meta(blob_buf)) => self.enqueue(blob_buf.bytes),
+            Ok(ReadFileProgress::Partial(bytes)) => self.enqueue(bytes),
+            Ok(ReadFileProgress::EOF) => {
+                let trusted = self.stream.clone();
+                self.task_source.queue(task!(close_stream: move |cx| {
+                    trusted.root().controller_close_native(cx);
+                }));
             },
-            Ok(ReadFileProgress::Partial(mut bytes_in)) => match self.state.take() {
-                Some(FileListenerState::Receiving(mut bytes, target)) => {
-                    if let FileListenerTarget::Stream(ref trusted_stream) = target {
-                        let trusted = trusted_stream.clone();
-
-                        let task = task!(enqueue_stream_chunk: move |cx| {
-                            let stream = trusted.root();
-                            stream_handle_incoming(cx, &stream, Ok(bytes_in));
-                        });
-
-                        self.task_source.queue(task);
-                    } else {
-                        bytes.append(&mut bytes_in);
-                    };
-
-                    self.state = Some(FileListenerState::Receiving(bytes, target));
-                },
-                _ => panic!(
-                    "Unexpected FileListenerState when receiving ReadFileProgress::Partial msg."
-                ),
-            },
-            Ok(ReadFileProgress::EOF) => match self.state.take() {
-                Some(FileListenerState::Receiving(bytes, target)) => match target {
-                    FileListenerTarget::Promise(trusted_promise, callback) => {
-                        let task = task!(resolve_promise: move |cx| {
-                            let promise = trusted_promise.root();
-                            let mut realm = enter_auto_realm(cx, &*promise.global());
-                            callback(&mut realm, promise, Ok(bytes));
-                        });
-
-                        self.task_source.queue(task);
-                    },
-                    FileListenerTarget::Stream(trusted_stream) => {
-                        let task = task!(enqueue_stream_chunk: move |cx| {
-                            let stream = trusted_stream.root();
-                            stream_handle_eof(cx, &stream);
-                        });
-
-                        self.task_source.queue(task);
-                    },
-                },
-                _ => {
-                    panic!("Unexpected FileListenerState when receiving ReadFileProgress::EOF msg.")
-                },
-            },
-            Err(_) => match self.state.take() {
-                Some(FileListenerState::Receiving(_, target)) |
-                Some(FileListenerState::Empty(target)) => {
-                    let error = Err(Error::Network(None));
-
-                    match target {
-                        FileListenerTarget::Promise(trusted_promise, callback) => {
-                            self.task_source.queue(task!(reject_promise: move |cx| {
-                                let promise = trusted_promise.root();
-                                let mut realm = enter_auto_realm(cx, &*promise.global());
-                                callback(&mut realm, promise, error);
-                            }));
-                        },
-                        FileListenerTarget::Stream(trusted_stream) => {
-                            self.task_source.queue(task!(error_stream: move |cx| {
-                                let stream = trusted_stream.root();
-                                stream_handle_incoming(cx, &stream, error);
-                            }));
-                        },
-                    }
-                },
-                _ => panic!("Unexpected FileListenerState when receiving Err msg."),
+            Err(_) => {
+                let trusted = self.stream.clone();
+                self.task_source.queue(task!(error_stream: move |cx| {
+                    trusted.root().error_native(cx, Error::Network(None));
+                }));
             },
         }
     }
@@ -796,6 +698,7 @@ impl GlobalScope {
             broadcast_channel_state: DomRefCell::new(BroadcastChannelState::UnManaged),
             constellation_interest_counts: RefCell::new(HashMap::new()),
             blob_state: Default::default(),
+            object_urls: Default::default(),
             eventtarget: EventTarget::new_inherited(),
             registration_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             indexeddb: Default::default(),
@@ -831,6 +734,7 @@ impl GlobalScope {
             count_queuing_strategy_size_function: OnceCell::new(),
             notification_permission_request_callback_map: Default::default(),
             import_map: Default::default(),
+            last_module_base: Default::default(),
             resolved_module_set: Default::default(),
             font_context,
             fetch_group: Default::default(),
@@ -1030,6 +934,10 @@ impl GlobalScope {
     /// Remove the routers for ports and broadcast-channels.
     /// Drain the list of workers.
     pub(crate) fn remove_web_messaging_and_dedicated_workers_infra(&self) {
+        // Both window and worker teardown reach here, including Worker.terminate().
+        if let Some(factory) = self.get_existing_indexeddb() {
+            factory.abandon_transactions(self);
+        }
         self.remove_message_ports_router();
         self.remove_broadcast_channel_router();
 
@@ -1848,7 +1756,6 @@ impl GlobalScope {
         let blob_info = BlobInfo {
             blob_impl,
             tracker: BlobTracker::Blob(WeakRef::new(dom_blob)),
-            has_url: false,
         };
 
         self.track_blob_info(blob_info, blob_id);
@@ -1861,72 +1768,90 @@ impl GlobalScope {
         let blob_info = BlobInfo {
             blob_impl,
             tracker: BlobTracker::File(WeakRef::new(file)),
-            has_url: false,
         };
 
         self.track_blob_info(blob_info, blob_id);
     }
 
-    /// Clean-up any file or blob that is unreachable from script,
-    /// unless it has an oustanding blob url.
+    pub(crate) fn create_object_url_id(&self, blob: &Blob) -> Uuid {
+        let id = blob.get_blob_url_id();
+        self.object_urls.borrow_mut().insert(id);
+        id
+    }
+
+    pub(crate) fn revoke_object_url(&self, id: Uuid) {
+        let origin = self.origin().immutable().clone();
+        let (tx, rx) = profile_generic_channel::channel(self.time_profiler_chan().clone()).unwrap();
+        self.send_to_file_manager(FileManagerThreadMsg::RevokeBlobURL(id, origin, tx));
+        if let Ok(Ok(())) = rx.recv() {
+            self.object_urls.borrow_mut().remove(&id);
+        }
+    }
+
+    pub(crate) fn revoke_object_urls(&self) {
+        self.release_blob_resources(Vec::new(), self.object_urls.borrow_mut().drain().collect());
+    }
+
+    /// The file manager retains URL and request claims independently of script references.
     /// <https://w3c.github.io/FileAPI/#lifeTime>
     fn perform_a_blob_garbage_collection_checkpoint(&self) {
         let mut blob_state = self.blob_state.borrow_mut();
-        blob_state.0.retain(|_id, blob_info| {
-            let garbage_collected = match &blob_info.tracker {
+        // An unpromoted slice references the original data by ID, not by a DOM root.
+        let mut parents = HashSet::<_, FxBuildHasher>::default();
+        let mut dead = Vec::new();
+        for (id, info) in &blob_state.0 {
+            let garbage_collected = match &info.tracker {
                 BlobTracker::File(weak) => weak.root().is_none(),
                 BlobTracker::Blob(weak) => weak.root().is_none(),
             };
-            if garbage_collected && !blob_info.has_url {
-                if let BlobData::File(f) = blob_info.blob_impl.blob_data() {
-                    self.decrement_file_ref(f.get_id());
-                }
-                false
-            } else {
-                true
+            if garbage_collected {
+                dead.push(*id);
+            } else if let BlobData::Sliced(parent, _) = info.blob_impl.blob_data() {
+                parents.insert(*parent);
             }
-        });
+        }
+        let mut files = Vec::new();
+        for id in dead {
+            if !parents.contains(&id) &&
+                let Some(info) = blob_state.0.remove(&id) &&
+                let BlobData::File(file) = info.blob_impl.blob_data()
+            {
+                files.push(file.get_id());
+            }
+        }
+        self.release_blob_resources(files, Vec::new());
     }
 
-    /// Clean-up all file related resources on document unload.
+    /// Release file resources on document unload or worker shutdown.
     /// <https://w3c.github.io/FileAPI/#lifeTime>
     pub(crate) fn clean_up_all_file_resources(&self) {
-        self.blob_state
+        let files = self
+            .blob_state
             .borrow_mut()
             .drain()
-            .for_each(|(_id, blob_info)| {
-                if let BlobData::File(f) = blob_info.blob_impl.blob_data() {
-                    self.decrement_file_ref(f.get_id());
-                }
-            });
-    }
-
-    fn decrement_file_ref(&self, id: Uuid) {
-        let origin = self.origin().immutable().clone();
-
-        let (tx, rx) = profile_generic_channel::channel(self.time_profiler_chan().clone()).unwrap();
-
-        let msg = FileManagerThreadMsg::DecRef(id, origin, tx);
-        self.send_to_file_manager(msg);
-        let _ = rx.recv();
-    }
-
-    /// Get a slice to the inner data of a Blob,
-    /// In the case of a File-backed blob, this might incur synchronous read and caching.
-    pub(crate) fn get_blob_bytes(&self, blob_id: &BlobId) -> Result<Vec<u8>, ()> {
-        let parent = {
-            match *self.get_blob_data(blob_id) {
-                BlobData::Sliced(parent, rel_pos) => Some((parent, rel_pos)),
+            .filter_map(|(_, info)| match info.blob_impl.blob_data() {
+                BlobData::File(file) => Some(file.get_id()),
                 _ => None,
-            }
-        };
+            })
+            .collect();
+        self.release_blob_resources(files, self.object_urls.borrow_mut().drain().collect());
+    }
 
-        match parent {
-            Some((parent_id, rel_pos)) => self.get_blob_bytes_non_sliced(&parent_id).map(|v| {
-                let range = rel_pos.to_abs_range(v.len());
-                v.index(range).to_vec()
-            }),
-            None => self.get_blob_bytes_non_sliced(blob_id),
+    fn release_blob_resources(&self, files: Vec<Uuid>, urls: Vec<Uuid>) {
+        if !files.is_empty() || !urls.is_empty() {
+            self.send_to_file_manager(FileManagerThreadMsg::ReleaseBlobResources {
+                files,
+                urls,
+                origin: self.origin().immutable().clone(),
+            });
+        }
+    }
+
+    fn blob_source(&self, blob_id: &BlobId) -> (Ref<'_, BlobData>, RelativePos) {
+        let data = self.get_blob_data(blob_id);
+        match *data {
+            BlobData::Sliced(parent, position) => (self.get_blob_data(&parent), position),
+            _ => (data, RelativePos::full_range()),
         }
     }
 
@@ -1944,71 +1869,37 @@ impl GlobalScope {
         })
     }
 
-    /// Get bytes from a non-sliced blob
-    fn get_blob_bytes_non_sliced(&self, blob_id: &BlobId) -> Result<Vec<u8>, ()> {
-        match *self.get_blob_data(blob_id) {
-            BlobData::File(ref f) => {
-                let (buffer, is_new_buffer) = match f.get_cache() {
-                    Some(bytes) => (bytes, false),
-                    None => {
-                        let bytes = self.read_file(f.get_id())?;
-                        (bytes, true)
-                    },
-                };
-
-                // Cache
-                if is_new_buffer {
-                    f.cache_bytes(buffer.clone());
+    pub(crate) fn get_blob_bytes(&self, blob_id: &BlobId) -> Result<Vec<u8>, ()> {
+        let (data, position) = self.blob_source(blob_id);
+        match &*data {
+            BlobData::Memory(bytes) => Ok(bytes[position.to_abs_range(bytes.len())].to_vec()),
+            BlobData::File(file) => {
+                if let Some(bytes) = file.get_cache(position) {
+                    return Ok(bytes);
                 }
-
-                Ok(buffer)
+                let bytes = self.read_file(file.get_id())?;
+                let result = bytes[position.to_abs_range(bytes.len())].to_vec();
+                file.cache_bytes(bytes);
+                Ok(result)
             },
-            BlobData::Memory(ref s) => Ok(s.clone()),
-            BlobData::Sliced(_, _) => panic!("This blob doesn't have a parent."),
+            BlobData::Sliced(..) => unreachable!("Blob slices reference a root blob"),
         }
     }
 
-    /// Get a slice to the inner data of a Blob,
-    /// if it's a memory blob, or it's file-id and file-size otherwise.
-    ///
-    /// Note: this is almost a duplicate of `get_blob_bytes`,
-    /// tweaked for integration with streams.
-    /// TODO: merge with `get_blob_bytes` by way of broader integration with blob streams.
     fn get_blob_bytes_or_file_id(&self, blob_id: &BlobId) -> BlobResult {
-        let parent = {
-            match *self.get_blob_data(blob_id) {
-                BlobData::Sliced(parent, rel_pos) => Some((parent, rel_pos)),
-                _ => None,
-            }
-        };
-
-        match parent {
-            Some((parent_id, rel_pos)) => {
-                match self.get_blob_bytes_non_sliced_or_file_id(&parent_id) {
-                    BlobResult::Bytes(bytes) => {
-                        let range = rel_pos.to_abs_range(bytes.len());
-                        BlobResult::Bytes(bytes.index(range).to_vec())
-                    },
-                    res => res,
-                }
+        let (data, position) = self.blob_source(blob_id);
+        match &*data {
+            BlobData::Memory(bytes) => {
+                BlobResult::Bytes(bytes[position.to_abs_range(bytes.len())].to_vec())
             },
-            None => self.get_blob_bytes_non_sliced_or_file_id(blob_id),
-        }
-    }
-
-    /// Get bytes from a non-sliced blob if in memory, or it's file-id and file-size.
-    ///
-    /// Note: this is almost a duplicate of `get_blob_bytes_non_sliced`,
-    /// tweaked for integration with streams.
-    /// TODO: merge with `get_blob_bytes` by way of broader integration with blob streams.
-    fn get_blob_bytes_non_sliced_or_file_id(&self, blob_id: &BlobId) -> BlobResult {
-        match *self.get_blob_data(blob_id) {
-            BlobData::File(ref f) => match f.get_cache() {
+            BlobData::File(file) => match file.get_cache(position) {
                 Some(bytes) => BlobResult::Bytes(bytes),
-                None => BlobResult::File(f.get_id(), f.get_size() as usize),
+                None => BlobResult::File(
+                    file.get_id(),
+                    position.to_abs_range(file.get_size() as usize),
+                ),
             },
-            BlobData::Memory(ref s) => BlobResult::Bytes(s.clone()),
-            BlobData::Sliced(_, _) => panic!("This blob doesn't have a parent."),
+            BlobData::Sliced(..) => unreachable!("Blob slices reference a root blob"),
         }
     }
 
@@ -2055,9 +1946,6 @@ impl GlobalScope {
                 .get_mut(blob_id)
                 .expect("get_blob_url_id called for a unknown blob.");
 
-            // Keep track of blobs with outstanding URLs.
-            blob_info.has_url = true;
-
             match blob_info.blob_impl.blob_data() {
                 BlobData::Sliced(parent, rel_pos) => Some((*parent, *rel_pos)),
                 _ => None,
@@ -2074,7 +1962,6 @@ impl GlobalScope {
                     BlobData::Memory(v) => v.len() as u64,
                     BlobData::Sliced(_, _) => panic!("Blob ancestry should be only one level."),
                 };
-                let parent_size = rel_pos.to_abs_range(parent_size as usize).len() as u64;
                 let blob_info = blob_state
                     .get_mut(blob_id)
                     .expect("Blob whose url is requested is unknown.");
@@ -2100,7 +1987,13 @@ impl GlobalScope {
         let origin = self.origin().immutable().clone();
 
         let (tx, rx) = profile_generic_channel::channel(self.time_profiler_chan().clone()).unwrap();
-        let msg = FileManagerThreadMsg::AddSlicedURLEntry(*parent_file_id, *rel_pos, tx, origin);
+        let msg = FileManagerThreadMsg::AddSlicedURLEntry(
+            *parent_file_id,
+            *rel_pos,
+            blob_info.blob_impl.type_string(),
+            tx,
+            origin,
+        );
         self.send_to_file_manager(msg);
         match rx.recv().expect("File manager thread is down.") {
             Ok(new_id) => {
@@ -2145,7 +2038,7 @@ impl GlobalScope {
 
     /// Promote non-Slice blob:
     /// 1. Memory-based: The bytes in data slice will be transferred to file manager thread.
-    /// 2. File-based: If set_valid, then activate the FileID so it can serve as URL
+    /// 2. File-based: If set_valid, register a new URL sharing the file's bytes.
     ///    Depending on set_valid, the returned FileID can be part of
     ///    valid or invalid Blob URL.
     pub(crate) fn promote(&self, blob_info: &mut BlobInfo, set_valid: bool) -> Uuid {
@@ -2157,23 +2050,11 @@ impl GlobalScope {
             },
             BlobData::File(f) => {
                 if set_valid {
-                    // File blobs with cached byte data (converted from Memory)
-                    // need a unique UUID per URL.createObjectURL call.
-                    if let Some(cached_bytes) = f.get_cache() {
-                        return self.promote_memory_entry(blob_info, &cached_bytes, true);
-                    }
-
+                    let id = Uuid::new_v4();
                     let origin = self.origin().immutable().clone();
-                    let (tx, rx) = profile_ipc::channel(self.time_profiler_chan().clone()).unwrap();
-
-                    let msg = FileManagerThreadMsg::ActivateBlobURL(f.get_id(), tx, origin);
+                    let msg = FileManagerThreadMsg::CreateBlobURL(f.get_id(), id, origin);
                     self.send_to_file_manager(msg);
-
-                    match rx.recv().unwrap() {
-                        Ok(_) => return f.get_id(),
-                        // Return a dummy id on error
-                        Err(_) => return Uuid::new_v4(),
-                    }
+                    return id;
                 } else {
                     // no need to activate
                     return f.get_id();
@@ -2184,12 +2065,9 @@ impl GlobalScope {
 
         let id = self.promote_memory_entry(blob_info, &bytes, set_valid);
 
-        *blob_info.blob_impl.blob_data_mut() = BlobData::File(FileBlob::new(
-            id,
-            None,
-            Some(bytes.to_vec()),
-            bytes.len() as u64,
-        ));
+        let size = bytes.len() as u64;
+        *blob_info.blob_impl.blob_data_mut() =
+            BlobData::File(FileBlob::new(id, None, Some(bytes), size));
 
         id
     }
@@ -2210,27 +2088,25 @@ impl GlobalScope {
         cx: &mut js::context::JSContext,
         blob_id: &BlobId,
     ) -> Fallible<DomRoot<ReadableStream>> {
-        let (file_id, size) = match self.get_blob_bytes_or_file_id(blob_id) {
+        let (file_id, range) = match self.get_blob_bytes_or_file_id(blob_id) {
             BlobResult::Bytes(bytes) => {
                 // If we have all the bytes in memory, queue them and close the stream.
                 return ReadableStream::new_from_bytes_with_byte_reading_support(cx, self, bytes);
             },
-            BlobResult::File(id, size) => (id, size),
+            BlobResult::File(id, range) => (id, range),
         };
 
         let stream = ReadableStream::new_with_external_underlying_byte_source(
             cx,
             self,
-            UnderlyingSourceType::Blob(size),
+            UnderlyingSourceType::Blob(range.len()),
         )?;
 
         let recv = self.send_msg(file_id);
 
-        let trusted_stream = Trusted::new(&*stream);
         let mut file_listener = FileListener {
-            state: Some(FileListenerState::Empty(FileListenerTarget::Stream(
-                trusted_stream,
-            ))),
+            stream: Trusted::new(&*stream),
+            remaining: range,
             task_source: self.task_manager().file_reading_task_source().into(),
         };
 
@@ -2242,31 +2118,6 @@ impl GlobalScope {
         );
 
         Ok(stream)
-    }
-
-    pub(crate) fn read_file_async(
-        &self,
-        id: Uuid,
-        promise: Rc<Promise>,
-        callback: FileListenerCallback,
-    ) {
-        let recv = self.send_msg(id);
-
-        let trusted_promise = TrustedPromise::new(promise);
-        let mut file_listener = FileListener {
-            state: Some(FileListenerState::Empty(FileListenerTarget::Promise(
-                trusted_promise,
-                callback,
-            ))),
-            task_source: self.task_manager().file_reading_task_source().into(),
-        };
-
-        ROUTER.add_typed_route(
-            recv.to_ipc_receiver(),
-            Box::new(move |msg| {
-                file_listener.handle(msg.expect("Deserialization of file listener msg failed."));
-            }),
-        );
     }
 
     fn send_msg(&self, id: Uuid) -> profile_ipc::IpcReceiver<FileManagerResult<ReadFileProgress>> {
@@ -2606,6 +2457,13 @@ impl GlobalScope {
         }
     }
 
+    pub(crate) fn cancel_timer(&self, id: TimerId) {
+        match self.downcast::<WorkerGlobalScope>() {
+            Some(worker) => worker.timer_scheduler().cancel_timer(id),
+            _ => with_script_thread(|thread| thread.cancel_timer(id)),
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#nested-browsing-context>
     pub(crate) fn is_nested_browsing_context(&self) -> bool {
         self.downcast::<Window>()
@@ -2938,50 +2796,71 @@ impl GlobalScope {
     }
 
     /// Evaluate JS code on this global scope.
-    #[expect(unsafe_code)]
     pub(crate) fn evaluate_js_on_global(
         &self,
         cx: &mut CurrentRealm,
         code: Cow<'_, str>,
         filename: &str,
-        introduction_type: Option<&'static CStr>,
+        _introduction_type: Option<&'static CStr>,
         rval: Option<MutableHandleValue>,
     ) -> Result<(), JavaScriptEvaluationError> {
+        self.run_script_on_global(cx, &code, filename, |script| {
+            let value = script.run()?;
+            if let Some(mut rval) = rval {
+                rval.set(value);
+            }
+            Some(())
+        })
+    }
+
+    fn run_script_on_global<T>(
+        &self,
+        cx: &mut CurrentRealm,
+        code: &str,
+        filename: &str,
+        run: impl FnOnce(&BoundScript) -> Option<T>,
+    ) -> Result<T, JavaScriptEvaluationError> {
         assert!(self.can_run_script());
 
         run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
-            let url = self.api_base_url();
-            let fetch_options = ScriptFetchOptions::default_classic_script();
-
-            let options = fill_compile_options(
-                cx,
-                filename,
-                introduction_type,
-                ErrorReporting::Unmuted,
-                rval.is_none(), // noScriptRval
-                1,              // lineno
-            );
-
-            let mut source = transform_str_to_source_text(&code);
-            rooted!(&in(cx) let compiled_script = unsafe { Compile1(cx, options.ptr, &mut source) });
-
-            let Some(script) = NonNull::new(*compiled_script) else {
+            let Some(script) = BoundScript::compile(code, filename, 1, false) else {
                 debug!("error compiling Dom string");
                 report_pending_exception(cx);
                 return Err(JavaScriptEvaluationError::CompilationFailure);
             };
 
-            rooted!(&in(cx) let mut value = UndefinedValue());
-            let rval = rval.unwrap_or_else(|| value.handle_mut());
-
-            if !evaluate_script(cx, script, url, fetch_options, rval) {
+            let Some(value) = run(&script) else {
                 let error_info = take_and_report_pending_exception_for_api(cx);
                 return Err(JavaScriptEvaluationError::EvaluationFailure(error_info));
-            }
+            };
 
             maybe_resume_unwind();
-            Ok(())
+            Ok(value)
         })
+    }
+
+    /// Host-world code uses the page's objects but keeps its variables private.
+    pub(crate) fn evaluate_js_for_embedder<'a>(
+        &self,
+        cx: &mut CurrentRealm,
+        code: &str,
+        host_world: bool,
+        rval: MutableHandleValue<'a>,
+    ) -> Result<ScriptReply<'a>, JavaScriptEvaluationError> {
+        if !host_world {
+            return self.run_script_on_global(cx, code, "", |script| script.run_for_embedder(rval));
+        }
+        let evaluated = run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
+            let global = self.reflector().get_jsobject().get();
+            let Some(value) = js::v8_glue::evaluate_in_host_world_for_embedder(global, code, rval)
+            else {
+                let error_info = take_and_report_pending_exception_for_api(cx);
+                return Err(JavaScriptEvaluationError::EvaluationFailure(error_info));
+            };
+            Ok(value)
+        });
+        maybe_resume_unwind();
+        evaluated
     }
 
     /// <https://html.spec.whatwg.org/multipage/#timer-initialisation-steps>
@@ -3086,11 +2965,11 @@ impl GlobalScope {
     }
 
     /// Enqueue a microtask for subsequent execution.
-    pub(crate) fn enqueue_microtask(&self, cx: &mut js::context::JSContext, job: Microtask) {
+    pub(crate) fn enqueue_microtask(&self, _cx: &mut js::context::JSContext, job: Microtask) {
         if self.is::<Window>() {
             ScriptThread::enqueue_microtask(job);
         } else if let Some(worker) = self.downcast::<WorkerGlobalScope>() {
-            worker.enqueue_microtask(cx, job);
+            worker.enqueue_microtask(job);
         }
     }
 
@@ -3359,11 +3238,7 @@ impl GlobalScope {
         #[expect(unsafe_code)]
         let guard = unsafe { CustomAutoRooterGuard::new(&mut *cx, &mut rooted) };
 
-        let data = structuredclone::write(cx, value, Some(guard))?;
-
-        structuredclone::read(cx, self, data, retval)?;
-
-        Ok(())
+        structuredclone::clone_into(cx, self, value, guard, retval)
     }
 
     pub(crate) fn fetch<Listener: FetchResponseListener>(
@@ -3496,6 +3371,16 @@ impl GlobalScope {
         self.import_map.borrow_mut()
     }
 
+    pub(crate) fn module_base_url(&self, serialized: &str) -> Option<ServoUrl> {
+        let mut last = self.last_module_base.borrow_mut();
+        if let Some(url) = last.as_ref().filter(|url| url.as_str() == serialized) {
+            return Some(url.clone());
+        }
+        let url = ServoUrl::parse(serialized).ok()?;
+        *last = Some(url.clone());
+        Some(url)
+    }
+
     pub(crate) fn resolved_module_set(&self) -> Ref<'_, HashSet<ResolvedModule>> {
         self.resolved_module_set.borrow()
     }
@@ -3503,7 +3388,7 @@ impl GlobalScope {
     /// <https://html.spec.whatwg.org/multipage/#add-module-to-resolved-module-set>
     pub(crate) fn add_module_to_resolved_module_set(
         &self,
-        base_url: &str,
+        base_url: &ServoUrl,
         specifier: &str,
         specifier_url: Option<ServoUrl>,
     ) {
@@ -3513,8 +3398,7 @@ impl GlobalScope {
             // Step 3. Let record be a new specifier resolution record, with serialized base URL
             // set to serializedBaseURL, specifier set to normalizedSpecifier, and specifier as
             // a URL set to asURL.
-            let record =
-                ResolvedModule::new(base_url.to_owned(), specifier.to_owned(), specifier_url);
+            let record = ResolvedModule::new(base_url, specifier, specifier_url);
             // Step 4. Append record to global's resolved module set.
             self.resolved_module_set.borrow_mut().insert(record);
         }

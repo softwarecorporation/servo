@@ -3307,6 +3307,15 @@
       ]
      ]
     },
+    "css-content": {
+     "element-replacement-gradient-scale-root-crash.html": [
+      "f527ed168efd9de7a44e05d4b8c9635c213664be",
+      [
+       null,
+       {}
+      ]
+     ]
+    },
     "css-display": {
      "display-contents-001-crash.html": [
       "376c3b549aad11dea1b144c989a69418c575a51f",
@@ -6569,6 +6578,13 @@
       ],
       "remove-table-column-group.html": [
        "c34c94a7abdc072b8196c4baca8068453011bbf4",
+       [
+        null,
+        {}
+       ]
+      ],
+      "row-size-distribution-rowspan-sorting.html": [
+       "e6ab8450419ac05482ffe21ba00db3935388f85d",
        [
         null,
         {}
@@ -129760,6 +129776,19 @@
        ]
       ]
      },
+     "baseline-of-scrollable-003.html": [
+      "dbc69e267550033a5f0f56134e132086e67cd719",
+      [
+       null,
+       [
+        [
+         "/css/css-align/reference/baseline-of-scrollable-003-ref.html",
+         "=="
+        ]
+       ],
+       {}
+      ]
+     ],
      "baseline-of-scrollable-1a.html": [
       "a55e2318ca40f68500754bfccb582dd06c9f29c3",
       [
@@ -178551,6 +178580,19 @@
        [
         [
          "/css/css-display/display-none-inline-img-ref.html",
+         "=="
+        ]
+       ],
+       {}
+      ]
+     ],
+     "display-table-cell-dynamic-replaced.html": [
+      "077e24ce6d1a13440ac3270d907c9e512cfb1aba",
+      [
+       null,
+       [
+        [
+         "/css/reference/ref-filled-green-200px-square.html",
          "=="
         ]
        ],
@@ -281382,6 +281424,19 @@
      ],
      "float-clearance-with-margin-collapse-and-fit-content-and-padding-percentage-004.html": [
       "6d08bd81a73703fd068849117c0e12210097adee",
+      [
+       null,
+       [
+        [
+         "/css/reference/ref-filled-green-100px-square.xht",
+         "=="
+        ]
+       ],
+       {}
+      ]
+     ],
+     "float-clearance-with-margin-collapse-and-stretch-and-padding-percentage.html": [
+      "97ac4afe7500a3ffcadbca26bb0e5fd7bc5bd760",
       [
        null,
        [
@@ -465250,6 +465305,10 @@
       ]
      },
      "reference": {
+      "baseline-of-scrollable-003-ref.html": [
+       "477252241ad5143ed1104134d91b0986c044ac4a",
+       []
+      ],
       "baseline-of-scrollable-1-ref.html": [
        "422660aff6b6b486ce3288469b4769e1497b071e",
        []
@@ -1125342,6 +1125401,13 @@
         {}
        ]
       ],
+      "float-dynamic-formatting-context.html": [
+       "7b7f435e2b3042e96555f5608215b3a81f59fc1e",
+       [
+        null,
+        {}
+       ]
+      ],
       "float-in-self-painting-inline.html": [
        "6ff47d362639ea31dc73547c5c24ea7a8b053015",
        [
@@ -1135979,6 +1136045,13 @@
      ],
      "content-no-interpolation.html": [
       "89ca47afca80e03de702f805fa8a4212b347f810",
+      [
+       null,
+       {}
+      ]
+     ],
+     "element-replacement-dynamic-002.html": [
+      "2c3d0d70e6029a96e34ece1e9f37099bf1222137",
       [
        null,
        {}
@@ -1149424,6 +1149497,15 @@
        }
       ]
      ],
+     "scroll-inside-with-border-radius.html": [
+      "84c0d1df470ef546225af69bd6e847268114986b",
+      [
+       null,
+       {
+        "testdriver": true
+       }
+      ]
+     ],
      "scroll-marker-group-display-none.html": [
       "f59139223faab16ad14816bc37743af97153eb97",
       [
@@ -1151197,6 +1151279,13 @@
      ],
      "position-absolute-dynamic-containing-block.html": [
       "3968f685849663574ca213fcb90dc5fb3eaffaa3",
+      [
+       null,
+       {}
+      ]
+     ],
+     "position-absolute-dynamic-formatting-context.html": [
+      "f540de7b117e636244a5bc638ffc386b76b151eb",
       [
        null,
        {}
@@ -1160648,6 +1160737,13 @@
       ],
       "line-breaking-atomic-nowrap-001.html": [
        "1e3b9edb1dc1331660c1300d2c5a8fd103b6b115",
+       [
+        null,
+        {}
+       ]
+      ],
+      "line-breaking-atomic-nowrap-002.html": [
+       "f86c8534e6a5a79ee5651d2ae9cc2857f18bd15c",
        [
         null,
         {}
@@ -1291611,7 +1291707,7 @@
         ]
        ],
        "button-type.html": [
-        "6cfd6687c707479600534de03156afa698daa314",
+        "c3f92e8c3f0fdf423408f80e2dbbc60675696d39",
         [
          null,
          {}

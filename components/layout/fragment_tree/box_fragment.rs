@@ -21,6 +21,7 @@ use style::computed_values::overflow_x::T as ComputedOverflow;
 use style::computed_values::position::T as ComputedPosition;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
+use style::values::specified::box_::BaselineSource;
 
 use super::{BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentFlags};
 use crate::SharedStyle;
@@ -218,16 +219,23 @@ impl BoxFragment {
         // > always has a last baseline set, whose baselines all correspond to its block-end
         // > margin edge.
         //
-        // This applies even if there is no baseline set, so we unconditionally set the value here
-        // and ignore anything that is set via [`Self::with_baselines`].
+        // For explicit sources, clamp existing baselines to the border edges instead.
         if style.establishes_scroll_container(self.base.flags) {
             let content_rect_size = self.content_rect().size.to_logical(writing_mode);
             let padding = self.padding.to_logical(writing_mode);
             let border = self.border.to_logical(writing_mode);
-            let margin = self.margin.to_logical(writing_mode);
-            baselines.last = Some(
-                content_rect_size.block + padding.block_end + border.block_end + margin.block_end,
-            )
+            let block_start_border_edge = -padding.block_start - border.block_start;
+            let block_end_border_edge =
+                content_rect_size.block + padding.block_end + border.block_end;
+            if let Some(ref mut baseline) = baselines.first {
+                *baseline = (*baseline).clamp(block_start_border_edge, block_end_border_edge);
+            }
+            if style.clone_baseline_source() == BaselineSource::Auto {
+                let margin = self.margin.to_logical(writing_mode);
+                baselines.last = Some(block_end_border_edge + margin.block_end);
+            } else if let Some(ref mut baseline) = baselines.last {
+                *baseline = (*baseline).clamp(block_start_border_edge, block_end_border_edge);
+            }
         }
         baselines
     }

@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Only the first summary is rendered before the details content</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/rendering.html#the-details-and-summary-elements">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>summary, #prefix { display: block; height: 20px }</style>
+<details open>
+  <div id="prefix"></div>
+  <summary>A</summary>
+  <summary>B</summary>
+</details>
+<script>
+test(() => {
+  const details = document.querySelector('details');
+  const [a, b] = details.querySelectorAll('summary');
+  const top = details.getBoundingClientRect().top;
+  assert_equals(b.getBoundingClientRect().top, top + 40, 'B follows the prefix');
+  details.insertBefore(b, a);
+  assert_equals(b.getBoundingClientRect().top, top, 'B becomes the legend');
+  assert_equals(a.getBoundingClientRect().top, top + 40, 'A moves into the content');
+  b.remove();
+  assert_equals(a.getBoundingClientRect().top, top, 'A becomes the legend again');
+}, 'Open details renders later summaries as content after reordering and removal');
+</script>

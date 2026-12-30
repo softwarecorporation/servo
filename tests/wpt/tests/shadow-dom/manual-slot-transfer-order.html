@@ -1,0 +1,27 @@
+<!doctype html>
+<title>Manual slot changes follow tree order on reverse transfers</title>
+<link rel="help" href="https://dom.spec.whatwg.org/#assign-slotables-for-a-tree">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+promise_test(async t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  const root = host.attachShadow({mode: 'open', slotAssignment: 'manual'});
+  const slots = Array.from({length: 3}, () => root.appendChild(document.createElement('slot')));
+  const text = host.appendChild(document.createTextNode('text'));
+  const span = host.appendChild(document.createElement('span'));
+  slots[1].assign(text);
+  slots[2].assign(span);
+  await Promise.resolve();
+  const events = [];
+  slots.forEach((slot, index) => slot.onslotchange = () => events.push(index));
+  slots[0].assign(span, text, span);
+  assert_array_equals(slots[0].assignedNodes(), [span, text]);
+  assert_equals(text.assignedSlot, slots[0]);
+  assert_equals(span.assignedSlot, slots[0]);
+  await Promise.resolve();
+  assert_array_equals(events, [0, 1, 2]);
+}, 'The destination precedes two previous slots even when arguments are reversed');
+</script>

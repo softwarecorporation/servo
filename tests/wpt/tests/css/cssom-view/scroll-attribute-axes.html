@@ -1,0 +1,38 @@
+<!doctype html>
+<title>Scroll attribute writes use live overflow bounds and preserve the other axis</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-element-scrolltop">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const overflow of ['auto', 'hidden', 'scroll', 'clip', 'visible']) {
+  test(t => {
+    const box = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => box.remove());
+    box.style.cssText = `width:100px;height:80px;overflow:${overflow}`;
+    const child = box.appendChild(document.createElement('div'));
+    const scrollable = overflow !== 'clip' && overflow !== 'visible';
+    const check = (x, y) => assert_array_equals([box.scrollLeft, box.scrollTop],
+        scrollable ? [x, y] : [0, 0]);
+    box.scrollLeft = 50;
+    box.scrollTop = 30;
+    check(0, 0);
+    child.style.cssText = 'width:400px;height:500px';
+    box.scrollTop = 71;
+    box.scrollLeft = 23;
+    check(23, 71);
+    box.scrollTop = 17;
+    check(23, 17);
+    box.scrollLeft = 1e6;
+    check(400 - box.clientWidth, 17);
+    child.style.width = '1px';
+    box.scrollTop = 41;
+    check(0, 41);
+    box.style.display = 'none';
+    box.scrollTop = 13;
+    check(0, 0);
+    box.style.display = 'block';
+    check(0, 41);
+  }, `Scroll attributes after resizing and hiding an overflow:${overflow} box`);
+}
+</script>

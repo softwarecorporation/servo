@@ -6,22 +6,28 @@ use crate::ast::CoreFunction;
 use crate::context::EvaluationCtx;
 use crate::eval::try_extract_nodeset;
 use crate::value::{NodeSet, parse_number_from_string};
-use crate::{Document, Dom, Element, Error, Node, Value};
+use crate::{Attribute, Document, Dom, Element, Error, Node, ProcessingInstruction, Value};
 
 /// Returns e.g. "rect" for `<svg:rect>`
 fn local_name<N: Node>(node: &N) -> Option<String> {
     node.as_element()
         .map(|element| element.local_name().to_string())
+        .or_else(|| node.as_attribute().map(|attr| attr.local_name().to_string()))
+        .or_else(|| node.as_processing_instruction().map(|pi| pi.target()))
 }
 
 /// Returns e.g. "svg:rect" for `<svg:rect>`
 fn name<N: Node>(node: &N) -> Option<String> {
-    node.as_element().map(|element| {
-        if let Some(prefix) = element.prefix().as_ref() {
-            format!("{}:{}", prefix, element.local_name())
-        } else {
-            element.local_name().to_string()
-        }
+    let (prefix, local) = if let Some(element) = node.as_element() {
+        (element.prefix(), element.local_name())
+    } else if let Some(attr) = node.as_attribute() {
+        (attr.prefix(), attr.local_name())
+    } else {
+        return node.as_processing_instruction().map(|pi| pi.target());
+    };
+    Some(match prefix {
+        Some(prefix) => format!("{prefix}:{local}"),
+        None => local.to_string(),
     })
 }
 
@@ -29,6 +35,7 @@ fn name<N: Node>(node: &N) -> Option<String> {
 fn namespace_uri<N: Node>(node: &N) -> Option<String> {
     node.as_element()
         .map(|element| element.namespace().to_string())
+        .or_else(|| node.as_attribute().map(|attr| attr.namespace().to_string()))
 }
 
 /// If s2 is found inside s1, return everything *before* s2. Return all of s1 otherwise.
@@ -109,6 +116,27 @@ fn lang_matches(context_lang: Option<&str>, target_lang: &str) -> bool {
 fn translate(input: &str, from: &str, to: &str) -> String {
     let mut result = String::with_capacity(input.len());
 
+    if input.len() >= 16
+        && (8..=128).contains(&from.len())
+        && to.len() <= 128
+        && from.is_ascii()
+        && to.is_ascii()
+    {
+        let mut map: [Option<u8>; 128] = std::array::from_fn(|i| Some(i as u8));
+        // Write backwards so the first occurrence wins, even for deletions.
+        for (i, byte) in from.bytes().enumerate().rev() {
+            map[byte as usize] = to.as_bytes().get(i).copied();
+        }
+        for c in input.chars() {
+            if !c.is_ascii() {
+                result.push(c);
+            } else if let Some(byte) = map[c as usize] {
+                result.push(char::from(byte));
+            }
+        }
+        return result;
+    }
+
     for character in input.chars() {
         let Some(replacement_index) = from.chars().position(|to_replace| to_replace == character)
         else {
@@ -170,11 +198,14 @@ impl CoreFunction {
                 // > of applying id to the string-value of each of the nodes in the argument node-set.
                 let mut extend_result_with_matching_nodes = |cx: &mut D::Context, input: &str| {
                     for id in normalize_space(input).split(' ') {
-                        result.extend(
-                            document
-                                .get_elements_with_id(cx, id)
-                                .map(|element| element.as_node()),
-                        );
+                        // https://www.w3.org/TR/1999/REC-xpath-19991116/#unique-id
+                        // > If an XML processor reports two elements in a document as having the
+                        // > same unique ID (which is possible only if the document is invalid) then
+                        // > the second element in document order must be treated as not having a
+                        // > unique ID.
+                        if let Some(element) = document.get_element_by_id(cx, id) {
+                            result.push(element.as_node());
+                        }
                     }
                 };
 
@@ -186,7 +217,7 @@ impl CoreFunction {
                     extend_result_with_matching_nodes(cx, &argument.convert_to_string())
                 }
 
-                result.sort();
+                result.sort_and_deduplicate();
                 Ok(Value::NodeSet(result))
             },
             CoreFunction::LocalName(expr_opt) => {
@@ -404,6 +435,7 @@ mod tests {
         assert_eq!(translate("abcd", "abc", ""), "d");
         assert_eq!(translate("abcd", "abc", "cba"), "cbad");
         assert_eq!(translate("abc", "", "abc"), "abc");
+        assert_eq!(translate("ABCD😀éZABCD😀éZ", "ABCDAEFZ", "abcdX"), "abcd😀éabcd😀é");
     }
 
     #[test]

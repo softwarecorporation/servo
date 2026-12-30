@@ -13,12 +13,13 @@ use script_bindings::str::DOMString;
 use style::attr::{AttrIdentifier, AttrValue};
 
 use crate::dom::attr::Attr;
+use crate::dom::bindings::codegen::Bindings::AttrBinding::AttrMethods;
 use crate::dom::bindings::root::{LayoutDom, ToLayout};
 use crate::dom::element::Element;
 use crate::dom::node::node::NodeTraits;
 
 /// Lightweight attribute storage that avoids allocating a full DOM `Attr` node.
-#[derive(MallocSizeOf)]
+#[derive(Clone, MallocSizeOf)]
 pub(crate) struct ContentAttributeData {
     pub identifier: AttrIdentifier,
     pub value: AttrValue,
@@ -132,9 +133,21 @@ impl<'a> AttrRef<'a> {
         }
     }
 
+    /// Disambiguate equal scalar keys containing U+FFFD in the ID and name indexes.
+    pub(crate) fn matches_original_units(&self, original: Option<&DOMString>) -> bool {
+        match (original, self.as_attr().and_then(Attr::original_units)) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.wide_units().as_deref() == b.wide_units().as_deref(),
+            _ => false,
+        }
+    }
+
     /// Returns the attribute value as a `DOMString`, equivalent to `Attr::Value()`.
     pub(crate) fn to_dom_string(self) -> DOMString {
-        DOMString::from(&**self.value())
+        match self {
+            AttrRef::Dom(attr) => attr.Value(),
+            AttrRef::Raw(data) => DOMString::from(&**data.value()),
+        }
     }
 
     /// Returns a summary for devtools.
@@ -271,9 +284,25 @@ impl AttributeStorage {
         unsafe { self.0.borrow_for_layout() }
     }
 
+    /// The parser already knows the batch size. A custom constructor may have
+    /// installed attributes before the parser gets here, including duplicates.
+    pub(crate) fn reserve_for_parser(&self, count: usize) {
+        if count > 1 {
+            let mut entries = self.0.borrow_mut();
+            if entries.is_empty() {
+                entries.reserve_exact(count);
+            }
+        }
+    }
+
     /// Push raw attribute data.
     pub(crate) fn push_raw(&self, data: ContentAttributeData) {
-        self.0.borrow_mut().push(AttributeEntry::Raw(data));
+        let mut entries = self.0.borrow_mut();
+        // Avoid reserving four large entries for elements with just one attribute.
+        if entries.capacity() == 0 {
+            entries.reserve_exact(1);
+        }
+        entries.push(AttributeEntry::Raw(data));
     }
 
     /// Push a Dom Attr node.
@@ -288,10 +317,10 @@ impl AttributeStorage {
         self.0.borrow_mut().remove(index)
     }
 
-    /// Set an attribute entry by index.
+    /// Replace an attribute without changing its position in the list.
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-    pub(crate) fn set(&self, index: usize, entry: AttributeEntry) {
-        self.0.borrow_mut()[index] = entry;
+    pub(crate) fn replace(&self, index: usize, entry: AttributeEntry) -> AttributeEntry {
+        std::mem::replace(&mut self.0.borrow_mut()[index], entry)
     }
 
     /// Ensure entry at index is a Dom Attr node, materializing if needed.

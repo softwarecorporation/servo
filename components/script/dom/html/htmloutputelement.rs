@@ -7,12 +7,14 @@ use html5ever::{LocalName, Prefix, local_name};
 use js::context::JSContext;
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
+use style::attr::AttrValue;
 
 use crate::dom::bindings::codegen::Bindings::HTMLOutputElementBinding::HTMLOutputElementMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
+use crate::dom::domtokenlist::DOMTokenList;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::html::htmlelement::HTMLElement;
@@ -27,6 +29,7 @@ use crate::script_runtime::CanGc;
 #[dom_struct]
 pub(crate) struct HTMLOutputElement {
     htmlelement: HTMLElement,
+    html_for: MutNullableDom<DOMTokenList>,
     form_owner: MutNullableDom<HTMLFormElement>,
     labels_node_list: MutNullableDom<NodeList>,
     default_value_override: DomRefCell<Option<DOMString>>,
@@ -41,6 +44,7 @@ impl HTMLOutputElement {
     ) -> HTMLOutputElement {
         HTMLOutputElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
+            html_for: Default::default(),
             form_owner: Default::default(),
             labels_node_list: Default::default(),
             default_value_override: DomRefCell::new(None),
@@ -72,6 +76,12 @@ impl HTMLOutputElement {
 }
 
 impl HTMLOutputElementMethods<crate::DomTypeHolder> for HTMLOutputElement {
+    /// <https://html.spec.whatwg.org/multipage/#dom-output-htmlfor>
+    fn HtmlFor(&self, cx: &mut JSContext) -> DomRoot<DOMTokenList> {
+        self.html_for
+            .or_init(|| DOMTokenList::new(cx, self.upcast(), &local_name!("for"), None))
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-fae-form>
     fn GetForm(&self) -> Option<DomRoot<HTMLFormElement>> {
         self.form_owner()
@@ -159,6 +169,16 @@ impl VirtualMethods for HTMLOutputElement {
         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
     }
 
+    fn parse_plain_attribute(&self, name: &LocalName, value: DOMString) -> AttrValue {
+        match name {
+            &local_name!("for") => AttrValue::from_serialized_tokenlist(value.into()),
+            _ => self
+                .super_type()
+                .unwrap()
+                .parse_plain_attribute(name, value),
+        }
+    }
+
     fn attribute_mutated(
         &self,
         cx: &mut js::context::JSContext,
@@ -179,7 +199,7 @@ impl FormControl for HTMLOutputElement {
         self.form_owner.get()
     }
 
-    fn set_form_owner(&self, form: Option<&HTMLFormElement>) {
+    fn set_form_owner(&self, _: &mut JSContext, form: Option<&HTMLFormElement>) {
         self.form_owner.set(form);
     }
 

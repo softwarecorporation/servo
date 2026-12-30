@@ -3,9 +3,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use js::jsapi::{Heap, JSObject, Type};
+use js::jsapi::{JS_GetArrayBufferViewType, Type};
 use js::rust::CustomAutoRooterGuard;
-use js::typedarray::{ArrayBufferView, ArrayBufferViewU8, HeapArrayBufferView, TypedArray};
+use js::typedarray::{ArrayBufferView, HeapArrayBufferView};
 use rand::TryRng;
 use rand::rngs::SysRng;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
@@ -48,19 +48,18 @@ impl CryptoMethods<crate::DomTypeHolder> for Crypto {
             .or_init(|| SubtleCrypto::new(cx, &self.global()))
     }
 
-    #[expect(unsafe_code)]
     /// <https://w3c.github.io/webcrypto/#Crypto-method-getRandomValues>
     fn GetRandomValues(
         &self,
         _cx: JSContext,
         mut input: CustomAutoRooterGuard<ArrayBufferView>,
     ) -> Fallible<RootedTraceableBox<HeapArrayBufferView>> {
-        let array_type = input.get_array_type();
+        let array_type = JS_GetArrayBufferViewType(*input.underlying_object());
 
         if !is_integer_buffer(array_type) {
             Err(Error::TypeMismatch(None))
         } else {
-            let data = unsafe { input.as_mut_slice() };
+            let data = input.as_mut_slice();
             if data.len() > 65536 {
                 return Err(Error::QuotaExceeded {
                     quota: None,
@@ -74,10 +73,10 @@ impl CryptoMethods<crate::DomTypeHolder> for Crypto {
                 )));
             }
 
-            let underlying_object = unsafe { input.underlying_object() };
-            TypedArray::<ArrayBufferViewU8, Box<Heap<*mut JSObject>>>::from(*underlying_object)
+            input
+                .commit_view_bytes()
                 .map(RootedTraceableBox::new)
-                .map_err(|_| Error::JSFailed)
+                .map_err(|_| Error::InvalidState(None))
         }
     }
 

@@ -17,7 +17,7 @@ use net_traits::request::Referrer;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use servo_base::generic_channel;
-use servo_constellation_traits::{StructuredSerializedData, WorkerScriptLoadOrigin};
+use servo_constellation_traits::WorkerScriptLoadOrigin;
 use uuid::Uuid;
 
 use crate::dom::abstractworker::{MessageData, SimpleWorkerErrorHandler, WorkerScriptMsg};
@@ -32,7 +32,7 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::structuredclone;
 use crate::dom::bindings::trace::{CustomTraceable, RootedTraceableBox};
 use crate::dom::dedicatedworkerglobalscope::{
-    DedicatedWorkerGlobalScope, DedicatedWorkerScriptMsg,
+    DedicatedWorkerControlMsg, DedicatedWorkerGlobalScope, DedicatedWorkerScriptMsg,
 };
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
@@ -55,6 +55,7 @@ pub(crate) struct Worker {
     /// Sender to the Receiver associated with the DedicatedWorkerGlobalScope
     /// this Worker created.
     sender: Sender<DedicatedWorkerScriptMsg>,
+    control_sender: Sender<DedicatedWorkerControlMsg>,
     #[conditional_malloc_size_of]
     closing: Arc<AtomicBool>,
     terminated: Cell<bool>,
@@ -64,10 +65,15 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
-    fn new_inherited(sender: Sender<DedicatedWorkerScriptMsg>, closing: Arc<AtomicBool>) -> Worker {
+    fn new_inherited(
+        sender: Sender<DedicatedWorkerScriptMsg>,
+        control_sender: Sender<DedicatedWorkerControlMsg>,
+        closing: Arc<AtomicBool>,
+    ) -> Worker {
         Worker {
             eventtarget: EventTarget::new_inherited(),
             sender,
+            control_sender,
             closing,
             terminated: Cell::new(false),
             context_for_interrupt: Default::default(),
@@ -78,11 +84,12 @@ impl Worker {
         global: &GlobalScope,
         proto: Option<HandleObject>,
         sender: Sender<DedicatedWorkerScriptMsg>,
+        control_sender: Sender<DedicatedWorkerControlMsg>,
         closing: Arc<AtomicBool>,
         can_gc: CanGc,
     ) -> DomRoot<Worker> {
         reflect_dom_object_with_proto(
-            Box::new(Worker::new_inherited(sender, closing)),
+            Box::new(Worker::new_inherited(sender, control_sender, closing)),
             global,
             proto,
             can_gc,
@@ -103,7 +110,7 @@ impl Worker {
 
     pub(crate) fn handle_message(
         address: TrustedWorkerAddress,
-        data: StructuredSerializedData,
+        data: structuredclone::WorkerData,
         cx: &mut JSContext,
     ) {
         let worker = address.root();
@@ -117,7 +124,7 @@ impl Worker {
         let mut realm = enter_auto_realm(cx, target);
         let cx = &mut realm.current_realm();
         rooted!(&in(cx) let mut message = UndefinedValue());
-        if let Ok(ports) = structuredclone::read(cx, &global, data, message.handle_mut()) {
+        if let Ok(ports) = structuredclone::read_worker(cx, &global, data, message.handle_mut()) {
             MessageEvent::dispatch_jsval(cx, target, &global, message.handle(), None, None, ports);
         } else {
             // Step 4 of the "port post message steps" of the implicit messageport, fire messageerror.
@@ -140,7 +147,7 @@ impl Worker {
         message: HandleValue,
         transfer: CustomAutoRooterGuard<Vec<*mut JSObject>>,
     ) -> ErrorResult {
-        let data = structuredclone::write(cx, message, Some(transfer))?;
+        let data = structuredclone::write_worker(cx, message, transfer)?;
         let address = Trusted::new(self);
 
         // NOTE: step 9 of https://html.spec.whatwg.org/multipage/#dom-messageport-postmessage
@@ -189,11 +196,13 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
         };
 
         let (sender, receiver) = unbounded();
+        let (control_sender, control_receiver) = unbounded();
         let closing = Arc::new(AtomicBool::new(false));
         let worker = Worker::new(
             global,
             proto,
             sender.clone(),
+            control_sender.clone(),
             closing.clone(),
             CanGc::from_cx(cx),
         );
@@ -252,7 +261,6 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
         let init =
             prepare_workerscope_init(global, Some(devtools_sender), Some(worker_id), webgl_chan);
 
-        let (control_sender, control_receiver) = unbounded();
         let (context_sender, context_receiver) = unbounded();
 
         let event_loop_sender = global
@@ -329,6 +337,9 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
 
         // Step 2
         self.terminated.set(true);
+
+        // An idle worker is blocked on its event queue, outside JavaScript.
+        let _ = self.control_sender.send(DedicatedWorkerControlMsg::Exit);
 
         // Step 3
         if let Some(cx) = self.context_for_interrupt.borrow().as_ref() {

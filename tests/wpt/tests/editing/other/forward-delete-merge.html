@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Forward Delete retains the insertion point when joining formatted paragraphs</title>
+<link rel=help href="https://w3c.github.io/editing/docs/execCommand/#the-forwarddelete-command">
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<body>
+<script>
+for (const [command, left, right] of [
+  ['fontSize', '<font size=4>foo</font>', '<font size=5>bar</font>'],
+  ['fontName', '<font face=monospace>foo</font>', '<font face=sans-serif>bar</font>'],
+  ['foreColor', '<span style="color:blue">foo</span>', '<span style="color:red">bar</span>'],
+]) {
+  test(t => {
+    const host = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => host.remove());
+    host.contentEditable = 'true';
+    host.innerHTML = `<p>${left}</p><p>${right}</p>`;
+    host.focus();
+    const text = host.firstChild.firstChild.firstChild;
+    const selection = getSelection();
+    selection.collapse(text, 3);
+    const before = document.queryCommandValue(command);
+    assert_true(document.execCommand('forwardDelete'));
+    assert_equals(host.childElementCount, 1);
+    assert_equals(host.textContent, 'foobar');
+    assert_true(selection.isCollapsed);
+    assert_equals(selection.anchorNode, text);
+    assert_equals(selection.anchorOffset, 3);
+    assert_equals(document.queryCommandValue(command), before);
+  }, `Keep ${command} at the join`);
+}
+test(t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  host.contentEditable = 'true';
+  host.innerHTML = '<p><font size=5><font color=blue>foo</font></font></p><p>bar</p>';
+  host.focus();
+  getSelection().collapse(host.firstChild.firstChild.firstChild.firstChild, 3);
+  assert_equals(document.queryCommandValue('fontSize'), '5');
+  assert_true(document.execCommand('forwardDelete'));
+  assert_equals(host.textContent, 'foobar');
+  assert_equals(document.queryCommandValue('fontSize'), '5');
+}, 'A color-only font inherits its size across a paragraph join');
+</script>

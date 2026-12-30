@@ -14,6 +14,7 @@ use layout_api::{QueryMsg, ScrollContainerQueryFlags, ScrollContainerResponse};
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::ElementBinding::ScrollLogicalPosition;
 use script_bindings::codegen::GenericBindings::WindowBinding::ScrollBehavior;
+use smallvec::SmallVec;
 use style::attr::AttrValue;
 use stylo_dom::ElementState;
 
@@ -23,8 +24,8 @@ use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::{
     EventHandlerNonNull, OnErrorEventHandlerNonNull,
 };
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
-use crate::dom::bindings::codegen::Bindings::HTMLLabelElementBinding::HTMLLabelElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLOrSVGElementBinding::FocusOptions;
+use crate::dom::bindings::codegen::Bindings::NodeBinding::GetRootNodeOptions;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
@@ -33,9 +34,8 @@ use crate::dom::bindings::inheritance::{Castable, ElementTypeId, HTMLElementType
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::characterdata::CharacterData;
-use crate::dom::css::cssstyledeclaration::{
-    CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner,
-};
+use crate::dom::css::cssstyledeclaration::{CSSModificationAccess, CSSStyleOwner};
+use crate::dom::css::cssstyleproperties::CSSStyleProperties;
 use crate::dom::customelementregistry::{CallbackReaction, CustomElementState};
 use crate::dom::document::Document;
 use crate::dom::document::focus::FocusableArea;
@@ -61,7 +61,6 @@ use crate::dom::html::input_element::HTMLInputElement;
 use crate::dom::htmlformelement::FormControlElementHelpers;
 use crate::dom::input_element::input_type::InputType;
 use crate::dom::iterators::ShadowIncluding;
-use crate::dom::medialist::MediaList;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
     BindContext, MoveContext, Node, NodeTraits, UnbindContext, from_untrusted_node_address,
@@ -69,13 +68,14 @@ use crate::dom::node::{
 use crate::dom::scrolling_box::{ScrollAxisState, ScrollRequirement};
 use crate::dom::shadowroot::ShadowRoot;
 use crate::dom::text::Text;
+use crate::dom::validation::Validatable;
 use crate::script_runtime::CanGc;
 use crate::script_thread::ScriptThread;
 
 #[dom_struct]
 pub(crate) struct HTMLElement {
     element: Element,
-    style_decl: MutNullableDom<CSSStyleDeclaration>,
+    style_decl: MutNullableDom<CSSStyleProperties>,
     dataset: MutNullableDom<DOMStringMap>,
 }
 
@@ -127,6 +127,37 @@ impl HTMLElement {
         eventtarget.is::<HTMLBodyElement>() || eventtarget.is::<HTMLFrameSetElement>()
     }
 
+    /// <https://html.spec.whatwg.org/multipage/webappapis.html#determining-the-target-of-an-event-handler>
+    pub(crate) fn forwards_handler_to_window(&self, name: &LocalName) -> bool {
+        self.is_body_or_frameset() && matches!(
+            *name,
+            local_name!("onafterprint") |
+            local_name!("onbeforeprint") |
+            local_name!("onbeforeunload") |
+            local_name!("onblur") |
+            local_name!("onerror") |
+            local_name!("onfocus") |
+            local_name!("onhashchange") |
+            local_name!("onload") |
+            local_name!("onlanguagechange") |
+            local_name!("onmessage") |
+            local_name!("onmessageerror") |
+            local_name!("onoffline") |
+            local_name!("ononline") |
+            local_name!("onpagehide") |
+            local_name!("onpagereveal") |
+            local_name!("onpageshow") |
+            local_name!("onpageswap") |
+            local_name!("onpopstate") |
+            local_name!("onrejectionhandled") |
+            local_name!("onresize") |
+            local_name!("onscroll") |
+            local_name!("onstorage") |
+            local_name!("onunhandledrejection") |
+            local_name!("onunload")
+        )
+    }
+
     /// Calls into the layout engine to generate a plain text representation
     /// of a [`HTMLElement`] as specified when getting the `.innerText` or
     /// `.outerText` in JavaScript.`
@@ -146,7 +177,7 @@ impl HTMLElement {
         window.layout_reflow(QueryMsg::ElementInnerOuterTextQuery);
         let text = window
             .layout()
-            .query_element_inner_outer_text(node.to_trusted_node_address());
+            .query_element_inner_outer_text(node.to_trusted_node_address(), None);
 
         DOMString::from(text)
     }
@@ -161,22 +192,13 @@ impl HTMLElement {
         Node::replace_all(cx, Some(fragment.upcast()), self.upcast::<Node>());
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#matches-the-environment>
-    pub(crate) fn media_attribute_matches_media_environment(&self) -> bool {
-        // A string matches the environment of the user if it is the empty string,
-        // a string consisting of only ASCII whitespace, or is a media query list that
-        // matches the user's environment according to the definitions given in Media Queries. [MQ]
-        self.element
-            .get_attribute_string_value(&local_name!("media"))
-            .is_none_or(|media| MediaList::matches_environment(&self.owner_document(), &media))
-    }
-
     /// <https://html.spec.whatwg.org/multipage/#editing-host>
     pub(crate) fn is_editing_host(&self) -> bool {
         // > An editing host is either an HTML element with its contenteditable attribute in the true state or plaintext-only state,
-        matches!(&*self.ContentEditable().str(), "true" | "plaintext-only")
-        // > or a child HTML element of a Document whose design mode enabled is true.
-        // TODO
+        matches!(&*self.ContentEditable().str(), "true" | "plaintext-only") ||
+            self.upcast::<Node>().GetParentNode().is_some_and(|parent| {
+                parent.downcast::<Document>().is_some_and(Document::design_mode_enabled)
+            })
     }
 
     pub(crate) fn previously_focused_element(&self) -> Option<DomRoot<Element>> {
@@ -196,10 +218,10 @@ impl HTMLElement {
 
 impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
-    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleDeclaration> {
+    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleProperties> {
         self.style_decl.or_init(|| {
             let global = self.owner_window();
-            CSSStyleDeclaration::new(
+            CSSStyleProperties::new(
                 cx,
                 &global,
                 CSSStyleOwner::Element(Dom::from_ref(self.upcast())),
@@ -236,12 +258,22 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
     // https://html.spec.whatwg.org/multipage/#dom-hidden
     make_bool_setter!(cx, SetHidden, "hidden");
 
+    // https://html.spec.whatwg.org/multipage/#dom-inert
+    fn Inert(&self) -> bool {
+        self.element.has_attribute(&LocalName::from("inert"))
+    }
+
+    fn SetInert(&self, cx: &mut JSContext, value: bool) {
+        self.element.set_bool_attribute(cx, &LocalName::from("inert"), value);
+    }
+
     // https://html.spec.whatwg.org/multipage/#globaleventhandlers
     global_event_handlers!(NoOnload);
 
     /// <https://html.spec.whatwg.org/multipage/#dom-dataset>
     fn Dataset(&self, cx: &mut JSContext) -> DomRoot<DOMStringMap> {
-        self.dataset.or_init(|| DOMStringMap::new(cx, self))
+        self.dataset
+            .or_init(|| DOMStringMap::new(cx, self.as_element()))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#handler-onerror>
@@ -456,10 +488,7 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
     /// <https://html.spec.whatwg.org/multipage/#dom-click>
     fn Click(&self, cx: &mut JSContext) {
         let element = self.as_element();
-        if element.disabled_state() {
-            return;
-        }
-        if element.click_in_progress() {
+        if element.suppresses_click() || element.click_in_progress() {
             return;
         }
         element.set_click_in_progress(true);
@@ -476,8 +505,7 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
 
         // 2. Run the focusing steps for this.
         if !self.upcast::<Node>().run_the_focusing_steps(cx, None) {
-            // The specification seems to imply we should scroll into view even if this element
-            // is not a focusable area. No browser does this, so we return early in that case.
+            // Don't scroll a non-focusable target or undo a user's scroll on repeated focus.
             // See https://github.com/whatwg/html/issues/12231.
             return;
         }
@@ -532,6 +560,8 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
                     DomRoot::downcast(node)
                 },
             })
+            // In quirks mode the body can itself be the document's scrolling element.
+            .filter(|parent| &**parent != self.upcast::<Element>())
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetparent>
@@ -575,20 +605,18 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetwidth>
     fn OffsetWidth(&self) -> i32 {
-        let node = self.upcast::<Node>();
-        let window = self.owner_window();
-        let (_, rect) = window.offset_parent_query(node);
-
-        rect.size.width.to_nearest_px()
+        self.owner_window()
+            .offset_size_query(self.upcast())
+            .width
+            .to_nearest_px()
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetheight>
     fn OffsetHeight(&self) -> i32 {
-        let node = self.upcast::<Node>();
-        let window = self.owner_window();
-        let (_, rect) = window.offset_parent_query(node);
-
-        rect.size.height.to_nearest_px()
+        self.owner_window()
+            .offset_size_query(self.upcast())
+            .height
+            .to_nearest_px()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-innertext-idl-attribute>
@@ -704,6 +732,29 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
         Ok(())
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-enterkeyhint>
+    fn EnterKeyHint(&self) -> DOMString {
+        let Some(mut keyword) = self.element.get_attribute_string_value(&LocalName::from("enterkeyhint")) else {
+            return DOMString::new();
+        };
+        keyword.make_ascii_lowercase();
+        match keyword.as_str() {
+            "enter" | "done" | "go" | "next" | "previous" | "search" | "send" => keyword.into(),
+            _ => DOMString::new(),
+        }
+    }
+
+    fn SetEnterKeyHint(&self, cx: &mut JSContext, value: DOMString) {
+        self.element.set_string_attribute(cx, &LocalName::from("enterkeyhint"), value);
+    }
+
+    make_enumerated_getter!(
+        InputMode,
+        "inputmode",
+        "none" | "text" | "tel" | "url" | "email" | "numeric" | "decimal" | "search",
+    );
+    make_setter!(cx, SetInputMode, "inputmode");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-iscontenteditable>
     fn IsContentEditable(&self) -> bool {
         // > The isContentEditable IDL attribute, on getting, must return true if the element is either an editing host or editable, and false otherwise.
@@ -721,8 +772,9 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
         // Note: the element can pass this check without yet being a custom
         // element, as long as there is a registered definition
         // that could upgrade it to one later.
-        let registry = self.owner_window().CustomElements(cx);
-        let definition = registry.lookup_definition(self.as_element().local_name(), None);
+        let definition = self.as_element().custom_element_registry().and_then(|registry| {
+            registry.lookup_definition(self.as_element().local_name(), None)
+        });
 
         // Step 3: If definition is null, then throw an "NotSupportedError" DOMException
         let definition = match definition {
@@ -906,49 +958,47 @@ impl HTMLElement {
         }
     }
 
-    // https://html.spec.whatwg.org/multipage/#dom-lfe-labels
-    // This gets the nth label in tree order.
-    pub(crate) fn label_at(&self, index: u32) -> Option<DomRoot<Node>> {
-        let element = self.as_element();
-
-        // Traverse entire tree for <label> elements that have
-        // this as their control.
-        // There is room for performance optimization, as we don't need
-        // the actual result of GetControl, only whether the result
-        // would match self.
-        // (Even more room for performance optimization: do what
-        // nodelist ChildrenList does and keep a mutation-aware cursor
-        // around; this may be hard since labels need to keep working
-        // even as they get detached into a subtree and reattached to
-        // a document.)
-        let root_element = element.root_element();
-        let root_node = root_element.upcast::<Node>();
-        root_node
-            .traverse_preorder(ShadowIncluding::No)
-            .filter_map(DomRoot::downcast::<HTMLLabelElement>)
-            .filter(|elem| match elem.GetControl() {
-                Some(control) => &*control == self,
-                _ => false,
-            })
-            .nth(index as usize)
-            .map(|n| DomRoot::from_ref(n.upcast::<Node>()))
+    /// <https://html.spec.whatwg.org/multipage/#dom-lfe-labels>
+    fn associated_labels(&self) -> impl Iterator<Item = DomRoot<HTMLLabelElement>> + '_ {
+        let node = self.upcast::<Node>();
+        let mut ancestors = SmallVec::<[DomRoot<HTMLLabelElement>; 1]>::new();
+        let mut tree = None;
+        let mut document = None;
+        let id = self.as_element().get_id();
+        if id.as_ref().is_some_and(|id| !id.is_empty()) {
+            if node.is_in_a_document_tree() {
+                document = Some(node.owner_doc());
+            } else {
+                let root = node.GetRootNode(&GetRootNodeOptions::empty());
+                tree = Some(root.traverse_preorder(ShadowIncluding::No));
+            }
+        } else {
+            // Only wrapping labels can associate without an ID. Nested labels
+            // created through the DOM must still be returned outermost first.
+            ancestors.extend(node.ancestors().filter_map(DomRoot::downcast::<HTMLLabelElement>));
+        }
+        let scoped = tree.into_iter().flatten().filter_map(DomRoot::downcast::<HTMLLabelElement>);
+        let mut local = ancestors.into_iter().rev().chain(scoped);
+        let mut index = 0;
+        std::iter::from_fn(move || {
+            let matches = |label: &HTMLLabelElement| {
+                label.resolve_control(id.as_ref().map(|key| (key, node))).as_deref() == Some(self)
+            };
+            match &document {
+                Some(doc) => doc.next_matching_label(&mut index, matches),
+                None => local.find(|label| matches(label)),
+            }
+        })
     }
 
-    // https://html.spec.whatwg.org/multipage/#dom-lfe-labels
-    // This counts the labels of the element, to support NodeList::Length
+    pub(crate) fn label_at(&self, index: u32) -> Option<DomRoot<Node>> {
+        self.associated_labels()
+            .nth(index as usize)
+            .map(DomRoot::upcast::<Node>)
+    }
+
     pub(crate) fn labels_count(&self) -> u32 {
-        // see label_at comments about performance
-        let element = self.as_element();
-        let root_element = element.root_element();
-        let root_node = root_element.upcast::<Node>();
-        root_node
-            .traverse_preorder(ShadowIncluding::No)
-            .filter_map(DomRoot::downcast::<HTMLLabelElement>)
-            .filter(|elem| match elem.GetControl() {
-                Some(control) => &*control == self,
-                _ => false,
-            })
-            .count() as u32
+        self.associated_labels().count() as u32
     }
 
     // https://html.spec.whatwg.org/multipage/#the-directionality.
@@ -1223,6 +1273,12 @@ impl VirtualMethods for HTMLElement {
             .attribute_mutated(cx, attr, mutation);
         let element = self.as_element();
         match (attr.local_name(), mutation) {
+            (name, AttributeMutation::Set(..)) if &**name == "inert" && attr.namespace() == &ns!() => {
+                self.owner_document().note_inert_attribute();
+            },
+            (&local_name!("link") | &local_name!("alink"), _) if self.is_body_or_frameset() => {
+                self.owner_document().invalidate_body_link_colors();
+            },
             (&local_name!("accesskey"), ..) => {
                 self.update_assigned_access_key();
             },
@@ -1259,24 +1315,11 @@ impl VirtualMethods for HTMLElement {
                     );
                 }
             },
-            (&local_name!("readonly"), mutation) if self.is_form_associated_custom_element() => {
-                match mutation {
-                    AttributeMutation::Set(..) => {
-                        element.set_read_write_state(true);
-                    },
-                    AttributeMutation::Removed => {
-                        element.set_read_write_state(false);
-                    },
+            (&local_name!("contenteditable"), _) => self.upcast::<Node>().refresh_editability(),
+            (&local_name!("readonly"), _) if self.is_form_associated_custom_element() => {
+                if let Some(internals) = element.get_element_internals() {
+                    internals.validity_state(cx).update_pseudo_classes(cx);
                 }
-            },
-            (&local_name!("nonce"), mutation) => match mutation {
-                AttributeMutation::Set(..) => {
-                    let nonce = &**attr.value();
-                    element.update_nonce_internal_slot(nonce.to_owned());
-                },
-                AttributeMutation::Removed => {
-                    element.update_nonce_internal_slot("".to_owned());
-                },
             },
             _ => {},
         }
@@ -1285,6 +1328,13 @@ impl VirtualMethods for HTMLElement {
     fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
         if let Some(super_type) = self.super_type() {
             super_type.bind_to_tree(cx, context);
+        }
+
+        if self.Inert() {
+            self.owner_document().note_inert_attribute();
+        }
+        if self.is_body_or_frameset() && context.tree_is_in_a_document_tree {
+            self.owner_document().invalidate_body_link_colors();
         }
 
         // Binding to a tree can disable a form control if one of the new
@@ -1313,6 +1363,9 @@ impl VirtualMethods for HTMLElement {
     fn unbind_from_tree(&self, cx: &mut js::context::JSContext, context: &UnbindContext) {
         // 1. Let document be removedNode's node document.
         let document = self.owner_document();
+        if self.is_body_or_frameset() {
+            document.invalidate_body_link_colors();
+        }
 
         // 2. If document's focused area is removedNode, then set document's focused area to
         // document's viewport, and set document's relevant global object's navigation API's focus
@@ -1391,6 +1444,14 @@ impl VirtualMethods for HTMLElement {
         match *name {
             local_name!("itemprop") => AttrValue::from_serialized_tokenlist(value.into()),
             local_name!("itemtype") => AttrValue::from_serialized_tokenlist(value.into()),
+            local_name!("blocking")
+                if matches!(
+                    *self.element.local_name(),
+                    local_name!("link") | local_name!("script") | local_name!("style")
+                ) =>
+            {
+                AttrValue::from_serialized_tokenlist(value.into())
+            },
             local_name!("background")
                 if is_element_affected_by_legacy_background_presentational_hint(
                     self.element.namespace(),
@@ -1460,7 +1521,7 @@ impl FormControl for HTMLElement {
             .and_then(|e| e.form_owner())
     }
 
-    fn set_form_owner(&self, form: Option<&HTMLFormElement>) {
+    fn set_form_owner(&self, _: &mut JSContext, form: Option<&HTMLFormElement>) {
         debug_assert!(self.is_form_associated_custom_element());
         self.element
             .ensure_element_internals(CanGc::deprecated_note())

@@ -3,17 +3,15 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use html5ever::{LocalName, Prefix, local_name};
+use html5ever::{LocalName, Prefix};
 use js::rust::HandleObject;
 
 use crate::dom::bindings::codegen::Bindings::HTMLTrackElementBinding::{
     HTMLTrackElementConstants, HTMLTrackElementMethods,
 };
-use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::document::Document;
-use crate::dom::element::Element;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::Node;
 use crate::dom::texttrack::TextTrack;
@@ -79,32 +77,14 @@ impl HTMLTrackElement {
 }
 
 impl HTMLTrackElementMethods<crate::DomTypeHolder> for HTMLTrackElement {
-    /// <https://html.spec.whatwg.org/multipage/#dom-track-kind>
-    fn Kind(&self) -> DOMString {
-        let element = self.upcast::<Element>();
-        // Get the value of "kind" and transform all uppercase
-        // chars into lowercase.
-        let kind = element
-            .get_string_attribute(&local_name!("kind"))
-            .to_lowercase();
-        match &*kind {
-            "subtitles" | "captions" | "descriptions" | "chapters" | "metadata" => {
-                // The value of "kind" is valid. Return the lowercase version
-                // of it.
-                DOMString::from(kind)
-            },
-            _ if kind.is_empty() => {
-                // The default value should be "subtitles". If "kind" has not
-                // been set, the real value for "kind" is "subtitles"
-                DOMString::from("subtitles")
-            },
-            _ => {
-                // If "kind" has been set but it is not one of the valid
-                // values, return the default invalid value of "metadata"
-                DOMString::from("metadata")
-            },
-        }
-    }
+    // https://html.spec.whatwg.org/multipage/#dom-track-kind
+    make_enumerated_getter!(
+        Kind,
+        "kind",
+        "subtitles" | "captions" | "descriptions" | "chapters" | "metadata",
+        missing => "subtitles",
+        invalid => "metadata"
+    );
 
     // https://html.spec.whatwg.org/multipage/#dom-track-kind
     // Do no transformations on the value of "kind" when setting it.

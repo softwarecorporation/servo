@@ -8,7 +8,6 @@ use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::default::Default;
 use std::ffi::c_void;
-use std::io::{Write, stderr, stdout};
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -19,12 +18,12 @@ use base64::Engine;
 use content_security_policy::Violation;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::{Sender, unbounded};
-use cssparser::SourceLocation;
+use cssparser::{Parser, ParserInput, SourceLocation, Token};
 use devtools_traits::{ScriptToDevtoolsControlMsg, TimelineMarker, TimelineMarkerType};
 use dom_struct::dom_struct;
 use embedder_traits::user_contents::UserScript;
 use embedder_traits::{
-    AlertResponse, ConfirmResponse, EmbedderMsg, JavaScriptEvaluationError, PromptResponse,
+    AlertResponse, ConfirmResponse, Cursor, EmbedderMsg, JavaScriptEvaluationError, PromptResponse,
     ScriptToEmbedderChan, SimpleDialogRequest, Theme, UntrustedNodeAddress, ViewportDetails,
     WebDriverJSResult, WebDriverLoadStatus,
 };
@@ -32,10 +31,10 @@ use euclid::{Point2D, Rect, Scale, Size2D, Vector2D};
 use fonts::{CspViolationHandler, FontContext, NetworkTimingHandler, WebFontDocumentContext};
 use js::context::{JSContext, NoGC};
 use js::glue::DumpJSStack;
-use js::jsapi::{GCReason, Heap, JSContext as RawJSContext, JSObject, JSPROP_ENUMERATE};
+use js::jsapi::{Heap, JSContext as RawJSContext, JSObject, JSPROP_ENUMERATE};
 use js::jsval::{NullValue, UndefinedValue};
 use js::realm::{AutoRealm, CurrentRealm};
-use js::rust::wrappers2::{JS_DefineProperty, JS_GC};
+use js::rust::wrappers2::JS_DefineProperty;
 use js::rust::{
     CustomAutoRooter, CustomAutoRooterGuard, HandleObject, HandleValue, MutableHandleObject,
     MutableHandleValue,
@@ -50,7 +49,7 @@ use layout_api::{
 use malloc_size_of::MallocSizeOf;
 use media::WindowGLContext;
 use net_traits::image_cache::{
-    ImageCache, ImageCacheResponseCallback, ImageCacheResponseMessage, ImageLoadListener,
+    ImageCache, ImageCacheResponseMessage, ImageLoadListener,
     ImageResponse, PendingImageId, PendingImageResponse, RasterizationCompleteResponse,
 };
 use net_traits::request::Referrer;
@@ -62,7 +61,7 @@ use profile_traits::mem::ProfilerChan as MemProfilerChan;
 use profile_traits::time::ProfilerChan as TimeProfilerChan;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use script_bindings::cell::{DomRefCell, Ref};
-use script_bindings::codegen::GenericBindings::WindowBinding::ScrollToOptions;
+use script_bindings::codegen::GenericBindings::WindowBinding::{ScrollResult, ScrollToOptions};
 use script_bindings::conversions::SafeToJSValConvertible;
 use script_bindings::interfaces::{HasOrigin, WindowHelpers};
 use script_bindings::reflector::DomObject;
@@ -85,12 +84,14 @@ use servo_geometry::DeviceIndependentIntRect;
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::WebStorageType;
+use style::computed_values::pointer_events::T as PointerEvents;
+use style::computed_values::visibility::T as Visibility;
 use style::error_reporting::{ContextualParseError, ParseErrorReporter};
-use style::properties::PropertyId;
+use style::properties::{ComputedValues, PropertyId};
 use style::properties::style_structs::Font;
-use style::selector_parser::PseudoElement;
+use style::selector_parser::{PseudoElement, SelectorParser};
 use style::str::HTML_SPACE_CHARACTERS;
-use style::stylesheets::UrlExtraData;
+use style::stylesheets::{Namespaces, Origin, UrlExtraData};
 use style_traits::CSSPixel;
 use stylo_atoms::Atom;
 use time::Duration as TimeDuration;
@@ -137,9 +138,8 @@ use crate::dom::bluetooth::BluetoothExtraPermissionData;
 use crate::dom::cookiestore::CookieStore;
 use crate::dom::crypto::Crypto;
 use crate::dom::csp::GlobalCspReporting;
-use crate::dom::css::cssstyledeclaration::{
-    CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner,
-};
+use crate::dom::css::cssstyledeclaration::{CSSModificationAccess, CSSStyleOwner};
+use crate::dom::css::cssstyleproperties::CSSStyleProperties;
 use crate::dom::customelementregistry::CustomElementRegistry;
 use crate::dom::document::focus::FocusableArea;
 use crate::dom::document::{
@@ -153,11 +153,12 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::history::History;
 use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
+use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::idbfactory::IDBFactory;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::location::Location;
 use crate::dom::medialist::MediaList;
-use crate::dom::mediaquerylist::{MediaQueryList, MediaQueryListMatchState};
+use crate::dom::mediaquerylist::MediaQueryList;
 use crate::dom::mediaquerylistevent::MediaQueryListEvent;
 use crate::dom::messageevent::MessageEvent;
 use crate::dom::navigator::Navigator;
@@ -168,7 +169,7 @@ use crate::dom::promise::Promise;
 use crate::dom::reporting::reportingendpoint::{ReportingEndpoint, SendReportsToEndpoints};
 use crate::dom::reporting::reportingobserver::ReportingObserver;
 use crate::dom::screen::Screen;
-use crate::dom::scrolling_box::{ScrollingBox, ScrollingBoxSource};
+use crate::dom::scrolling_box::{ScrollBatch, ScrollingBox, ScrollingBoxSource};
 use crate::dom::selection::Selection;
 use crate::dom::shadowroot::ShadowRoot;
 use crate::dom::storage::Storage;
@@ -266,6 +267,14 @@ struct PendingLayoutImageAncillaryData {
     destination: LayoutImageDestination,
 }
 
+#[derive(Clone, Copy, MallocSizeOf)]
+struct PendingResize {
+    /// A synchronous read already applied a size change awaiting notification.
+    applied: bool,
+    target: ViewportDetails,
+    size_type: WindowSizeType,
+}
+
 #[dom_struct]
 pub(crate) struct Window {
     globalscope: GlobalScope,
@@ -317,7 +326,7 @@ pub(crate) struct Window {
 
     /// Most recent unhandled resize event, if any.
     #[no_trace]
-    unhandled_resize_event: DomRefCell<Option<(ViewportDetails, WindowSizeType)>>,
+    unhandled_resize_event: Cell<Option<PendingResize>>,
 
     /// Platform theme.
     #[no_trace]
@@ -413,9 +422,6 @@ pub(crate) struct Window {
     /// <https://drafts.css-houdini.org/css-paint-api-1/#paint-worklet>
     paint_worklet: MutNullableDom<Worklet>,
 
-    /// Flag to identify whether mutation observers are present(true)/absent(false)
-    exists_mut_observer: Cell<bool>,
-
     /// Cross-process access to `Paint`.
     #[no_trace]
     paint_api: CrossProcessPaintApi,
@@ -433,11 +439,9 @@ pub(crate) struct Window {
 
     throttled: Cell<bool>,
 
-    /// A shared marker for the validity of any cached layout values. A value of true
-    /// indicates that any such values remain valid; any new layout that invalidates
-    /// those values will cause the marker to be set to false.
+    /// Shared only with values cached for this window's current layout.
     #[conditional_malloc_size_of]
-    layout_marker: DomRefCell<Rc<Cell<bool>>>,
+    layout_marker: DomRefCell<Rc<()>>,
 
     /// <https://dom.spec.whatwg.org/#window-current-event>
     current_event: DomRefCell<Option<Dom<Event>>>,
@@ -501,14 +505,6 @@ impl Window {
 
     pub(crate) fn layout_mut(&self) -> RefMut<'_, Box<dyn Layout>> {
         self.layout.borrow_mut()
-    }
-
-    pub(crate) fn get_exists_mut_observer(&self) -> bool {
-        self.exists_mut_observer.get()
-    }
-
-    pub(crate) fn set_exists_mut_observer(&self) {
-        self.exists_mut_observer.set(true);
     }
 
     #[expect(unsafe_code)]
@@ -691,17 +687,22 @@ impl Window {
         &self,
         id: PendingImageId,
         callback: impl Fn(PendingImageResponse, &mut JSContext) + 'static,
-    ) -> ImageCacheResponseCallback {
-        self.pending_image_callbacks
-            .borrow_mut()
-            .entry(id)
-            .or_default()
-            .push(PendingImageCallback(Box::new(callback)));
-
-        let image_cache_sender = self.image_cache_sender.clone();
-        Box::new(move |message| {
-            let _ = image_cache_sender.send(message);
-        })
+    ) {
+        // One cache notification already fans out to every callback for this
+        // window and load. A sender per element would replay metadata N² times.
+        let mut pending = self.pending_image_callbacks.borrow_mut();
+        let callbacks = pending.entry(id).or_insert_with(|| {
+            let sender = self.image_cache_sender.clone();
+            self.image_cache().add_listener(ImageLoadListener::new(
+                Box::new(move |message| {
+                    let _ = sender.send(message);
+                }),
+                self.pipeline_id(),
+                id,
+            ));
+            Vec::new()
+        });
+        callbacks.push(PendingImageCallback(Box::new(callback)));
     }
 
     fn pending_layout_image_notification(&self, response: PendingImageResponse) {
@@ -756,28 +757,30 @@ impl Window {
         response: PendingImageResponse,
         cx: &mut JSContext,
     ) {
-        // We take the images here, in order to prevent maintaining a mutable borrow when
-        // image callbacks are called. These, in turn, can trigger garbage collection.
-        // Normally this shouldn't trigger more pending image notifications, but just in
-        // case we do not want to cause a double borrow here.
-        let mut images = std::mem::take(&mut *self.pending_image_callbacks.borrow_mut());
-        let Entry::Occupied(callbacks) = images.entry(response.id) else {
-            let _ = std::mem::replace(&mut *self.pending_image_callbacks.borrow_mut(), images);
-            return;
+        // Callbacks can register other images. Never replace the whole map after dispatch.
+        let metadata = matches!(response.response, ImageResponse::MetadataLoaded(_));
+        let mut callbacks = {
+            let mut pending = self.pending_image_callbacks.borrow_mut();
+            let Entry::Occupied(mut entry) = pending.entry(response.id) else {
+                return;
+            };
+            if metadata {
+                std::mem::take(entry.get_mut())
+            } else {
+                entry.remove()
+            }
         };
 
-        for callback in callbacks.get() {
+        for callback in &callbacks {
             callback.0(response.clone(), cx);
         }
 
-        match response.response {
-            ImageResponse::MetadataLoaded(_) => {},
-            ImageResponse::Loaded(_, _) | ImageResponse::FailedToLoadOrDecode => {
-                callbacks.remove();
-            },
+        if metadata &&
+            let Some(new) = self.pending_image_callbacks.borrow_mut().get_mut(&response.id)
+        {
+            callbacks.append(new);
+            *new = callbacks;
         }
-
-        let _ = std::mem::replace(&mut *self.pending_image_callbacks.borrow_mut(), images);
     }
 
     pub(crate) fn paint_api(&self) -> &CrossProcessPaintApi {
@@ -873,7 +876,7 @@ impl Window {
         // Step 3. Append the following session history traversal steps to traversable:
         // TODO
         // Step 3.2. Unload a document and its descendants given traversable's active document, null, and afterAllUnloads.
-        document.unload(cx, false);
+        document.unload(cx);
         // Step 3.1. Let afterAllUnloads be an algorithm step which destroys traversable.
         self.destroy_top_level_traversable(cx);
     }
@@ -915,7 +918,18 @@ impl Window {
     }
 
     pub(crate) fn web_font_context(&self) -> WebFontDocumentContext {
-        let global = self.as_global_scope();
+        self.as_global_scope().web_font_context()
+    }
+
+    pub(crate) fn with_timers<T>(&self, f: impl FnOnce(&OneshotTimers) -> T) -> T {
+        let document = self.Document();
+        f(document.timers())
+    }
+}
+
+impl GlobalScope {
+    pub(crate) fn web_font_context(&self) -> WebFontDocumentContext {
+        let global = self;
         WebFontDocumentContext {
             policy_container: global.policy_container(),
             request_client: global.request_client(),
@@ -937,16 +951,6 @@ impl Window {
                     .to_sendable(),
             }),
         }
-    }
-
-    #[expect(unsafe_code)]
-    pub(crate) fn gc(&self, cx: &mut JSContext) {
-        unsafe { JS_GC(cx, GCReason::API) };
-    }
-
-    pub(crate) fn with_timers<T>(&self, f: impl FnOnce(&OneshotTimers) -> T) -> T {
-        let document = self.Document();
-        f(document.timers())
     }
 }
 
@@ -1100,6 +1104,45 @@ pub(crate) fn base64_atob(input: DOMString) -> Fallible<DOMString> {
     Ok(data.iter().map(|&b| b as char).collect::<String>().into())
 }
 
+/// Animation targets retain valid pseudo-elements even when Stylo cannot style them.
+#[derive(Clone, Copy, Eq, Hash, MallocSizeOf, PartialEq)]
+pub(crate) enum ParsedPseudo {
+    Style(PseudoElement),
+    FirstLine,
+}
+
+pub(crate) fn parse_pseudo(input: &str, url: ServoUrl) -> Option<ParsedPseudo> {
+    let mut input = ParserInput::new(input);
+    let mut tokens = Parser::new(&mut input);
+    tokens.expect_colon().ok()?;
+    let first = tokens.next_including_whitespace().ok()?.clone();
+    let double = matches!(first, Token::Colon);
+    let location = tokens.current_source_location();
+    let token = if double {
+        tokens.next_including_whitespace().ok()?.clone()
+    } else {
+        first
+    };
+    let Token::Ident(name) = token else {
+        return None;
+    };
+    if tokens.next_including_whitespace().is_ok() {
+        return None;
+    }
+    if name.eq_ignore_ascii_case("first-line") {
+        return Some(ParsedPseudo::FirstLine);
+    }
+    let parser = SelectorParser {
+        stylesheet_origin: Origin::Author,
+        namespaces: &Namespaces::default(),
+        url_data: &UrlExtraData(url.get_arc()),
+        for_supports_rule: false,
+    };
+    let pseudo = selectors::Parser::parse_pseudo_element(&parser, location, name).ok()?;
+    (double || pseudo.is_before_or_after() || pseudo == PseudoElement::FirstLetter)
+        .then_some(ParsedPseudo::Style(pseudo))
+}
+
 impl WindowMethods<crate::DomTypeHolder> for Window {
     /// <https://html.spec.whatwg.org/multipage/#dom-alert>
     fn Alert_(&self) {
@@ -1130,19 +1173,6 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // Step 6: If userPromptHandler is "none", then:
         //  1. Show message to the user, treating U+000A LF as a line break.
         //  2. Optionally, pause while waiting for the user to acknowledge the message.
-        {
-            // Print to the console.
-            // Ensure that stderr doesn't trample through the alert() we use to
-            // communicate test results (see executorservo.py in wptrunner).
-            let stderr = stderr();
-            let mut stderr = stderr.lock();
-            let stdout = stdout();
-            let mut stdout = stdout.lock();
-            writeln!(&mut stdout, "\nALERT: {message}").unwrap();
-            stdout.flush().unwrap();
-            stderr.flush().unwrap();
-        }
-
         let (sender, receiver) =
             ProfiledGenericChannel::channel(self.global().time_profiler_chan().clone()).unwrap();
         let dialog = SimpleDialogRequest::Alert {
@@ -1293,6 +1323,13 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // TODO: Implement this.
 
         // Step 4. Run the focusing steps with current.
+        if document.is_fully_active() &&
+            (!document.focus_local_ancestors(cx) ||
+                !document.is_fully_active() ||
+                self.undiscarded_window_proxy().is_none())
+        {
+            return;
+        }
         document.focus_handler().focus(cx, FocusableArea::Viewport);
 
         // Step 5. If current is a top-level traversable, user agents are encouraged to trigger some
@@ -1686,7 +1723,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
 
     /// <https://html.spec.whatwg.org/multipage/#accessing-other-browsing-contexts>
     fn Length(&self) -> u32 {
-        self.Document().iframes().iter().count() as u32
+        self.Document().iframes().iter().len() as u32
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-parent>
@@ -1888,39 +1925,17 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         cx: &mut JSContext,
         element: &Element,
         pseudo: Option<DOMString>,
-    ) -> DomRoot<CSSStyleDeclaration> {
-        // Step 2: Let obj be elt.
-        // We don't store CSSStyleOwner directly because it stores a `Dom` which must be
-        // rooted. This avoids the rooting the value temporarily.
-        let mut is_null = false;
-
-        // Step 3: If pseudoElt is provided, is not the empty string, and starts with a colon, then:
-        // Step 3.1: Parse pseudoElt as a <pseudo-element-selector>, and let type be the result.
-        // TODO(#43095): This is quite hacky and it would be better to have a parsing function that
-        // is integrated with stylo `PseudoElement` itself. Comparing with stylo, we are now currently
-        // missing `::backdrop`, `::color-swatch`, and `::details-content`.
-        let pseudo = pseudo.map(|mut s| {
-            s.make_ascii_lowercase();
-            s
-        });
-        let pseudo = match pseudo {
-            Some(ref pseudo) if pseudo == ":before" || pseudo == "::before" => {
-                Some(PseudoElement::Before)
-            },
-            Some(ref pseudo) if pseudo == ":after" || pseudo == "::after" => {
-                Some(PseudoElement::After)
-            },
-            Some(ref pseudo) if pseudo == "::selection" => Some(PseudoElement::Selection),
-            Some(ref pseudo) if pseudo == "::marker" => Some(PseudoElement::Marker),
-            Some(ref pseudo) if pseudo == "::placeholder" => Some(PseudoElement::Placeholder),
-            Some(ref pseudo) if pseudo.starts_with(':') => {
-                // Step 3.2: If type is failure, or is a ::slotted() or ::part()
-                // pseudo-element, let obj be null.
-                is_null = true;
-                None
-            },
-            _ => None,
-        };
+    ) -> DomRoot<CSSStyleProperties> {
+        // Steps 2–3: Ignore non-selectors, but return an empty declaration for
+        // an invalid pseudo-element selector starting with a colon.
+        let selector = pseudo.filter(|s| s.starts_with(':'));
+        let pseudo = selector
+            .as_ref()
+            .and_then(|s| parse_pseudo(&s.str(), self.get_url()))
+            .and_then(|pseudo| match pseudo {
+                ParsedPseudo::Style(pseudo) => Some(pseudo),
+                ParsedPseudo::FirstLine => None,
+            });
 
         // Step 4. Let decls be an empty list of CSS declarations.
         // Step 5: If obj is not null, and elt is connected, part of the flat tree, and
@@ -1937,10 +1952,10 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // See: https://github.com/w3c/csswg-drafts/issues/6144
         //
         // Step 6:  Return a live CSSStyleProperties object with the following properties:
-        CSSStyleDeclaration::new(
+        CSSStyleProperties::new(
             cx,
             self,
-            if is_null {
+            if selector.is_some() && pseudo.is_none() {
                 CSSStyleOwner::Null
             } else {
                 CSSStyleOwner::Element(Dom::from_ref(element))
@@ -1953,6 +1968,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     // https://drafts.csswg.org/cssom-view/#dom-window-innerheight
     // TODO Include Scrollbar
     fn InnerHeight(&self) -> i32 {
+        self.sync_iframe_viewport_for_style();
         self.viewport_details
             .get()
             .size
@@ -1964,6 +1980,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     // https://drafts.csswg.org/cssom-view/#dom-window-innerwidth
     // TODO Include Scrollbar
     fn InnerWidth(&self) -> i32 {
+        self.sync_iframe_viewport_for_style();
         self.viewport_details.get().size.width.to_i32().unwrap_or(0)
     }
 
@@ -1988,70 +2005,67 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scroll>
-    fn Scroll(&self, cx: &mut JSContext, options: &ScrollToOptions) {
+    fn Scroll(&self, cx: &mut JSContext, options: &ScrollToOptions) -> Rc<Promise> {
         // Step 1: If invoked with one argument, follow these substeps:
         // Step 1.1: Let options be the argument.
         // Step 1.2: Let x be the value of the left dictionary member of options, if
         // present, or the viewport’s current scroll position on the x axis otherwise.
-        let x = options.left.unwrap_or(0.0) as f32;
+        let offset = self.scroll_offset();
+        let x = options.left.map_or(offset.x, |x| x as f32);
 
         // Step 1.3: Let y be the value of the top dictionary member of options, if
         // present, or the viewport’s current scroll position on the y axis otherwise.
-        let y = options.top.unwrap_or(0.0) as f32;
+        let y = options.top.map_or(offset.y, |y| y as f32);
 
-        // The rest of the specification continues from `Self::scroll`.
-        self.scroll(cx, x, y, options.parent.behavior);
+        self.scroll_request(cx, options.parent.behavior, |cx, batch| {
+            self.scroll_from_offset(cx, offset, x, y, batch)
+        })
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scroll>
-    fn Scroll_(&self, cx: &mut JSContext, x: f64, y: f64) {
+    fn Scroll_(&self, cx: &mut JSContext, x: f64, y: f64) -> Rc<Promise> {
         // Step 2: If invoked with two arguments, follow these substeps:
         // Step 2.1 Let options be null converted to a ScrollToOptions dictionary. [WEBIDL]
         // Step 2.2: Let x and y be the arguments, respectively.
-        self.scroll(cx, x as f32, y as f32, ScrollBehavior::Auto);
+        self.scroll(cx, x as f32, y as f32, None);
+        self.completed_scroll(cx)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollto>
     ///
     /// > When the scrollTo() method is invoked, the user agent must act as if the
     /// > scroll() method was invoked with the same arguments.
-    fn ScrollTo(&self, cx: &mut JSContext, options: &ScrollToOptions) {
-        self.Scroll(cx, options);
+    fn ScrollTo(&self, cx: &mut JSContext, options: &ScrollToOptions) -> Rc<Promise> {
+        self.Scroll(cx, options)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollto>:
     ///
     /// > When the scrollTo() method is invoked, the user agent must act as if the
     /// > scroll() method was invoked with the same arguments.
-    fn ScrollTo_(&self, cx: &mut JSContext, x: f64, y: f64) {
+    fn ScrollTo_(&self, cx: &mut JSContext, x: f64, y: f64) -> Rc<Promise> {
         self.Scroll_(cx, x, y)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollby>
-    fn ScrollBy(&self, cx: &mut JSContext, options: &ScrollToOptions) {
+    fn ScrollBy(&self, cx: &mut JSContext, options: &ScrollToOptions) -> Rc<Promise> {
         // When the scrollBy() method is invoked, the user agent must run these steps:
         // Step 1: If invoked with two arguments, follow these substeps:
         //   This doesn't apply here.
 
         // Step 2: Normalize non-finite values for the left and top dictionary members of options.
-        let mut options = options.clone();
-        let x = options.left.unwrap_or(0.0);
-        let x = if x.is_finite() { x } else { 0.0 };
-        let y = options.top.unwrap_or(0.0);
-        let y = if y.is_finite() { y } else { 0.0 };
-
-        // Step 3: Add the value of scrollX to the left dictionary member.
-        options.left.replace(x + self.ScrollX() as f64);
-
-        // Step 4. Add the value of scrollY to the top dictionary member.
-        options.top.replace(y + self.ScrollY() as f64);
-
-        // Step 5: Act as if the scroll() method was invoked with options as the only argument.
-        self.Scroll(cx, &options)
+        let dx = options.left.filter(|x| x.is_finite()).unwrap_or_default();
+        let dy = options.top.filter(|y| y.is_finite()).unwrap_or_default();
+        let offset = self.scroll_offset();
+        self.scroll_request(cx, options.parent.behavior, |cx, batch| {
+            let x = offset.x + dx as f32;
+            let y = offset.y + dy as f32;
+            self.scroll_from_offset(cx, offset, x, y, batch);
+        })
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollby>
-    fn ScrollBy_(&self, cx: &mut JSContext, x: f64, y: f64) {
+    fn ScrollBy_(&self, cx: &mut JSContext, x: f64, y: f64) -> Rc<Promise> {
         // When the scrollBy() method is invoked, the user agent must run these steps:
         // Step 1: If invoked with two arguments, follow these substeps:
         // Step 1.1: Let options be null converted to a ScrollToOptions dictionary.
@@ -2065,7 +2079,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         options.top.replace(y);
 
         // Now follow the specification for the one argument option.
-        self.ScrollBy(cx, &options);
+        self.ScrollBy(cx, &options)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-resizeto>
@@ -2158,6 +2172,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-matchmedia>
     fn MatchMedia(&self, query: DOMString) -> DomRoot<MediaQueryList> {
+        self.sync_iframe_viewport_for_style();
         let media_query_list = MediaList::parse_media_list(&query.str(), self);
         let document = self.Document();
         let mql = MediaQueryList::new(&document, media_query_list, CanGc::deprecated_note());
@@ -2233,94 +2248,13 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         self.as_global_scope().is_secure_context()
     }
 
+    fn CrossOriginIsolated(&self) -> bool {
+        js::CROSS_ORIGIN_ISOLATED
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-window-nameditem>
     fn NamedGetter(&self, cx: &mut JSContext, name: DOMString) -> Option<NamedPropertyValue> {
-        if name.is_empty() {
-            return None;
-        }
-        let document = self.Document();
-
-        // https://html.spec.whatwg.org/multipage/#document-tree-child-browsing-context-name-property-set
-        let iframes: Vec<_> = document
-            .iframes()
-            .iter()
-            .filter(|iframe| {
-                if let Some(window) = iframe.GetContentWindow() {
-                    return window.get_name() == name;
-                }
-                false
-            })
-            .collect();
-
-        let iframe_iter = iframes.iter().map(|iframe| iframe.upcast::<Element>());
-
-        let name = Atom::from(name);
-
-        // Step 1.
-        let elements_with_name = document.get_elements_with_name(cx, &name);
-        let name_iter = elements_with_name
-            .iter()
-            .map(|element| &**element)
-            .filter(|elem| is_named_element_with_name_attribute(elem));
-
-        let elements_with_id = document.get_elements_with_id(cx, &name);
-        let id_iter = elements_with_id
-            .iter()
-            .map(|element| &**element)
-            .filter(|elem| is_named_element_with_id_attribute(elem));
-
-        // Step 2.
-        for elem in iframe_iter.clone() {
-            if let Some(nested_window_proxy) = elem
-                .downcast::<HTMLIFrameElement>()
-                .and_then(|iframe| iframe.GetContentWindow())
-            {
-                return Some(NamedPropertyValue::WindowProxy(nested_window_proxy));
-            }
-        }
-
-        let mut elements = iframe_iter.chain(name_iter).chain(id_iter);
-
-        let first = elements.next()?;
-
-        if elements.next().is_none() {
-            // Step 3.
-            return Some(NamedPropertyValue::Element(DomRoot::from_ref(first)));
-        }
-
-        // Step 4.
-        #[derive(JSTraceable, MallocSizeOf)]
-        struct WindowNamedGetter {
-            #[no_trace]
-            name: Atom,
-        }
-        impl CollectionFilter for WindowNamedGetter {
-            fn filter(&self, elem: &Element, _root: &Node) -> bool {
-                let type_ = match elem.upcast::<Node>().type_id() {
-                    NodeTypeId::Element(ElementTypeId::HTMLElement(type_)) => type_,
-                    _ => return false,
-                };
-                if elem.get_id().as_ref() == Some(&self.name) {
-                    return true;
-                }
-                match type_ {
-                    HTMLElementTypeId::HTMLEmbedElement |
-                    HTMLElementTypeId::HTMLFormElement |
-                    HTMLElementTypeId::HTMLImageElement |
-                    HTMLElementTypeId::HTMLObjectElement => {
-                        elem.get_name().as_ref() == Some(&self.name)
-                    },
-                    _ => false,
-                }
-            }
-        }
-        let collection = HTMLCollection::create(
-            cx,
-            self,
-            document.upcast(),
-            Box::new(WindowNamedGetter { name }),
-        );
-        Some(NamedPropertyValue::HTMLCollection(collection))
+        self.named_property(cx, &name.str())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-tree-accessors:supported-property-names>
@@ -2347,18 +2281,76 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
 }
 
 impl Window {
+    pub(crate) fn named_property(&self, cx: &mut JSContext, name: &str) -> Option<NamedPropertyValue> {
+        if name.is_empty() {
+            return None;
+        }
+        let document = self.Document();
+
+        // https://html.spec.whatwg.org/multipage/#document-tree-child-browsing-context-name-property-set
+        for iframe in document.iframes().iter() {
+            if let Some(child) = iframe.GetContentWindow() && child.has_name(name) {
+                return Some(NamedPropertyValue::WindowProxy(child));
+            }
+        }
+
+        let name = Atom::from(name);
+
+        // Step 1.
+        let elements_with_name = document.get_elements_with_name(cx, &name);
+        let name_iter = elements_with_name
+            .iter()
+            .map(|element| &**element)
+            .filter(|elem| is_named_element_with_name_attribute(elem));
+
+        let elements_with_id = document.get_elements_with_id(cx, &name);
+        let id_iter = elements_with_id.iter().map(|element| &**element);
+
+        let mut elements = name_iter.chain(id_iter);
+
+        let first = elements.next()?;
+
+        // A single element can match both indexes, but counts only once.
+        if !elements.any(|element| !std::ptr::eq(element, first)) {
+            // Step 3.
+            return Some(NamedPropertyValue::Element(DomRoot::from_ref(first)));
+        }
+
+        // Step 4.
+        #[derive(JSTraceable, MallocSizeOf)]
+        struct WindowNamedGetter {
+            #[no_trace]
+            name: Atom,
+        }
+        impl CollectionFilter for WindowNamedGetter {
+            fn filter(&self, elem: &Element, _root: &Node) -> bool {
+                elem.get_id().as_ref() == Some(&self.name) ||
+                    (is_named_element_with_name_attribute(elem) &&
+                        elem.get_name().as_ref() == Some(&self.name))
+            }
+        }
+        let collection = HTMLCollection::create(
+            cx,
+            self,
+            document.upcast(),
+            Box::new(WindowNamedGetter { name }),
+        );
+        Some(NamedPropertyValue::HTMLCollection(collection))
+    }
+
     pub(crate) fn scroll_offset(&self) -> Vector2D<f32, LayoutPixel> {
-        self.scroll_offset_query_with_external_scroll_id(self.pipeline_id().root_scroll_id())
+        self.layout_reflow(QueryMsg::ScrollingAreaOrOffsetQuery);
+        self.scroll_offset_query_with_external_scroll_id_no_reflow(self.pipeline_id().root_scroll_id())
     }
 
     // https://heycam.github.io/webidl/#named-properties-object
     // https://html.spec.whatwg.org/multipage/#named-access-on-the-window-object
     pub(crate) fn create_named_properties_object(
-        cx: &mut JSContext,
+        _cx: &mut JSContext,
         proto: HandleObject,
         object: MutableHandleObject,
     ) {
-        window_named_properties::create(cx.into(), proto, object)
+        window_named_properties::create(proto, object)
     }
 
     pub(crate) fn current_event(&self) -> Option<DomRoot<Event>> {
@@ -2408,6 +2400,8 @@ impl Window {
     }
 
     pub(crate) fn clear_js_runtime(&self) {
+        crate::dom::bindings::utils::isolate_window(self.as_global_scope());
+        js::v8_glue::retire_host_world(self.reflector().get_jsobject().get());
         self.as_global_scope()
             .remove_web_messaging_and_dedicated_workers_infra();
 
@@ -2431,7 +2425,24 @@ impl Window {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scroll>
-    pub(crate) fn scroll(&self, cx: &mut JSContext, x: f32, y: f32, behavior: ScrollBehavior) {
+    pub(crate) fn scroll(
+        &self,
+        cx: &mut JSContext,
+        x: f32,
+        y: f32,
+        batch: Option<&Rc<ScrollBatch>>,
+    ) {
+        self.scroll_from_offset(cx, self.scroll_offset(), x, y, batch);
+    }
+
+    fn scroll_from_offset(
+        &self,
+        cx: &mut JSContext,
+        scroll_offset: Vector2D<f32, LayoutPixel>,
+        x: f32,
+        y: f32,
+        batch: Option<&Rc<ScrollBatch>>,
+    ) {
         // Step 3: Normalize non-finite values for x and y.
         let xfinite = if x.is_finite() { x } else { 0.0 };
         let yfinite = if y.is_finite() { y } else { 0.0 };
@@ -2465,14 +2476,22 @@ impl Window {
         // the x-coordinate x of the viewport scrolling area with the left of the viewport
         // and aligning the y-coordinate y of the viewport scrolling area with the top of
         // the viewport.
-        let scrolling_area = self.scrolling_area_query(None).to_f32();
-        let x = xfinite.clamp(0.0, 0.0f32.max(scrolling_area.width() - viewport.width));
-        let y = yfinite.clamp(0.0, 0.0f32.max(scrolling_area.height() - viewport.height));
+        // The offset read flushed layout. The origin is in bounds for every viewport.
+        let (x, y) = if xfinite == 0.0 && yfinite == 0.0 {
+            (0.0, 0.0)
+        } else {
+            let area = self.layout.borrow().query_scrolling_area(None).to_f32();
+            (
+                xfinite.clamp(0.0, 0.0f32.max(area.width() - viewport.width)),
+                yfinite.clamp(0.0, 0.0f32.max(area.height() - viewport.height)),
+            )
+        };
 
         // Step 10: If position is the same as the viewport’s current scroll position, and
         // the viewport does not have an ongoing smooth scroll, abort these steps.
-        let scroll_offset = self.scroll_offset();
         if x == scroll_offset.x && y == scroll_offset.y {
+            let document = self.Document();
+            document.interrupt_scroll(document.upcast());
             return;
         }
 
@@ -2480,14 +2499,28 @@ impl Window {
         // Step 12: Perform a scroll of the viewport to position, document’s root element
         // as the associated element, if there is one, or null otherwise, and the scroll
         // behavior being the value of the behavior dictionary member of options.
-        self.perform_a_scroll(
-            cx,
-            x,
-            y,
-            self.pipeline_id().root_scroll_id(),
-            behavior,
-            None,
-        );
+        self.perform_a_scroll(cx, x, y, self.pipeline_id().root_scroll_id(), batch, None);
+    }
+
+    pub(crate) fn scroll_request(
+        &self,
+        cx: &mut JSContext,
+        behavior: ScrollBehavior,
+        run: impl FnOnce(&mut JSContext, Option<&Rc<ScrollBatch>>),
+    ) -> Rc<Promise> {
+        if !matches!(behavior, ScrollBehavior::Smooth) {
+            run(cx, None);
+            return self.completed_scroll(cx);
+        }
+        let promise = Promise::new(cx, self.upcast());
+        let batch = Rc::new(ScrollBatch::new(promise.clone()));
+        run(cx, Some(&batch));
+        batch.finish(cx, false);
+        promise
+    }
+
+    pub(crate) fn completed_scroll(&self, cx: &mut JSContext) -> Rc<Promise> {
+        Promise::new_resolved(cx, self.upcast(), ScrollResult { interrupted: false })
     }
 
     /// <https://drafts.csswg.org/cssom-view/#perform-a-scroll>
@@ -2497,17 +2530,67 @@ impl Window {
         x: f32,
         y: f32,
         scroll_id: ExternalScrollId,
-        _behavior: ScrollBehavior,
+        batch: Option<&Rc<ScrollBatch>>,
         element: Option<&Element>,
     ) {
-        // TODO Step 1
-        // TODO(mrobinson, #18709): Add smooth scrolling support to WebRender so that we can
-        // properly process ScrollBehavior here.
-        let (reflow_phases_run, _) = self.reflow(
-            cx,
-            ReflowGoal::UpdateScrollNode(scroll_id, Vector2D::new(x, y)),
-        );
-        if reflow_phases_run.needs_frame() {
+        let document = self.Document();
+        let target: &EventTarget = match element {
+            Some(element) => element.upcast(),
+            None => document.upcast(),
+        };
+        if let Some(batch) = batch {
+            if !document.is_fully_active() {
+                return;
+            }
+            let start = self.scroll_offset_query_with_external_scroll_id_no_reflow(scroll_id);
+            let mut end = Vector2D::new(x, y);
+            if let Some(element) = element {
+                let area = self.scrolling_area_query(Some(element.upcast())).size;
+                let size = element.client_rect().size;
+                let extent = (area - size).to_f32().cast_unit();
+                let (direction, _) = element.scroll_directions();
+                end = direction.clamp(end, extent);
+            }
+            document.start_smooth_scroll(target, start, end, batch);
+            return;
+        }
+        document.interrupt_scroll(target);
+        self.apply_scroll_offset(cx, scroll_id, element, Vector2D::new(x, y));
+    }
+
+    pub(crate) fn advance_smooth_scroll(
+        &self,
+        cx: &mut JSContext,
+        target: &EventTarget,
+        last: Vector2D<f32, LayoutPixel>,
+        position: Vector2D<f32, LayoutPixel>,
+    ) -> Option<Vector2D<f32, LayoutPixel>> {
+        let element = target.downcast::<Element>();
+        let id = match element {
+            Some(element) => self.element_scroll_id(element.upcast()),
+            None => self.pipeline_id().root_scroll_id(),
+        };
+        // A compositor or user scroll takes precedence over this animation.
+        if self.layout.borrow().scroll_offset(id)? != last {
+            return None;
+        }
+        if position != last {
+            self.apply_scroll_offset(cx, id, element, position);
+        }
+        self.layout.borrow().scroll_offset(id)
+    }
+
+    fn apply_scroll_offset(
+        &self,
+        cx: &mut JSContext,
+        scroll_id: ExternalScrollId,
+        element: Option<&Element>,
+        position: Vector2D<f32, LayoutPixel>,
+    ) {
+        let (reflow_phases_run, _) =
+            self.reflow(cx, ReflowGoal::UpdateScrollNode(scroll_id, position));
+        // The painter already requests a frame in the scroll transaction.
+        if (reflow_phases_run - ReflowPhasesRun::UpdatedScrollNodeOffset).needs_frame() {
             self.paint_api()
                 .generate_frame(vec![self.webview_id().into()]);
         }
@@ -2577,23 +2660,48 @@ impl Window {
         }
 
         debug!("script: performing reflow for goal {reflow_goal:?}");
+        let fonts = document.Fonts(cx);
+        fonts.prepare_for_layout(self.font_context());
+        let style_query = reflow_goal == ReflowGoal::LayoutQuery(QueryMsg::StyleQuery);
+        let restyle_reason = document.restyle_reason();
+        // Only queries can finish without submitting a request. Scroll updates
+        // still have to reach layout even when all trees are current.
+        if restyle_reason.is_empty() &&
+            matches!(reflow_goal, ReflowGoal::LayoutQuery(_)) &&
+            self.layout.borrow().layout_is_current(&reflow_goal)
+        {
+            fonts.load_requested_faces(cx, self.font_context());
+            return Default::default();
+        }
+        if style_query && restyle_reason.contains(RestyleReason::LayoutPending) &&
+            (RestyleReason::LayoutPending | RestyleReason::DOMChanged).contains(restyle_reason)
+        {
+            return Default::default();
+        }
         let marker = if self.need_emit_timeline_marker(TimelineMarkerType::Reflow) {
             Some(TimelineMarker::start("Reflow".to_owned()))
         } else {
             None
         };
 
-        let restyle_reason = document.restyle_reason();
         document.clear_restyle_reasons();
         let restyle = if restyle_reason.needs_restyle() {
             debug!("Invalidating layout cache due to reflow condition {restyle_reason:?}",);
-            // Invalidate any existing cached layout values.
-            self.layout_marker.borrow().set(false);
-            // Create a new layout caching token.
-            *self.layout_marker.borrow_mut() = Rc::new(Cell::new(true));
+            // Change identity only if a cached value still retains this marker.
+            Rc::make_mut(&mut self.layout_marker.borrow_mut());
 
             let stylesheets_changed = document.flush_stylesheets_for_reflow();
             let pending_restyles = document.drain_pending_restyles();
+            let may_defer_layout = style_query &&
+                !stylesheets_changed &&
+                (RestyleReason::DOMChanged | RestyleReason::PendingRestyles | RestyleReason::LayoutPending)
+                    .contains(restyle_reason);
+            if may_defer_layout || restyle_reason.contains(RestyleReason::ViewportChanged) {
+                // A viewport change can affect the whole document, and deferred
+                // layout can resume after a mutation in another branch. Widen the
+                // root while preserving the path to already dirty descendants.
+                document.upcast::<Node>().note_dirty_descendants();
+            }
             let dirty_root = document
                 .take_dirty_root()
                 .filter(|_| !stylesheets_changed)
@@ -2601,6 +2709,7 @@ impl Window {
                 .map(|root| root.upcast::<Node>().to_trusted_node_address());
 
             Some(ReflowRequestRestyle {
+                may_defer_layout,
                 reason: restyle_reason,
                 dirty_root,
                 stylesheets_changed,
@@ -2635,7 +2744,15 @@ impl Window {
             rooted_nodes_for_accessibility_integrity_check,
         };
 
-        let Some(reflow_result) = self.layout.borrow_mut().reflow(reflow) else {
+        let result = self.layout.borrow_mut().reflow(reflow);
+        if result.as_ref().is_some_and(|result| {
+            result.reflow_phases_run.contains(ReflowPhasesRun::DeferredLayout)
+        }) {
+            document.upcast::<Node>().note_dirty_descendants();
+            document.add_restyle_reason(RestyleReason::LayoutPending);
+        }
+        fonts.load_requested_faces(cx, self.font_context());
+        let Some(reflow_result) = result else {
             return Default::default();
         };
 
@@ -2919,20 +3036,20 @@ impl Window {
             .query_scrolling_area(node.map(Node::to_trusted_node_address))
     }
 
-    pub(crate) fn scroll_offset_query(&self, node: &Node) -> Vector2D<f32, LayoutPixel> {
-        let external_scroll_id = ExternalScrollId(
+    fn element_scroll_id(&self, node: &Node) -> ExternalScrollId {
+        ExternalScrollId(
             combine_id_with_fragment_type(node.to_opaque().id(), FragmentType::FragmentBody),
             self.pipeline_id().into(),
-        );
-        self.scroll_offset_query_with_external_scroll_id(external_scroll_id)
+        )
     }
 
-    fn scroll_offset_query_with_external_scroll_id(
-        &self,
-        external_scroll_id: ExternalScrollId,
-    ) -> Vector2D<f32, LayoutPixel> {
+    pub(crate) fn reset_scroll_offset(&self, node: &Node) {
+        self.layout.borrow().reset_scroll_offset(self.element_scroll_id(node));
+    }
+
+    pub(crate) fn scroll_offset_query(&self, node: &Node) -> Option<Vector2D<f32, LayoutPixel>> {
         self.layout_reflow(QueryMsg::ScrollingAreaOrOffsetQuery);
-        self.scroll_offset_query_with_external_scroll_id_no_reflow(external_scroll_id)
+        self.layout.borrow().scroll_offset(self.element_scroll_id(node))
     }
 
     fn scroll_offset_query_with_external_scroll_id_no_reflow(
@@ -2953,20 +3070,29 @@ impl Window {
         element: &Element,
         x: f32,
         y: f32,
-        behavior: ScrollBehavior,
+        batch: Option<&Rc<ScrollBatch>>,
     ) {
-        let scroll_id = ExternalScrollId(
-            combine_id_with_fragment_type(
-                element.upcast::<Node>().to_opaque().id(),
-                FragmentType::FragmentBody,
-            ),
-            self.pipeline_id().into(),
-        );
+        let scroll_id = self.element_scroll_id(element.upcast());
 
         // Step 6.
         // > Perform a scroll of box to position, element as the associated element and behavior as
         // > the scroll behavior.
-        self.perform_a_scroll(cx, x, y, scroll_id, behavior, Some(element));
+        self.perform_a_scroll(cx, x, y, scroll_id, batch, Some(element));
+    }
+
+    pub(crate) fn computed_style_query(
+        &self,
+        element: TrustedNodeAddress,
+        pseudo: Option<PseudoElement>,
+    ) -> Option<ServoArc<ComputedValues>> {
+        self.layout_reflow(QueryMsg::StyleQuery);
+        let document = self.Document();
+        self.layout.borrow().query_computed_style(
+            element,
+            pseudo,
+            document.animations().sets.clone(),
+            document.current_animation_timeline_value(),
+        )
     }
 
     pub(crate) fn resolved_style_query(
@@ -2988,6 +3114,35 @@ impl Window {
         ))
     }
 
+    /// Flush local ancestors outermost first so percentage-sized frames use the new viewport.
+    /// Parent layout queues the child's resize; leave it queued for the rendering steps.
+    pub(crate) fn sync_iframe_viewport_for_style(&self) {
+        if self.is_top_level() {
+            return;
+        }
+        let document = self.Document();
+        if !document.is_fully_active() {
+            return;
+        }
+        let Some(proxy) = document.browsing_context() else {
+            return;
+        };
+        let Some(frame) = proxy.frame_element() else {
+            return;
+        };
+        let parent = frame.owner_window();
+        parent.sync_iframe_viewport_for_style();
+        if parent.Document().restyle_reason().needs_restyle() {
+            parent.layout_reflow(QueryMsg::InnerWindowDimensionsQuery);
+        }
+        if let Some(mut resize) = self.unhandled_resize_event.get() &&
+            self.apply_layout_viewport_size(resize.target)
+        {
+            resize.applied = true;
+            self.unhandled_resize_event.set(Some(resize));
+        }
+    }
+
     /// If the given |browsing_context_id| refers to an `<iframe>` that is an element
     /// in this [`Window`] and that `<iframe>` has been laid out, return its size.
     /// Otherwise, return `None`.
@@ -3001,6 +3156,13 @@ impl Window {
             .iframes()
             .get(browsing_context_id)
             .and_then(|iframe| iframe.size)
+    }
+
+    pub(crate) fn offset_size_query(&self, node: &Node) -> Size2D<Au, CSSPixel> {
+        self.layout_reflow(QueryMsg::OffsetSizeQuery);
+        self.layout
+            .borrow()
+            .query_offset_size(node.to_trusted_node_address())
     }
 
     #[expect(unsafe_code)]
@@ -3071,12 +3233,92 @@ impl Window {
             .query_text_index(node.to_trusted_node_address(), point_in_viewport)
     }
 
+    #[expect(unsafe_code)]
+    pub(crate) fn element_from_point_query(&self, point: LayoutPoint) -> Option<DomRoot<Node>> {
+        let node = if self.Document().may_have_inert_subtrees() {
+            self.elements_from_point_query(point).first()?.node
+        } else {
+            self.layout_reflow(QueryMsg::ElementsFromPoint);
+            self.layout().query_element_from_point(point)?
+        };
+        // SAFETY: Reflow removed stale fragments and no script ran since the query.
+        let address = UntrustedNodeAddress(node.0 as *const c_void);
+        Some(unsafe { from_untrusted_node_address(address) })
+    }
+
+    #[expect(unsafe_code)]
     pub(crate) fn elements_from_point_query(
         &self,
         point: LayoutPoint,
     ) -> Vec<ElementsFromPointResult> {
         self.layout_reflow(QueryMsg::ElementsFromPoint);
-        self.layout().query_elements_from_point(point)
+        let mut hits = self.layout().query_elements_from_point(point);
+        let document = self.Document();
+        if !document.may_have_inert_subtrees() {
+            return hits;
+        }
+
+        // Keep the viewport hit as a last resort, never a lower dialog or its controls.
+        let modal = document.blocking_modal_dialog();
+        let viewport_hit = modal.as_ref().and_then(|_| {
+            let root = document.GetDocumentElement()?.upcast::<Node>().to_opaque();
+            let index = hits.iter().rposition(|hit| hit.node == root)?;
+            Some(hits.remove(index))
+        });
+
+        // Filter before shadow retargeting and before choosing a trusted event target.
+        hits.retain(|hit| {
+            // SAFETY: Reflow removed stale fragments. No script runs in this filter.
+            let address = UntrustedNodeAddress(hit.node.0 as *const c_void);
+            let node = unsafe { from_untrusted_node_address(address) };
+            !node.is_inert()
+        });
+        let Some(dialog) = modal else {
+            return hits;
+        };
+        let node = dialog.upcast::<Node>();
+        // Layout tested the dialog and its children. Only the synthetic backdrop
+        // needs its own cascade: it can override inherited visibility and pointer-events.
+        if hits.last().is_none_or(|last| last.node != node.to_opaque()) &&
+            !dialog.is_display_none() &&
+            !node.is_inert() &&
+            let Some(style) = self.computed_style_query(
+                node.to_trusted_node_address(),
+                Some(PseudoElement::Backdrop),
+            ) &&
+            !style.get_box().display.is_none() &&
+            style.get_inherited_box().visibility == Visibility::Visible &&
+            style.get_inherited_ui().pointer_events != PointerEvents::None
+        {
+            hits.push(ElementsFromPointResult {
+                node: node.to_opaque(),
+                point_in_target: point.cast_unit(),
+                cursor: Cursor::Default,
+            });
+        }
+        if hits.is_empty() {
+            hits.extend(viewport_hit);
+        }
+        hits
+    }
+
+    #[expect(unsafe_code)]
+    pub(crate) fn caret_hit(&self, point: LayoutPoint) -> Option<(DomRoot<Node>, Option<u32>)> {
+        self.layout_reflow(QueryMsg::ElementsFromPoint);
+        let layout = self.layout();
+        let (hit, index) = layout.query_caret_hit(point)?;
+        // The reflow removed stale fragments. No script runs between this hit and
+        // resolving the source text node from the same layout snapshot.
+        let node = unsafe {
+            from_untrusted_node_address(UntrustedNodeAddress(hit.node.0 as *const c_void))
+        };
+        let Some(index) = index else {
+            return Some((node, None));
+        };
+        let (source, offset) = layout.query_caret_source(node.to_trusted_node_address(), index)?;
+        let source =
+            unsafe { from_untrusted_node_address(UntrustedNodeAddress(source.0 as *const c_void)) };
+        Some((source, Some(offset)))
     }
 
     pub(crate) fn query_effective_overflow(&self, node: &Node) -> Option<AxesOverflow> {
@@ -3118,8 +3360,15 @@ impl Window {
         // SAFETY: This is safe because `Window::query_elements_from_point` has ensured that
         // layout has run and any OpaqueNodes that no longer refer to real nodes are gone.
         let address = UntrustedNodeAddress(result.node.0 as *const c_void);
+        let node = unsafe { from_untrusted_node_address(address) };
+        // Resolve the map before dispatch so listeners and activation share the same target.
+        let node = node
+            .downcast::<HTMLImageElement>()
+            .and_then(|image| image.area_at(result.point_in_target.cast_unit()))
+            .map(DomRoot::upcast::<Node>)
+            .unwrap_or(node);
         Some(HitTestResult {
-            node: unsafe { from_untrusted_node_address(address) },
+            node,
             cursor: result.cursor,
             point_in_node: result.point_in_target,
             point_in_frame,
@@ -3170,6 +3419,7 @@ impl Window {
         if !self.layout_mut().set_viewport_details(viewport_details) {
             return;
         }
+        self.Document().invalidate_font_faces();
         self.Document()
             .add_restyle_reason(RestyleReason::ViewportChanged);
     }
@@ -3246,21 +3496,21 @@ impl Window {
     }
 
     pub(crate) fn add_resize_event(&self, event: ViewportDetails, event_type: WindowSizeType) {
-        // Whenever we receive a new resize event we forget about all the ones that came before
-        // it, to avoid unnecessary relayouts
-        *self.unhandled_resize_event.borrow_mut() = Some((event, event_type))
-    }
-
-    pub(crate) fn take_unhandled_resize_event(&self) -> Option<(ViewportDetails, WindowSizeType)> {
-        self.unhandled_resize_event.borrow_mut().take()
+        self.unhandled_resize_event.set(Some(PendingResize {
+            applied: self.unhandled_resize_event.get().is_some_and(|r| r.applied),
+            target: event,
+            size_type: event_type,
+        }));
     }
 
     /// Whether or not this [`Window`] has any resize events that have not been processed.
     pub(crate) fn has_unhandled_resize_event(&self) -> bool {
-        self.unhandled_resize_event.borrow().is_some()
+        self.unhandled_resize_event.get().is_some() || self.has_changed_visual_viewport_dimension.get()
     }
 
     pub(crate) fn suspend(&self, cx: &mut JSContext) {
+        // A saved global proxy must not keep granting access after navigation.
+        crate::dom::bindings::utils::isolate_window(self.as_global_scope());
         // Suspend timer events.
         self.as_global_scope().suspend();
 
@@ -3268,15 +3518,10 @@ impl Window {
         if self.window_proxy().currently_active() == Some(self.global().pipeline_id()) {
             self.window_proxy().unset_currently_active(cx);
         }
-
-        // A hint to the JS runtime that now would be a good time to
-        // GC any unreachable objects generated by user script,
-        // or unattached DOM nodes. Attached DOM nodes can't be GCd yet,
-        // as the document might be reactivated later.
-        self.gc(cx);
     }
 
     pub(crate) fn resume(&self, cx: &mut JSContext) {
+        crate::dom::bindings::utils::activate_window(self.as_global_scope());
         // Resume timer events.
         self.as_global_scope().resume();
 
@@ -3344,21 +3589,11 @@ impl Window {
         self.parent_info.is_none()
     }
 
-    /// Layout viewport part of:
-    /// <https://drafts.csswg.org/cssom-view/#document-run-the-resize-steps>
-    ///
-    /// Handle the pending viewport resize.
-    fn run_resize_steps_for_layout_viewport(&self, cx: &mut JSContext) -> bool {
-        let Some((new_size, size_type)) = self.take_unhandled_resize_event() else {
-            return false;
-        };
-
+    fn apply_layout_viewport_size(&self, new_size: ViewportDetails) -> bool {
         if self.viewport_details() == new_size {
             return false;
         }
 
-        let mut realm = enter_auto_realm(cx, self);
-        let cx = &mut realm.current_realm();
         debug!(
             "Resizing Window for pipeline {:?} from {:?} to {new_size:?}",
             self.pipeline_id(),
@@ -3377,9 +3612,25 @@ impl Window {
         if self.layout().device().used_viewport_size() {
             self.Document().dirty_all_nodes();
         }
+        self.media_query_lists.for_each(|mql| mql.update_matches());
+        true
+    }
+
+    /// Layout viewport part of:
+    /// <https://drafts.csswg.org/cssom-view/#document-run-the-resize-steps>
+    fn run_resize_steps_for_layout_viewport(&self, cx: &mut JSContext) -> bool {
+        let Some(resize) = self.unhandled_resize_event.take() else {
+            return false;
+        };
+
+        if !self.apply_layout_viewport_size(resize.target) && !resize.applied {
+            return false;
+        }
 
         // http://dev.w3.org/csswg/cssom-view/#resizing-viewports
-        if size_type == WindowSizeType::Resize {
+        if resize.size_type == WindowSizeType::Resize {
+            let mut realm = enter_auto_realm(cx, self);
+            let cx = &mut realm.current_realm();
             let uievent = UIEvent::new(
                 cx,
                 self,
@@ -3403,7 +3654,7 @@ impl Window {
     pub(crate) fn run_the_resize_steps(&self, cx: &mut JSContext) -> bool {
         let layout_viewport_resized = self.run_resize_steps_for_layout_viewport(cx);
 
-        if self.has_changed_visual_viewport_dimension.get() {
+        if self.has_changed_visual_viewport_dimension.replace(false) {
             let visual_viewport = self.get_or_init_visual_viewport(CanGc::from_cx(cx));
 
             let uievent = UIEvent::new(
@@ -3417,8 +3668,6 @@ impl Window {
                 0u32,
             );
             uievent.upcast::<Event>().fire(cx, visual_viewport.upcast());
-
-            self.has_changed_visual_viewport_dimension.set(false);
         }
 
         layout_viewport_resized
@@ -3432,13 +3681,17 @@ impl Window {
         rooted_vec!(let mut mql_list);
 
         self.media_query_lists.for_each(|mql| {
-            if let MediaQueryListMatchState::Changed = mql.evaluate_changes() {
+            if mql.take_change() {
                 // Recording list of changed Media Queries
                 mql_list.push(Dom::from_ref(&*mql));
             }
         });
         // Sending change events for all changed Media Queries
         for mql in mql_list.iter() {
+            // An earlier change handler may have added a listener to this list.
+            if !mql.upcast::<EventTarget>().has_listeners_for(&atom!("change")) {
+                continue;
+            }
             let event = MediaQueryListEvent::new(
                 cx,
                 &mql.global(),
@@ -3543,14 +3796,12 @@ impl Window {
             let mut images = self.pending_layout_images.borrow_mut();
             if !images.contains_key(&id) {
                 let trusted_node = Trusted::new(&*node);
-                let sender = self.register_image_cache_listener(id, move |response, _| {
+                self.register_image_cache_listener(id, move |response, _| {
                     trusted_node
                         .root()
                         .owner_window()
                         .pending_layout_image_notification(response);
                 });
-
-                image_cache.add_listener(ImageLoadListener::new(sender, pipeline_id, id));
             }
 
             let nodes = images.entry(id).or_default();
@@ -3756,12 +4007,11 @@ impl Window {
             local_script_source,
             test_worklet: Default::default(),
             paint_worklet: Default::default(),
-            exists_mut_observer: Cell::new(false),
             paint_api,
             user_scripts,
             player_context,
             throttled: Cell::new(false),
-            layout_marker: DomRefCell::new(Rc::new(Cell::new(true))),
+            layout_marker: DomRefCell::new(Rc::new(())),
             current_event: DomRefCell::new(None),
             theme: Cell::new(theme),
             trusted_types: Default::default(),
@@ -3800,20 +4050,20 @@ impl Window {
     /// Create a new cached instance of the given value.
     pub(crate) fn cache_layout_value<T>(&self, value: T) -> LayoutValue<T>
     where
-        T: Copy + MallocSizeOf,
+        T: MallocSizeOf,
     {
-        LayoutValue::new(self.layout_marker.borrow().clone(), value)
+        LayoutValue {
+            marker: self.layout_marker.borrow().clone(),
+            value,
+        }
     }
 }
 
-/// An instance of a value associated with a particular snapshot of layout. This stored
-/// value can only be read as long as the associated layout marker that is considered
-/// valid. It will automatically become unavailable when the next layout operation is
-/// performed.
+/// A cached value belongs to one window and one snapshot of its layout.
 #[derive(MallocSizeOf)]
 pub(crate) struct LayoutValue<T: MallocSizeOf> {
     #[conditional_malloc_size_of]
-    is_valid: Rc<Cell<bool>>,
+    marker: Rc<()>,
     value: T,
 }
 
@@ -3824,20 +4074,10 @@ unsafe impl<T: JSTraceable + MallocSizeOf> JSTraceable for LayoutValue<T> {
     }
 }
 
-impl<T: Copy + MallocSizeOf> LayoutValue<T> {
-    fn new(marker: Rc<Cell<bool>>, value: T) -> Self {
-        LayoutValue {
-            is_valid: marker,
-            value,
-        }
-    }
-
-    /// Retrieve the stored value if it is still valid.
-    pub(crate) fn get(&self) -> Result<T, ()> {
-        if self.is_valid.get() {
-            return Ok(self.value);
-        }
-        Err(())
+impl<T: MallocSizeOf> LayoutValue<T> {
+    /// An adopted element may now belong to a different window whose layout is also clean.
+    pub(crate) fn get_for_window(&self, window: &Window) -> Option<&T> {
+        Rc::ptr_eq(&self.marker, &window.layout_marker.borrow()).then_some(&self.value)
     }
 }
 
@@ -3943,10 +4183,6 @@ fn is_named_element_with_name_attribute(elem: &Element) -> bool {
             HTMLElementTypeId::HTMLImageElement |
             HTMLElementTypeId::HTMLObjectElement
     )
-}
-
-fn is_named_element_with_id_attribute(elem: &Element) -> bool {
-    elem.is_html_element()
 }
 
 #[expect(unsafe_code)]

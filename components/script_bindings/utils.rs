@@ -8,35 +8,32 @@ use std::ptr::{self, NonNull};
 use std::slice;
 
 use js::context::{JSContext, RawJSContext};
-use js::conversions::{ToJSValConvertible, jsstr_to_string};
 use js::gc::Handle;
 use js::glue::{AppendToIdVector, JS_GetReservedSlot, RUST_FUNCTION_VALUE_TO_JITINFO};
 use js::jsapi::{
-    AtomToLinearString, CallArgs, ExceptionStackBehavior, GetLinearStringCharAt,
+    AtomToLinearString, CallArgs, GetLinearStringCharAt,
     GetLinearStringLength, GetNonCCWObjectGlobal, HandleId as RawHandleId,
     HandleObject as RawHandleObject, Heap, JS_AtomizeStringN, JS_DeprecatedStringHasLatin1Chars,
     JS_GetLatin1StringCharsAndLength, JS_IsGlobalObject, JS_MayResolveStandardClass,
     JS_NewEnumerateStandardClasses, JS_ResolveStandardClass, JSAtom, JSAtomState, JSJitInfo,
-    JSObject, JSPROP_ENUMERATE, JSTracer, MutableHandleIdVector as RawMutableHandleIdVector,
+    JSObject, JSTracer, MutableHandleIdVector as RawMutableHandleIdVector,
     MutableHandleValue as RawMutableHandleValue, PropertyKey, StringIsArrayIndex, jsid,
 };
 use js::jsid::StringId;
 use js::jsval::{JSVal, UndefinedValue};
 use js::rust::wrappers2::{
-    CallJitGetterOp, CallJitMethodOp, CallJitSetterOp, CallOriginalPromiseReject,
-    JS_ClearPendingException, JS_DefineProperty, JS_ForwardGetPropertyTo, JS_GetPendingException,
-    JS_GetProperty, JS_GetPrototype, JS_HasOwnProperty, JS_HasProperty, JS_HasPropertyById,
-    JS_IsExceptionPending, JS_SetPendingException, JS_SetProperty,
+    CallJitGetterOp, CallJitMethodOp, CallJitSetterOp,
+    JS_HasOwnProperty,
+    JS_IsExceptionPending, JS_SetProperty,
 };
 use js::rust::{
-    HandleId, HandleObject, HandleValue, MutableHandleValue, Runtime, ToString, get_object_class,
+    HandleId, HandleObject, HandleValue, MutableHandleValue, Runtime, get_object_class,
 };
 use js::{JS_CALLEE, rooted};
 use malloc_size_of::MallocSizeOfOps;
 
 use crate::DomTypes;
 use crate::codegen::Globals::Globals;
-use crate::codegen::InheritTypes::TopTypeId;
 use crate::codegen::PrototypeList::{self, MAX_PROTO_CHAIN_LENGTH, PROTO_OR_IFACE_LENGTH};
 use crate::conversions::{PrototypeCheck, private_from_proto_check};
 use crate::error::throw_invalid_this;
@@ -56,9 +53,6 @@ pub struct DOMClass {
 
     /// The last valid index of `interface_chain`.
     pub depth: u8,
-
-    /// The type ID of that interface.
-    pub type_id: TopTypeId,
 
     /// The MallocSizeOf function wrapper for that interface.
     pub malloc_size_of: unsafe fn(ops: &mut MallocSizeOfOps, *const c_void) -> usize,
@@ -113,33 +107,18 @@ pub(crate) unsafe fn get_proto_or_iface_array(global: *mut JSObject) -> *mut Pro
 /// An array of *mut JSObject of size PROTO_OR_IFACE_LENGTH.
 pub type ProtoOrIfaceArray = [*mut JSObject; PROTO_OR_IFACE_LENGTH];
 
-/// Gets the property `id` on  `proxy`'s prototype. If it exists, `*found` is
-/// set to true and `*vp` to the value, otherwise `*found` is set to false.
-///
-/// Returns false on JSAPI failure.
+/// Fall through to the live prototype without first invoking a `has` trap.
 pub(crate) fn get_property_on_prototype(
-    cx: &mut JSContext,
     proxy: HandleObject,
     receiver: HandleValue,
     id: HandleId,
-    found: &mut bool,
-    vp: MutableHandleValue,
+    mut vp: MutableHandleValue,
 ) -> bool {
-    rooted!(&in(cx) let mut proto = ptr::null_mut::<JSObject>());
-    if unsafe { !JS_GetPrototype(cx, proxy, proto.handle_mut()) || proto.is_null() } {
-        *found = false;
-        return true;
-    }
-    let mut has_property = false;
-    if unsafe { !JS_HasPropertyById(cx, proto.handle(), id, &mut has_property) } {
+    let Ok(value) = js::v8_glue::dom_prototype_property(proxy.get(), *id, Some(receiver.get())) else {
         return false;
-    }
-    *found = has_property;
-    if !has_property {
-        return true;
-    }
-
-    unsafe { JS_ForwardGetPropertyTo(cx, proto.handle(), id, receiver, vp) }
+    };
+    vp.set(value.unwrap_or_else(UndefinedValue));
+    true
 }
 
 /// Get an array index from the given `jsid`. Returns `None` if the given
@@ -154,27 +133,25 @@ pub fn get_array_index_from_id(id: HandleId) -> Option<u32> {
         return None;
     }
 
-    unsafe {
-        let atom = raw_id.to_string() as *mut JSAtom;
-        let s = AtomToLinearString(atom);
-        if GetLinearStringLength(s) == 0 {
-            return None;
-        }
+    let atom = raw_id.to_string() as *mut JSAtom;
+    let s = AtomToLinearString(atom);
+    if GetLinearStringLength(s) == 0 {
+        return None;
+    }
 
-        let chars = [GetLinearStringCharAt(s, 0)];
-        let first_char = char::decode_utf16(chars.iter().cloned())
-            .next()
-            .map_or('\0', |r| r.unwrap_or('\0'));
-        if first_char.is_ascii_lowercase() {
-            return None;
-        }
+    let chars = [GetLinearStringCharAt(s, 0)];
+    let first_char = char::decode_utf16(chars.iter().cloned())
+        .next()
+        .map_or('\0', |r| r.unwrap_or('\0'));
+    if first_char.is_ascii_lowercase() {
+        return None;
+    }
 
-        let mut i = 0;
-        if StringIsArrayIndex(s, &mut i) {
-            Some(i)
-        } else {
-            None
-        }
+    let mut i = 0;
+    if StringIsArrayIndex(s, &mut i) {
+        Some(i)
+    } else {
+        None
     }
 
     /*let s = jsstr_to_string(cx, RUST_JSID_TO_STRING(raw_id));
@@ -212,48 +189,25 @@ pub(crate) fn find_enum_value<'a, T>(
     v: HandleValue,
     pairs: &'a [(&'static str, T)],
 ) -> Result<(Option<&'a T>, DOMString), ()> {
-    match NonNull::new(unsafe { ToString(cx, v) }) {
-        Some(jsstr) => {
-            let search = unsafe { jsstr_to_string(cx, jsstr) }.into();
-            Ok((
-                pairs
-                    .iter()
-                    .find(|&&(key, _)| search == key)
-                    .map(|(_, ev)| ev),
-                search,
-            ))
-        },
-        None => Err(()),
-    }
+    let search = DOMString::from_js_string(cx, v).map_err(|_| ())?;
+    let value = pairs.iter().find(|&&(key, _)| search == key);
+    Ok((value.map(|(_, ev)| ev), search))
 }
 
-/// Get the property with name `property` from `object`.
-/// Returns `Err(())` on JSAPI failure (there is a pending exception), and
-/// `Ok(false)` if there was no property with the given name.
+/// WebIDL dictionaries read each member once, including inherited getters.
+/// An undefined value and a missing property both select the member default.
 pub(crate) fn get_dictionary_property(
-    cx: &mut JSContext,
+    _cx: &mut JSContext,
     object: HandleObject,
-    property: &CStr,
-    rval: MutableHandleValue,
+    property: &'static CStr,
+    mut rval: MutableHandleValue,
 ) -> Result<bool, ()> {
     if object.get().is_null() {
         return Ok(false);
     }
-
-    let mut found = false;
-    if unsafe { !JS_HasProperty(cx, object, property.as_ptr(), &mut found) } {
-        return Err(());
-    }
-
-    if !found {
-        return Ok(false);
-    }
-
-    if unsafe { !JS_GetProperty(cx, object, property.as_ptr(), rval) } {
-        return Err(());
-    }
-
-    Ok(true)
+    let value = js::v8_glue::dictionary_member(object.get(), property).ok_or(())?;
+    rval.set(value);
+    Ok(!value.is_undefined())
 }
 
 /// Set the property with name `property` from `object`.
@@ -271,35 +225,6 @@ pub fn set_dictionary_property(
     }
 
     if unsafe { !JS_SetProperty(cx, object, property.as_ptr(), value) } {
-        return Err(());
-    }
-
-    Ok(())
-}
-
-/// Define an own enumerable data property with name `property` on `object`.
-/// Returns `Err(())` on JSAPI failure, or null object,
-/// and Ok(()) otherwise.
-#[expect(clippy::result_unit_err)]
-pub fn define_dictionary_property(
-    cx: &mut JSContext,
-    object: HandleObject,
-    property: &CStr,
-    value: HandleValue,
-) -> Result<(), ()> {
-    if object.get().is_null() {
-        return Err(());
-    }
-
-    if unsafe {
-        !JS_DefineProperty(
-            cx,
-            object,
-            property.as_ptr(),
-            value,
-            JSPROP_ENUMERATE as u32,
-        )
-    } {
         return Err(());
     }
 
@@ -333,17 +258,16 @@ pub fn has_own_property(
 /// Returns a boolean indicating whether the check succeeded.
 /// If `false` is returned then the value of `found` is unspecified.
 pub fn has_property_on_prototype(
-    cx: &mut JSContext,
+    _cx: &mut JSContext,
     proxy: HandleObject,
     id: HandleId,
     found: &mut bool,
 ) -> bool {
-    rooted!(&in(cx) let mut proto = ptr::null_mut::<JSObject>());
-    if unsafe { !JS_GetPrototype(cx, proxy, proto.handle_mut()) } {
+    let Ok(value) = js::v8_glue::dom_prototype_property(proxy.get(), *id, None) else {
         return false;
-    }
-    assert!(!proto.is_null());
-    unsafe { JS_HasPropertyById(cx, proto.handle(), id, found) }
+    };
+    *found = value.is_some();
+    true
 }
 
 pub trait CallPolicy {
@@ -693,25 +617,20 @@ pub(crate) unsafe extern "C" fn generic_static_promise_method(
     exception_to_promise(cx, args.rval())
 }
 
-/// Coverts exception to promise rejection
+/// Convert a WebIDL exception to a rejected promise in the current realm.
 ///
 /// <https://searchfox.org/mozilla-central/rev/b220e40ff2ee3d10ce68e07d8a8a577d5558e2a2/dom/bindings/BindingUtils.cpp#3315>
-pub(crate) fn exception_to_promise(cx: &mut JSContext, rval: RawMutableHandleValue) -> bool {
-    unsafe {
-        rooted!(&in(cx) let mut exception = UndefinedValue());
-        if !JS_GetPendingException(cx, exception.handle_mut()) {
-            return false;
-        }
-        JS_ClearPendingException(cx);
-        if let Some(promise) = NonNull::new(CallOriginalPromiseReject(cx, exception.handle())) {
-            promise.safe_to_jsval(cx, MutableHandleValue::from_raw(rval));
-            true
-        } else {
-            // We just give up. Put the exception back.
-            JS_SetPendingException(cx, exception.handle(), ExceptionStackBehavior::Capture);
-            false
-        }
+pub(crate) fn exception_to_promise(_cx: &mut JSContext, mut rval: RawMutableHandleValue) -> bool {
+    let Some(exception) = js::v8_glue::take_pending_exception() else {
+        return false;
+    };
+    let promise = js::v8_glue::promises::settled(Err(exception));
+    if promise.is_null() {
+        js::v8_glue::set_pending_exception(exception);
+        return false;
     }
+    rval.set(JSVal::from_object(promise));
+    true
 }
 
 /// Trace the resources held by reserved slots of a global object

@@ -1,0 +1,43 @@
+<!doctype html>
+<title>Playback events capture times before dispatch and observe late listeners</title>
+<link rel="help" href="https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+promise_test(async t => {
+  await new Promise(requestAnimationFrame);
+  const a = new Animation(new KeyframeEffect(null, [], 725));
+  a.finish();
+  const time = a.timeline.currentTime;
+  await a.finished;
+  const event = new Promise(resolve => a.onfinish = resolve);
+  a.currentTime = 300;
+  t.add_cleanup(() => a.cancel());
+  const e = await event;
+  assert_true(e.isTrusted);
+  assert_equals(e.currentTime, 725);
+  assert_equals(e.timelineTime, time);
+  assert_equals(e.target, a);
+}, 'A listener installed by the finished promise receives the original finish sample');
+
+promise_test(async t => {
+  const a = new Animation(new KeyframeEffect(null, [], 200));
+  const b = new Animation(new KeyframeEffect(null, [], 500));
+  a.currentTime = 80;
+  b.currentTime = 40;
+  b.oncancel = () => {};
+  const event = new Promise(resolve => {
+    a.oncancel = () => b.addEventListener('cancel', resolve, {once:true});
+  });
+  a.cancel();
+  b.cancel();
+  const time = b.timeline.currentTime;
+  b.currentTime = 120;
+  const e = await event;
+  assert_equals(e.target, b);
+  assert_equals(e.currentTime, null);
+  assert_equals(e.timelineTime, time);
+  assert_equals(b.currentTime, 120);
+}, 'An earlier cancel handler can install the next listener in the same batch');
+</script>

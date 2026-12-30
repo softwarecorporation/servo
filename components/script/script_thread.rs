@@ -26,13 +26,12 @@ use std::result::Result;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use background_hang_monitor_api::{
     BackgroundHangMonitor, BackgroundHangMonitorExitSignal, BackgroundHangMonitorRegister,
     HangAnnotation, MonitoredComponentId, MonitoredComponentType,
 };
-use chrono::{DateTime, Local};
 use crossbeam_channel::unbounded;
 use data_url::mime::Mime;
 use devtools_traits::{
@@ -41,21 +40,21 @@ use devtools_traits::{
 };
 use embedder_traits::user_contents::{UserContentManagerId, UserContents, UserScript};
 use embedder_traits::{
-    EmbedderControlId, EmbedderControlResponse, EmbedderMsg, FocusSequenceNumber,
+    EmbedderControlId, EmbedderControlResponse, EmbedderMsg, FocusSequenceNumber, InputEvent,
     InputEventOutcome, JavaScriptEvaluationError, JavaScriptEvaluationId, MediaSessionActionType,
     Theme, ViewportDetails, WebDriverScriptCommand,
 };
 use encoding_rs::Encoding;
 use fonts::{FontContext, SystemFontServiceProxy};
-use headers::{HeaderMapExt, LastModified, ReferrerPolicy as ReferrerPolicyHeader};
-use http::header::REFRESH;
+use headers::{HeaderMapExt, ReferrerPolicy as ReferrerPolicyHeader};
+use http::header::{CONTENT_LANGUAGE, REFRESH};
 use hyper_serde::Serde;
 use ipc_channel::router::ROUTER;
 use js::glue::GetWindowProxyClass;
-use js::jsapi::{GCReason, JSContext as UnsafeJSContext};
+use js::jsapi::JSContext as UnsafeJSContext;
 use js::jsval::UndefinedValue;
 use js::rust::ParentRuntime;
-use js::rust::wrappers2::{JS_AddInterruptCallback, JS_GC, SetWindowProxyClass};
+use js::rust::wrappers2::{JS_AddInterruptCallback, SetWindowProxyClass};
 use layout_api::{LayoutConfig, LayoutFactory, RestyleReason, ScriptThreadFactory};
 use media::WindowGLContext;
 use metrics::MAX_TASK_NS;
@@ -73,7 +72,6 @@ use profile_traits::time::ProfilerCategory;
 use profile_traits::time_profile;
 use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::cell::DomRefCell;
-use script_bindings::script_runtime::JSContext;
 use script_traits::{
     ConstellationInputEvent, DiscardBrowsingContext, DocumentActivity, InitialScriptState,
     NewPipelineInfo, Painter, ProgressiveWebMetricType, ScriptThreadMessage,
@@ -161,7 +159,6 @@ use crate::script_runtime::{
 };
 use crate::script_window_proxies::ScriptWindowProxies;
 use crate::task_queue::TaskQueue;
-use crate::webdriver_handlers::jsval_to_webdriver;
 use crate::{devtools, webdriver_handlers};
 
 thread_local!(static SCRIPT_THREAD_ROOT: Cell<Option<*const ScriptThread>> = const { Cell::new(None) });
@@ -605,11 +602,7 @@ impl ScriptThread {
 
     // https://html.spec.whatwg.org/multipage/#await-a-stable-state
     pub(crate) fn await_stable_state(task: Microtask) {
-        with_script_thread(|script_thread| {
-            script_thread
-                .microtask_queue
-                .enqueue(task, script_thread.get_cx());
-        });
+        Self::enqueue_microtask(task);
     }
 
     /// Check that two origins are "similar enough",
@@ -1050,11 +1043,6 @@ impl ScriptThread {
         )
     }
 
-    #[expect(unsafe_code)]
-    pub(crate) fn get_cx(&self) -> JSContext {
-        unsafe { JSContext::from_raw_ptr(js::rust::Runtime::get().unwrap().as_ptr()) }
-    }
-
     /// Check if we are closing.
     fn can_continue_running_inner(&self) -> bool {
         if self.closing.load(Ordering::SeqCst) {
@@ -1078,6 +1066,8 @@ impl ScriptThread {
     /// messages on its port.
     pub(crate) fn start(&self, cx: &mut js::context::JSContext) {
         debug!("Starting script thread.");
+        let sender = self.senders.self_sender.clone();
+        let _foreground = js::foreground::register(move |task| Self::post_v8_task(&sender, task));
         while self.handle_msgs(cx) {
             // Go on...
             debug!("Running script thread.");
@@ -1085,19 +1075,65 @@ impl ScriptThread {
         debug!("Stopped script thread.");
     }
 
-    /// Process input events as part of a "update the rendering task".
+    fn post_v8_task(
+        sender: &crossbeam_channel::Sender<MainThreadScriptMsg>,
+        task: js::foreground::Task,
+    ) {
+        // V8 tasks belong to an isolate, not to any one document. Always use the
+        // outer task queue, including when V8 posts from this thread itself.
+        let run = task!(v8_foreground: move || {
+            let delay = task.deadline.saturating_duration_since(Instant::now());
+            if delay.is_zero() {
+                task.run();
+                return;
+            }
+
+            // Only the script thread can arm its scheduler. The one-shot callback
+            // runs under a scheduler borrow, so just requeue the task there.
+            with_script_thread(|thread| {
+                let sender = thread.senders.self_sender.clone();
+                let pending = Cell::new(Some(task));
+                thread.schedule_timer(TimerEventRequest {
+                    duration: delay,
+                    callback: Box::new(move || {
+                        if let Some(task) = pending.take() {
+                            Self::post_v8_task(&sender, task);
+                        }
+                    }),
+                });
+            });
+        });
+        let _ = sender.send(MainThreadScriptMsg::Common(CommonScriptMsg::Task(
+            ScriptThreadEventCategory::ScriptEvent,
+            Box::new(run),
+            None,
+            crate::task_source::TaskSourceName::DOMManipulation,
+        )));
+    }
+
+    fn eligible_for_rendering(doc: &DomRoot<Document>) -> bool {
+        doc.is_fully_active() && !doc.is_render_blocked() && !doc.waiting_on_canvas_image_updates()
+    }
+
+    fn still_renderable(&self, doc: &DomRoot<Document>) -> bool {
+        let window = doc.window();
+        let id = doc.pipeline_id();
+        Self::eligible_for_rendering(doc) &&
+            window.is_alive() &&
+            window
+                .undiscarded_window_proxy()
+                .is_some_and(|proxy| proxy.currently_active() == Some(id)) &&
+            self.documents.borrow().find_document(id).as_ref() == Some(doc)
+    }
+
     fn process_pending_input_events(
         &self,
         cx: &mut js::context::JSContext,
-        pipeline_id: PipelineId,
+        document: &Document,
     ) {
-        let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
-            warn!("Processing pending input events for closed pipeline {pipeline_id}.");
-            return;
-        };
         // Do not handle events if the BC has been, or is being, discarded
         if document.window().Closed() {
-            warn!("Input event sent to a pipeline with a closed window {pipeline_id}.");
+            warn!("Input event sent to a pipeline with a closed window {}.", document.pipeline_id());
             return;
         }
         if !document.event_handler().has_pending_input_events() {
@@ -1164,44 +1200,22 @@ impl ScriptThread {
         //
         // > In the steps below that iterate over docs, each Document must be processed in
         // > the order it is found in the list.
-        let documents_in_order = self.documents.borrow().documents_in_order();
 
-        // TODO: The specification reads: "for doc in docs" at each step whereas this runs all
-        // steps per doc in docs. Currently `<iframe>` resizing depends on a parent being able to
-        // queue resize events on a child and have those run in the same call to this method, so
-        // that needs to be sorted out to fix this.
-        let mut painters_generating_frames = FxHashSet::default();
-        for pipeline_id in documents_in_order.iter() {
-            let document = self
-                .documents
-                .borrow()
-                .find_document(*pipeline_id)
-                .expect("Got pipeline for Document not managed by this ScriptThread.");
-
-            if !document.is_fully_active() {
-                continue;
-            }
-
-            if document.waiting_on_canvas_image_updates() {
-                continue;
-            }
-
-            // Step 3. Filter non-renderable documents:
-            // Remove from docs any Document object doc for which any of the following are true:
-            if
-            // doc is render-blocked;
-            document.is_render_blocked()
-            // doc's visibility state is "hidden";
-            // TODO: Currently, this would mean that the script thread does nothing, since
-            // documents aren't currently correctly set to the visible state when navigating
-
-            // doc's rendering is suppressed for view transitions; or
-            // TODO
-
-            // doc's node navigable doesn't currently have a rendering opportunity.
-            //
-            // This is implicitly the case when we call this method
-            {
+        // Step 3. Filter non-renderable documents. Visibility and view transition
+        // suppression are not yet handled here.
+        // Root the original documents, not their replacements. Never hold the collection
+        // borrow across script: an earlier callback can remove or navigate a later frame.
+        let documents: Vec<_> = {
+            let collection = self.documents.borrow();
+            collection
+                .documents_in_order()
+                .into_iter()
+                .filter_map(|id| collection.find_document(id))
+                .filter(Self::eligible_for_rendering)
+                .collect()
+        };
+        for document in &documents {
+            if !self.still_renderable(document) {
                 continue;
             }
 
@@ -1215,7 +1229,7 @@ impl ScriptThread {
 
             // TODO: Should this be broken and to match the specification more closely? For instance see
             // https://html.spec.whatwg.org/multipage/#flush-autofocus-candidates.
-            self.process_pending_input_events(cx, *pipeline_id);
+            self.process_pending_input_events(cx, document);
 
             // > 8. For each doc of docs, run the resize steps for doc. [CSSOMVIEW]
             let resized = document.window().run_the_resize_steps(cx);
@@ -1241,13 +1255,17 @@ impl ScriptThread {
                 document.react_to_environment_changes();
             }
 
-            let mut realm = enter_auto_realm(cx, &*document);
+            let mut realm = enter_auto_realm(cx, &**document);
             let cx = &mut realm.current_realm();
 
             // > 11. For each doc of docs, update animations and send events for doc, passing
             // > in relative high resolution time given frameTimestamp and doc's relevant
             // > global object as the timestamp [WEBANIMATIONS]
-            document.update_animations_and_send_events(cx);
+            // Timers may still dirty a hidden document. Flush those changes without
+            // turning the resulting layout into a visual animation tick.
+            if !document.webview_hidden() {
+                document.update_animations_and_send_events(cx);
+            }
 
             // TODO(#31866): Implement "run the fullscreen steps" from
             // https://fullscreen.spec.whatwg.org/multipage/#run-the-fullscreen-steps.
@@ -1258,16 +1276,33 @@ impl ScriptThread {
             // > 14. For each doc of docs, run the animation frame callbacks for doc, passing
             // > in the relative high resolution time given frameTimestamp and doc's
             // > relevant global object as the timestamp.
-            document.run_the_animation_frame_callbacks(cx);
-
-            // Run the resize observer steps.
-            let mut depth = Default::default();
-            while document.gather_active_resize_observations_at_depth(&depth) {
-                // Note: this will reflow the doc.
-                depth = document.broadcast_active_resize_observations(cx);
+            if !document.webview_hidden() {
+                document.run_the_animation_frame_callbacks(cx);
             }
 
-            if document.has_skipped_resize_observations() {
+            // Parent layout queues local iframe sizes before the child's resize steps.
+            if document.iframes().iter().len() > 0
+                && !document.window().layout_blocked()
+                && document.restyle_reason().needs_restyle()
+                && self.still_renderable(document)
+            {
+                document
+                    .window()
+                    .reflow_for_non_flushing_update_the_rendering_queries(cx);
+            }
+        }
+
+        // Finish animation callbacks in every document before gathering any observations.
+        let mut painters_generating_frames = FxHashSet::default();
+        for document in documents {
+            if !self.still_renderable(&document) {
+                continue;
+            }
+            let mut realm = enter_auto_realm(cx, &*document);
+            let cx = &mut realm.current_realm();
+
+            // Run the resize observer steps.
+            if document.deliver_resize_observations(cx) {
                 document.deliver_resize_loop_error_notification(cx);
                 // Ensure that another turn of the event loop occurs to process
                 // the skipped observations.
@@ -1275,6 +1310,13 @@ impl ScriptThread {
                     RenderingUpdateReason::ResizeObserverStartedObservingTarget,
                 );
             }
+            if !self.still_renderable(&document) {
+                continue;
+            }
+
+            // Resize callbacks may change named ranges. Refresh only once so
+            // changes caused by the refreshed effects wait for the next frame.
+            document.update_stale_scroll_timelines(cx);
 
             // <https://html.spec.whatwg.org/multipage/#focus-fixup-rule>
             // > For each doc of docs, if the focused area of doc is not a focusable area, then run the
@@ -1295,7 +1337,7 @@ impl ScriptThread {
 
             // > Step 22: For each doc of docs, update the rendering or user interface of
             // > doc and its node navigable to reflect the current state.
-            if document.update_the_rendering(cx).0.needs_frame() {
+            if self.still_renderable(&document) && document.update_the_rendering(cx).0.needs_frame() {
                 painters_generating_frames.insert(document.webview_id().into());
             }
 
@@ -1332,8 +1374,10 @@ impl ScriptThread {
             .any(|(_, document)| document.needs_rendering_update());
         let running_animations = self.documents.borrow().iter().any(|(_, document)| {
             document.is_fully_active() &&
+                !document.webview_hidden() &&
                 !document.window().throttled() &&
                 (document.animations().running_animation_count() != 0 ||
+                    document.animations().has_pending_playback_events() ||
                     document.has_active_request_animation_frame_callbacks())
         });
 
@@ -1369,11 +1413,13 @@ impl ScriptThread {
             Duration::from_millis(20)
         };
 
+        // When the refresh driver is starting, the script timer is a fallback,
+        // not a second source of immediate animation frames.
         let time_since_last_rendering_opportunity = self
             .last_render_opportunity_time
             .get()
             .map(|last_render_opportunity_time| Instant::now() - last_render_opportunity_time)
-            .unwrap_or(Duration::MAX)
+            .unwrap_or(if running_animations { Duration::ZERO } else { Duration::MAX })
             .min(animation_delay);
         self.schedule_update_the_rendering_timer_if_necessary(
             animation_delay - time_since_last_rendering_opportunity,
@@ -1431,6 +1477,14 @@ impl ScriptThread {
 
             // https://html.spec.whatwg.org/multipage/#event-loop-processing-model step 7
             match event {
+                // Register the pending id before SpawnPipeline can synchronously
+                // commit a restored about:blank or srcdoc document.
+                MixedMessage::FromConstellation(
+                    msg @ ScriptThreadMessage::UpdatePipelineId(
+                        ..,
+                        UpdatePipelineIdReason::StartTraversalReload,
+                    ),
+                ) => self.handle_msg_from_constellation(msg, cx),
                 // This has to be handled before the ResizeMsg below,
                 // otherwise the page may not have been added to the
                 // child list yet, causing the find() to fail.
@@ -1819,6 +1873,20 @@ impl ScriptThread {
             ScriptThreadMessage::ThemeChange(_, theme) => {
                 self.handle_theme_change_msg(theme);
             },
+            ScriptThreadMessage::SetWebViewHidden(id, hidden) => {
+                let document = self.documents.borrow().find_document(id);
+                if let Some(document) = document {
+                    let mut realm = enter_auto_realm(cx, &*document);
+                    document.set_webview_hidden(&mut realm, hidden);
+                } else if let Some(load) = self
+                    .incomplete_loads
+                    .borrow_mut()
+                    .iter_mut()
+                    .find(|load| load.pipeline_id == id)
+                {
+                    load.webview_hidden = hidden;
+                }
+            },
             ScriptThreadMessage::GetDocumentOrigin(pipeline_id, result_sender) => {
                 self.handle_get_document_origin(pipeline_id, result_sender);
             },
@@ -1936,7 +2004,7 @@ impl ScriptThread {
                 self.handle_media_session_action(cx, pipeline_id, action)
             },
             ScriptThreadMessage::SendInputEvent(webview_id, id, event) => {
-                self.handle_input_event(webview_id, id, event)
+                self.handle_input_event(cx, webview_id, id, event)
             },
             #[cfg(feature = "webgpu")]
             ScriptThreadMessage::SetWebGPUPort(port) => {
@@ -1964,7 +2032,15 @@ impl ScriptThread {
                 evaluation_id,
                 script,
             ) => {
-                self.handle_evaluate_javascript(webview_id, pipeline_id, evaluation_id, script, cx);
+                self.handle_evaluate_javascript(webview_id, pipeline_id, evaluation_id, script, false, cx);
+            },
+            ScriptThreadMessage::EvaluateJavaScriptInHostWorld(
+                webview_id,
+                pipeline_id,
+                evaluation_id,
+                script,
+            ) => {
+                self.handle_evaluate_javascript(webview_id, pipeline_id, evaluation_id, script, true, cx);
             },
             ScriptThreadMessage::SendImageKeysBatch(pipeline_id, image_keys) => {
                 if let Some(window) = self.documents.borrow().find_window(pipeline_id) {
@@ -1979,7 +2055,7 @@ impl ScriptThread {
                 }
             },
             ScriptThreadMessage::RefreshCursor(pipeline_id) => {
-                self.handle_refresh_cursor(pipeline_id);
+                self.handle_refresh_cursor(cx, pipeline_id);
             },
             ScriptThreadMessage::PreferencesUpdated(updates) => {
                 let mut current_preferences = prefs::get().clone();
@@ -2016,9 +2092,7 @@ impl ScriptThread {
             ScriptThreadMessage::SetAccessibilityActive(pipeline_id, active, epoch) => {
                 self.set_accessibility_active(pipeline_id, active, epoch);
             },
-            ScriptThreadMessage::TriggerGarbageCollection => unsafe {
-                JS_GC(cx, GCReason::API);
-            },
+            ScriptThreadMessage::TriggerGarbageCollection => js::v8_glue::collect_garbage(),
         }
     }
 
@@ -2723,22 +2797,25 @@ impl ScriptThread {
 
     /// Batch window resize operations into a single "update the rendering" task,
     /// or, if a load is in progress, set the window size directly.
+    /// Return whether this script thread delivered the resize.
     pub(crate) fn handle_resize_message(
         &self,
         id: PipelineId,
         viewport_details: ViewportDetails,
         size_type: WindowSizeType,
-    ) {
+    ) -> bool {
         self.profile_event(ScriptThreadEventCategory::Resize, Some(id), || {
             let window = self.documents.borrow().find_window(id);
             if let Some(ref window) = window {
                 window.add_resize_event(viewport_details, size_type);
-                return;
+                return true;
             }
             let mut loads = self.incomplete_loads.borrow_mut();
             if let Some(ref mut load) = loads.iter_mut().find(|load| load.pipeline_id == id) {
                 load.viewport_details = viewport_details;
+                return true;
             }
+            false
         })
     }
 
@@ -3067,7 +3144,7 @@ impl ScriptThread {
     fn handle_unload_document(&self, cx: &mut js::context::JSContext, pipeline_id: PipelineId) {
         let document = self.documents.borrow().find_document(pipeline_id);
         if let Some(document) = document {
-            document.unload(cx, false);
+            document.unload(cx);
         }
     }
 
@@ -3176,7 +3253,18 @@ impl ScriptThread {
             _ => false,
         };
 
-        if is_204_205 {
+        // A local parent can replace or detach the frame before the old
+        // pipeline's exit message arrives. Do not run the obsolete document.
+        let mut load = self.incomplete_loads.borrow_mut().remove(idx);
+        let superseded = load.parent_info.is_some_and(|parent| {
+            let documents = self.documents.borrow();
+            documents.find_document(parent).is_some()
+                && documents
+                    .find_iframe(parent, load.browsing_context_id)
+                    .is_none_or(|frame| !frame.is_pending_pipeline(pipeline_id))
+        });
+        if is_204_205 || superseded {
+            load.canceller.abort();
             // If we have an existing window that is being navigated:
             if let Some(window) = self.documents.borrow().find_window(pipeline_id) {
                 let window_proxy = window.window_proxy();
@@ -3202,8 +3290,7 @@ impl ScriptThread {
             return None;
         };
 
-        let load = self.incomplete_loads.borrow_mut().remove(idx);
-        metadata.map(|meta| self.load(meta, load, origin, cx))
+        self.load(metadata?, load, origin, cx)
     }
 
     /// Handles a request for the window title.
@@ -3261,6 +3348,19 @@ impl ScriptThread {
 
             debug!("{pipeline_id}: Clearing JavaScript runtime");
             window.clear_js_runtime();
+        } else {
+            // A superseded navigation may not even have received its headers.
+            let mut loads = self.incomplete_loads.borrow_mut();
+            if let Some(index) = loads
+                .iter()
+                .position(|load| load.pipeline_id == pipeline_id)
+            {
+                loads.swap_remove(index).canceller.abort();
+            }
+            self.incomplete_parser_contexts
+                .0
+                .borrow_mut()
+                .retain(|(id, _)| *id != pipeline_id);
         }
 
         // Prevent any further work for this Pipeline.
@@ -3422,7 +3522,7 @@ impl ScriptThread {
         incomplete: InProgressLoad,
         origin: MutableOrigin,
         cx: &mut js::context::JSContext,
-    ) -> DomRoot<ServoParser> {
+    ) -> Option<DomRoot<ServoParser>> {
         let script_to_constellation_chan = ScriptToConstellationChan {
             sender: self.senders.pipeline_to_constellation_sender.clone(),
             webview_id: incomplete.webview_id,
@@ -3481,7 +3581,11 @@ impl ScriptThread {
             embedder_chan: self.senders.pipeline_to_embedder_sender.clone(),
         };
 
-        // Create the window and document objects.
+        // Window::new enters the new V8 context before the window's realm guard
+        // exists. Restore the parser's realm when a nested document returns.
+        let _parent_realm = incomplete.parent_info.map(|_| {
+            js::realm::AutoRealm::new((), js::v8_glue::current_global_object())
+        });
         let window = Window::new(
             cx,
             incomplete.webview_id,
@@ -3545,13 +3649,10 @@ impl ScriptThread {
         // > or from metadata in the file system for local files.
         // > If the last modification date and time are not known,
         // > the attribute must return the current date and time in the above format.
-        let last_modified = metadata.headers.as_ref().and_then(|headers| {
-            headers.typed_get::<LastModified>().map(|tm| {
-                let tm: SystemTime = tm.into();
-                let local_time: DateTime<Local> = tm.into();
-                local_time.format("%m/%d/%Y %H:%M:%S").to_string()
-            })
-        });
+        let last_modified = metadata
+            .headers
+            .as_deref()
+            .and_then(Document::last_modified_from_headers);
 
         let loader = DocumentLoader::new_with_threads(
             self.resource_threads.clone(),
@@ -3569,7 +3670,7 @@ impl ScriptThread {
             .and_then(|charset| Encoding::for_label(charset.as_bytes()));
 
         let is_html_document = match content_type {
-            Some(ref mime) if mime.type_ == APPLICATION && mime.has_suffix("xml") => {
+            Some(ref mime) if mime.has_suffix("xml") => {
                 IsHTMLDocument::NonHTMLDocument
             },
 
@@ -3619,6 +3720,24 @@ impl ScriptThread {
             .into();
         document.set_referrer_policy(referrer_policy);
 
+        // https://html.spec.whatwg.org/multipage/#language
+        // Count list members across all field lines. A later pragma takes precedence.
+        if let Some(headers) = metadata.headers.as_deref() {
+            let mut languages = headers
+                .get_all(CONTENT_LANGUAGE)
+                .iter()
+                .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+                .map(<[u8]>::trim_ascii)
+                .filter(|tag| !tag.is_empty());
+            if let Some(tag) = languages.next() &&
+                languages.next().is_none() &&
+                tag.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-') &&
+                let Ok(language) = std::str::from_utf8(tag)
+            {
+                document.set_default_language(language);
+            }
+        }
+
         let refresh_header = metadata.headers.as_deref().and_then(|h| h.get(REFRESH));
         if let Some(refresh_val) = refresh_header {
             // There are tests that this header handles Unicode code points
@@ -3635,6 +3754,7 @@ impl ScriptThread {
             .insert(incomplete.pipeline_id, &document);
 
         window.init_document(&document);
+        window.CustomElements(cx);
 
         // Initialize the browsing context for the window.
         let window_proxy = self.window_proxies.local_window_proxy(
@@ -3655,6 +3775,14 @@ impl ScriptThread {
             window_proxy.stop_delaying_load_events_mode();
         }
         window.init_window_proxy(&window_proxy);
+        crate::dom::bindings::utils::install_window_interfaces(cx, window.as_global_scope());
+        document.initialize_visibility(cx, incomplete.webview_hidden);
+
+        // Queue the history change before unload can send DiscardDocument for
+        // the outgoing entry. The local frame and its proxy still point to it.
+        script_to_constellation_chan
+            .send(ScriptToConstellationMessage::ActivateDocument)
+            .unwrap();
 
         // For any similar-origin iframe, ensure that the contentWindow/contentDocument
         // APIs resolve to the new window/document as soon as parsing starts.
@@ -3662,6 +3790,21 @@ impl ScriptThread {
             .frame_element()
             .and_then(|e| e.downcast::<HTMLIFrameElement>())
         {
+            if let Some(outgoing) = window_proxy.document()
+                && outgoing.pipeline_id() != incomplete.pipeline_id
+                && outgoing.is_fully_active()
+                && !outgoing.is_prompting_or_unloading()
+            {
+                // A child navigating independently of its parent reloads on
+                // traversal. Whole-page restoration still keeps its children.
+                outgoing.make_document_unsalvageable();
+                let mut realm = enter_auto_realm(cx, &*outgoing);
+                outgoing.unload(&mut realm);
+                // An event listener may have removed or reinserted the frame.
+                if !frame.is_pending_pipeline(incomplete.pipeline_id) {
+                    return None;
+                }
+            }
             let parent_pipeline = frame.global().pipeline_id();
             self.handle_update_pipeline_id(
                 parent_pipeline,
@@ -3672,15 +3815,6 @@ impl ScriptThread {
                 cx,
             );
         }
-
-        self.senders
-            .pipeline_to_constellation_sender
-            .send((
-                incomplete.webview_id,
-                incomplete.pipeline_id,
-                ScriptToConstellationMessage::ActivateDocument,
-            ))
-            .unwrap();
 
         // Notify devtools that a new script global exists.
         let incomplete_browsing_context_id: BrowsingContextId = incomplete.webview_id.into();
@@ -3728,7 +3862,7 @@ impl ScriptThread {
             window.set_throttled(true);
         }
 
-        document.get_current_parser().unwrap()
+        document.get_current_parser()
     }
 
     fn notify_devtools(
@@ -3765,9 +3899,11 @@ impl ScriptThread {
         }
     }
 
-    /// Queue input events for later dispatching as part of a `update_the_rendering` task.
+    /// An isolated key can run in its input task. Never overtake queued pointer
+    /// events or advance animation callbacks to acknowledge a key.
     fn handle_input_event(
         &self,
+        cx: &mut js::context::JSContext,
         webview_id: WebViewId,
         pipeline_id: PipelineId,
         event: ConstellationInputEvent,
@@ -3786,7 +3922,13 @@ impl ScriptThread {
                 ));
             return;
         };
+        let dispatch_now = matches!(event.event.event, InputEvent::Keyboard(_)) &&
+            !document.event_handler().has_pending_input_events() &&
+            self.still_renderable(&document);
         document.event_handler().note_pending_input_event(event);
+        if dispatch_now {
+            self.process_pending_input_events(cx, &document);
+        }
     }
 
     /// See the docs for [`ScriptThreadMessage::SetAccessibilityActive`].
@@ -3887,12 +4029,12 @@ impl ScriptThread {
     /// argument until a notification is received that the fetch is complete.
     #[servo_tracing::instrument(skip_all)]
     fn pre_page_load(&self, cx: &mut js::context::JSContext, mut incomplete: InProgressLoad) {
-        let url_str = incomplete.load_data.url.as_str();
-        if url_str == "about:blank" || incomplete.load_data.js_eval_result.is_some() {
+        let url = &incomplete.load_data.url;
+        if url.matches_about_blank() || incomplete.load_data.js_eval_result.is_some() {
             self.start_synchronous_page_load(cx, incomplete);
             return;
         }
-        if url_str == "about:srcdoc" {
+        if url.as_str() == "about:srcdoc" {
             self.page_load_about_srcdoc(cx, incomplete);
             return;
         }
@@ -4305,9 +4447,7 @@ impl ScriptThread {
 
     pub(crate) fn enqueue_microtask(job: Microtask) {
         with_script_thread(|script_thread| {
-            script_thread
-                .microtask_queue
-                .enqueue(job, script_thread.get_cx());
+            script_thread.microtask_queue.enqueue_script(job);
         });
     }
 
@@ -4335,6 +4475,7 @@ impl ScriptThread {
         pipeline_id: PipelineId,
         evaluation_id: JavaScriptEvaluationId,
         script: String,
+        host_world: bool,
         cx: &mut js::context::JSContext,
     ) {
         let Some(window) = self.documents.borrow().find_window(pipeline_id) else {
@@ -4354,22 +4495,11 @@ impl ScriptThread {
         let cx = &mut realm.current_realm();
 
         rooted!(&in(cx) let mut return_value = UndefinedValue());
-        if let Err(err) = global_scope.evaluate_js_on_global(
-            cx,
-            script.into(),
-            "",
-            None, // No known `introductionType` for JS code from embedder
-            Some(return_value.handle_mut()),
-        ) {
-            _ = self.senders.pipeline_to_constellation_sender.send((
-                webview_id,
-                pipeline_id,
-                ScriptToConstellationMessage::FinishJavaScriptEvaluation(evaluation_id, Err(err)),
-            ));
-            return;
-        };
-
-        let result = jsval_to_webdriver(cx, global_scope, return_value.handle());
+        let result = global_scope
+            .evaluate_js_for_embedder(cx, &script, host_world, return_value.handle_mut())
+            .and_then(|reply| {
+                webdriver_handlers::script_reply_to_webdriver(cx, global_scope, reply)
+            });
         let _ = self.senders.pipeline_to_constellation_sender.send((
             webview_id,
             pipeline_id,
@@ -4377,11 +4507,11 @@ impl ScriptThread {
         ));
     }
 
-    fn handle_refresh_cursor(&self, pipeline_id: PipelineId) {
+    fn handle_refresh_cursor(&self, cx: &mut js::context::JSContext, pipeline_id: PipelineId) {
         let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
             return;
         };
-        document.event_handler().handle_refresh_cursor();
+        document.event_handler().handle_refresh_cursor(cx);
     }
 
     pub(crate) fn is_servo_privileged(url: ServoUrl) -> bool {

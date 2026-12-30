@@ -17,7 +17,12 @@ use servo_base::Epoch;
 use servo_base::id::ScrollTreeNodeId;
 use servo_base::print_tree::PrintTree;
 use servo_geometry::FastLayoutTransform;
+use style::computed_values::flex_direction::T as FlexDirection;
+use style::computed_values::flex_wrap::T as FlexWrap;
+use style::logical_geometry::PhysicalSide;
+use style::properties::ComputedValues;
 use style::values::specified::Overflow;
+use style::values::specified::box_::DisplayInside;
 use webrender_api::units::{LayoutPixel, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D};
 use webrender_api::{
     ColorF, ExternalScrollId, PipelineId, PropertyBindingKey, ReferenceFrameKind, ScrollLocation,
@@ -173,6 +178,53 @@ pub struct ReferenceFrameNodeInfo {
     pub kind: ReferenceFrameKind,
 }
 
+/// <https://drafts.csswg.org/cssom-view/#overflow-directions>
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct OverflowDirection {
+    pub rightward: bool,
+    pub downward: bool,
+}
+
+impl OverflowDirection {
+    pub const RIGHT_DOWN: Self = Self { rightward: true, downward: true };
+
+    pub fn from_style(style: &ComputedValues) -> Self {
+        let mode = style.writing_mode;
+        let mut ends = [mode.inline_end_physical_side(), mode.block_end_physical_side()];
+        if style.get_box().display.inside() == DisplayInside::Flex {
+            // Reversing flex-direction flips the main axis; wrap-reverse flips the cross axis.
+            let wrap_reverse = style.get_position().flex_wrap == FlexWrap::WrapReverse;
+            let (reverse_inline, reverse_block) = match style.clone_flex_direction() {
+                FlexDirection::Row => (false, wrap_reverse),
+                FlexDirection::RowReverse => (true, wrap_reverse),
+                FlexDirection::Column => (wrap_reverse, false),
+                FlexDirection::ColumnReverse => (wrap_reverse, true),
+            };
+            if reverse_inline {
+                ends[0] = mode.inline_start_physical_side();
+            }
+            if reverse_block {
+                ends[1] = mode.block_start_physical_side();
+            }
+        }
+        Self {
+            rightward: ends.contains(&PhysicalSide::Right),
+            downward: ends.contains(&PhysicalSide::Bottom),
+        }
+    }
+
+    pub fn clamp(self, offset: LayoutVector2D, extent: LayoutSize) -> LayoutVector2D {
+        let axis = |value: f32, range: f32, positive: bool| {
+            let range = range.max(0.);
+            if positive { value.clamp(0., range) } else { value.clamp(-range, 0.) }
+        };
+        LayoutVector2D::new(
+            axis(offset.x, extent.width, self.rightward),
+            axis(offset.y, extent.height, self.downward),
+        )
+    }
+}
+
 /// Data stored for nodes in the [ScrollTree] that actually scroll,
 /// as opposed to reference frames and sticky nodes which do not.
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -189,6 +241,8 @@ pub struct ScrollableNodeInfo {
 
     /// Whether this `ScrollableNode` is sensitive to input events.
     pub scroll_sensitivity: AxesScrollSensitivity,
+
+    pub overflow_direction: OverflowDirection,
 
     /// The current offset of this scroll node.
     pub offset: LayoutVector2D,
@@ -212,13 +266,14 @@ impl ScrollableNodeInfo {
 
         let scrollable_size = self.scrollable_size();
         let original_layer_scroll_offset = self.offset;
+        let clamped = self.overflow_direction.clamp(new_offset, scrollable_size);
 
         if scrollable_size.width > 0. && self.scroll_sensitivity.x.contains(context) {
-            self.offset.x = new_offset.x.clamp(0.0, scrollable_size.width);
+            self.offset.x = clamped.x;
         }
 
         if scrollable_size.height > 0. && self.scroll_sensitivity.y.contains(context) {
-            self.offset.y = new_offset.y.clamp(0.0, scrollable_size.height);
+            self.offset.y = clamped.y;
         }
 
         if self.offset != original_layer_scroll_offset {
@@ -243,7 +298,7 @@ impl ScrollableNodeInfo {
         let delta = match scroll_location {
             ScrollLocation::Delta(delta) => delta,
             ScrollLocation::Start => {
-                if self.offset.y.round() <= 0.0 {
+                if self.offset.y.round() == 0.0 {
                     // Nothing to do on this layer.
                     return None;
                 }
@@ -253,13 +308,13 @@ impl ScrollableNodeInfo {
                 return Some(self.offset);
             },
             ScrollLocation::End => {
-                let end_pos = self.scrollable_size().height;
-                if self.offset.y.round() >= end_pos {
+                let extent = self.scrollable_size().height.max(0.);
+                if self.offset.y.round().abs() >= extent {
                     // Nothing to do on this layer.
                     return None;
                 }
 
-                self.offset.y = end_pos;
+                self.offset.y = if self.overflow_direction.downward { extent } else { -extent };
                 self.offset_changed.set(true);
                 return Some(self.offset);
             },
@@ -427,6 +482,9 @@ pub struct ScrollTree {
     /// of WebRender spatial nodes, used by `Paint` to scroll the
     /// contents of the display list.
     pub nodes: Vec<ScrollTreeNode>,
+    /// A hint for repeated reads. Always read the live offset from the node.
+    #[serde(skip)]
+    last_scroll_index: Cell<usize>,
 }
 
 impl ScrollTree {
@@ -502,15 +560,13 @@ impl ScrollTree {
         &self,
         external_id: ExternalScrollId,
     ) -> Option<ScrollTreeNodeId> {
-        self.nodes
-            .iter()
-            .enumerate()
-            .find_map(|(index, node)| match &node.info {
-                SpatialTreeNodeInfo::Scroll(info) if info.external_id == external_id => {
-                    Some(ScrollTreeNodeId { index })
-                },
-                _ => None,
-            })
+        let index = self.last_scroll_index.get();
+        if self.nodes.get(index).and_then(ScrollTreeNode::external_id) == Some(external_id) {
+            return Some(ScrollTreeNodeId { index });
+        }
+        let index = self.nodes.iter().position(|node| node.external_id() == Some(external_id))?;
+        self.last_scroll_index.set(index);
+        Some(ScrollTreeNodeId { index })
     }
 
     /// Scroll the scroll node with the given [`ExternalScrollId`] on this scroll tree. If
@@ -539,20 +595,14 @@ impl ScrollTree {
         offset: LayoutVector2D,
         context: ScrollType,
     ) -> Option<LayoutVector2D> {
-        let result = self.nodes.iter_mut().find_map(|node| match node.info {
-            SpatialTreeNodeInfo::Scroll(ref mut scroll_info)
-                if scroll_info.external_id == external_scroll_id =>
-            {
-                scroll_info.scroll_to_offset(offset, context)
-            },
-            _ => None,
-        });
-
-        if result.is_some() {
-            self.invalidate_cached_transforms();
-        }
-
-        result
+        let id = self.node_with_external_scroll_node_id(external_scroll_id)?;
+        let SpatialTreeNodeInfo::Scroll(info) = &mut self.get_node_mut(id).info else {
+            unreachable!("only scroll nodes have external scroll ids");
+        };
+        let offset = info.scroll_to_offset(offset, context)?;
+        // Only this box and its descendants depend on the changed offset.
+        self.get_node(id).invalidate_cached_transforms(self, false);
+        Some(offset)
     }
 
     /// Given a set of all scroll offsets coming from the Servo renderer, update all of the offsets
@@ -597,10 +647,8 @@ impl ScrollTree {
     /// Get the scroll offset for the given [`ExternalScrollId`] or `None` if that node cannot
     /// be found in the tree.
     pub fn scroll_offset(&self, id: ExternalScrollId) -> Option<LayoutVector2D> {
-        self.nodes.iter().find_map(|node| match node.info {
-            SpatialTreeNodeInfo::Scroll(ref info) if info.external_id == id => Some(info.offset),
-            _ => None,
-        })
+        let node = self.node_with_external_scroll_node_id(id)?;
+        self.get_node(node).offset()
     }
 
     /// Find a transformation that can convert a point in the node coordinate system to a
@@ -892,6 +940,7 @@ impl PaintDisplayListInfo {
                     viewport_details.layout_size(),
                 ),
                 scroll_sensitivity: viewport_scroll_sensitivity,
+                overflow_direction: OverflowDirection::RIGHT_DOWN,
                 offset: LayoutVector2D::zero(),
                 offset_changed: Cell::new(false),
             }),

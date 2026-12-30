@@ -15,6 +15,7 @@ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::documentfragment::DocumentFragment;
+use crate::dom::element::Element;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{CloneChildrenFlag, Node, NodeTraits};
@@ -62,10 +63,20 @@ impl HTMLTemplateElement {
     pub(crate) fn set_contents(&self, document_fragment: Option<&DocumentFragment>) {
         self.contents.set(document_fragment);
     }
+
+    pub(crate) fn existing_contents(&self) -> Option<DomRoot<DocumentFragment>> {
+        self.contents.get()
+    }
 }
 
 #[expect(unused_doc_comments)]
 impl HTMLTemplateElementMethods<crate::DomTypeHolder> for HTMLTemplateElement {
+    /// <https://html.spec.whatwg.org/multipage/#dom-template-htmlfor>
+    make_getter!(HtmlFor, "for");
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-template-htmlfor>
+    make_setter!(SetHtmlFor, "for");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-template-shadowrootmode>
     make_enumerated_getter!(
         ShadowRootMode,
@@ -107,6 +118,16 @@ impl HTMLTemplateElementMethods<crate::DomTypeHolder> for HTMLTemplateElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-template-shadowrootserializable>
     make_bool_setter!(SetShadowRootSerializable, "shadowrootserializable");
+
+    fn ShadowRootCustomElementRegistry(&self) -> DOMString {
+        self.upcast::<Element>()
+            .get_string_attribute(&LocalName::from("shadowrootcustomelementregistry"))
+    }
+
+    fn SetShadowRootCustomElementRegistry(&self, cx: &mut JSContext, value: DOMString) {
+        self.upcast::<Element>()
+            .set_string_attribute(cx, &LocalName::from("shadowrootcustomelementregistry"), value);
+    }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-template-content>
     fn Content(&self, cx: &mut js::context::JSContext) -> DomRoot<DocumentFragment> {

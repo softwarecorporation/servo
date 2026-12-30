@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::create_dir_all;
 use std::rc::Rc;
@@ -442,9 +442,10 @@ impl Paint {
                 webview_id,
                 pipeline_id,
                 epoch,
+                inert_children,
             } => {
                 if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
-                    painter.update_epoch(webview_id, pipeline_id, epoch);
+                    painter.update_epoch(webview_id, pipeline_id, epoch, inert_children);
                 }
             },
             PaintMessage::SendDisplayList {
@@ -716,6 +717,11 @@ impl Paint {
             .render(&self.time_profiler_chan);
     }
 
+    /// Whether WebRender has composited a layout for the current root pipeline.
+    pub fn has_document_frame(&self, webview_id: WebViewId) -> bool {
+        self.painter(webview_id.into()).has_document_frame(webview_id)
+    }
+
     /// Get the message receiver for this [`Paint`].
     pub fn receiver(&self) -> &RoutedReceiver<PaintMessage> {
         &self.paint_receiver
@@ -741,6 +747,25 @@ impl Paint {
             },
             _ => true,
         });
+
+        // Script sends absolute offsets. Keep each target's last write in a run,
+        // in order, without crossing a hit test, display list or other message.
+        if messages.windows(2).any(|pair| matches!(pair, [
+            PaintMessage::ScrollNodeByDelta(..), PaintMessage::ScrollNodeByDelta(..)
+        ])) {
+            let mut seen = HashSet::new();
+            messages.reverse();
+            messages.retain(|message| match message {
+                PaintMessage::ScrollNodeByDelta(view, pipeline, _, id) => {
+                    seen.insert((*view, *pipeline, *id))
+                },
+                _ => {
+                    seen.clear();
+                    true
+                },
+            });
+            messages.reverse();
+        }
 
         for message in messages {
             self.handle_browser_message(message);

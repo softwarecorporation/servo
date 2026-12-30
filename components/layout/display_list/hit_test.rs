@@ -15,6 +15,7 @@ use servo_geometry::FastLayoutTransform;
 use style::computed_values::backface_visibility::T as BackfaceVisibility;
 use style::computed_values::pointer_events::T as PointerEvents;
 use style::computed_values::visibility::T as Visibility;
+use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
 use style::values::computed::ui::CursorKind;
 use webrender_api::BorderRadius;
@@ -26,6 +27,12 @@ use crate::display_list::{StackingContext, StackingContextTree, ToWebRender, Tra
 use crate::fragment_tree::{BoxFragmentWithStyle, Fragment, FragmentFlags, TextFragment};
 use crate::geom::PhysicalRect;
 
+enum HitQuery {
+    All,
+    Topmost,
+    Caret,
+}
+
 pub(crate) struct HitTest<'a> {
     /// The point to test for this hit test, relative to the page.
     point_to_test: LayoutPoint,
@@ -34,8 +41,11 @@ pub(crate) struct HitTest<'a> {
     projected_point_to_test: Option<(ScrollTreeNodeId, LayoutPoint, FastLayoutTransform)>,
     /// The stacking context tree against which to perform the hit test.
     stacking_context_tree: &'a StackingContextTree,
-    /// The resulting [`HitTestResultItems`] for this hit test.
+    query: HitQuery,
+    topmost: Option<OpaqueNode>,
     results: Vec<ElementsFromPointResult>,
+    // Resolve text only for the topmost hit, after paint traversal.
+    target: Option<Fragment>,
     /// A cache of hit test results for shared clip nodes.
     clip_hit_test_results: FxHashMap<ClipId, bool>,
 }
@@ -45,8 +55,47 @@ impl<'a> HitTest<'a> {
         stacking_context_tree: &'a StackingContextTree,
         point_to_test: LayoutPoint,
     ) -> Vec<ElementsFromPointResult> {
+        let mut hits = Self::collect(stacking_context_tree, point_to_test, HitQuery::All).results;
+        // Paint traversal visits fragments from back to front.
+        hits.reverse();
+        hits
+    }
+
+    pub(crate) fn topmost(tree: &'a StackingContextTree, point: LayoutPoint) -> Option<OpaqueNode> {
+        Self::collect(tree, point, HitQuery::Topmost).topmost
+    }
+
+    pub(crate) fn caret(
+        tree: &'a StackingContextTree,
+        point: LayoutPoint,
+    ) -> Option<(ElementsFromPointResult, Option<layout_api::CaretHit>)> {
+        let mut hits = Self::collect(tree, point, HitQuery::Caret);
+        let mut hit = hits.results.pop()?;
+        let offset = match hits.target.as_ref()? {
+            Fragment::Text(text) => crate::query::caret_at_point(text, hit.point_in_target),
+            Fragment::Box(b) | Fragment::Float(b) => {
+                let point = hit.point_in_target.map(Au::from_f32_px) -
+                    (b.content_rect().origin - b.border_rect().origin);
+                crate::query::nearest_caret(&b.children, point).map(|(node, offset)| {
+                    hit.node = node;
+                    offset
+                })
+            },
+            _ => None,
+        };
+        Some((hit, offset))
+    }
+
+    fn collect(
+        stacking_context_tree: &'a StackingContextTree,
+        point_to_test: LayoutPoint,
+        query: HitQuery,
+    ) -> Self {
         let mut hit_test = Self {
             point_to_test,
+            query,
+            topmost: None,
+            target: None,
             projected_point_to_test: None,
             stacking_context_tree,
             results: Vec::new(),
@@ -55,15 +104,7 @@ impl<'a> HitTest<'a> {
 
         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut hit_test);
 
-        // PaintTraversal::traverse walks forward through all fragments via the stacking
-        // context tree, so results will be in back-to-front order. We want results to be
-        // front-to-back order, so reverse them.
-        //
-        // TODO: Eventually PaintTraversal should support walking backward through
-        // fragments.
-        hit_test.results.reverse();
-
-        hit_test.results
+        hit_test
     }
 
     /// Perform a hit test against a the clip node for the given [`ClipId`], returning
@@ -118,6 +159,10 @@ impl<'a> HitTest<'a> {
 
 impl PaintTraversalHandler for HitTest<'_> {
     type StackingContextState = ();
+
+    fn seeking_topmost_hit(&self) -> bool {
+        matches!(self.query, HitQuery::Topmost) && self.topmost.is_none()
+    }
 
     fn visit_stacking_context(&mut self, _: &StackingContext) -> Self::StackingContextState {}
     fn leave_stacking_context(&mut self, _: &TraversalState, _: Self::StackingContextState) {}
@@ -201,12 +246,23 @@ impl Fragment {
                     return false;
                 }
 
+                // Back-to-front traversal makes the last eligible node the winner.
+                // elementFromPoint needs neither local coordinates nor a cursor.
+                if matches!(hit_test.query, HitQuery::Topmost) {
+                    hit_test.topmost = Some(tag.node);
+                    return false;
+                }
+
                 let point_in_target = point_in_spatial_node.cast_unit() -
                     Vector2D::new(
                         fragment_rect.origin.x.to_f32_px(),
                         fragment_rect.origin.y.to_f32_px(),
                     );
 
+                if matches!(hit_test.query, HitQuery::Caret) {
+                    hit_test.results.clear();
+                    hit_test.target = Some(self.clone());
+                }
                 hit_test.results.push(ElementsFromPointResult {
                     node: tag.node,
                     point_in_target,

@@ -12,7 +12,7 @@ use servo_base::id::{MessagePortId, MessagePortIndex};
 use servo_constellation_traits::MessagePortImpl;
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::conversions::{FromJSValConvertible, ToJSValConvertible};
+use js::conversions::ToJSValConvertible;
 use js::jsapi::{Heap, JSObject};
 use js::jsval::{JSVal, ObjectValue, UndefinedValue};
 use js::realm::CurrentRealm;
@@ -20,12 +20,13 @@ use js::rust::{
     HandleObject as SafeHandleObject, HandleValue as SafeHandleValue,
     MutableHandleValue as SafeMutableHandleValue,
 };
-use js::typedarray::{ArrayBufferViewU8, Uint8};
+use js::typedarray::ArrayBufferViewU8;
+use js::v8_glue::promises::{PromiseSource, StreamResolver};
 use rustc_hash::FxHashMap;
 
 use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategy;
 use crate::dom::bindings::codegen::Bindings::ReadableStreamBinding::{
-    ReadableStreamGetReaderOptions, ReadableStreamMethods, ReadableStreamReaderMode,
+    ReadableStreamGetReaderOptions, ReadableStreamIteratorOptions, ReadableStreamMethods, ReadableStreamReaderMode,
     ReadableWritablePair, StreamPipeOptions,
 };
 use script_bindings::str::DOMString;
@@ -34,7 +35,6 @@ use crate::dom::domexception::{DOMErrorName, DOMException};
 use crate::dom::encoding::textdecoderstream::TextDecoderStream;
 use script_bindings::codegen::GenericBindings::TextDecoderStreamBinding::TextDecoderStreamMethods;
 use script_bindings::conversions::{is_array_like, StringificationBehavior};
-use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategySize;
 use crate::dom::abortsignal::{AbortAlgorithm, AbortSignal};
 use crate::dom::bindings::codegen::Bindings::ReadableStreamDefaultReaderBinding::ReadableStreamDefaultReaderMethods;
 use crate::dom::bindings::codegen::Bindings::ReadableStreamDefaultControllerBinding::ReadableStreamDefaultController_Binding::ReadableStreamDefaultControllerMethods;
@@ -49,11 +49,14 @@ use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx
 use crate::dom::bindings::root::{DomRoot, MutNullableDom, Dom};
 use crate::dom::bindings::trace::RootedTraceableBox;
 use crate::dom::stream::byteteeunderlyingsource::{ByteTeeCancelAlgorithm, ByteTeePullAlgorithm, ByteTeeUnderlyingSource};
-use crate::dom::stream::countqueuingstrategy::{extract_high_water_mark, extract_size_algorithm};
+use crate::dom::stream::countqueuingstrategy::{
+    SizeAlgorithm, extract_high_water_mark, extract_size_algorithm,
+};
 use crate::dom::stream::readablestreamgenericreader::ReadableStreamGenericReader;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::{wait_for_all_promise, Promise};
 use crate::dom::stream::readablebytestreamcontroller::ReadableByteStreamController;
+use crate::dom::stream::readablestreamasynciterator::ReadableStreamAsyncIterator;
 use crate::dom::stream::readablestreambyobreader::ReadableStreamBYOBReader;
 use crate::dom::stream::readablestreamdefaultcontroller::ReadableStreamDefaultController;
 use crate::dom::stream::readablestreamdefaultreader::{ReadRequest, ReadableStreamDefaultReader};
@@ -68,7 +71,7 @@ use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::bindings::transferable::Transferable;
 use crate::dom::bindings::structuredclone::StructuredData;
 
-use crate::dom::bindings::buffer_source::{BufferSource, HeapBufferSource, create_buffer_source};
+use crate::dom::bindings::buffer_source::HeapBufferSource;
 use super::readablestreambyobreader::ReadIntoRequest;
 
 /// State Machine for `PipeTo`.
@@ -127,8 +130,9 @@ pub(crate) struct PipeTo {
 
     /// Pending writes are needed when shutting down(with an action),
     /// because we can only finalize when all writes are finished.
-    #[ignore_malloc_size_of = "nested Rc"]
-    pending_writes: Rc<RefCell<VecDeque<Rc<Promise>>>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "V8 persistent handles"]
+    pending_writes: Rc<RefCell<VecDeque<Rc<StreamResolver>>>>,
 
     /// The state machine.
     #[conditional_malloc_size_of]
@@ -204,30 +208,59 @@ impl PipeTo {
     }
 }
 
+#[derive(PartialEq)]
+enum PipeStep {
+    Reaction,
+    Chunk,
+    End,
+}
+
+#[derive(JSTraceable, MallocSizeOf)]
+pub(crate) struct PipeReadMicrotask {
+    #[conditional_malloc_size_of]
+    pipe: Rc<PipeTo>,
+    #[ignore_malloc_size_of = "V8 value"]
+    chunk: Option<Box<Heap<JSVal>>>,
+}
+
+impl PipeReadMicrotask {
+    pub(crate) fn run(&self, cx: &mut JSContext) {
+        if *self.pipe.state.borrow() != PipeToState::PendingRead {
+            return;
+        }
+        let mut guard = enter_auto_realm(cx, &*self.pipe.reader);
+        let mut realm = CurrentRealm::assert(&mut guard);
+        rooted!(&in(realm) let value = self.chunk.as_ref().map_or_else(UndefinedValue, |v| v.get()));
+        let step = if self.chunk.is_some() { PipeStep::Chunk } else { PipeStep::End };
+        self.pipe.advance(&mut realm, value.handle(), step);
+    }
+}
+
 impl Callback for PipeTo {
-    /// The pipe makes progress one microtask at a time.
-    /// Note: we use one struct as the callback for all promises,
-    /// and for both of their reactions.
-    ///
-    /// The context of the callback is determined from:
-    /// - the current state.
-    /// - the type of `result`.
-    /// - the state of a stored promise(in some cases).
     fn callback(&self, cx: &mut CurrentRealm, result: SafeHandleValue) {
+        self.advance(cx, result, PipeStep::Reaction);
+    }
+}
+
+impl PipeTo {
+    pub(crate) fn deliver(self: &Rc<Self>, cx: &mut JSContext, chunk: Option<JSVal>) {
+        let task = PipeReadMicrotask {
+            pipe: self.clone(),
+            chunk: chunk.map(Heap::boxed),
+        };
+        self.reader.global().enqueue_microtask(cx, crate::microtask::Microtask::PipeRead(task));
+    }
+
+    fn advance(&self, cx: &mut CurrentRealm, result: SafeHandleValue, step: PipeStep) {
         let global = self.reader.global();
 
-        // Note: we only care about the result of writes when they are rejected,
-        // and the error is accessed not through handlers,
-        // but directly using `dest.get_stored_error`.
-        // So we must mark rejected promises as handled
-        // to prevent unhandled rejection errors.
-        self.pending_writes.borrow_mut().retain(|p| {
-            let pending = p.is_pending();
-            if !pending {
-                p.set_promise_is_handled(cx);
+        // A writable stream processes its queue in order, one write at a time.
+        {
+            let mut writes = self.pending_writes.borrow_mut();
+            while writes.front().is_some_and(|write| !write.is_pending()) {
+                writes.pop_front();
             }
-            pending
-        });
+        }
 
         // Note: cloning to prevent re-borrow in methods called below.
         let state_before_checks = self.state.borrow().clone();
@@ -249,17 +282,12 @@ impl Callback for PipeTo {
                 // If dest.[[state]] is "writable",
                 // and ! WritableStreamCloseQueuedOrInFlight(dest) is false,
                 if dest.is_writable() && !dest.close_queued_or_in_flight() {
-                    let Ok(done) = get_read_promise_done(cx, &result) else {
-                        // This is the case that the microtask ran in reaction
-                        // to the closed promise of the reader,
-                        // so we should wait for subsequent chunks,
-                        // and skip the shutdown below
-                        // (reader is closed, but there are still pending reads).
-                        // Shutdown will happen when the last chunk has been received.
+                    if step == PipeStep::Reaction {
+                        // The reader's closed reaction can precede the final chunk.
                         return;
-                    };
+                    }
 
-                    if !done {
+                    if step == PipeStep::Chunk {
                         // If any chunks have been read but not yet written, write them to dest.
                         self.write_chunk(cx, &global, result);
                     }
@@ -286,10 +314,12 @@ impl Callback for PipeTo {
             PipeToState::Starting => unreachable!("PipeTo should not be in the Starting state."),
             PipeToState::PendingReady => {
                 // Read a chunk.
-                self.read_chunk(cx, &global);
+                self.read_chunk(cx);
             },
             PipeToState::PendingRead => {
-                // Write the chunk.
+                if step != PipeStep::Chunk {
+                    return;
+                }
                 self.write_chunk(cx, &global, result);
 
                 // An early return is necessary if the write algorithm aborted the pipe.
@@ -303,7 +333,8 @@ impl Callback for PipeTo {
             PipeToState::ShuttingDownWithPendingWrites(action) => {
                 // Wait until every chunk that has been read has been written
                 // (i.e. the corresponding promises have settled).
-                if let Some(write) = self.pending_writes.borrow_mut().front().cloned() {
+                let write = self.pending_writes.borrow().front().cloned();
+                if write.is_some() {
                     self.wait_on_pending_write(cx, &global, write);
                     return;
                 }
@@ -375,9 +406,9 @@ impl PipeTo {
             *state = PipeToState::PendingReady;
         }
 
-        let ready_promise = self.writer.Ready();
+        let ready_promise = self.writer.Ready(cx);
         if ready_promise.is_fulfilled() {
-            self.read_chunk(cx, global);
+            self.read_chunk(cx);
         } else {
             let handler = PromiseNativeHandler::new(
                 cx,
@@ -386,53 +417,31 @@ impl PipeTo {
                 Some(Box::new(self.clone())),
             );
             ready_promise.append_native_handler(cx, &handler);
-
-            // Note: if the writer is not ready,
-            // in order to ensure progress we must
-            // also react to the closure of the source(because source may close empty).
-            let closed_promise = self.reader.Closed();
-            closed_promise.append_native_handler(cx, &handler);
         }
     }
 
     /// Read a chunk
-    fn read_chunk(&self, cx: &mut CurrentRealm, global: &GlobalScope) {
+    fn read_chunk(&self, cx: &mut CurrentRealm) {
         *self.state.borrow_mut() = PipeToState::PendingRead;
-        let chunk_promise = self.reader.Read(cx);
-        let handler = PromiseNativeHandler::new(
-            cx,
-            global,
-            Some(Box::new(self.clone())),
-            Some(Box::new(self.clone())),
-        );
-        chunk_promise.append_native_handler(cx, &handler);
-
-        // Note: in order to ensure progress we must
-        // also react to the closure of the destination.
-        let ready_promise = self.writer.Closed();
-        ready_promise.append_native_handler(cx, &handler);
+        self.reader.read(cx, &ReadRequest::PipeTo(Rc::new(self.clone())));
     }
 
-    /// Try to write a chunk using the jsval, and returns wether it succeeded
-    // It will fail if it is the last `done` chunk, or if it is not a chunk at all.
     fn write_chunk(
         &self,
         cx: &mut JSContext,
         global: &GlobalScope,
         chunk: SafeHandleValue,
-    ) -> bool {
-        if chunk.is_object() {
-            rooted!(&in(cx) let object = chunk.to_object());
-            rooted!(&in(cx) let mut bytes = UndefinedValue());
-            get_property_jsval(cx, object.handle(), c"value", bytes.handle_mut())
-                .expect("Chunk should have a value.");
-
-            // Write the chunk.
-            let write_promise = self.writer.write(cx, global, bytes.handle());
-            self.pending_writes.borrow_mut().push_back(write_promise);
-            return true;
+    ) {
+        // The destination reports errors through its stored error, not the private write.
+        match self.writer.write(cx, global, chunk) {
+            Ok(write) => {
+                write.mark_handled();
+                self.pending_writes.borrow_mut().push_back(write);
+            },
+            Err(rejection) => {
+                rejection.set_promise_is_handled(cx);
+            },
         }
-        false
     }
 
     /// Only as part of shutting-down do we wait on pending writes
@@ -442,7 +451,7 @@ impl PipeTo {
         &self,
         cx: &mut CurrentRealm,
         global: &GlobalScope,
-        promise: Rc<Promise>,
+        write: Option<Rc<StreamResolver>>,
     ) {
         let handler = PromiseNativeHandler::new(
             cx,
@@ -450,7 +459,11 @@ impl PipeTo {
             Some(Box::new(self.clone())),
             Some(Box::new(self.clone())),
         );
-        promise.append_native_handler(cx, &handler);
+        if let Some(write) = write {
+            handler.observe(cx, PromiseSource::Write(&write));
+        } else {
+            Promise::new_resolved(cx, global, ()).append_native_handler(cx, &handler);
+        }
     }
 
     /// Errors must be propagated forward part of
@@ -605,11 +618,12 @@ impl PipeTo {
 
                 // Wait until every chunk that has been read has been written
                 // (i.e. the corresponding promises have settled).
-                if let Some(write) = self.pending_writes.borrow_mut().front() {
-                    *self.state.borrow_mut() = PipeToState::ShuttingDownWithPendingWrites(action);
-                    self.wait_on_pending_write(cx, global, write.clone());
-                    return;
-                }
+                // Even without writes, continue asynchronously so the destination's
+                // queued start reaction runs before abort and cancel are invoked.
+                let write = self.pending_writes.borrow().front().cloned();
+                *self.state.borrow_mut() = PipeToState::ShuttingDownWithPendingWrites(action);
+                self.wait_on_pending_write(cx, global, write);
+                return;
             }
 
             // Note: error is stored in `self.shutdown_error`.
@@ -825,15 +839,11 @@ pub(crate) fn create_readable_stream(
     cx: &mut JSContext,
     global: &GlobalScope,
     underlying_source_type: UnderlyingSourceType,
-    queuing_strategy: Option<Rc<QueuingStrategySize>>,
+    size_algorithm: SizeAlgorithm,
     high_water_mark: Option<f64>,
 ) -> DomRoot<ReadableStream> {
     // If highWaterMark was not passed, set it to 1.
     let high_water_mark = high_water_mark.unwrap_or(1.0);
-
-    // If sizeAlgorithm was not passed, set it to an algorithm that returns 1.
-    let size_algorithm =
-        queuing_strategy.unwrap_or(extract_size_algorithm(cx, &QueuingStrategy::empty()));
 
     // Assert: ! IsNonNegativeNumber(highWaterMark) is true.
     assert!(high_water_mark >= 0.0);
@@ -1015,9 +1025,8 @@ impl ReadableStream {
     ) -> Fallible<DomRoot<ReadableStream>> {
         assert!(source.is_native());
         let stream = ReadableStream::new_with_proto(cx, global, None);
-        let strategy_size = extract_size_algorithm(cx, &QueuingStrategy::empty());
         let controller =
-            ReadableStreamDefaultController::new(cx, global, source, 1.0, strategy_size);
+            ReadableStreamDefaultController::new(cx, global, source, 1.0, SizeAlgorithm::Count);
         controller.setup(cx, stream.clone())?;
         Ok(stream)
     }
@@ -1152,15 +1161,8 @@ impl ReadableStream {
                 }
 
                 let controller = controller.get().expect("Stream should have controller.");
-                rooted!(&in(cx) let mut chunk_object = ptr::null_mut::<JSObject>());
-                create_buffer_source::<Uint8>(cx, &bytes, chunk_object.handle_mut())
-                    .expect("failed to create buffer source for native byte chunk.");
-
-                let chunk = RootedTraceableBox::new(HeapBufferSource::<ArrayBufferViewU8>::new(
-                    BufferSource::ArrayBufferView(Heap::boxed(*chunk_object.handle())),
-                ));
                 controller
-                    .enqueue(cx, chunk)
+                    .enqueue_native(cx, bytes)
                     .expect("Enqueuing a native byte chunk should not fail.");
             },
             _ => {
@@ -1352,19 +1354,10 @@ impl ReadableStream {
     /// Native call to
     /// <https://streams.spec.whatwg.org/#readable-stream-default-reader-read>
     pub(crate) fn read_a_chunk(&self, cx: &mut JSContext) -> Rc<Promise> {
-        match self.reader.borrow().as_ref() {
-            Some(ReaderType::Default(reader)) => {
-                let Some(reader) = reader.get() else {
-                    unreachable!(
-                        "Attempt to read stream chunk without having first acquired a reader."
-                    );
-                };
-                reader.Read(cx)
-            },
-            _ => {
-                unreachable!("Native reading of a chunk can only be done with a default reader.")
-            },
-        }
+        let reader = self.get_default_reader();
+        let promise = Promise::new(cx, &self.global());
+        reader.read(cx, &ReadRequest::Native(promise.clone()));
+        promise
     }
 
     /// Releases the lock on the reader,
@@ -1482,36 +1475,12 @@ impl ReadableStream {
         chunk: SafeHandleValue,
         done: bool,
     ) {
-        // step 1 - Assert: ! ReadableStreamHasDefaultReader(stream) is true.
-        assert!(self.has_default_reader());
-
-        match self.reader.borrow().as_ref() {
-            Some(ReaderType::Default(reader)) => {
-                // step 2 - Let reader be stream.[[reader]].
-                let reader = reader
-                    .get()
-                    .expect("Stream must have a reader when a read request is fulfilled.");
-                // step 3 - Assert: reader.[[readRequests]] is not empty.
-                assert_ne!(reader.get_num_read_requests(), 0);
-                // step 4 & 5
-                // Let readRequest be reader.[[readRequests]][0]. & Remove readRequest from reader.[[readRequests]].
-                let request = reader.remove_read_request();
-
-                if done {
-                    // step 6 - If done is true, perform readRequest’s close steps.
-                    request.close_steps(cx);
-                } else {
-                    // step 7 - Otherwise, perform readRequest’s chunk steps, given chunk.
-                    let result = RootedTraceableBox::new(Heap::default());
-                    result.set(*chunk);
-                    request.chunk_steps(cx, result, &self.global());
-                }
-            },
-            _ => {
-                unreachable!(
-                    "Stream must have a default reader when fulfill read requests is called into."
-                );
-            },
+        // Drop the reader borrow before close steps or a then getter can release it.
+        let request = self.get_default_reader().remove_read_request();
+        if done {
+            request.close_steps(cx);
+        } else {
+            request.chunk_steps(cx, chunk, &self.global());
         }
     }
 
@@ -1854,7 +1823,7 @@ impl ReadableStream {
             cx,
             &self.global(),
             underlying_source_type_branch_1,
-            None,
+            SizeAlgorithm::Count,
             None,
         );
         tee_source_1.set_branch_1(&branch_1);
@@ -1865,7 +1834,7 @@ impl ReadableStream {
             cx,
             &self.global(),
             underlying_source_type_branch_2,
-            None,
+            SizeAlgorithm::Count,
             None,
         );
         tee_source_1.set_branch_2(&branch_2);
@@ -1978,6 +1947,16 @@ impl ReadableStream {
 
         // If we are not closed or errored,
         if *pipe_to.state.borrow() == PipeToState::Starting {
+            // Either endpoint can close while we wait on the other. Unlike ready,
+            // both closed promises stay the same until the pipe releases its locks.
+            let handler = PromiseNativeHandler::new(
+                cx,
+                global,
+                Some(Box::new(pipe_to.clone())),
+                Some(Box::new(pipe_to.clone())),
+            );
+            reader.Closed().append_native_handler(cx, &handler);
+            writer.Closed().append_native_handler(cx, &handler);
             // Start the pipe, by waiting on the writer being ready for a chunk.
             pipe_to.wait_for_writer_ready(cx, global);
         }
@@ -2069,7 +2048,7 @@ impl ReadableStream {
         // Done in `new_inherited`.
 
         // Let sizeAlgorithm be an algorithm that returns 1.
-        let size_algorithm = extract_size_algorithm(cx, &QueuingStrategy::default());
+        let size_algorithm = SizeAlgorithm::Count;
 
         // Note: other algorithms defined in the underlying source container.
 
@@ -2100,6 +2079,31 @@ impl ReadableStream {
 }
 
 impl ReadableStreamMethods<crate::DomTypeHolder> for ReadableStream {
+    /// <https://streams.spec.whatwg.org/#rs-asynciterator>
+    fn Values(
+        &self,
+        cx: &mut JSContext,
+        options: &ReadableStreamIteratorOptions,
+    ) -> Fallible<DomRoot<ReadableStreamAsyncIterator>> {
+        ReadableStreamAsyncIterator::new(cx, self, options.preventCancel)
+    }
+
+    /// <https://streams.spec.whatwg.org/#rs-from>
+    fn From(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        iterable: SafeHandleValue,
+    ) -> Fallible<DomRoot<Self>> {
+        let source = super::iteratorsource::IteratorSource::acquire(iterable)?;
+        Ok(create_readable_stream(
+            cx,
+            global,
+            UnderlyingSourceType::Iterator(source),
+            SizeAlgorithm::Count,
+            Some(0.0),
+        ))
+    }
+
     /// <https://streams.spec.whatwg.org/#rs-constructor>
     fn Constructor(
         cx: &mut JSContext,
@@ -2156,7 +2160,7 @@ impl ReadableStreamMethods<crate::DomTypeHolder> for ReadableStream {
             let high_water_mark = extract_high_water_mark(strategy, 1.0)?;
 
             // Let sizeAlgorithm be ! ExtractSizeAlgorithm(strategy).
-            let size_algorithm = extract_size_algorithm(cx, strategy);
+            let size_algorithm = extract_size_algorithm(strategy);
 
             let controller = ReadableStreamDefaultController::new(
                 cx,
@@ -2449,20 +2453,6 @@ pub(crate) fn get_read_promise_bytes(
         ConversionBehavior::EnforceRange,
     )?
     .ok_or(Error::Type(c"Promise has no value property.".to_owned()))
-}
-
-/// Convert a raw stream `chunk` JS value to `Vec<u8>`.
-/// This mirrors the conversion used inside `get_read_promise_bytes`,
-/// but operates on the raw chunk (no `{ value, done }` wrapper).
-pub(crate) fn bytes_from_chunk_jsval(
-    cx: &mut JSContext,
-    chunk: &RootedTraceableBox<Heap<JSVal>>,
-) -> Result<Vec<u8>, Error> {
-    match Vec::<u8>::safe_from_jsval(cx, chunk.handle(), ConversionBehavior::EnforceRange) {
-        Ok(ConversionResult::Success(vec)) => Ok(vec),
-        Ok(ConversionResult::Failure(error)) => Err(Error::Type(error.into_owned())),
-        _ => Err(Error::Type(c"Unknown format for bytes read.".to_owned())),
-    }
 }
 
 /// <https://streams.spec.whatwg.org/#rs-transfer>

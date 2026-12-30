@@ -90,7 +90,7 @@ use crate::flow::BlockContainer;
 use crate::formatting_contexts::{
     IndependentFormattingContext, IndependentFormattingContextContents,
 };
-use crate::fragment_tree::BaseFragmentInfo;
+use crate::fragment_tree::{BaseFragmentInfo, Fragment};
 use crate::geom::PhysicalVec;
 use crate::layout_box_base::LayoutBoxBase;
 use crate::style_ext::BorderStyleColor;
@@ -201,15 +201,33 @@ impl Table {
         &mut self,
         context: &SharedStyleContext,
         new_style: &Arc<ComputedValues>,
+        base: &LayoutBoxBase,
     ) {
         self.style = new_style.clone();
-        self.grid_style = context
+        let new_grid_style = context
             .stylist
             .style_for_anonymous::<ServoDangerousStyleElement>(
                 &context.guards,
                 &PseudoElement::ServoTableGrid,
                 new_style,
             );
+
+        // The wrapper owns the LayoutBoxBase, but its grid paints the background.
+        // Match the old grid style so we leave caption fragments alone.
+        for wrapper in base.fragments().iter() {
+            let Some(children) = wrapper.children() else {
+                continue;
+            };
+            for child in children.iter() {
+                let Fragment::Box(grid) = child else {
+                    continue;
+                };
+                if Arc::ptr_eq(&self.grid_style, &grid.base.style()) {
+                    grid.base.repair_style(&new_grid_style);
+                }
+            }
+        }
+        self.grid_style = new_grid_style;
     }
 
     pub(crate) fn subtree_size(&self) -> usize {

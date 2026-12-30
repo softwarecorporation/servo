@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Stylesheets use direct text children in tree order</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/semantics.html#update-a-style-block">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="target"></div>
+<script>
+for (const ns of ['http://www.w3.org/1999/xhtml', 'http://www.w3.org/2000/svg']) {
+  test(t => {
+    const style = document.createElementNS(ns, 'style');
+    const nested = document.createElement('span');
+    nested.textContent = '#target { color: red }';
+    style.append('#target { color: green }', nested, document.createComment('ignored'),
+                 '#target { padding-left: 17px }');
+    document.head.append(style);
+    t.add_cleanup(() => style.remove());
+    const live = getComputedStyle(document.getElementById('target'));
+    assert_equals(style.sheet.cssRules.length, 2);
+    assert_equals(live.color, 'rgb(0, 128, 0)');
+    assert_equals(live.paddingLeft, '17px');
+    style.append(nested.firstChild);
+    assert_equals(style.sheet.cssRules.length, 3);
+    assert_equals(live.color, 'rgb(255, 0, 0)');
+  }, `Only direct text is parsed into a ${ns} stylesheet`);
+}
+</script>

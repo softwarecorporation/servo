@@ -11,13 +11,14 @@ use crate::dom::bindings::codegen::Bindings::HTMLLegendElementBinding::HTMLLegen
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlfieldsetelement::HTMLFieldSetElement;
 use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{BindContext, Node, UnbindContext};
+use crate::dom::node::{BindContext, MoveContext, Node, UnbindContext};
 
 #[dom_struct]
 pub(crate) struct HTMLLegendElement {
@@ -26,6 +27,24 @@ pub(crate) struct HTMLLegendElement {
 }
 
 impl HTMLLegendElement {
+    fn update_first_legend(cx: &mut JSContext, parent: &Node) {
+        if parent.is::<HTMLFieldSetElement>() && parent.downcast::<Element>().unwrap().disabled_state() &&
+            let Some(first) = parent.children().find(|child| child.is::<Self>())
+        {
+            HTMLFieldSetElement::update_disabled_subtree(cx, &first, false);
+        }
+    }
+
+    fn disable_displaced_legend(&self, cx: &mut JSContext, parent: &Node) {
+        let node = self.upcast::<Node>();
+        if parent.is::<HTMLFieldSetElement>() && parent.downcast::<Element>().unwrap().disabled_state() &&
+            parent.children().find(|child| child.is::<Self>()).as_deref() == Some(node) &&
+            let Some(next) = node.following_siblings().find(|child| child.is::<Self>())
+        {
+            HTMLFieldSetElement::update_disabled_subtree(cx, &next, true);
+        }
+    }
+
     fn new_inherited(
         local_name: LocalName,
         prefix: Option<Prefix>,
@@ -65,27 +84,35 @@ impl VirtualMethods for HTMLLegendElement {
             s.bind_to_tree(cx, context);
         }
 
-        self.upcast::<Element>()
-            .check_ancestors_disabled_state_for_form_control();
+        self.disable_displaced_legend(cx, context.parent);
+    }
+
+    fn moving_steps(&self, cx: &mut JSContext, context: &MoveContext) {
+        self.super_type().unwrap().moving_steps(cx, context);
+        if let Some(old_parent) = context.old_parent {
+            Self::update_first_legend(cx, old_parent);
+            let node = self.upcast::<Node>();
+            if let Some(parent) = node.GetParentNode() {
+                self.disable_displaced_legend(cx, &parent);
+            }
+            HTMLFieldSetElement::update_disabled_subtree(cx, node, false);
+        }
     }
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
         self.super_type().unwrap().unbind_from_tree(cx, context);
 
         let node = self.upcast::<Node>();
-        let el = self.upcast::<Element>();
-        if node
-            .ancestors()
-            .any(|ancestor| ancestor.is::<HTMLFieldSetElement>())
-        {
-            el.check_ancestors_disabled_state_for_form_control();
-        } else {
-            el.check_disabled_attribute();
+        if !node.has_parent() {
+            Self::update_first_legend(cx, context.parent);
         }
     }
 }
 
 impl HTMLLegendElementMethods<crate::DomTypeHolder> for HTMLLegendElement {
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-legend-form>
     fn GetForm(&self) -> Option<DomRoot<HTMLFormElement>> {
         let parent = self.upcast::<Node>().GetParentElement()?;
@@ -101,7 +128,7 @@ impl FormControl for HTMLLegendElement {
         self.form_owner.get()
     }
 
-    fn set_form_owner(&self, form: Option<&HTMLFormElement>) {
+    fn set_form_owner(&self, _: &mut JSContext, form: Option<&HTMLFormElement>) {
         self.form_owner.set(form);
     }
 

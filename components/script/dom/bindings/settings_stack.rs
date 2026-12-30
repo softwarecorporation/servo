@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 
-use js::jsapi::{GetScriptedCallerGlobal, JSTracer};
+use js::jsapi::JSTracer;
 use js::rust::Runtime;
 use script_bindings::settings_stack::*;
 
@@ -41,7 +41,13 @@ pub(crate) fn entry_global() -> DomRoot<GlobalScope> {
                 .find(|entry| entry.kind == StackEntryKind::Entry)
                 .map(|entry| DomRoot::from_ref(&*entry.global))
         })
-        .unwrap()
+        // A native V8 promise job can enter a binding after Servo has popped
+        // the script entry. Use the job's context, never the receiver's realm.
+        .or_else(|| {
+            js::v8_glue::caller_global(false)
+                .map(|global| unsafe { GlobalScope::from_object(global) })
+        })
+        .expect("entry settings require a running script or V8 job")
 }
 
 /// Returns the ["incumbent"] global object.
@@ -50,28 +56,14 @@ pub(crate) fn entry_global() -> DomRoot<GlobalScope> {
 pub(crate) fn incumbent_global() -> Option<DomRoot<GlobalScope>> {
     // https://html.spec.whatwg.org/multipage/#incumbent-settings-object
 
-    // Step 1, 3: See what the JS engine has to say. If we've got a scripted
-    // caller override in place, the JS engine will lie to us and pretend that
-    // there's nothing on the JS stack, which will cause us to check the
-    // incumbent script stack below.
-    unsafe {
-        let Some(cx) = Runtime::get() else {
-            // It's not meaningful to return a global object if the runtime
-            // no longer exists.
-            return None;
-        };
-        let ptr = cx.as_ptr();
-        let global = GetScriptedCallerGlobal(&ptr);
-        if !global.is_null() {
-            return Some(GlobalScope::from_object(global));
-        }
-    }
-
-    // Step 2: nothing from the JS engine. Let's use whatever's on the explicit stack.
-    STACK.with(|stack| {
+    Runtime::get()?;
+    let settings = STACK.with(|stack| {
         stack
             .borrow()
             .last()
             .map(|entry| DomRoot::from_ref(&*entry.global))
-    })
+    });
+    js::v8_glue::caller_global(settings.is_some())
+        .map(|global| unsafe { GlobalScope::from_object(global) })
+        .or(settings)
 }

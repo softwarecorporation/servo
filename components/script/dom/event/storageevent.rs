@@ -163,6 +163,7 @@ impl StorageEventMethods<crate::DomTypeHolder> for StorageEvent {
             url,
             storageArea,
         );
+        event.upcast::<Event>().set_composed(init.parent.composed);
         Ok(event)
     }
 

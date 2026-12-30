@@ -9,6 +9,7 @@ use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 use style::color::AbsoluteColor;
 
 use crate::dom::bindings::codegen::Bindings::HTMLTableCellElementBinding::HTMLTableCellElementMethods;
+use crate::dom::bindings::codegen::Bindings::HTMLTableRowElementBinding::HTMLTableRowElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, LayoutDom};
@@ -17,7 +18,7 @@ use crate::dom::document::Document;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::html::htmlelement::HTMLElement;
-use crate::dom::html::htmltableelement::HTMLTableElement;
+use crate::dom::html::htmltableelement::{HTMLTableElement, parse_span};
 use crate::dom::html::htmltablerowelement::HTMLTableRowElement;
 use crate::dom::html::htmltablesectionelement::HTMLTableSectionElement;
 use crate::dom::node::virtualmethods::VirtualMethods;
@@ -64,6 +65,48 @@ impl HTMLTableCellElement {
 }
 
 impl HTMLTableCellElementMethods<crate::DomTypeHolder> for HTMLTableCellElement {
+    // https://html.spec.whatwg.org/multipage/#dom-tdth-headers
+    make_getter!(Headers, "headers");
+    make_setter!(SetHeaders, "headers");
+
+    // https://html.spec.whatwg.org/multipage/#dom-th-scope
+    make_enumerated_getter!(
+        Scope,
+        "scope",
+        "row" | "col" | "rowgroup" | "colgroup",
+        missing => "",
+        invalid => ""
+    );
+    make_setter!(SetScope, "scope");
+
+    // https://html.spec.whatwg.org/multipage/#dom-th-abbr
+    make_getter!(Abbr, "abbr");
+    make_setter!(SetAbbr, "abbr");
+
+    // https://html.spec.whatwg.org/multipage/#dom-tdth-align
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+
+    // https://html.spec.whatwg.org/multipage/#dom-tdth-axis
+    make_getter!(Axis, "axis");
+    make_setter!(SetAxis, "axis");
+
+    // https://html.spec.whatwg.org/multipage/#dom-tdth-ch
+    make_getter!(Ch, "char");
+    make_setter!(SetCh, "char");
+
+    // https://html.spec.whatwg.org/multipage/#dom-tdth-choff
+    make_getter!(ChOff, "charoff");
+    make_setter!(SetChOff, "charoff");
+
+    // https://html.spec.whatwg.org/multipage/#dom-tdth-nowrap
+    make_bool_getter!(NoWrap, "nowrap");
+    make_bool_setter!(SetNoWrap, "nowrap");
+
+    // https://html.spec.whatwg.org/multipage/#dom-tdth-valign
+    make_getter!(VAlign, "valign");
+    make_setter!(SetVAlign, "valign");
+
     // https://html.spec.whatwg.org/multipage/#dom-tdth-colspan
     make_uint_getter!(ColSpan, "colspan", DEFAULT_COLSPAN);
 
@@ -99,20 +142,20 @@ impl HTMLTableCellElementMethods<crate::DomTypeHolder> for HTMLTableCellElement 
     make_nonzero_dimension_setter!(SetWidth, "width");
 
     /// <https://html.spec.whatwg.org/multipage/#dom-tdth-cellindex>
-    fn CellIndex(&self) -> i32 {
-        let self_node = self.upcast::<Node>();
-
-        let parent_children = match self_node.GetParentNode() {
-            Some(ref parent_node) if parent_node.is::<HTMLTableRowElement>() => {
-                parent_node.children()
-            },
-            _ => return -1,
+    fn CellIndex(&self, cx: &mut js::context::JSContext) -> i32 {
+        let node = self.upcast::<Node>();
+        let Some(parent) = node.GetParentNode() else {
+            return -1;
         };
-
-        parent_children
-            .filter(|c| c.is::<HTMLTableCellElement>())
-            .position(|c| &*c == self_node)
-            .map_or(-1, |p| p as i32)
+        let Some(row) = parent.downcast::<HTMLTableRowElement>() else {
+            return -1;
+        };
+        // The first child needs no collection, even on a cold row.
+        if node.get_previous_sibling_unrooted(cx.no_gc()).is_none() {
+            return 0;
+        }
+        let cells = row.Cells(cx);
+        cells.cell_index(cx.no_gc(), self)
     }
 }
 
@@ -199,27 +242,8 @@ impl VirtualMethods for HTMLTableCellElement {
 
     fn parse_plain_attribute(&self, local_name: &LocalName, value: DOMString) -> AttrValue {
         match *local_name {
-            local_name!("colspan") => {
-                let mut attr = AttrValue::from_u32(value.into(), DEFAULT_COLSPAN);
-                if let AttrValue::UInt(_, ref mut value) = attr {
-                    // From <https://html.spec.whatwg.org/multipage/#dom-tdth-colspan>:
-                    // > The colSpan IDL attribute must reflect the colspan content attribute. It is clamped to
-                    // > the range [1, 1000], and its default value is 1.
-                    *value = (*value).clamp(1, 1000);
-                }
-                attr
-            },
-            local_name!("rowspan") => {
-                let mut attr = AttrValue::from_u32(value.into(), DEFAULT_ROWSPAN);
-                if let AttrValue::UInt(_, ref mut value) = attr {
-                    // From <https://html.spec.whatwg.org/multipage/#dom-tdth-rowspan>:
-                    // > The rowSpan IDL attribute must reflect the rowspan content attribute. It is clamped to
-                    // > the range [0, 65534], and its default value is 1.
-                    // Note Firefox floors by 1 in quirks mode, but like Chrome and Safari we don't do that.
-                    *value = (*value).clamp(0, 65534);
-                }
-                attr
-            },
+            local_name!("colspan") => parse_span(value, 1, 1000),
+            local_name!("rowspan") => parse_span(value, 0, 65534),
             local_name!("bgcolor") => AttrValue::from_legacy_color(value.into()),
             local_name!("width") => AttrValue::from_nonzero_dimension(value.into()),
             local_name!("height") => AttrValue::from_nonzero_dimension(value.into()),

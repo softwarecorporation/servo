@@ -1,0 +1,38 @@
+<!doctype html>
+<title>Scroll offsets survive box replacement while connected</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-element-scrolltop">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const change of ['flow-root', 'hide self', 'hide parent', 'shrink', 'remove hidden']) {
+  test(t => {
+    const host = document.body.appendChild(document.createElement('section'));
+    t.add_cleanup(() => host.remove());
+    host.innerHTML = '<div style="width:100px;height:100px;overflow:auto"><div style="width:400px;height:400px"></div></div>';
+    const box = host.firstChild, content = box.firstChild;
+    const check = (x, y) => {
+      const outer = box.getBoundingClientRect(), inner = content.getBoundingClientRect();
+      assert_array_equals([box.scrollLeft, box.scrollTop, outer.x - inner.x, outer.y - inner.y], [x, y, x, y]);
+    };
+    box.scrollTo(80, 120);
+    check(80, 120);
+    if (change === 'flow-root') {
+      host.style.display = 'flow-root';
+    } else {
+      const target = change === 'hide self' ? box : host;
+      target.style.display = 'none';
+      assert_array_equals([box.offsetWidth, box.scrollLeft, box.scrollTop], [0, 0, 0]);
+      if (change === 'remove hidden') {
+        host.remove();
+        document.body.append(host);
+      }
+      if (change === 'shrink') content.style.width = content.style.height = '140px';
+      target.style.display = 'block';
+    }
+    if (change === 'remove hidden') check(0, 0);
+    else if (change === 'shrink') check(140 - box.clientWidth, 140 - box.clientHeight);
+    else check(80, 120);
+  }, `Scroll position and geometry after ${change}`);
+}
+</script>

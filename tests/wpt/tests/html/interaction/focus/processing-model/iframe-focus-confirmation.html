@@ -1,0 +1,26 @@
+<!doctype html>
+<title>Focus stays in the last child document after a synchronous switch</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/interaction.html#focus-update-steps">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<iframe srcdoc="<button>First</button>"></iframe>
+<iframe srcdoc="<button>Second</button>"></iframe>
+<script>
+promise_test(async t => {
+  await new Promise(resolve => window.addEventListener('load', resolve));
+  const [first, second] = document.querySelectorAll('iframe');
+  const button = second.contentDocument.querySelector('button');
+  first.contentDocument.querySelector('button').focus();
+  button.focus();
+  assert_equals(document.activeElement, second, 'The second frame has focus immediately');
+
+  const events = [];
+  t.add_cleanup(() => second.removeEventListener('blur', onBlur));
+  function onBlur() { events.push('blur'); }
+  second.addEventListener('blur', onBlur);
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  assert_array_equals(events, [], 'The second frame did not lose focus between renders');
+  assert_equals(document.activeElement, second);
+  assert_equals(second.contentDocument.activeElement, button);
+}, 'Focusing two child documents in one task must not replay the first focus change');
+</script>

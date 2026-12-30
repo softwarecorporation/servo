@@ -189,7 +189,10 @@ impl CoreTextFontCache {
                     })
                     .unwrap_or(variation.default_value)
                     .clamp(variation.min_value, variation.max_value);
-                if value != variation.default_value {
+                // Without an explicit `opsz`, Core Text can substitute the point size
+                // even when CSS requests the font's default optical size.
+                let is_optical_size = variation.tag == i64::from(u32::from_be_bytes(*b"opsz"));
+                if is_optical_size || value != variation.default_value {
                     modified_variations = true;
                 }
                 FontVariation {

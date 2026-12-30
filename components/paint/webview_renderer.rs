@@ -75,6 +75,12 @@ pub(crate) enum PinchZoomResult {
     DidNotPinchZoom,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ResizeFrame {
+    AwaitingLayout(ViewportDetails),
+    AwaitingPaint(webrender_api::Epoch),
+}
+
 /// A renderer for a libservo `WebView`. This is essentially the [`ServoRenderer`]'s interface to a
 /// libservo `WebView`, but the code here cannot depend on libservo in order to prevent circular
 /// dependencies, which is why we store a `dyn WebViewTrait` here instead of the `WebView` itself.
@@ -87,6 +93,8 @@ pub(crate) struct WebViewRenderer {
     pub webview: Box<dyn WebViewTrait>,
     /// The root [`PipelineId`] of the currently displayed page in this WebView.
     pub root_pipeline_id: Option<PipelineId>,
+    /// Minimum root display list required after changing the viewport.
+    pub resize_frame: Option<ResizeFrame>,
     /// The rectangle of the [`WebView`] in device pixels, which is the viewport.
     pub rect: DeviceRect,
     /// Tracks details about each active pipeline that `Paint` knows about.
@@ -146,6 +154,7 @@ impl WebViewRenderer {
             id: webview_id,
             webview: renderer_webview,
             root_pipeline_id: None,
+            resize_frame: None,
             rect,
             pipelines: Default::default(),
             touch_handler: TouchHandler::new(webview_id),
@@ -173,13 +182,11 @@ impl WebViewRenderer {
     }
 
     pub(crate) fn animation_callbacks_running(&self) -> bool {
-        self.pipelines
-            .values()
-            .any(PipelineDetails::animation_callbacks_running)
+        !self.hidden() && self.pipelines.values().any(PipelineDetails::animation_callbacks_running)
     }
 
     pub(crate) fn animating(&self) -> bool {
-        self.animating
+        self.animating && !self.hidden()
     }
 
     pub(crate) fn hidden(&self) -> bool {
@@ -189,8 +196,15 @@ impl WebViewRenderer {
     /// Set whether this [`WebViewRenderer`] is in the hidden state or not. Return `true` if the
     /// value changed or `false` otherwise.
     pub(crate) fn set_hidden(&mut self, new_value: bool) -> bool {
-        let old_value = std::mem::replace(&mut self.hidden, new_value);
-        new_value != old_value
+        if self.hidden == new_value {
+            return false;
+        }
+        self.hidden = new_value;
+        let _ = self.embedder_to_constellation_sender.send(
+            EmbedderToConstellationMessage::SetWebViewHidden(self.id, new_value),
+        );
+        self.update_animation_state();
+        true
     }
 
     /// Returns the [`PipelineDetails`] for the given [`PipelineId`], creating it if needed.
@@ -226,6 +240,7 @@ impl WebViewRenderer {
         let old_pipeline_id = self.root_pipeline_id.replace(pipeline_id);
 
         if old_pipeline_id != self.root_pipeline_id {
+            self.resize_frame = None;
             debug!(
                 "Updating webview ({:?}) from pipeline {:?} to {:?}",
                 3, old_pipeline_id, self.root_pipeline_id
@@ -392,7 +407,22 @@ impl WebViewRenderer {
                     InputEvent::Touch(_) => self.touch_handler.get_hit_test_result_cache_value(),
                     _ => None,
                 }
-                .or_else(|| self.hit_test(render_api, point).into_iter().nth(0));
+                .or_else(|| {
+                    // Keep WebRender's stacking order and local coordinates, but skip the
+                    // entire subtree of an inert iframe before selecting an input pipeline.
+                    self.hit_test(render_api, point).into_iter().find(|hit| {
+                        let mut child = hit.pipeline_id;
+                        while let Some(parent) = self.pipelines.get(&child).and_then(|p| p.parent_pipeline_id) &&
+                            let Some(details) = self.pipelines.get(&parent)
+                        {
+                            if details.inert_children.contains(&child) {
+                                return false;
+                            }
+                            child = parent;
+                        }
+                        true
+                    })
+                });
                 if hit_test_result.is_none() {
                     warn!("Empty hit test result for input event, ignoring.");
                     return false;
@@ -1045,7 +1075,7 @@ impl WebViewRenderer {
             .push(ScrollZoomEvent::PinchZoom(magnification, center));
     }
 
-    fn send_window_size_message(&self) {
+    fn send_window_size_message(&mut self) -> ViewportDetails {
         // The device pixel ratio used by the style system should include the scale from page pixels
         // to device pixels, but not including any pinch zoom.
         let device_pixel_ratio = self.device_pixels_per_page_pixel_not_including_pinch_zoom();
@@ -1053,17 +1083,22 @@ impl WebViewRenderer {
         // This is the viewport you get after processing the viewport <meta> tag.
         let layout_viewport = self.rect.size().to_f32() /
             (device_pixel_ratio * Scale::new(self.viewport_description.initial_scale.get()));
+        let details = ViewportDetails {
+            hidpi_scale_factor: device_pixel_ratio,
+            size: layout_viewport,
+            device_size: self.screen_size,
+        };
+        if let Some(ResizeFrame::AwaitingLayout(target)) = &mut self.resize_frame {
+            *target = details;
+        }
         let _ = self.embedder_to_constellation_sender.send(
             EmbedderToConstellationMessage::ChangeViewportDetails(
                 self.id,
-                ViewportDetails {
-                    hidpi_scale_factor: device_pixel_ratio,
-                    size: layout_viewport,
-                    device_size: self.screen_size,
-                },
+                details,
                 WindowSizeType::Resize,
             ),
         );
+        details
     }
 
     /// Set the `hidpi_scale_factor` for this renderer, returning `true` if the value actually changed.
@@ -1095,7 +1130,8 @@ impl WebViewRenderer {
     pub(crate) fn set_rect(&mut self, new_rect: DeviceRect) -> bool {
         let old_rect = std::mem::replace(&mut self.rect, new_rect);
         if old_rect.size() != self.rect.size() {
-            self.send_window_size_message();
+            let target = self.send_window_size_message();
+            self.resize_frame = Some(ResizeFrame::AwaitingLayout(target));
             self.pinch_zoom.resize_unscaled_viewport(new_rect);
             self.send_pinch_zoom_infos_to_script();
         }

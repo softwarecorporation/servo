@@ -8,6 +8,7 @@ use servo_arc::Arc as ServoArc;
 use style::attr::AttrValue;
 use stylo_atoms::Atom;
 
+use crate::dom::attr::Attr;
 use crate::dom::bindings::codegen::UnionTypes::{TrustedHTMLOrString, TrustedScriptURLOrUSVString};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::element::attributes::storage::AttrRef;
@@ -39,6 +40,13 @@ impl Element {
         })
     }
 
+    pub(crate) fn get_float_attribute(&self, name: &LocalName) -> Option<f64> {
+        self.with_attribute(&ns!(), name, |attr| {
+            script_bindings::domstring::parse_floating_point_number(&attr.value())
+        })
+        .flatten()
+    }
+
     pub(crate) fn get_int_attribute(&self, local_name: &LocalName, default: i32) -> i32 {
         self.with_attribute(&ns!(), local_name, |attribute| {
             if let AttrValue::Int(_, value) = *attribute.value() {
@@ -56,7 +64,8 @@ impl Element {
         local_name: &LocalName,
         value: DOMString,
     ) {
-        self.set_attribute(cx, local_name, AttrValue::from_atomic(value.into()));
+        let units = Attr::unpaired_units(&value);
+        self.set_attribute_with_units(cx, local_name, AttrValue::from_atomic(value.into()), units);
     }
 
     pub(crate) fn set_bool_attribute(
@@ -76,13 +85,10 @@ impl Element {
     }
 
     pub(crate) fn get_url_attribute(&self, local_name: &LocalName) -> USVString {
-        let Some(value) = self.get_attribute_string_value(local_name) else {
-            return Default::default();
-        };
-        self.owner_document()
-            .encoding_parse_a_url(&value)
-            .map(|parsed| USVString(parsed.into_string()))
-            .unwrap_or_else(|_| USVString(value))
+        self.with_attribute(&ns!(), local_name, |attr| {
+            self.owner_document().reflect_url(&attr.value())
+        })
+        .unwrap_or_default()
     }
 
     pub(crate) fn set_url_attribute(
@@ -112,8 +118,7 @@ impl Element {
     }
 
     pub(crate) fn get_string_attribute(&self, local_name: &LocalName) -> DOMString {
-        self.get_attribute_string_value(local_name)
-            .map(|value| value.into())
+        self.with_attribute(&ns!(), local_name, |attr| attr.to_dom_string())
             .unwrap_or_default()
     }
 
@@ -123,7 +128,8 @@ impl Element {
         local_name: &LocalName,
         value: DOMString,
     ) {
-        self.set_attribute(cx, local_name, value.str().to_string().into());
+        let units = Attr::unpaired_units(&value);
+        self.set_attribute_with_units(cx, local_name, value.str().to_string().into(), units);
     }
 
     /// Used for string attribute reflections where absence of the attribute returns `null`,
@@ -157,11 +163,19 @@ impl Element {
         }
     }
 
-    pub(crate) fn get_tokenlist_attribute(&self, local_name: &LocalName) -> Vec<Atom> {
+    pub(crate) fn with_tokenlist_attribute<R: Default>(
+        &self,
+        local_name: &LocalName,
+        read: impl FnOnce(&[Atom]) -> R,
+    ) -> R {
         self.with_attribute(&ns!(), local_name, |attribute| {
-            attribute.value().as_tokens().to_vec()
+            read(attribute.value().as_tokens())
         })
         .unwrap_or_default()
+    }
+
+    pub(crate) fn get_tokenlist_attribute(&self, local_name: &LocalName) -> Vec<Atom> {
+        self.with_tokenlist_attribute(local_name, <[Atom]>::to_vec)
     }
 
     pub(crate) fn set_tokenlist_attribute(
@@ -170,10 +184,12 @@ impl Element {
         local_name: &LocalName,
         value: DOMString,
     ) {
-        self.set_attribute(
+        let units = Attr::unpaired_units(&value);
+        self.set_attribute_with_units(
             cx,
             local_name,
             AttrValue::from_serialized_tokenlist(value.into()),
+            units,
         );
     }
 
@@ -246,6 +262,7 @@ impl Element {
                 cx,
                 attr.local_name().clone(),
                 new_value,
+                attr.as_attr().and_then(|attr| attr.original_units()),
                 attr.name().clone(),
                 attr.namespace().clone(),
                 attr.prefix().cloned(),

@@ -1,0 +1,36 @@
+<!doctype html>
+<title>Reinserting a scroll container creates a new scrolling box</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-element-scrolltop">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  .box { width: 100px; height: 100px; overflow: scroll; }
+  .box div { width: 400px; height: 400px; }
+</style>
+<body>
+<script>
+for (const operation of ['insertBefore', 'remove', 'ancestor', 'moveBefore']) {
+  test(t => {
+    const host = document.body.appendChild(document.createElement('section'));
+    t.add_cleanup(() => host.remove());
+    host.innerHTML = '<div class="box"><div></div></div>'.repeat(2);
+    const first = host.firstChild, last = host.lastChild;
+    first.scrollTo(13, 43);
+    last.scrollTo(21, 39);
+    const offsets = () => [first.scrollLeft, first.scrollTop, last.scrollLeft, last.scrollTop];
+    assert_array_equals(offsets(), [13, 43, 21, 39]);
+    if (operation === 'ancestor') {
+      host.remove();
+      document.body.append(host);
+      assert_array_equals(offsets(), [0, 0, 0, 0]);
+    } else if (operation === 'moveBefore') {
+      host.moveBefore(last, first);
+      assert_array_equals(offsets(), [13, 43, 21, 39]);
+    } else {
+      if (operation === 'remove') last.remove();
+      host.insertBefore(last, first);
+      assert_array_equals(offsets(), [13, 43, 0, 0]);
+    }
+  }, `Scroll offsets after ${operation} without an intervening layout read`);
+}
+</script>

@@ -13,9 +13,9 @@ use js::glue::{
     JS_GetReservedSlot, UnwrapObjectDynamic,
 };
 use js::jsapi::{
-    Heap, IsWindowProxy, JS_DeprecatedStringHasLatin1Chars, JS_NewStringCopyN, JSContext, JSObject,
+    Heap, IsWindowProxy, JS_DeprecatedStringHasLatin1Chars, JSContext, JSObject,
 };
-use js::jsval::{ObjectValue, StringValue, UndefinedValue};
+use js::jsval::{ObjectValue, UndefinedValue};
 use js::rust::wrappers2::{
     IsArrayObject, JS_GetLatin1StringCharsAndLength, JS_GetTwoByteStringCharsAndLength,
 };
@@ -81,6 +81,9 @@ pub enum StringificationBehavior {
 // https://heycam.github.io/webidl/#es-DOMString
 impl FromJSValConvertible for DOMString {
     type Config = StringificationBehavior;
+    const FROM_SEQUENCE_STRING: Option<fn(js::v8_glue::CallbackString) -> Self> =
+        Some(Self::from_callback_string);
+
     unsafe fn from_jsval(
         _cx: *mut JSContext,
         value: HandleValue,
@@ -107,9 +110,21 @@ impl FromJSValConvertible for DOMString {
     }
 }
 
-// http://heycam.github.io/webidl/#es-USVString
+impl USVString {
+    fn from_callback_string(string: js::v8_glue::CallbackString) -> Self {
+        match string {
+            js::v8_glue::CallbackString::Utf8(text) => Self(text),
+            js::v8_glue::CallbackString::Utf16(units) => Self(String::from_utf16_lossy(&units)),
+        }
+    }
+}
+
+// https://webidl.spec.whatwg.org/#es-USVString
 impl FromJSValConvertible for USVString {
     type Config = ();
+    const FROM_SEQUENCE_STRING: Option<fn(js::v8_glue::CallbackString) -> Self> =
+        Some(Self::from_callback_string);
+
     unsafe fn from_jsval(
         _cx: *mut JSContext,
         value: HandleValue,
@@ -125,36 +140,35 @@ impl FromJSValConvertible for USVString {
         value: HandleValue,
         _: (),
     ) -> Result<ConversionResult<USVString>, ()> {
+        if let Some(string) = js::v8_glue::take_setter_string(value)? {
+            return Ok(ConversionResult::Success(Self::from_callback_string(string)));
+        }
         let Some(jsstr) = ptr::NonNull::new(unsafe { ToString(cx, value) }) else {
             debug!("ToString failed");
             return Err(());
         };
 
         // FIXME(ajeffrey): Convert directly from DOMString to USVString
-        Ok(ConversionResult::Success(USVString(unsafe {
-            jsstr_to_string(cx, jsstr)
-        })))
+        Ok(ConversionResult::Success(USVString(jsstr_to_string(cx, jsstr))))
     }
 }
 
 // http://heycam.github.io/webidl/#es-ByteString
 impl ToJSValConvertible for ByteString {
-    unsafe fn to_jsval(&self, cx: *mut JSContext, mut rval: MutableHandleValue) {
-        let jsstr = JS_NewStringCopyN(
-            cx,
-            self.as_ptr() as *const libc::c_char,
-            self.len() as libc::size_t,
-        );
-        if jsstr.is_null() {
-            panic!("JS_NewStringCopyN failed");
+    unsafe fn to_jsval(&self, _cx: *mut JSContext, mut rval: MutableHandleValue) {
+        if js::v8_glue::is_return_slot(rval) {
+            js::v8_glue::set_string(rval, encoding_rs::mem::decode_latin1(self));
+        } else {
+            rval.set(js::v8_glue::byte_string(self));
         }
-        rval.set(StringValue(&*jsstr));
     }
 }
 
 // http://heycam.github.io/webidl/#es-ByteString
 impl FromJSValConvertible for ByteString {
     type Config = ();
+    const FROM_SEQUENCE_BYTES: Option<fn(Vec<u8>) -> Self> = Some(Self::new);
+
     unsafe fn from_jsval(
         _cx: *mut JSContext,
         value: HandleValue,
@@ -171,6 +185,13 @@ impl FromJSValConvertible for ByteString {
         _option: (),
     ) -> Result<ConversionResult<ByteString>, ()> {
         unsafe {
+            if let Some(bytes) = js::v8_glue::take_byte_string(value) {
+                let Some(bytes) = bytes else {
+                    throw_type_error(cx.raw_cx(), c"Invalid ByteString");
+                    return Err(());
+                };
+                return Ok(ConversionResult::Success(ByteString::new(bytes)));
+            }
             let string = ToString(cx, value);
             if string.is_null() {
                 debug!("ToString failed");
@@ -210,7 +231,7 @@ impl<T> ToJSValConvertible for Reflector<T> {
         let obj = self.get_jsobject().get();
         assert!(!obj.is_null());
         rval.set(ObjectValue(obj));
-        maybe_wrap_value(&*cx, rval);
+        maybe_wrap_value(&cx, rval);
     }
 }
 
@@ -422,7 +443,7 @@ pub fn jsid_to_string(cx: &js::context::JSContext, id: HandleId) -> Option<DOMSt
     let id_raw = *id;
     if id_raw.is_string() {
         let jsstr = ptr::NonNull::new(id_raw.to_string()).unwrap();
-        return Some(unsafe { jsstr_to_string(cx, jsstr) }.into());
+        return Some(jsstr_to_string(cx, jsstr).into());
     }
 
     if id_raw.is_int() {
@@ -435,7 +456,7 @@ pub fn jsid_to_string(cx: &js::context::JSContext, id: HandleId) -> Option<DOMSt
 impl<T: Float + crate::JSTraceable + ToJSValConvertible + 'static> ToJSValConvertible for Finite<T> {
     #[inline]
     unsafe fn to_jsval(&self, cx: *mut JSContext, rval: MutableHandleValue) {
-        (*self).to_jsval(cx, rval);
+        (**self).to_jsval(cx, rval);
     }
 }
 
@@ -652,34 +673,34 @@ impl<D: crate::DomTypes> EventModifierInit<D> {
         if self.metaKey {
             modifiers.insert(Modifiers::META);
         }
-        if self.keyModifierStateAltGraph {
+        if self.modifierAltGraph {
             modifiers.insert(Modifiers::ALT_GRAPH);
         }
-        if self.keyModifierStateCapsLock {
+        if self.modifierCapsLock {
             modifiers.insert(Modifiers::CAPS_LOCK);
         }
-        if self.keyModifierStateFn {
+        if self.modifierFn {
             modifiers.insert(Modifiers::FN);
         }
-        if self.keyModifierStateFnLock {
+        if self.modifierFnLock {
             modifiers.insert(Modifiers::FN_LOCK);
         }
-        if self.keyModifierStateHyper {
+        if self.modifierHyper {
             modifiers.insert(Modifiers::HYPER);
         }
-        if self.keyModifierStateNumLock {
+        if self.modifierNumLock {
             modifiers.insert(Modifiers::NUM_LOCK);
         }
-        if self.keyModifierStateScrollLock {
+        if self.modifierScrollLock {
             modifiers.insert(Modifiers::SCROLL_LOCK);
         }
-        if self.keyModifierStateSuper {
+        if self.modifierSuper {
             modifiers.insert(Modifiers::SUPER);
         }
-        if self.keyModifierStateSymbol {
+        if self.modifierSymbol {
             modifiers.insert(Modifiers::SYMBOL);
         }
-        if self.keyModifierStateSymbolLock {
+        if self.modifierSymbolLock {
             modifiers.insert(Modifiers::SYMBOL_LOCK);
         }
         modifiers

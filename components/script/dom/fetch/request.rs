@@ -12,6 +12,7 @@ use http::header::{HeaderName, HeaderValue};
 use http::method::InvalidMethod;
 use js::rust::HandleObject;
 use net_traits::ReferrerPolicy as MsgReferrerPolicy;
+use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::headers::is_forbidden_method;
 use net_traits::request::{
     CacheMode, CredentialsMode, Destination, Origin, RedirectMode, Referrer,
@@ -31,8 +32,8 @@ use crate::conversions::Convert;
 use crate::dom::abortsignal::AbortSignal;
 use crate::dom::bindings::codegen::Bindings::HeadersBinding::{HeadersInit, HeadersMethods};
 use crate::dom::bindings::codegen::Bindings::RequestBinding::{
-    ReferrerPolicy, RequestCache, RequestCredentials, RequestDestination, RequestInfo, RequestInit,
-    RequestMethods, RequestMode, RequestRedirect,
+    ReferrerPolicy, RequestCache, RequestCredentials, RequestDestination, RequestDuplex,
+    RequestInfo, RequestInit, RequestMethods, RequestMode, RequestRedirect,
 };
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::reflector::DomGlobal;
@@ -62,39 +63,28 @@ pub(crate) struct Request {
 }
 
 impl Request {
-    fn new_inherited(global: &GlobalScope, url: ServoUrl) -> Request {
+    fn new_inherited(request: NetTraitsRequest) -> Request {
         Request {
             reflector_: Reflector::new(),
-            request: DomRefCell::new(net_request_from_global(global, url)),
+            request: DomRefCell::new(request),
             body_stream: MutNullableDom::new(None),
             headers: Default::default(),
             signal: MutNullableDom::new(None),
         }
     }
 
-    fn new(
+    fn from_net_request(
         global: &GlobalScope,
         proto: Option<HandleObject>,
-        url: ServoUrl,
+        request: NetTraitsRequest,
         can_gc: CanGc,
     ) -> DomRoot<Request> {
         reflect_dom_object_with_proto(
-            Box::new(Request::new_inherited(global, url)),
+            Box::new(Request::new_inherited(request)),
             global,
             proto,
             can_gc,
         )
-    }
-
-    fn from_net_request(
-        global: &GlobalScope,
-        proto: Option<HandleObject>,
-        net_request: NetTraitsRequest,
-        can_gc: CanGc,
-    ) -> DomRoot<Request> {
-        let r = Request::new(global, proto, net_request.current_url(), can_gc);
-        *r.request.borrow_mut() = net_request;
-        r
     }
 
     // https://fetch.spec.whatwg.org/#dom-request
@@ -102,7 +92,7 @@ impl Request {
         cx: &mut js::context::JSContext,
         global: &GlobalScope,
         proto: Option<HandleObject>,
-        mut input: RequestInfo,
+        input: RequestInfo,
         init: &RequestInit,
     ) -> Fallible<DomRoot<Request>> {
         // Step 1. Let request be null.
@@ -135,6 +125,7 @@ impl Request {
                     return Err(Error::Type(c"Url includes credentials".to_owned()));
                 }
                 // Step 5.4. Set request to a new request whose URL is parsedURL.
+                let url = ensure_blob_referenced_by_url_is_kept_alive(global, url);
                 temporary_request = net_request_from_global(global, url);
                 // Step 5.5. Set fallbackMode to "cors".
                 fallback_mode = Some(NetTraitsRequestMode::CorsMode);
@@ -174,8 +165,8 @@ impl Request {
         }
 
         // Step 12. Set request to a new request with the following properties:
-        let mut request: NetTraitsRequest;
-        request = net_request_from_global(global, temporary_request.current_url());
+        let mut request =
+            net_request_from_global(global, temporary_request.current_url_with_blob_claim());
         request.method = temporary_request.method;
         request.headers = temporary_request.headers.clone();
         request.unsafe_request = true;
@@ -194,6 +185,7 @@ impl Request {
         if init.body.is_some() ||
             init.cache.is_some() ||
             init.credentials.is_some() ||
+            init.duplex.is_some() ||
             init.integrity.is_some() ||
             init.headers.is_some() ||
             init.keepalive.is_some() ||
@@ -427,13 +419,8 @@ impl Request {
         r.request.borrow_mut().headers = r.Headers(cx).get_headers_list();
 
         // Step 34. Let inputBody be input’s request’s body if input is a Request object; otherwise null.
-        let input_body = if let RequestInfo::Request(ref mut input_request) = input {
-            let mut input_request_request = input_request.request.borrow_mut();
-            r.body_stream.set(input_request.body().as_deref());
-            input_request_request.body.take()
-        } else {
-            None
-        };
+        // Validate against the step 6 snapshot without taking the input's upload channel.
+        let input_body = temporary_request.body.as_ref();
 
         // Step 35. If either init["body"] exists and is non-null or inputBody is non-null,
         // and request’s method is `GET` or `HEAD`, then throw a TypeError.
@@ -498,20 +485,16 @@ impl Request {
         }
 
         // Step 38. Let inputOrInitBody be initBody if it is non-null; otherwise inputBody.
-        // Step 40. Let finalBody be inputOrInitBody.
-        // Step 41.2. Set finalBody to the result of creating a proxy for inputBody.
-        //
-        // There are multiple reassignments to similar values. In the end, all end up as
-        // final_body. Therefore, final_body is equivalent to inputOrInitBody
-        let final_body = init_body.or(input_body);
+        let input_or_init_body = init_body.as_ref().or(input_body);
 
         // Step 39. If inputOrInitBody is non-null and inputOrInitBody’s source is null, then:
-        if final_body
-            .as_ref()
-            .is_some_and(|body| body.source_is_null())
-        {
+        if input_or_init_body.is_some_and(|body| body.source_is_null()) {
             // Step 39.1. If initBody is non-null and init["duplex"] does not exist, then throw a TypeError.
-            // TODO
+            if init_body.is_some() && init.duplex.is_none() {
+                return Err(Error::Type(
+                    c"Request with a ReadableStream body must specify duplex".to_owned(),
+                ));
+            }
             // Step 39.2. If this’s request’s mode is neither "same-origin" nor "cors", then throw a TypeError.
             let request_mode = &r.request.borrow().mode;
             if *request_mode != NetTraitsRequestMode::CorsMode &&
@@ -527,42 +510,34 @@ impl Request {
 
         // Step 41. If initBody is null and inputBody is non-null, then:
         // Step 41.1. If inputBody is unusable, then throw a TypeError.
-        //
-        // We only perform this check on input_body. However, we already
-        // processed the input body. Therefore, we check it all the way
-        // above and throw the error at the last possible moment
-        if input_body_is_unusable {
+        if init_body.is_none() && input_body_is_unusable {
             return Err(Error::Type(c"Input body is unusable".to_owned()));
         }
 
-        // Step 42. Set this’s request’s body to finalBody.
-        r.request.borrow_mut().body = final_body;
+        // Steps 41.2 and 42. Transfer only an inherited body, after validation succeeds.
+        r.request.borrow_mut().body = init_body.or_else(|| {
+            let RequestInfo::Request(input_request) = &input else {
+                return None;
+            };
+            r.body_stream.set(input_request.body().as_deref());
+            input_request.request.borrow_mut().body.take()
+        });
 
         Ok(r)
     }
 
     /// <https://fetch.spec.whatwg.org/#concept-request-clone>
     fn clone_from(cx: &mut js::context::JSContext, r: &Request) -> Fallible<DomRoot<Request>> {
-        let req = r.request.borrow();
-        let url = req.url();
         let headers_guard = r.Headers(cx).get_guard();
 
         // Step 1. Let newRequest be a copy of request, except for its body.
-        let mut new_req_inner = req.clone();
-        let body = new_req_inner.body.take();
-
-        let r_clone = Request::new(&r.global(), None, url, CanGc::from_cx(cx));
-        *r_clone.request.borrow_mut() = new_req_inner;
-
-        // Step 2. If request’s body is non-null, set newRequest’s body
-        // to the result of cloning request’s body.
-        if let Some(body) = body {
-            r_clone.request.borrow_mut().body = Some(body);
-        }
+        let r_clone =
+            Request::from_net_request(&r.global(), None, r.get_request(), CanGc::from_cx(cx));
 
         r_clone.Headers(cx).copy_from_headers(r.Headers(cx))?;
         r_clone.Headers(cx).set_guard(headers_guard);
 
+        // Step 2. Clone the body stream if present.
         clone_body_stream_for_dom_body(cx, &r.body_stream, &r_clone.body_stream)?;
 
         // Step 3. Return newRequest.
@@ -574,8 +549,7 @@ impl Request {
     }
 }
 
-fn net_request_from_global(global: &GlobalScope, url: ServoUrl) -> NetTraitsRequest {
-    let url = ensure_blob_referenced_by_url_is_kept_alive(global, url);
+fn net_request_from_global(global: &GlobalScope, url: UrlWithBlobClaim) -> NetTraitsRequest {
     RequestBuilder::new(global.webview_id(), url, global.get_referrer())
         .with_global_scope(global)
         .build()
@@ -690,6 +664,11 @@ impl RequestMethods<crate::DomTypeHolder> for Request {
     /// <https://fetch.spec.whatwg.org/#dom-request-integrity>
     fn Integrity(&self) -> DOMString {
         self.request.borrow().integrity_metadata.clone().into()
+    }
+
+    /// <https://fetch.spec.whatwg.org/#dom-request-duplex>
+    fn Duplex(&self) -> RequestDuplex {
+        RequestDuplex::Half
     }
 
     /// <https://fetch.spec.whatwg.org/#dom-request-keepalive>

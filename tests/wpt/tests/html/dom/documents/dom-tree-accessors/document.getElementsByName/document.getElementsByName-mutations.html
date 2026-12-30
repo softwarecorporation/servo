@@ -1,0 +1,68 @@
+<!doctype html>
+<title>Retained getElementsByName lists follow scope, order and attribute changes</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(() => {
+  const doc = document.implementation.createHTMLDocument();
+  const root = doc.body;
+  root.innerHTML = '<input name="n"><svg name="n"></svg><div name="n"></div>';
+  const [a, foreign, b] = root.children;
+  const list = doc.getElementsByName('n');
+  assert_array_equals(Array.from(list), [a, b]);
+  root.moveBefore(b, a);
+  assert_equals(list.item(0), b);
+  b.removeAttribute('name');
+  assert_equals(list[0], a);
+  assert_equals(list.item(1), null);
+  foreign.removeAttribute('name');
+  foreign.setAttribute('name', 'n');
+  b.setAttribute('name', 'n');
+  assert_array_equals(Array.from(list), [b, a]);
+  b.attachShadow({mode: 'open'}).append(a);
+  assert_array_equals(Array.from(list), [b]);
+  const other = document.implementation.createHTMLDocument();
+  other.body.append(b);
+  assert_equals(list.length, 0);
+  assert_array_equals(Array.from(other.getElementsByName('n')), [b]);
+}, 'Indexed reads reflect moves, scope changes, renaming and adoption without a length refresh');
+
+test(() => {
+  const doc = document.implementation.createHTMLDocument();
+  const list = doc.getElementsByName('');
+  const input = doc.body.appendChild(doc.createElement('input'));
+  assert_equals(list.length, 0);
+  input.name = '';
+  assert_equals(list[0], input);
+  input.removeAttribute('name');
+  assert_equals(list.item(0), null);
+}, 'An explicit empty name differs from an absent name');
+
+test(t => {
+  const list = document.getElementsByName('testName');
+  const form = document.body.appendChild(document.createElement('form'));
+  t.add_cleanup(() => form.remove());
+  form.setAttributeNS('urn:other', 'other:name', 'testName');
+  assert_equals(list.length, 0);
+  const attr = document.createAttribute('name');
+  attr.value = 'testName';
+  form.setAttributeNode(attr);
+  assert_equals(document.testName, form);
+  assert_equals(list.item(0), form);
+  attr.value = 'nextName';
+  assert_equals(document.testName, undefined);
+  assert_equals(document.nextName, form);
+  assert_equals(list.length, 0);
+  form.removeAttributeNode(attr);
+  attr.value = 'testName';
+  assert_equals(document.nextName, undefined);
+  assert_equals(list.length, 0);
+  const copy = form.cloneNode();
+  t.add_cleanup(() => copy.remove());
+  copy.setAttributeNode(attr);
+  document.body.append(copy);
+  assert_equals(list.item(0), copy);
+  assert_equals(document.testName, copy);
+}, 'Materialized name attributes follow their current owner and ignore namespaced names');
+</script>

@@ -40,6 +40,8 @@ pub(crate) enum ChildrenMutation<'a> {
     /// variants' fields are stored for at the moment, so this can just have no
     /// fields.
     ChangeText,
+    /// A data setter ran without changing any code units or range offsets.
+    UnchangedText,
 }
 
 impl<'a> ChildrenMutation<'a> {
@@ -102,7 +104,7 @@ impl<'a> ChildrenMutation<'a> {
             ChildrenMutation::Prepend { next, .. } => Some(next),
             ChildrenMutation::Replace { next, .. } => next,
             ChildrenMutation::ReplaceAll { .. } => None,
-            ChildrenMutation::ChangeText => None,
+            ChildrenMutation::ChangeText | ChildrenMutation::UnchangedText => None,
         }
     }
 
@@ -168,7 +170,7 @@ impl<'a> ChildrenMutation<'a> {
                 ..
             } => unreachable!(),
             ChildrenMutation::ReplaceAll { .. } => None,
-            ChildrenMutation::ChangeText => None,
+            ChildrenMutation::ChangeText | ChildrenMutation::UnchangedText => None,
         }
     }
 }

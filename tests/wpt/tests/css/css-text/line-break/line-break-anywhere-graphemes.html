@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>line-break: anywhere preserves grapheme clusters</title>
+<link rel="help" href="https://drafts.csswg.org/css-text-3/#valdef-line-break-anywhere">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="sample" style="width:0; font:20px/32px monospace; line-break:anywhere"></div>
+<script>
+for (const cluster of ['e\u0301', '👩‍💻']) {
+  test(() => {
+    const sample = document.getElementById('sample');
+    sample.textContent = cluster.repeat(3);
+    assert_equals(sample.offsetHeight, 96, 'one cluster per line');
+    const range = document.createRange();
+    let firstTop;
+    for (let i = 0; i < 3; ++i) {
+      range.setStart(sample.firstChild, i * cluster.length);
+      range.setEnd(sample.firstChild, (i + 1) * cluster.length);
+      const rect = range.getBoundingClientRect();
+      assert_greater_than(rect.width, 0, 'cluster remains visible');
+      if (i === 0) firstTop = rect.top;
+      assert_equals(rect.top, firstTop + i * 32);
+    }
+  }, `Wrap between repeated ${cluster} clusters, never inside one`);
+}
+</script>

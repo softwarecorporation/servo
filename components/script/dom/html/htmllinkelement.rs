@@ -12,7 +12,7 @@ use html5ever::{LocalName, Prefix, local_name};
 use js::context::JSContext;
 use js::rust::HandleObject;
 use net_traits::image_cache::{
-    Image, ImageCache, ImageCacheResponseCallback, ImageCacheResult, ImageLoadListener,
+    Image, ImageCache, ImageCacheResult,
     ImageOrMetadataAvailable, ImageResponse, PendingImageId,
 };
 use net_traits::request::{Destination, Initiator, ParserMetadata, RequestBuilder, RequestId};
@@ -79,6 +79,7 @@ pub(crate) struct HTMLLinkElement {
     htmlelement: HTMLElement,
     /// The relations as specified by the "rel" attribute
     rel_list: MutNullableDom<DOMTokenList>,
+    sizes: MutNullableDom<DOMTokenList>,
 
     /// The link relations as they are used in practice.
     ///
@@ -124,6 +125,7 @@ impl HTMLLinkElement {
         HTMLLinkElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
             rel_list: Default::default(),
+            sizes: Default::default(),
             relations: Cell::new(LinkRelations::empty()),
             parser_inserted: Cell::new(creator.is_parser_created()),
             stylesheet: DomRefCell::new(None),
@@ -161,6 +163,13 @@ impl HTMLLinkElement {
         self.request_generation_id.get()
     }
 
+    fn advance_stylesheet_generation(&self) {
+        self.request_generation_id
+            .set(self.request_generation_id.get().increment());
+        self.pending_loads.set(0);
+        self.any_failed_load.set(false);
+    }
+
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     fn remove_stylesheet(&self) {
         if let Some(stylesheet) = self.stylesheet.borrow_mut().take() {
@@ -188,7 +197,14 @@ impl HTMLLinkElement {
                 StylesheetSource::Element(Dom::from_ref(self.upcast())),
                 &old_stylesheet,
             );
+            self.clean_stylesheet_ownership();
         }
+        let unselected = DOMStyleSheet::owner_title(self.upcast()).is_some_and(|title| {
+            let alternate = self.relations.get().contains(LinkRelations::ALTERNATE);
+            !self.owner_document().select_stylesheet_set(title, alternate)
+        });
+        new_stylesheet
+            .set_disabled(self.Disabled() || (unselected && !self.is_explicitly_enabled.get()));
         owner.add_owned_stylesheet(cx, self.upcast(), new_stylesheet);
     }
 
@@ -204,7 +220,7 @@ impl HTMLLinkElement {
                     Some(self.upcast::<Element>()),
                     "text/css".into(),
                     Some(self.Href().into()),
-                    None, // todo handle title
+                    DOMStyleSheet::owner_title(self.upcast()),
                     sheet,
                     None, // constructor_document
                     can_gc,
@@ -253,8 +269,14 @@ impl VirtualMethods for HTMLLinkElement {
         let local_name = attr.local_name();
         let is_removal = mutation.is_removal();
         match *local_name {
+            local_name!("title") => {
+                if let Some(sheet) = self.cssom_stylesheet.get() {
+                    sheet.upcast::<DOMStyleSheet>().update_title(self.upcast());
+                }
+                return;
+            },
             local_name!("disabled") => {
-                self.handle_disabled_attribute_change(is_removal);
+                self.handle_disabled_attribute_change(cx, is_removal);
                 return;
             },
             local_name!("rel") | local_name!("rev") => {
@@ -429,7 +451,9 @@ impl VirtualMethods for HTMLLinkElement {
 
     fn parse_plain_attribute(&self, name: &LocalName, value: DOMString) -> AttrValue {
         match name {
-            &local_name!("rel") => AttrValue::from_serialized_tokenlist(value.into()),
+            &local_name!("rel") | &local_name!("sizes") => {
+                AttrValue::from_serialized_tokenlist(value.into())
+            },
             _ => self
                 .super_type()
                 .unwrap()
@@ -660,7 +684,7 @@ impl HTMLLinkElement {
     /// <https://html.spec.whatwg.org/multipage/#concept-link-obtain>
     fn handle_stylesheet_url(&self, cx: &mut js::context::JSContext) {
         let document = self.owner_document();
-        if document.browsing_context().is_none() {
+        if self.Disabled() || document.browsing_context().is_none() {
             return;
         }
 
@@ -705,9 +729,7 @@ impl HTMLLinkElement {
             .get_attribute_string_value(&local_name!("integrity"))
             .unwrap_or_default();
 
-        self.request_generation_id
-            .set(self.request_generation_id.get().increment());
-        self.pending_loads.set(0);
+        self.advance_stylesheet_generation();
 
         ElementStylesheetLoader::load_with_element(
             cx,
@@ -721,15 +743,20 @@ impl HTMLLinkElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#attr-link-disabled>
-    fn handle_disabled_attribute_change(&self, is_removal: bool) {
+    fn handle_disabled_attribute_change(&self, cx: &mut JSContext, is_removal: bool) {
         // > Whenever the disabled attribute is removed, set the link element's explicitly enabled attribute to true.
         if is_removal {
             self.is_explicitly_enabled.set(true);
-        }
-        if let Some(stylesheet) = self.get_stylesheet() &&
-            stylesheet.set_disabled(!is_removal)
-        {
-            self.stylesheet_list_owner().invalidate_stylesheets();
+            if self.upcast::<Node>().is_connected() &&
+                self.relations.get().contains(LinkRelations::STYLESHEET)
+            {
+                self.handle_stylesheet_url(cx);
+            }
+        } else {
+            if self.pending_loads.get() != 0 {
+                self.advance_stylesheet_generation();
+            }
+            self.remove_stylesheet();
         }
     }
 
@@ -767,24 +794,14 @@ impl HTMLLinkElement {
             },
             ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(_, id)) |
             ImageCacheResult::Pending(id) => {
-                let sender = self.register_image_cache_callback(id);
-                window.image_cache().add_listener(ImageLoadListener::new(
-                    sender,
-                    window.pipeline_id(),
-                    id,
-                ));
+                self.listen_for_favicon(id);
             },
             ImageCacheResult::ReadyForRequest(id) => {
                 let Some(request) = self.default_fetch_and_process_the_linked_resource() else {
                     return;
                 };
 
-                let sender = self.register_image_cache_callback(id);
-                window.image_cache().add_listener(ImageLoadListener::new(
-                    sender,
-                    window.pipeline_id(),
-                    id,
-                ));
+                self.listen_for_favicon(id);
 
                 let document = self.upcast::<Node>().owner_doc();
                 let fetch_context = FaviconFetchContext {
@@ -799,7 +816,7 @@ impl HTMLLinkElement {
         };
     }
 
-    fn register_image_cache_callback(&self, id: PendingImageId) -> ImageCacheResponseCallback {
+    fn listen_for_favicon(&self, id: PendingImageId) {
         let trusted_node = Trusted::new(self);
         let window = self.owner_window();
         let request_generation_id = self.get_request_generation_id();
@@ -877,14 +894,32 @@ impl HTMLLinkElement {
                 {
                     send_rasterized_favicon_to_embedder(&raster_image);
                 } else {
-                    // The rasterization callback will end up calling "process_favicon_response" again,
-                    // but this time with a raster image.
-                    let image_cache_sender = self.register_image_cache_callback(vector_image.id);
+                    // Raster completion is separate from the already finished image load.
+                    let task_source = window
+                        .as_global_scope()
+                        .task_manager()
+                        .networking_task_source()
+                        .to_sendable();
+                    let link = Trusted::new(self);
+                    let generation = self.get_request_generation_id();
+                    let id = vector_image.id;
                     image_cache.add_rasterization_complete_listener(
                         window.pipeline_id(),
-                        vector_image.id,
+                        id,
                         size,
-                        image_cache_sender,
+                        Box::new(move |_| {
+                            let link = link.clone();
+                            task_source.queue(task!(rasterized_favicon: move || {
+                                let element = link.root();
+                                if element.get_request_generation_id() != generation {
+                                    return;
+                                }
+                                let cache = element.owner_window().image_cache();
+                                if let Some(image) = cache.rasterize_vector_image(id, size, None) {
+                                    element.process_favicon_response(Image::Raster(image));
+                                }
+                            }));
+                        }),
                     );
                 }
             },
@@ -1178,7 +1213,6 @@ impl HTMLLinkElementMethods<crate::DomTypeHolder> for HTMLLinkElement {
                     Atom::from("canonical"),
                     Atom::from("dns-prefetch"),
                     Atom::from("icon"),
-                    Atom::from("import"),
                     Atom::from("manifest"),
                     Atom::from("modulepreload"),
                     Atom::from("next"),
@@ -1210,6 +1244,12 @@ impl HTMLLinkElementMethods<crate::DomTypeHolder> for HTMLLinkElement {
     // https://html.spec.whatwg.org/multipage/#dom-link-target
     make_setter!(SetTarget, "target");
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-link-sizes>
+    fn Sizes(&self, cx: &mut js::context::JSContext) -> DomRoot<DOMTokenList> {
+        self.sizes
+            .or_init(|| DOMTokenList::new(cx, self.upcast(), &local_name!("sizes"), None))
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#attr-link-blocking>
     fn Blocking(&self, cx: &mut js::context::JSContext) -> DomRoot<DOMTokenList> {
         self.blocking.or_init(|| {
@@ -1239,6 +1279,16 @@ impl HTMLLinkElementMethods<crate::DomTypeHolder> for HTMLLinkElement {
 
     // https://html.spec.whatwg.org/multipage/#dom-link-referrerpolicy
     make_setter!(SetReferrerPolicy, "referrerpolicy");
+
+    // https://html.spec.whatwg.org/multipage/#dom-link-fetchpriority
+    make_enumerated_getter!(
+        FetchPriority,
+        "fetchpriority",
+        "high" | "low" | "auto",
+        missing => "auto",
+        invalid => "auto"
+    );
+    make_setter!(SetFetchPriority, "fetchpriority");
 
     /// <https://drafts.csswg.org/cssom/#dom-linkstyle-sheet>
     fn GetSheet(&self, cx: &mut JSContext) -> Option<DomRoot<DOMStyleSheet>> {

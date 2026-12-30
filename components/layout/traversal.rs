@@ -11,6 +11,7 @@ use script::layout_dom::ServoLayoutNode;
 use style::context::{SharedStyleContext, StyleContext};
 use style::data::ElementData;
 use style::dom::{NodeInfo, TElement, TNode};
+use style::invalidation::element::restyle_hints::RestyleHint;
 use style::selector_parser::RestyleDamage;
 use style::traversal::{DomTraversal, PerLevelTraversalData, recalc_style_at};
 
@@ -58,6 +59,13 @@ where
         let mut element_data = dangerous_style_element.mutate_data().unwrap();
         if !had_style_data {
             element_data.damage = RestyleDamage::reconstruct();
+        } else if !element_data.hint.is_empty() &&
+            !element_data.hint.contains(RestyleHint::RESTYLE_SELF) &&
+            dangerous_style_element.has_script_animation_rule()
+        {
+            // A recascade reuses the sampled declarations. Rematch this target
+            // so inherited units and variables see the new parent style.
+            element_data.hint.insert(RestyleHint::RESTYLE_SELF);
         }
 
         recalc_style_at(
@@ -68,6 +76,8 @@ where
             &mut element_data,
             note_child,
         );
+        drop(element_data);
+        dangerous_style_element.update_animated_pseudos(context.shared);
     }
 
     #[inline]
@@ -208,6 +218,16 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
 
     if is_display_none {
         node.unset_all_boxes();
+        // A boxless element cannot repaint itself. Keep incoming damage and
+        // stronger changes (including changes of display) intact. Exclude
+        // canvas background sources and non-HTML resources such as SVG.
+        if element_damage == LayoutDamage::Repaint &&
+            element.is_html_element_in_html_document() &&
+            !element.is_root() &&
+            !element.is_body_element_of_html_element_root()
+        {
+            return damage_from_parent;
+        }
         return element_damage | damage_from_parent;
     }
 
@@ -344,22 +364,19 @@ impl<'a> ElementDamageSet<'a> {
 
         let action = self.box_damage_action();
         let will_rebuild_box = action.rebuilds_box();
-        let damage_for_parent = match action {
+        let mut damage_for_parent = match action {
             BoxDamageAction::TryRebuild => {
                 discard_any_descendant_layout_roots(layout_roots);
 
-                if self
-                    .node
-                    .rebuild_box_tree_from_independent_formatting_context(layout_context)
-                {
+                let local_content_damage = self.from_parent.is_empty() &&
+                    self.on_element == LayoutDamage::DescendantHasBoxDamage &&
+                    self.from_children.is_empty();
+                if self.node.try_rebuild_box_tree(layout_context, local_content_damage) {
                     // In this case, we have rebuilt the box tree from this point and we do not
                     // have to propagate rebuild box tree damage up the tree any further.
                     LayoutDamage::Relayout | LayoutDamage::RecomputeInlineContentSizes
                 } else {
-                    // A descendant needs to be rebuilt, but couldn't be rebuilt here,
-                    // because this node was an not a rebuild-compatible independent
-                    // formatting context. In this case do the same thing as if we needed
-                    // to rebuild an ancestor.
+                    // This box cannot isolate reconstruction from its ancestors.
                     invalidate_for_rebuild()
                 }
             },
@@ -426,15 +443,15 @@ impl<'a> ElementDamageSet<'a> {
                     LayoutDamage::RecomputeInlineContentSizes
             },
             BoxDamageAction::InvalidateFragmentTreeAboveLayoutRoot => {
-                // Damage propagation works exactly the same at the point the layout root is collected
-                // and above it. Layout caches are invalidated and damage is adjusted, maybe limited
-                // inline content size recalculation.
+                // The ancestor keeps its fragments, but the replacement below can
+                // grow or shrink their scrolling area without resizing the ancestor.
                 let mut damage_for_parent = LayoutDamage::RecalculateOverflow |
                     LayoutDamage::DescendantCollectedAsLayoutRoot;
 
                 let mut inline_size_depends_on_content = false;
                 self.node.with_layout_box_base_including_pseudos(|base| {
                     inline_size_depends_on_content |= base.invalidate_caches(&self);
+                    base.clear_scrollable_overflow_all_on_fragments();
                     base.mark_fragments_as_descendants_changed();
                 });
                 self.adjust_inline_content_size_damage(
@@ -460,7 +477,8 @@ impl<'a> ElementDamageSet<'a> {
         // we run fragment tree layout, we need to update any preserved layout data
         // structures' style references.
         if !self.on_element.is_empty() && !will_rebuild_box {
-            self.node.repair_style(&layout_context.style_context);
+            self.node
+                .repair_style(&layout_context.style_context, &mut damage_for_parent);
         }
 
         damage_for_parent

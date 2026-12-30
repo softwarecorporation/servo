@@ -1,0 +1,49 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Native key edits respect changes to readOnly while focused</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/input.html#the-readonly-attribute">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/form-elements.html#attr-textarea-readonly">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/resources/testdriver.js"></script>
+<script src="/resources/testdriver-vendor.js"></script>
+<body>
+<script>
+for (const tag of ['input', 'textarea']) {
+  for (const [key, name, edited] of [
+    ['x', 'typing', 'axd'], ['\uE003', 'Backspace', 'ad'], ['\uE017', 'Delete', 'ad']
+  ]) {
+    promise_test(async t => {
+      const field = document.body.appendChild(document.createElement(tag));
+      t.add_cleanup(() => field.remove());
+      field.value = 'abcd';
+      field.readOnly = true;
+      field.focus();
+      const keys = [], edits = [];
+      field.onkeydown = event => keys.push(event.isTrusted);
+      field.oninput = event => edits.push(field.value);
+
+      field.setSelectionRange(2, 2);
+      await test_driver.send_keys(field, key);
+      assert_equals(field.value, 'abcd', 'locked caret');
+      assert_array_equals([field.selectionStart, field.selectionEnd], [2, 2]);
+      assert_array_equals(edits, []);
+
+      field.readOnly = false;
+      field.setSelectionRange(1, 3);
+      await test_driver.send_keys(field, key);
+      assert_equals(field.value, edited, 'unlocked selection');
+      assert_array_equals(edits, [edited]);
+
+      field.readOnly = true;
+      field.value = 'abcd';
+      field.setSelectionRange(1, 3);
+      await test_driver.send_keys(field, key);
+      assert_equals(field.value, 'abcd', 'relocked selection');
+      assert_array_equals([field.selectionStart, field.selectionEnd], [1, 3]);
+      assert_array_equals(edits, [edited]);
+      assert_array_equals(keys, [true, true, true], 'all three keydowns reached the field');
+    }, `${tag}: ${name} only edits the writable control`);
+  }
+}
+</script>

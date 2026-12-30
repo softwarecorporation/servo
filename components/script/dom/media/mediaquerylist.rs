@@ -23,28 +23,27 @@ use crate::dom::document::Document;
 use crate::dom::eventtarget::EventTarget;
 use crate::script_runtime::CanGc;
 
-pub(crate) enum MediaQueryListMatchState {
-    Same,
-    Changed,
-}
-
 #[dom_struct]
 pub(crate) struct MediaQueryList {
     eventtarget: EventTarget,
     document: Dom<Document>,
     #[no_trace]
     media_query_list: MediaList,
-    last_match_state: Cell<Option<bool>>,
+    matches: Cell<bool>,
+    change_pending: Cell<bool>,
 }
 
 impl MediaQueryList {
     fn new_inherited(document: &Document, media_query_list: MediaList) -> MediaQueryList {
-        MediaQueryList {
+        let list = MediaQueryList {
             eventtarget: EventTarget::new_inherited(),
             document: Dom::from_ref(document),
             media_query_list,
-            last_match_state: Cell::new(None),
-        }
+            matches: Cell::new(false),
+            change_pending: Cell::new(false),
+        };
+        list.matches.set(list.evaluate());
+        list
     }
 
     pub(crate) fn new(
@@ -61,21 +60,16 @@ impl MediaQueryList {
 }
 
 impl MediaQueryList {
-    pub(crate) fn evaluate_changes(&self) -> MediaQueryListMatchState {
+    pub(crate) fn update_matches(&self) {
         let matches = self.evaluate();
+        if self.matches.replace(matches) != matches {
+            self.change_pending.set(true);
+        }
+    }
 
-        let result = if let Some(old_matches) = self.last_match_state.get() {
-            if old_matches == matches {
-                MediaQueryListMatchState::Same
-            } else {
-                MediaQueryListMatchState::Changed
-            }
-        } else {
-            MediaQueryListMatchState::Changed
-        };
-
-        self.last_match_state.set(Some(matches));
-        result
+    pub(crate) fn take_change(&self) -> bool {
+        self.update_matches();
+        self.change_pending.take()
     }
 
     pub(crate) fn evaluate(&self) -> bool {
@@ -96,10 +90,8 @@ impl MediaQueryListMethods<crate::DomTypeHolder> for MediaQueryList {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mediaquerylist-matches>
     fn Matches(&self) -> bool {
-        match self.last_match_state.get() {
-            None => self.evaluate(),
-            Some(state) => state,
-        }
+        self.document.window().sync_iframe_viewport_for_style();
+        self.matches.get()
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mediaquerylist-addlistener>

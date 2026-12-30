@@ -27,7 +27,7 @@ use atomic_refcell::AtomicRefCell;
 use background_hang_monitor_api::BackgroundHangMonitorRegister;
 use bitflags::bitflags;
 use embedder_traits::{Cursor, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails};
-use euclid::{Point2D, Rect};
+use euclid::{Point2D, Rect, Size2D};
 use fonts::{FontContext, TextByteRange, WebFontDocumentContext};
 pub use layout_damage::LayoutDamage;
 pub use layout_dom::{
@@ -290,14 +290,12 @@ pub trait Layout {
         font_context: &WebFontDocumentContext,
     );
 
-    /// Add a stylesheet to this Layout. This will add it to the Layout's `Stylist` as well as
-    /// loading all web fonts defined in the stylesheet. The second stylesheet is the insertion
-    /// point (if it exists, the sheet needs to be inserted before it).
+    /// Add an author sheet before the insertion point, or append it. The document owns
+    /// author font registrations so CSSOM and layout share a single load per rule.
     fn add_stylesheet(
         &mut self,
         stylesheet: ServoArc<Stylesheet>,
         before_stylsheet: Option<ServoArc<Stylesheet>>,
-        font_context: &WebFontDocumentContext,
     );
 
     /// Inform the layout that its ScriptThread is about to exit.
@@ -315,6 +313,9 @@ pub trait Layout {
 
     /// Removes an image from the Layout image resolver cache.
     fn remove_cached_image(&mut self, image_url: &ServoUrl);
+
+    /// Whether the existing layout trees suffice for this goal if no restyle is pending.
+    fn layout_is_current(&self, goal: &ReflowGoal) -> bool;
 
     /// Requests a reflow.
     fn reflow(&mut self, reflow_request: ReflowRequest) -> Option<ReflowResult>;
@@ -340,6 +341,9 @@ pub trait Layout {
     /// Get the scroll offset of the given scroll node with id of [`ExternalScrollId`] or `None` if it does
     /// not exist in the tree.
     fn scroll_offset(&self, id: ExternalScrollId) -> Option<LayoutVector2D>;
+
+    /// Forget a removed box's scroll position without triggering layout.
+    fn reset_scroll_offset(&self, id: ExternalScrollId);
 
     /// Returns true if this layout needs to produce a new display list for rendering updates.
     fn needs_new_display_list(&self) -> bool;
@@ -369,10 +373,27 @@ pub trait Layout {
         exclude_transform_and_inline: bool,
     ) -> Option<Rect<Au, CSSPixel>>;
     fn query_box_areas(&self, node: TrustedNodeAddress, area: BoxAreaType) -> CSSPixelRectVec;
+    /// Viewport rectangles for a half-open range of Unicode scalar offsets in one
+    /// text node. `None` selects the whole node. Equal endpoints request a caret.
+    fn query_text_rects(
+        &self,
+        node: TrustedNodeAddress,
+        range: Option<Range<usize>>,
+    ) -> CSSPixelRectVec;
     fn query_client_rect(&self, node: TrustedNodeAddress) -> Rect<i32, CSSPixel>;
+    fn query_mouse_offset_origin(&self, node: TrustedNodeAddress) -> Option<Point2D<Au, CSSPixel>>;
     fn query_current_css_zoom(&self, node: TrustedNodeAddress) -> f32;
-    fn query_element_inner_outer_text(&self, node: TrustedNodeAddress) -> String;
+    fn query_element_inner_outer_text(
+        &self,
+        node: TrustedNodeAddress,
+        excluded: Option<&FxHashSet<OpaqueNode>>,
+    ) -> String;
     fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse;
+    fn query_offset_size(&self, node: TrustedNodeAddress) -> Size2D<Au, CSSPixel>;
+    /// Union all fragments in layout coordinates, before scrolling or transforms.
+    fn query_layout_box(&self, node: TrustedNodeAddress, area: BoxAreaType) -> Option<Rect<Au, CSSPixel>>;
+    /// Sticky constraints in the enclosing scrollport's unscrolled coordinates.
+    fn query_sticky_frame(&self, node: TrustedNodeAddress) -> Option<paint_api::display_list::StickyNodeInfo>;
     /// Query the scroll container for the given node. If node is `None`, the scroll container for
     /// the viewport is returned.
     fn query_scroll_container(
@@ -380,6 +401,21 @@ pub trait Layout {
         node: Option<TrustedNodeAddress>,
         flags: ScrollContainerQueryFlags,
     ) -> Option<ScrollContainerResponse>;
+    /// Sample an effect stack without installing it in the live cascade.
+    fn with_animation_context(
+        &self,
+        node: TrustedNodeAddress,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+        query: &mut dyn FnMut(&style::context::SharedStyleContext),
+    );
+    fn query_computed_style(
+        &self,
+        node: TrustedNodeAddress,
+        pseudo: Option<PseudoElement>,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Option<ServoArc<ComputedValues>>;
     fn query_resolved_style(
         &self,
         node: TrustedNodeAddress,
@@ -402,7 +438,17 @@ pub trait Layout {
         node: TrustedNodeAddress,
         point: Point2D<Au, CSSPixel>,
     ) -> Option<usize>;
+    fn query_element_from_point(&self, point: LayoutPoint) -> Option<OpaqueNode>;
     fn query_elements_from_point(&self, point: LayoutPoint) -> Vec<ElementsFromPointResult>;
+    fn query_caret_hit(
+        &self,
+        point: LayoutPoint,
+    ) -> Option<(ElementsFromPointResult, Option<CaretHit>)>;
+    fn query_caret_source(
+        &self,
+        node: TrustedNodeAddress,
+        hit: CaretHit,
+    ) -> Option<(OpaqueNode, u32)>;
     fn query_effective_overflow(&self, node: TrustedNodeAddress) -> Option<AxesOverflow>;
     fn stylist_mut(&mut self) -> &mut Stylist;
 
@@ -548,6 +594,7 @@ pub enum QueryMsg {
     InnerWindowDimensionsQuery,
     NodesFromPointQuery,
     OffsetParentQuery,
+    OffsetSizeQuery,
     ScrollParentQuery,
     ResolvedFontStyleQuery,
     /// A style query, with an optional [`PropertyId`], used to limit the phases
@@ -602,6 +649,8 @@ bitflags! {
         const ThemeChanged = 1 << 4;
         const ViewportChanged = 1 << 5;
         const PaintWorkletLoaded = 1 << 6;
+        /// The previous traversal updated styles but left box damage pending.
+        const LayoutPending = 1 << 7;
     }
 }
 
@@ -640,6 +689,8 @@ bitflags! {
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct ReflowPhasesRun: u8 {
         const RanLayout = 1 << 0;
+        /// Style is current, but the next rendering or geometry request must consume damage.
+        const DeferredLayout = 1 << 1;
         const BuiltStackingContextTree = 1 << 2;
         const BuiltDisplayList = 1 << 3;
         const UpdatedScrollNodeOffset = 1 << 4;
@@ -674,6 +725,8 @@ pub struct ReflowStatistics {
 /// and reconstruction of box and fragment trees.
 #[derive(Debug)]
 pub struct ReflowRequestRestyle {
+    /// Script preserved the dirty paths needed to postpone box construction.
+    pub may_defer_layout: bool,
     /// Whether or not (and for what reasons) restyle needs to happen.
     pub reason: RestyleReason,
     /// The dirty root from which to restyle.
@@ -894,6 +947,13 @@ impl ImageAnimationState {
     }
 }
 
+/// Adjacent nodes can share a caret boundary. The character under the point
+/// distinguishes which node owns the hit even when shaping merged both nodes.
+pub struct CaretHit {
+    pub character: usize,
+    pub boundary: usize,
+}
+
 /// Describe an item that matched a hit-test query.
 #[derive(Debug)]
 pub struct ElementsFromPointResult {
@@ -1015,6 +1075,7 @@ mod test {
             format: PixelFormat::BGRA8,
             id: None,
             bytes: Arc::new(vec![1]),
+            animation: None,
             frames: image_frames,
             cors_status: CorsStatus::Unsafe,
             loop_count: Some(Repeat::Infinite),
@@ -1056,6 +1117,7 @@ mod test {
             format: PixelFormat::BGRA8,
             id: None,
             bytes: Arc::new(vec![1]),
+            animation: None,
             frames: image_frames,
             cors_status: CorsStatus::Unsafe,
             loop_count: Some(Repeat::Finite(NonZeroU32::new(1).unwrap())),

@@ -1,0 +1,66 @@
+<!doctype html>
+<title>Live selectedOptions and XPath iterators</title>
+<link rel=help href="https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-selectedoptions">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function makeSelect(t) {
+  const form = document.body.appendChild(document.createElement('form'));
+  t.add_cleanup(() => form.remove());
+  form.innerHTML = `<select multiple><optgroup><option id=a>A</option></optgroup>
+                    <option id=b selected>B</option></select>`;
+  return form.firstChild;
+}
+
+test(t => {
+  const select = makeSelect(t);
+  const [a, b] = select.options;
+  const selected = select.selectedOptions;
+  function check(...expected) {
+    assert_array_equals(selected, expected);
+    for (const option of [a, b]) {
+      assert_equals(selected.namedItem(option.id), expected.includes(option) ? option : null);
+    }
+  }
+  check(b);
+  a.selected = true;
+  check(a, b);
+  b.selected = false;
+  check(a);
+  select.selectedIndex = 1;
+  check(b);
+  select.value = 'A';
+  check(a);
+  select.form.reset();
+  check(b);
+}, 'Retained selectedOptions updates indexed and named entries even when length stays the same');
+
+test(t => {
+  const select = makeSelect(t);
+  const [a, b] = select.options;
+  const all = select.getElementsByTagName('option');
+  const selected = select.selectedOptions;
+  assert_equals(all.namedItem('a'), a);
+  assert_equals(all.namedItem('b'), b);
+  assert_equals(all.item(1), b);
+  const it = document.evaluate('.//option', select, null, XPathResult.ORDERED_NODE_ITERATOR_TYPE, null);
+  assert_equals(it.iterateNext(), a);
+  b.selected = true;
+  assert_false(it.invalidIteratorState, 'same value');
+  b.selected = false;
+  assert_false(it.invalidIteratorState, 'deselection');
+  select.form.reset();
+  assert_equals(it.iterateNext(), b);
+  assert_equals(selected.item(0), b);
+  assert_equals(selected.namedItem('b'), b);
+  b.remove();
+  assert_true(it.invalidIteratorState);
+  assert_throws_dom('InvalidStateError', () => it.iterateNext());
+  for (const list of [all, selected]) {
+    assert_equals(list.namedItem('b'), null);
+    assert_equals(list.item(1), null);
+  }
+  assert_equals(selected.item(0), null);
+}, 'Selection and reset preserve XPath iteration, but removing an option invalidates it and both lists');
+</script>

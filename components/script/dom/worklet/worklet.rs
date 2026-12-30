@@ -21,9 +21,9 @@ use std::thread;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::jsapi::{GCReason, JSGCParamKey, JSTracer};
+use js::jsapi::JSTracer;
 use js::realm::CurrentRealm;
-use js::rust::wrappers2::{JS_GC, JS_GetGCParameter};
+use js::v8_glue::{collect_garbage, used_heap_size};
 use malloc_size_of::malloc_size_of_is_0;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::policy_container::PolicyContainer;
@@ -47,7 +47,7 @@ use crate::dom::bindings::refcounted::TrustedPromise;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::USVString;
-use crate::dom::bindings::trace::{CustomTraceable, JSTraceable, RootedTraceableBox};
+use crate::dom::bindings::trace::{JSTraceable, RootedTraceableBox};
 use crate::dom::csp::Violation;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
@@ -66,7 +66,7 @@ use crate::task_source::TaskSourceName;
 
 // Magic numbers
 const WORKLET_THREAD_POOL_SIZE: u32 = 3;
-const MIN_GC_THRESHOLD: u32 = 1_000_000;
+const MIN_GC_THRESHOLD: usize = 1_000_000;
 
 #[derive(JSTraceable, MallocSizeOf)]
 struct DroppableField {
@@ -478,10 +478,10 @@ struct WorkletThread {
     /// A one-place buffer for control messages
     control_buffer: Option<WorkletControl>,
 
-    /// The JS runtime
-    runtime: Runtime,
+    /// Keep the runtime alive for the lifetime of the worklet globals.
+    _runtime: Runtime,
     should_gc: bool,
-    gc_threshold: u32,
+    gc_threshold: usize,
 }
 
 #[expect(unsafe_code)]
@@ -520,7 +520,7 @@ impl WorkletThread {
                     global_init: init.global_init,
                     global_scopes: FxHashMap::default(),
                     control_buffer: None,
-                    runtime,
+                    _runtime: runtime,
                     should_gc: false,
                     gc_threshold: MIN_GC_THRESHOLD,
                 });
@@ -580,7 +580,6 @@ impl WorkletThread {
                 while let Ok(control) = self.control_receiver.try_recv() {
                     self.process_control(control, cx);
                 }
-                self.gc(cx);
             } else if self.control_buffer.is_none() &&
                 let Ok(control) = self.control_receiver.try_recv()
             {
@@ -588,42 +587,33 @@ impl WorkletThread {
                 let msg = WorkletData::StartSwapRoles(self.role.sender.clone());
                 let _ = self.cold_backup_sender.send(msg);
             }
-            // If we are tight on memory, and we're a backup then perform a gc.
-            // If we are tight on memory, and we're the primary then try to become the hot backup.
-            // Hopefully this happens soon!
-            if self.current_memory_usage() > self.gc_threshold {
-                if self.role.is_hot_backup || self.role.is_cold_backup {
-                    self.should_gc = false;
-                    self.gc(cx);
-                } else if !self.should_gc {
-                    self.should_gc = true;
-                    let msg = WorkletData::StartSwapRoles(self.role.sender.clone());
-                    let _ = self.hot_backup_sender.send(msg);
+            // V8 may have collected on its own while the primary waited for a swap.
+            let usage = used_heap_size();
+            if self.role.is_hot_backup || self.role.is_cold_backup {
+                self.should_gc = false;
+                if usage > self.gc_threshold {
+                    self.gc(usage);
                 }
+            } else if usage > self.gc_threshold && !self.should_gc {
+                self.should_gc = true;
+                let msg = WorkletData::StartSwapRoles(self.role.sender.clone());
+                let _ = self.hot_backup_sender.send(msg);
             }
         }
     }
 
-    /// The current memory usage of the thread
-    #[expect(unsafe_code)]
-    fn current_memory_usage(&self) -> u32 {
-        unsafe { JS_GetGCParameter(&self.runtime.cx_no_gc(), JSGCParamKey::JSGC_BYTES) }
-    }
-
     /// Perform a GC.
-    #[expect(unsafe_code)]
-    fn gc(&mut self, cx: &mut JSContext) {
+    fn gc(&mut self, usage: usize) {
         debug!(
             "BEGIN GC (usage = {}, threshold = {}).",
-            self.current_memory_usage(),
-            self.gc_threshold
+            usage, self.gc_threshold
         );
-        unsafe { JS_GC(cx, GCReason::API) };
-        self.gc_threshold = max(MIN_GC_THRESHOLD, self.current_memory_usage() * 2);
+        collect_garbage();
+        let usage = used_heap_size();
+        self.gc_threshold = max(MIN_GC_THRESHOLD, usage.saturating_mul(2));
         debug!(
             "END GC (usage = {}, threshold = {}).",
-            self.current_memory_usage(),
-            self.gc_threshold
+            usage, self.gc_threshold
         );
     }
 

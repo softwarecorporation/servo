@@ -29,6 +29,7 @@ use crate::dom::bindings::codegen::Bindings::CSSGroupingRuleBinding::CSSGrouping
 use crate::dom::bindings::codegen::Bindings::CSSLayerBlockRuleBinding::CSSLayerBlockRuleMethods;
 use crate::dom::bindings::codegen::Bindings::CSSRuleListBinding::CSSRuleListMethods;
 use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
+use crate::dom::bindings::codegen::Bindings::CSSStylePropertiesBinding::CSSStylePropertiesMethods;
 use crate::dom::bindings::codegen::Bindings::CSSStyleRuleBinding::CSSStyleRuleMethods;
 use crate::dom::bindings::codegen::Bindings::CSSStyleSheetBinding::CSSStyleSheetMethods;
 use crate::dom::bindings::codegen::Bindings::DOMRectBinding::DOMRectMethods;
@@ -41,7 +42,7 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::NoTrace;
-use crate::dom::css::cssstyledeclaration::ENABLED_LONGHAND_PROPERTIES;
+use crate::dom::css::cssstyledeclaration::{CSSStyleDeclaration, ENABLED_LONGHAND_PROPERTIES};
 use crate::dom::css::cssstylerule::CSSStyleRule;
 use crate::dom::document::AnimationFrameCallback;
 use crate::dom::element::Element;
@@ -366,7 +367,7 @@ pub(crate) fn handle_get_attribute_style(
         reply.send(None).unwrap();
         return;
     };
-    let style = elem.Style(cx);
+    let style = DomRoot::upcast::<CSSStyleDeclaration>(elem.Style(cx));
 
     let msg = (0..style.Length())
         .map(|i| {
@@ -528,7 +529,7 @@ pub(crate) fn handle_get_stylesheet_style(
         let list = stylesheet.GetCssRules(cx).ok()?;
 
         let style_rule = find_rule_by_block_id(cx, &list, matched_rule.block_id)?;
-        let declaration = style_rule.Style(cx);
+        let declaration = DomRoot::upcast::<CSSStyleDeclaration>(style_rule.Style(cx));
 
         Some(
             (0..declaration.Length())
@@ -563,7 +564,8 @@ pub(crate) fn handle_get_computed_style(
     let elem = node
         .downcast::<Element>()
         .expect("This should be an element");
-    let computed_style = window.GetComputedStyle(cx, elem, None);
+    let computed_style =
+        DomRoot::upcast::<CSSStyleDeclaration>(window.GetComputedStyle(cx, elem, None));
 
     let msg = (0..computed_style.Length())
         .map(|i| {
@@ -791,7 +793,7 @@ pub(crate) fn handle_modify_rule(
     let elem = node
         .downcast::<HTMLElement>()
         .expect("This should be an HTMLElement");
-    let style = elem.Style(cx);
+    let style = DomRoot::upcast::<CSSStyleDeclaration>(elem.Style(cx));
 
     for modification in modifications {
         let _ = style.SetProperty(

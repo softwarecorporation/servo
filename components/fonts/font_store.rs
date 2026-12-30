@@ -13,7 +13,6 @@ use fonts_traits::{
 use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::RwLock;
-use style::properties::generated::font_face::Descriptors as FontFaceRuleDescriptors;
 use style::values::computed::{FontStyle, FontWeight};
 
 #[derive(Default, MallocSizeOf)]
@@ -80,13 +79,12 @@ impl SimpleFamily {
         preference.iter().find_map(|template| (*template).clone())
     }
 
-    fn remove_templates_for_font_face_rule(&mut self, font_face_rule: &FontFaceRuleDescriptors) {
+    fn remove_templates(&mut self, matches: impl Fn(&FontTemplate) -> bool) {
         let remove_if_template_matches = |template: &mut Option<FontTemplateRef>| {
-            if template.as_ref().is_some_and(|template| {
-                template
-                    .borrow()
-                    .is_defined_by_font_face_rule(font_face_rule)
-            }) {
+            if template
+                .as_ref()
+                .is_some_and(|template| matches(&template.borrow()))
+            {
                 *template = None;
             }
         };
@@ -175,8 +173,14 @@ impl FontTemplates {
     pub fn add_template(&mut self, new_template: FontTemplate) {
         for existing_template in &self.templates {
             let existing_template = existing_template.borrow();
-            if *existing_template.identifier() == new_template.identifier &&
-                existing_template.descriptor == new_template.descriptor
+            if let Some(id) = new_template.script_face_id {
+                if existing_template.script_face_id == Some(id) {
+                    return;
+                }
+            } else if existing_template.script_face_id.is_none() &&
+                existing_template.identifier == new_template.identifier &&
+                existing_template.descriptor == new_template.descriptor &&
+                existing_template.font_face_rule == new_template.font_face_rule
             {
                 return;
             }
@@ -240,16 +244,13 @@ impl FontTemplates {
     }
 
     /// Returns true if any templates were removed.
-    pub(crate) fn remove_template_for_font_face_rule(
-        &mut self,
-        removed_rule: &FontFaceRuleDescriptors,
-    ) -> bool {
+    pub(crate) fn remove_templates(&mut self, matches: impl Fn(&FontTemplate) -> bool) -> bool {
         let old_length = self.templates.len();
         self.templates
-            .retain(|template| !template.borrow().is_defined_by_font_face_rule(removed_rule));
+            .retain(|template| !matches(&template.borrow()));
 
         if let Some(simple_family) = self.simple_family.as_mut() {
-            simple_family.remove_templates_for_font_face_rule(removed_rule);
+            simple_family.remove_templates(matches);
         }
 
         self.templates.len() != old_length

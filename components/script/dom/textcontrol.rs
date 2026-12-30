@@ -9,6 +9,8 @@
 
 use std::cell::Ref;
 
+use html5ever::local_name;
+use js::context::JSContext;
 use script_bindings::cell::DomRefCell;
 use servo_base::text::Utf16CodeUnitLength;
 
@@ -19,6 +21,7 @@ use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::event::{EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::html::input_element::text_input_widget::PASSWORD_REPLACEMENT_CHAR;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::types::Element;
 use crate::textinput::{SelectionDirection, SelectionState, TextInput};
@@ -52,13 +55,31 @@ impl<'a, E: TextControlElement> TextControlSelection<'a, E> {
         TextControlSelection { element, textinput }
     }
 
+    pub(crate) fn masked_selection_content(&self) -> DOMString {
+        if !self.element.has_selectable_text() {
+            return DOMString::new();
+        }
+        let input = self.textinput.borrow();
+        if self.element.is_password_field() {
+            return input
+                .sorted_selection_character_offsets_range()
+                .map(|_| PASSWORD_REPLACEMENT_CHAR)
+                .collect::<String>()
+                .into();
+        }
+        input.get_selection_text().unwrap_or_default().into()
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea/input-select>
-    pub(crate) fn dom_select(&self) {
+    pub(crate) fn dom_select(&self, cx: &mut JSContext) {
         // Step 1: If this element is an input element, and either select() does not apply
         // to this element or the corresponding control has no selectable text, return.
         if !self.element.has_selectable_text() {
             return;
         }
+
+        // Match browser focus behavior for select() only (servo/servo#47753).
+        self.element.upcast::<Node>().run_the_focusing_steps(cx, None);
 
         // Step 2 : Set the selection range with 0 and infinity.
         self.set_range(
@@ -239,6 +260,7 @@ impl<'a, E: TextControlElement> TextControlSelection<'a, E> {
         //
         // NOTE: These were assigned above.
 
+        let new_length = replacement.len_utf16();
         {
             // Step 9: If start is less than end, delete the sequence of code units within
             // the element's relevant value starting with the code unit at the startth
@@ -248,17 +270,18 @@ impl<'a, E: TextControlElement> TextControlSelection<'a, E> {
             // relevant value of the text control, immediately before the startth code
             // unit.
             let mut textinput = self.textinput.borrow_mut();
-            textinput.set_selection_range_utf16(start, end, SelectionDirection::None);
-            textinput.replace_selection(&replacement);
+            textinput.replace_dom_range(start, end, replacement);
         }
 
-        // Step 11: Let *new length* be the length of the value of the first argument.
-        //
-        // Must come before the textinput.replace_selection() call, as replacement gets moved in
-        // that call.
-        let new_length = replacement.len_utf16();
+        // All controls that support setRangeText also support placeholders.
+        let is_empty = self.textinput.borrow().is_empty();
+        if is_empty != (content_length.0 == 0) {
+            let element = self.element.upcast::<Element>();
+            let shown = is_empty && element.has_attribute(&local_name!("placeholder"));
+            element.set_placeholder_shown_state(shown);
+        }
 
-        // Step 12: Let new end be the sum of start and new length.
+        // Steps 11-12 use the original replacement length, before sanitization.
         let new_end = start + new_length;
 
         // Step 13: Run the appropriate set of substeps from the following list:
