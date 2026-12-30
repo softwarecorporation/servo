@@ -528,7 +528,8 @@ impl IndependentFormattingContext {
         );
         self.base.cache_independent_formatting_context_layout(
             containing_block_for_children,
-            resolved_block_size,
+            resolved_block_size.is_some(),
+            lazy_block_size.resolved(),
             &child_positioning_context,
             &result,
         );
