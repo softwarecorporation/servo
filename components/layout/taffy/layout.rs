@@ -4,6 +4,7 @@
 
 use app_units::Au;
 use atomic_refcell::{AtomicRef, AtomicRefCell};
+use style::computed_values::position::T as Position;
 use style::properties::ComputedValues;
 use style::values::computed::CSSPixelLength;
 use style::values::computed::length_percentage::CalcLengthPercentage;
@@ -29,7 +30,7 @@ use crate::positioned::{AbsolutelyPositionedBox, PositioningContext, Positioning
 use crate::sizing::{
     ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize, SizeConstraint,
 };
-use crate::style_ext::LayoutStyle;
+use crate::style_ext::{ComputedValuesExt, LayoutStyle};
 use crate::{ConstraintSpace, ContainingBlock, ContainingBlockSize};
 
 const DUMMY_NODE_ID: taffy::NodeId = taffy::NodeId::new(u64::MAX);
@@ -380,6 +381,7 @@ impl TaffyContainer {
         positioning_context: &mut PositioningContext,
         content_box_size_override: &ContainingBlock,
         containing_block: &ContainingBlock,
+        fragment_flags: FragmentFlags,
     ) -> IndependentFormattingContextLayoutResult {
         let mut container_ctx = TaffyContainerContext {
             layout_context,
@@ -431,6 +433,9 @@ impl TaffyContainer {
             },
             _ => panic!("Servo is only configured to use Taffy for CSS Grid layout"),
         };
+
+        let content_block_size =
+            Au::from_f32_px(output.size.height) - pbm.padding_border_sums.block;
 
         // Convert `taffy::Layout` into Servo `Fragment`s
         // with container_ctx.child_specific_layout_infos will also moved to the corresponding `Fragment`s
@@ -539,9 +544,35 @@ impl TaffyContainer {
                             }
                         }
 
+                        let abs_pos_box = abs_pos_box.clone();
+                        // If an ancestor establishes the containing block, grid placement
+                        // does not apply. The static-position rectangle is the grid's
+                        // content box, in content-relative coordinates (CSS Grid §9.2).
+                        let grid_is_containing_block = if child.style.clone_position() ==
+                            Position::Fixed
+                        {
+                            container_style
+                                .establishes_containing_block_for_all_descendants(fragment_flags)
+                        } else {
+                            container_style.establishes_containing_block_for_absolute_descendants(
+                                fragment_flags,
+                            )
+                        };
+                        let static_position_rect = if grid_is_containing_block {
+                            content_size
+                        } else {
+                            let size = LogicalVec2 {
+                                inline: content_box_size_override.size.inline,
+                                block: content_block_size,
+                            };
+                            PhysicalRect::new(
+                                PhysicalPoint::origin(),
+                                size.to_physical_size(container_style.writing_mode),
+                            )
+                        };
                         let hoisted_box = AbsolutelyPositionedBox::to_hoisted(
-                            abs_pos_box.clone(),
-                            content_size,
+                            abs_pos_box,
+                            static_position_rect,
                             LogicalVec2 {
                                 inline: resolve_alignment(
                                     child.style.clone_align_self().0,
@@ -573,7 +604,7 @@ impl TaffyContainer {
 
         IndependentFormattingContextLayoutResult {
             fragments,
-            content_block_size: Au::from_f32_px(output.size.height) - pbm.padding_border_sums.block,
+            content_block_size,
             content_inline_size_for_table: None,
             baselines: Baselines::default(),
 

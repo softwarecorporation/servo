@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Grid static position follows the containing block for absolute and fixed children</title>
+<link rel="help" href="https://drafts.csswg.org/css-grid-1/#static-position">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  #outer { transform: translateX(0); width: 400px; height: 300px; padding: 19px }
+  #grid {
+    display: grid;
+    grid-template: 40px 30px / 60px 80px;
+    width: 160.5px;
+    height: 90.5px;
+    padding: 7px 11px 17px 13px;
+  }
+  #grid > div {
+    grid-area: 2 / 2 / 3 / 3;
+    width: 20px;
+    height: 10px;
+    justify-self: end;
+    align-self: end;
+  }
+</style>
+<div id="outer">
+  <div id="grid">
+    <div style="position: absolute"></div>
+    <div style="position: fixed"></div>
+  </div>
+</div>
+<script>
+const grid = document.getElementById('grid');
+// End-align within the content box or the second cell, measured from the grid border.
+const content = [153.5, 87.5];
+const cell = [133, 67];
+for (const [style, absolute, fixed, description] of [
+  ['', content, content, 'The outer transform contains both children'],
+  ['position: relative', cell, content, 'A positioned grid contains only the absolute child'],
+  ['transform: translateX(0)', cell, cell, 'A transformed grid contains both children'],
+  ['', content, content, 'Removing the grid transform releases both children'],
+]) {
+  grid.style.cssText = style;
+  for (const [child, expected] of [[grid.firstElementChild, absolute], [grid.lastElementChild, fixed]]) {
+    test(() => {
+      const parent = grid.getBoundingClientRect();
+      const rect = child.getBoundingClientRect();
+      assert_array_equals([rect.left - parent.left, rect.top - parent.top], expected);
+    }, `${description}: ${child.style.position}`);
+  }
+}
+</script>

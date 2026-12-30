@@ -479,6 +479,7 @@ impl IndependentFormattingContext {
                 positioning_context,
                 containing_block_for_children,
                 containing_block,
+                self.base.base_fragment_info.flags,
             ),
             IndependentFormattingContextContents::Table(table) => table.layout(
                 layout_context,
