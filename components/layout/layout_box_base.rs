@@ -253,16 +253,14 @@ impl LayoutBoxBase {
         };
 
         let cache = &**cache;
-        if cache.resolved_block_size != resolved_block_size {
-            // A size that only restates the measured content height moves nothing inside,
-            // unless a positioned descendant was placed against the earlier size.
-            let content = cache.result.content_block_size;
-            let confirms = |size: Option<Au>| size.is_none_or(|size| size == content);
-            if !cache.positioning_context.is_empty()
-                || !(confirms(cache.resolved_block_size) && confirms(resolved_block_size))
-            {
+        // A definite pass can confirm the size used during measurement. The reverse
+        // is unsafe: a flex column reports its forced height as its content height.
+        if let Some(requested) = resolved_block_size {
+            if cache.used_block_size.is_some_and(|used| used != requested) {
                 return None;
             }
+        } else if cache.block_size_was_definite {
+            return None;
         }
         if cache.containing_block_for_children_size.inline !=
             containing_block_for_children.size.inline
@@ -292,7 +290,8 @@ impl LayoutBoxBase {
     pub(crate) fn cache_independent_formatting_context_layout(
         &self,
         containing_block_for_children: &ContainingBlock<'_>,
-        resolved_block_size: Option<Au>,
+        block_size_was_definite: bool,
+        used_block_size: Option<Au>,
         child_positioning_context: &PositioningContext,
         result: &IndependentFormattingContextLayoutResult,
     ) {
@@ -311,7 +310,8 @@ impl LayoutBoxBase {
                 result: result.clone(),
                 positioning_context: child_positioning_context.clone(),
                 containing_block_for_children_size: containing_block_for_children.size.clone(),
-                resolved_block_size,
+                block_size_was_definite,
+                used_block_size,
                 intrinsic_block_size,
             }),
         ));
@@ -471,7 +471,10 @@ pub(crate) struct IndependentFormattingContextLayoutResultAndInputs {
 
     /// A flex sibling can change this box's size without changing the
     /// indefinite block constraint passed on to its children.
-    resolved_block_size: Option<Au>,
+    block_size_was_definite: bool,
+
+    /// None if layout never needed to resolve the block size.
+    used_block_size: Option<Au>,
 
     /// A [`PositioningContext`] holding absolutely-positioned descendants
     /// collected during the layout of this box.
