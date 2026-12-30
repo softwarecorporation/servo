@@ -46,7 +46,7 @@ fn import_private_components(
     PrivateKey::from_components_with_wide_primes(n, e, d, primes)
 }
 
-fn import_pkcs8_private_key(key_data: &[u8]) -> rsa::pkcs8::Result<PrivateKey> {
+pub(crate) fn import_pkcs8_private_key(key_data: &[u8]) -> rsa::pkcs8::Result<PrivateKey> {
     use rsa::pkcs1;
     use rsa::pkcs8::der::asn1::{Null, ObjectIdentifier};
 
@@ -259,6 +259,8 @@ pub(crate) fn generate_key(
 /// <https://w3c.github.io/webcrypto/#rsa-oaep-operations-import-key>
 ///
 /// This implementation is based on the specification for RSA-PSS.
+/// SPKI and public JWK imports use the RSA library's 1024–8192 bit range.
+/// Restoring a serialized public key applies the same limits, including to older handles.
 /// When format is "jwk", Step 2.7 in the specification for RSASSA-PKCS1-v1_5 is skipped since it is redundent.
 /// When format is "jwk", Step 2.2 and 2.3 in the specification of RSA-OAEP are combined into a single step.
 #[allow(clippy::too_many_arguments)]

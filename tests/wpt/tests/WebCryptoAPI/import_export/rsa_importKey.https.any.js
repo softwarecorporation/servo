@@ -187,7 +187,23 @@ const unbalancedPrivateKey = {
 for (const format of ["jwk", "pkcs8"]) {
     testFormat(format, {name: "RSA-OAEP", hash: "SHA-256"},
         unbalancedPrivateKey, 2096, ["decrypt"], true);
+
+    promise_test(async () => {
+        const algorithm = {name: "RSA-OAEP", hash: "SHA-256"};
+        const key = await subtle.importKey(format, unbalancedPrivateKey[format], algorithm, true, ["decrypt"]);
+        const copy = structuredClone(key);
+        assert_goodCryptoKey(copy, algorithm, true, ["decrypt"], "private");
+        assert_true(equalBuffers(await subtle.exportKey("pkcs8", copy), unbalancedPrivateKey.pkcs8));
+    }, `structuredClone preserves the unbalanced RSA private key imported as ${format}`);
 }
+
+promise_test(async () => {
+    const algorithm = {name: "RSA-OAEP", hash: "SHA-256"};
+    const key = await subtle.importKey("spki", keyData[1024].spki, algorithm, true, ["encrypt"]);
+    const copy = structuredClone(key);
+    assert_goodCryptoKey(copy, algorithm, true, ["encrypt"], "public");
+    assert_true(equalBuffers(await subtle.exportKey("spki", copy), keyData[1024].spki));
+}, "structuredClone preserves a 1024-bit RSA public key");
 
     // Convert method parameters to a string to uniquely name each test
     function parameterString(format, data, algorithm, extractable, usages) {
