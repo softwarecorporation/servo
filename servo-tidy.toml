@@ -39,6 +39,7 @@ directories = [
     "./support/crown/tests",
     # Upstream
     "./support/android/apk",
+    "./support/dependency-backports",
     "./tests/wpt/harness",
     "./tests/wpt/tests",
     "./tests/wpt/mozilla/tests/mozilla/referrer-policy",
