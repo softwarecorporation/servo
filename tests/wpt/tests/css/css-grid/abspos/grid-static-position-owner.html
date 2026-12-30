@@ -17,8 +17,8 @@
     grid-area: 2 / 2 / 3 / 3;
     width: 20px;
     height: 10px;
-    justify-self: end;
-    align-self: end;
+    justify-self: var(--inline, end);
+    align-self: var(--block, end);
   }
 </style>
 <div id="outer">
@@ -37,6 +37,8 @@ for (const [style, absolute, fixed, description] of [
   ['position: relative', cell, content, 'A positioned grid contains only the absolute child'],
   ['transform: translateX(0)', cell, cell, 'A transformed grid contains both children'],
   ['', content, content, 'Removing the grid transform releases both children'],
+  ['--block: start', [153.5, 7], [153.5, 7], 'Inline end and block start in the grid content box'],
+  ['--inline: start', [13, 87.5], [13, 87.5], 'Inline start and block end in the grid content box'],
 ]) {
   grid.style.cssText = style;
   for (const [child, expected] of [[grid.firstElementChild, absolute], [grid.lastElementChild, fixed]]) {
