@@ -117,6 +117,7 @@ use crate::dom::range::WeakRangeVec;
 use crate::dom::raredata::NodeRareData;
 use crate::dom::servoparser::serialize_html_fragment;
 use crate::dom::shadowroot::{IsUserAgentWidget, ShadowRoot};
+use crate::dom::svg::svgsvgelement::SVGSVGElement;
 use crate::dom::text::Text;
 use crate::dom::types::{CDATASection, KeyboardEvent, ProcessingInstruction};
 use crate::dom::window::Window;
@@ -1874,8 +1875,14 @@ impl Node {
         });
         MutationObserver::queue_a_mutation_record(new_parent, MutationKind::ChildList, mutation);
 
-        // Atomic moves skip children_changed on both parents. Read the final order once
-        // even when moving a text node within a single title.
+        // Atomic moves skip children_changed on both parents. Either parent can be
+        // the SVG root itself, and a move within one parent can change paint order.
+        SVGSVGElement::invalidate_images_at_or_above(&old_parent);
+        if &*old_parent != new_parent {
+            SVGSVGElement::invalidate_images_at_or_above(new_parent);
+        }
+
+        // Read the final order once even when moving a text node within a single title.
         if node.is::<Text>() {
             if let Some(title) = old_parent.downcast::<HTMLTitleElement>() {
                 title.notify_title_changed();

@@ -156,11 +156,17 @@ impl SVGSVGElement {
     }
 
     pub(super) fn invalidate_ancestor_images(node: &Node) {
+        if let Some(parent) = node.GetParentNode() {
+            Self::invalidate_images_at_or_above(&parent);
+        }
+    }
+
+    pub(crate) fn invalidate_images_at_or_above(node: &Node) {
         if !node.is_connected() {
             return;
         }
         // Each enclosing SVG serializes its whole subtree, including nested SVG roots.
-        for ancestor in node.ancestors() {
+        for ancestor in node.inclusive_ancestors(ShadowIncluding::No) {
             let Some(svg) = ancestor.downcast::<Self>() else {
                 continue;
             };
