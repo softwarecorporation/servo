@@ -13,7 +13,7 @@ use layout_api::LayoutDamage;
 use malloc_size_of_derive::MallocSizeOf;
 use servo_arc::Arc as ServoArc;
 use style::computed_values::position::T as Position;
-use style::logical_geometry::WritingMode;
+use style::logical_geometry::{Direction, WritingMode};
 use style::properties::ComputedValues;
 use style::values::specified::align::AlignFlags;
 use style_traits::CSSPixel;
@@ -29,6 +29,7 @@ use crate::fragment_tree::{
 use crate::geom::LogicalSides1D;
 use crate::positioned::{PositioningContext, relative_adjustement};
 use crate::sizing::{ComputeInlineContentSizes, InlineContentSizesResult, SizeConstraint};
+use crate::style_ext::AspectRatio;
 use crate::traversal::ElementDamageSet;
 use crate::{ConstraintSpace, ContainingBlock, ContainingBlockSize};
 
@@ -240,6 +241,7 @@ impl LayoutBoxBase {
         positioning_context: &mut PositioningContext,
         containing_block_for_children: &ContainingBlock<'_>,
         resolved_block_size: Option<Au>,
+        replaced_aspect_ratio: Option<AspectRatio>,
     ) -> Option<IndependentFormattingContextLayoutResult> {
         if self.cached_layout_result_dirty.load(Ordering::Relaxed) {
             return None;
@@ -262,6 +264,15 @@ impl LayoutBoxBase {
         if cache.containing_block_for_children_size.block !=
             containing_block_for_children.size.block &&
             cache.result.depends_on_block_constraints
+        {
+            return None;
+        }
+        // Percentage padding can change a border-box ratio's transferred size
+        // even when both tentative block constraints clamp to zero.
+        if let Some(ratio) = replaced_aspect_ratio
+            && ratio
+                .compute_dependent_size(Direction::Block, containing_block_for_children.size.inline)
+                != cache.result.content_block_size
         {
             return None;
         }

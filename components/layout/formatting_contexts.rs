@@ -506,6 +506,7 @@ impl IndependentFormattingContext {
                 positioning_context,
                 containing_block_for_children,
                 resolved_block_size,
+                preferred_aspect_ratio.filter(|_| self.is_replaced()),
             )
         {
             return (cached_layout_result, true);
