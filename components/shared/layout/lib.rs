@@ -379,6 +379,14 @@ pub trait Layout {
         animations: DocumentAnimationSet,
         animation_timeline_value: f64,
     ) -> Option<Rect<Au, CSSPixel>>;
+    /// Rectangles painted above a hit replaced SVG box, front to back.
+    fn query_svg_hits(
+        &self,
+        root: TrustedNodeAddress,
+        point: LayoutPoint,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Vec<OpaqueNode>;
     /// Viewport rectangles for a half-open range of Unicode scalar offsets in one
     /// text node. `None` selects the whole node. Equal endpoints request a caret.
     fn query_text_rects(

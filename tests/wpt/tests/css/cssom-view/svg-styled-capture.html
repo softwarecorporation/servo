@@ -1,0 +1,82 @@
+<!doctype html>
+<title>Transparent SVG event surface behind pointer-inert artwork</title>
+<link rel="help" href="https://svgwg.org/svg2-draft/interact.html#PointerEventsProperty">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/resources/testdriver.js"></script>
+<script src="/resources/testdriver-vendor.js"></script>
+<div style="position:absolute;left:30px;top:40px">
+  <svg width="240" height="160" style="position:absolute;z-index:5">
+    <style>.capture {pointer-events:all;cursor:crosshair}
+      .art {pointer-events:none} .control {pointer-events:all;cursor:pointer}</style>
+    <defs><clipPath id="plot"><rect width="200" height="140"/></clipPath></defs>
+    <g transform="translate(20.5,10.5)">
+      <rect class="capture" width="200" height="140" style="opacity:0"/>
+      <g class="art">
+        <g style="clip-path:url(#plot)">
+          <path d="M0 0H200V140H0Z"/>
+          <rect width="200" height="140" stroke="red"/>
+        </g>
+        <rect class="control" x="175" y="50" width="40" height="40" opacity="0"/>
+        <g class="control" transform="translate(0,20)">
+          <text font-size="24"><tspan>MMM</tspan></text>
+        </g>
+      </g>
+    </g>
+  </svg>
+</div>
+<script>
+const svg = document.querySelector('svg');
+const surface = svg.querySelector('.capture');
+const wait = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+function check(exposed) {
+  const first = document.elementFromPoint(150,120);
+  assert_true(svg.contains(first));
+  assert_equals(document.elementsFromPoint(150,120)[0], first);
+  assert_equals(first === surface, exposed);
+}
+promise_test(async t => {
+  await wait();
+  check(true);
+  const clicks = [];
+  const record = e => clicks.push(e);
+  document.addEventListener('click', record, true);
+  t.add_cleanup(() => document.removeEventListener('click', record, true));
+  await test_driver.click(svg);
+  assert_equals(clicks.length, 1);
+  assert_true(clicks[0].isTrusted);
+  assert_equals(clicks[0].target, surface);
+}, 'A trusted center click and both point queries target the transparent surface');
+promise_test(async t => {
+  const axis = svg.querySelector('rect.control');
+  t.add_cleanup(() => axis.setAttribute('x', '175'));
+  axis.setAttribute('x', '80');
+  await wait();
+  check(false);
+  axis.setAttribute('x', '175');
+  await wait();
+  check(true);
+}, 'A descendant can override inherited pointer-events:none');
+promise_test(async t => {
+  const label = svg.querySelector('g.control');
+  const original = label.getAttribute('transform');
+  t.add_cleanup(() => label.setAttribute('transform', original));
+  label.setAttribute('transform', 'translate(90,78)');
+  await wait();
+  check(false);
+  label.setAttribute('transform', original);
+  await wait();
+  check(true);
+}, 'Moving an enabled label invalidates the old text bounds in both directions');
+promise_test(async t => {
+  const sheet = svg.querySelector('style');
+  const original = sheet.textContent;
+  t.add_cleanup(() => { sheet.textContent = original; });
+  sheet.textContent = original.replace('pointer-events:none', 'pointer-events:auto');
+  await wait();
+  check(false);
+  sheet.textContent = original;
+  await wait();
+  check(true);
+}, 'Replacing a stylesheet rechecks which artwork intercepts clicks');
+</script>

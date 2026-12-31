@@ -33,6 +33,7 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::pointerevent::{PointerEvent, PointerId};
+use crate::dom::types::{SVGElement, SVGSVGElement};
 use crate::dom::uievent::UIEvent;
 use crate::dom::window::Window;
 
@@ -339,7 +340,19 @@ impl MouseEvent {
 
     fn offset_from_target(&self, node: &Node) -> Point2D<f64, CSSPixel> {
         let client = self.client_point.get();
-        let origin = if self.IsTrusted() {
+        // SVG graphics have no CSS padding box. Use the outer viewport's
+        // padding edge during dispatch, including for trusted pointer input.
+        let svg = node.is::<SVGElement>();
+        let root = if svg {
+            node.ancestors()
+                .take_while(|n| n.is::<SVGElement>())
+                .filter(|n| n.is::<SVGSVGElement>())
+                .last()
+        } else {
+            None
+        };
+        let node = root.as_deref().unwrap_or(node);
+        let origin = if self.IsTrusted() && !svg {
             node.client_rect().origin
         } else {
             // Synthetic client coordinates are viewport-relative. client_rect() only

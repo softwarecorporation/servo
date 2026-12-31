@@ -480,7 +480,29 @@ impl Layout for LayoutThread {
             animation_timeline_value,
             |context, node| {
                 let tree = self.stacking_context_tree.borrow();
-                crate::query::svg::client_rect(self, tree.as_ref()?, context, node)
+                crate::query::svg::client_rect(self, tree.as_ref()?, context, node, None)
+                    .map(|(bounds, _)| bounds)
+            },
+        )
+    }
+
+    fn query_svg_hits(
+        &self,
+        root: TrustedNodeAddress,
+        point: webrender_api::units::LayoutPoint,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Vec<OpaqueNode> {
+        self.with_style_context(
+            root,
+            animations,
+            animation_timeline_value,
+            |context, root| {
+                let tree = self.stacking_context_tree.borrow();
+                let Some(tree) = tree.as_ref() else {
+                    return Vec::new();
+                };
+                crate::query::svg::hits(self, tree, context, root, point, self.image_cache.as_ref())
             },
         )
     }

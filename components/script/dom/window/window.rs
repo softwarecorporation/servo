@@ -3243,13 +3243,30 @@ impl Window {
             .query_text_index(node.to_trusted_node_address(), point_in_viewport)
     }
 
+    fn svg_hits(&self, root: &Node, point: LayoutPoint) -> Vec<style::dom::OpaqueNode> {
+        let document = self.Document();
+        self.layout().query_svg_hits(
+            root.to_trusted_node_address(),
+            point,
+            document.animations().sets.clone(),
+            document.current_animation_timeline_value(),
+        )
+    }
+
     #[expect(unsafe_code)]
     pub(crate) fn element_from_point_query(&self, point: LayoutPoint) -> Option<DomRoot<Node>> {
-        let node = if self.Document().may_have_inert_subtrees() {
-            self.elements_from_point_query(point).first()?.node
-        } else {
+        let node = if !self.Document().may_have_inert_subtrees() {
             self.layout_reflow(QueryMsg::ElementsFromPoint);
-            self.layout().query_element_from_point(point)?
+            let hit = self.layout().query_element_from_point(point)?;
+            let address = UntrustedNodeAddress(hit.0 as *const c_void);
+            // SAFETY: The topmost query follows reflow without running script.
+            let root = unsafe { from_untrusted_node_address(address) };
+            if !root.is::<SVGSVGElement>() {
+                return Some(root);
+            }
+            self.svg_hits(&root, point).first().copied().unwrap_or(hit)
+        } else {
+            self.elements_from_point_query(point).first()?.node
         };
         // SAFETY: Reflow removed stale fragments and no script ran since the query.
         let address = UntrustedNodeAddress(node.0 as *const c_void);
@@ -3263,6 +3280,26 @@ impl Window {
     ) -> Vec<ElementsFromPointResult> {
         self.layout_reflow(QueryMsg::ElementsFromPoint);
         let mut hits = self.layout().query_elements_from_point(point);
+        // Expand in place before inert filtering and shadow retargeting. Native input
+        // and elementsFromPoint must see the same order and root coordinate space.
+        for i in (0..hits.len()).rev() {
+            let address = UntrustedNodeAddress(hits[i].node.0 as *const c_void);
+            // SAFETY: No script runs between reflow and these synchronous queries.
+            let root = unsafe { from_untrusted_node_address(address) };
+            if root.is::<SVGSVGElement>() {
+                let point_in_target = hits[i].point_in_target;
+                let cursor = hits[i].cursor;
+                let shapes = self.svg_hits(&root, point);
+                hits.splice(
+                    i..i,
+                    shapes.into_iter().map(|node| ElementsFromPointResult {
+                        node,
+                        point_in_target,
+                        cursor,
+                    }),
+                );
+            }
+        }
         let document = self.Document();
         if !document.may_have_inert_subtrees() {
             return hits;

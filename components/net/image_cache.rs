@@ -1071,6 +1071,40 @@ impl ImageCache for ImageCacheImpl {
         })
     }
 
+    fn inline_svg_text_misses(&self, id: PendingImageId, count: usize, x: f64, y: f64) -> bool {
+        let Some(image) = self.store.lock().vector_images.get(&id).cloned() else {
+            return false;
+        };
+        let mut labels = 0;
+        let mut groups = vec![(image.svg_tree.root(), false)];
+        while let Some((group, filtered)) = groups.pop() {
+            let filtered = filtered || !group.filters().is_empty();
+            for child in group.children() {
+                match child {
+                    usvg::Node::Group(inner) => groups.push((inner.as_ref(), filtered)),
+                    // A filter can paint outside both the glyph cells and ink.
+                    usvg::Node::Text(_) if filtered => return false,
+                    usvg::Node::Text(text) => {
+                        labels += 1;
+                        // Include both glyph cells and ink. Keep the boundary pixel
+                        // uncertain rather than rounding a point past a label.
+                        for b in [text.abs_bounding_box(), text.abs_stroke_bounding_box()] {
+                            if !(x < f64::from(b.left()) - 1.0 ||
+                                x > f64::from(b.right()) + 1.0 ||
+                                y < f64::from(b.top()) - 1.0 ||
+                                y > f64::from(b.bottom()) + 1.0)
+                            {
+                                return false;
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        labels == count
+    }
+
     fn rasterize_vector_image(
         &self,
         image_id: PendingImageId,

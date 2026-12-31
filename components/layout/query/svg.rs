@@ -14,25 +14,268 @@ use layout_api::{
 };
 use script::layout_dom::{ServoLayoutElement, ServoLayoutNode};
 use selectors::Element as _;
+use style::computed_values::object_fit::T as ObjectFit;
+use style::computed_values::pointer_events::T as PointerEvents;
+use style::computed_values::visibility::T as Visibility;
 use style::context::SharedStyleContext;
-use style::dom::TElement;
+use style::dom::{OpaqueNode, TElement};
 use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
+use style::values::computed::basic_shape::ClipPath;
 use style_traits::CSSPixel;
 use web_atoms::{local_name, ns};
-use webrender_api::units::LayoutPixel;
+use webrender_api::units::{LayoutPixel, LayoutPoint};
 
 use super::root_transform_for_fragments;
 use crate::display_list::StackingContextTree;
 use crate::dom::NodeExt;
 use crate::layout_impl::LayoutThread;
 
+// Stylo handles the cascade, but Servo does not parse SVG pointer-events:all.
+// Recognize only simple class rules affecting interaction, and remember any
+// possible re-enablers. Never infer a miss from inherited none in their scope.
+fn interaction_sheet(node: ServoLayoutNode<'_>) -> Option<Vec<String>> {
+    let mut children = node.dom_children();
+    let text = children.next()?;
+    if text.type_id() != Some(LayoutNodeType::Text) || children.next().is_some() {
+        return None;
+    }
+    let css = text.text_content();
+    if css.len() > 8192 {
+        return None;
+    }
+    let mut rest = css.trim_ascii();
+    let mut enabled = Vec::new();
+    while !rest.is_empty() {
+        let (selector, body) = rest.split_once('{')?;
+        let class = selector.trim_ascii().strip_prefix('.')?;
+        if class.is_empty() ||
+            !class
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        let (body, tail) = body.split_once('}')?;
+        for declaration in body
+            .split(';')
+            .map(str::trim_ascii)
+            .filter(|s| !s.is_empty())
+        {
+            let (name, value) = declaration.split_once(':')?;
+            match (name.trim_ascii(), value.trim_ascii()) {
+                ("pointer-events", "all") if enabled.len() < 64 => enabled.push(class.to_owned()),
+                ("pointer-events", "none" | "auto") => {},
+                ("cursor", v) if v.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-') => {},
+                _ => return None,
+            }
+        }
+        rest = tail.trim_ascii();
+    }
+    Some(enabled)
+}
+
+// Only enter groups whose paint can be reduced to their children's fills.
+// A stroke can cover a point outside the fill, and an effect can move pixels.
+fn simple_paint(element: ServoLayoutElement<'_>, allow_clip: bool) -> bool {
+    [
+        "clip-path",
+        "mask",
+        "filter",
+        "stroke",
+        "marker",
+        "marker-start",
+        "marker-mid",
+        "marker-end",
+        "transform-origin",
+    ]
+    .iter()
+    .all(|name| element.attribute(&ns!(), &(*name).into()).is_none()) &&
+        element
+            .attribute_as_str(&ns!(), &local_name!("style"))
+            .is_none_or(|css| {
+                css.split(';')
+                    .map(str::trim_ascii)
+                    .filter(|s| !s.is_empty())
+                    .all(|decl| {
+                        let Some((name, value)) = decl.split_once(':') else {
+                            return false;
+                        };
+                        match (name.trim_ascii(), value.trim_ascii()) {
+                            ("opacity", v) => v.parse::<f32>().is_ok_and(f32::is_finite),
+                            // A clip only removes pixels. Traverse an inert group for
+                            // blockers, but never promote a rectangle through its clip.
+                            ("clip-path", v) if allow_clip => v
+                                .strip_prefix("url(")
+                                .and_then(|v| v.strip_suffix(')'))
+                                .and_then(|v| v.trim_matches(['\'', '"']).strip_prefix('#'))
+                                .is_some_and(|id| {
+                                    !id.is_empty() &&
+                                        id.bytes().all(|b| {
+                                            b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+                                        })
+                                }),
+                            ("position", "absolute" | "relative") => {
+                                element.local_name() == &local_name!("svg")
+                            },
+                            ("z-index", v) => {
+                                element.local_name() == &local_name!("svg") &&
+                                    v.parse::<i32>().is_ok()
+                            },
+                            _ => false,
+                        }
+                    })
+            }) &&
+        element
+            .attribute_as_str(&ns!(), &"pointer-events".into())
+            .is_none_or(|v| matches!(v.trim_ascii(), "auto" | "visiblePainted")) &&
+        element
+            .attribute_as_str(&ns!(), &"fill".into())
+            .is_none_or(|v| !v.trim_ascii().eq_ignore_ascii_case("none") && !v.contains('('))
+}
+
+pub(crate) fn hits(
+    layout: &LayoutThread,
+    tree: &StackingContextTree,
+    context: &SharedStyleContext,
+    root: ServoLayoutNode<'_>,
+    point: LayoutPoint,
+    cache: &dyn net_traits::image_cache::ImageCache,
+) -> Vec<OpaqueNode> {
+    if !root.as_element().is_some_and(|e| simple_paint(e, false)) {
+        return Vec::new();
+    }
+    // Embedded styles affect the entire image. Servo also appends referenced
+    // clones at serialization time. Neither respects a local sibling barrier.
+    // Inspect even definitions and descendants of unsupported elements.
+    let mut budget = 4096;
+    let mut sheet = None;
+    let mut labels = 0;
+    let mut pending = vec![(root, 0)];
+    while let Some((node, depth)) = pending.pop() {
+        let in_text = node
+            .as_element()
+            .is_some_and(|e| matches!(*e.local_name(), local_name!("text") | local_name!("tspan")));
+        for child in node.dom_children() {
+            if budget == 0 || depth >= 64 {
+                return Vec::new();
+            }
+            budget -= 1;
+            if let Some(element) = child.as_element() {
+                if in_text && element.local_name() != &local_name!("tspan") {
+                    return Vec::new();
+                }
+                match *element.local_name() {
+                    local_name!("use") => return Vec::new(),
+                    local_name!("style") => {
+                        if depth != 0 || sheet.is_some() {
+                            return Vec::new();
+                        }
+                        sheet = interaction_sheet(child);
+                        if sheet.is_none() {
+                            return Vec::new();
+                        }
+                    },
+                    local_name!("text") if child.dom_children().next().is_some() => labels += 1,
+                    _ => {},
+                }
+                pending.push((child, depth + 1));
+            }
+        }
+    }
+
+    // resvg paints children in order. Visit them in reverse and stop the
+    // entire walk, not just the current group, at the first unknown layer.
+    let mut hits = Vec::new();
+    let mut text_miss = None;
+    let enables = |element: ServoLayoutElement<'_>| {
+        sheet.as_ref().is_some_and(|classes| {
+            element
+                .attribute_as_str(&ns!(), &local_name!("class"))
+                .is_some_and(|value| {
+                    value
+                        .split_ascii_whitespace()
+                        .any(|name| classes.iter().any(|c| c.eq_ignore_ascii_case(name)))
+                })
+        })
+    };
+    let root_all = root.as_element().is_some_and(enables);
+    let mut layers: Vec<_> = root.dom_children().map(|n| (n, root_all)).collect();
+    while let Some((node, inherited_all)) = layers.pop() {
+        let Some(element) = node.as_element() else {
+            continue;
+        };
+        let may_enable = inherited_all || enables(element);
+        let disabled = element.style_data().is_some_and(|data| {
+            data.element_data
+                .borrow()
+                .styles
+                .get_primary()
+                .is_some_and(|style| style.get_inherited_ui().pointer_events == PointerEvents::None)
+        });
+        match *element.local_name() {
+            local_name!("defs") | local_name!("title") | local_name!("desc") | local_name!("style") => {},
+            local_name!("g") | local_name!("a") if simple_paint(element, disabled) => {
+                // Servo does not cascade the SVG pointer-events attribute.
+                // Either value admitted by simple_paint can restore hits.
+                let may_enable = may_enable ||
+                    element.attribute(&ns!(), &"pointer-events".into()).is_some();
+                layers.extend(node.dom_children().map(|n| (n, may_enable)));
+            },
+            local_name!("text") if sheet.is_some() => {
+                // Only the renderer knows glyph positions. Query the current
+                // tree once, in canvas pixels, even for multiple label groups.
+                let clear = text_miss.get_or_insert_with(|| {
+                    root.query_fragments(None, |fragments| {
+                        let [fragment] = fragments else { return None };
+                        let image = root.svg_data()?.source?.ok()?;
+                        let outer = root_transform_for_fragments(&tree.paint_info.scroll_tree, fragments)?;
+                        let p = outer.to_transform().cast::<f64>().inverse()?.transform_point2d(point.cast())?;
+                        let rect = fragment.cumulative_box_area_rect(BoxAreaType::Content, layout.into())?;
+                        if rect.size.width.to_f64_px() != f64::from(image.metadata.width) ||
+                            rect.size.height.to_f64_px() != f64::from(image.metadata.height)
+                        {
+                            return None;
+                        }
+                        Some(cache.inline_svg_text_misses(image.id, labels,
+                            p.x - rect.origin.x.to_f64_px(), p.y - rect.origin.y.to_f64_px()))
+                    }).unwrap_or(false)
+                });
+                if !*clear {
+                    break;
+                }
+            },
+            local_name!("rect") | local_name!("path") | local_name!("line") |
+            local_name!("circle") | local_name!("ellipse") | local_name!("polygon") |
+            local_name!("polyline") if disabled && !may_enable &&
+                !node.dom_children().any(|n| n.as_element().is_some()) &&
+                element.attribute(&ns!(), &"pointer-events".into()).is_none() &&
+                element.attribute_as_str(&ns!(), &local_name!("style")).is_none_or(|s| {
+                    !s.contains('\\') && !s.to_ascii_lowercase().contains("pointer-events") ||
+                        s.trim_ascii().trim_end_matches(';').replace(' ', "") == "pointer-events:none"
+                }) => {
+                continue;
+            },
+            local_name!("rect") => match client_rect(layout, tree, context, node, Some(point)) {
+                Some((_, true)) if disabled => break,
+                Some((_, true)) => hits.push(node.opaque()),
+                Some((_, false)) => {},
+                None => break,
+            },
+            _ => break,
+        }
+    }
+    hits
+}
+
+// None means unknown coverage. Only a proven miss may expose a lower layer.
 #[expect(unsafe_code)]
 pub(crate) fn client_rect(
     layout: &LayoutThread,
     tree: &StackingContextTree,
     context: &SharedStyleContext,
     node: ServoLayoutNode<'_>,
-) -> Option<Rect<Au, CSSPixel>> {
+    hit: Option<LayoutPoint>,
+) -> Option<(Rect<Au, CSSPixel>, bool)> {
     let rect = node.as_element()?;
     if rect.local_name() != &local_name!("rect") || !node.is_connected() {
         return None;
@@ -42,6 +285,8 @@ pub(crate) fn client_rect(
     let mut current = unsafe { rect.dangerous_style_element() };
 
     let mut transform = Affine::IDENTITY;
+    let mut paint_steps =
+        smallvec::SmallVec::<[Transform2D<f32, LayoutPixel, LayoutPixel>; 4]>::new();
     let root = loop {
         let element = current.layout_element();
         let parent = current.parent_element()?;
@@ -57,6 +302,28 @@ pub(crate) fn client_rect(
         // A normal layout flush styles visible descendants. Missing styles
         // below display:none must not be replaced by attribute geometry.
         let style = current.borrow_data()?.styles.get_primary().cloned()?;
+        if hit.is_some() {
+            if !simple_paint(element, false) {
+                return None;
+            }
+            if element == rect &&
+                (element
+                    .as_node()
+                    .dom_children()
+                    .any(|n| n.as_element().is_some()) ||
+                    ["rx", "ry"]
+                        .iter()
+                        .any(|name| element.attribute(&ns!(), &(*name).into()).is_some()))
+            {
+                return None;
+            }
+            if style.get_svg().clip_path != ClipPath::None ||
+                style.get_inherited_box().visibility != Visibility::Visible ||
+                element.attribute(&ns!(), &"visibility".into()).is_some()
+            {
+                return None;
+            }
+        }
         if !attribute_geometry(context, &style, element == rect) ||
             element
                 .attribute(&ns!(), &local_name!("transform-origin"))
@@ -65,7 +332,25 @@ pub(crate) fn client_rect(
             return None;
         }
         if let Some(value) = element.attribute_as_str(&ns!(), &local_name!("transform")) {
-            transform = transform_list(value)? * transform;
+            let mut next = transform_list(value)?;
+            if hit.is_some() {
+                // usvg narrows each transform to f32 and can replace a degenerate
+                // scale with identity. Never use such a transform to prove a miss.
+                let coeffs = next.as_coeffs().map(|n| n as f32);
+                let [a, b, c, d, _, _] = coeffs;
+                let determinant = a * d - b * c;
+                if !coeffs.iter().all(|v| v.is_finite()) ||
+                    a.hypot(c) <= f32::EPSILON ||
+                    b.hypot(d) <= f32::EPSILON ||
+                    !determinant.is_finite() ||
+                    determinant.abs() <= f32::EPSILON
+                {
+                    return None;
+                }
+                paint_steps.push(Transform2D::from_array(coeffs));
+                next = Affine::new(coeffs.map(f64::from));
+            }
+            transform = next * transform;
         }
         if direct {
             break parent.layout_element();
@@ -91,6 +376,31 @@ pub(crate) fn client_rect(
             return None;
         }
         let content = fragment.cumulative_box_area_rect(BoxAreaType::Content, layout.into())?;
+        if hit.is_some() {
+            // resvg resolves the viewBox in the serialized image's own viewport.
+            // CSS resizing or object fitting can change that mapping.
+            let position = root_box.style().clone_object_position();
+            if root_box.style().clone_object_fit() != ObjectFit::Fill ||
+                position.horizontal.to_used_value(Au(0)) != Au(0) ||
+                position.vertical.to_used_value(Au(0)) != Au(0) ||
+                root_box.style().get_svg().clip_path != ClipPath::None ||
+                root.attribute(&ns!(), &"visibility".into()).is_some()
+            {
+                return None;
+            }
+            for (name, size) in [
+                (local_name!("width"), content.size.width),
+                (local_name!("height"), content.size.height),
+            ] {
+                let dimension = root.attribute_as_str(&ns!(), &name)?;
+                if dimension.trim_ascii().ends_with('%') ||
+                    size.to_f64_px().fract() != 0.0 ||
+                    length(dimension, 0.0)? != size.to_f64_px()
+                {
+                    return None;
+                }
+            }
+        }
         let outer = root_transform_for_fragments(&tree.paint_info.scroll_tree, fragments)?;
         let (view, width, height) = viewport(
             content.size.width.to_f64_px(),
@@ -98,8 +408,13 @@ pub(crate) fn client_rect(
             root.attribute_as_str(&ns!(), &local_name!("viewBox")),
             root.attribute_as_str(&ns!(), &local_name!("preserveAspectRatio")),
         )?;
-        let measure =
-            |name, axis| length(rect.attribute_as_str(&ns!(), &name).unwrap_or("0"), axis);
+        let measure = |name, axis| {
+            let value = rect.attribute_as_str(&ns!(), &name).unwrap_or("0");
+            if hit.is_some() && value.trim_ascii().ends_with('%') {
+                return None;
+            }
+            length(value, axis)
+        };
         let shape = Rect::new(
             Point2D::new(
                 measure(local_name!("x"), width)?,
@@ -127,6 +442,55 @@ pub(crate) fn client_rect(
         if !matrix.is_2d() || !determinant.is_finite() || determinant == 0.0 {
             return None;
         }
+        let covered = if let Some(point) = hit {
+            let point = point.cast::<f64>();
+            let local = matrix.inverse()?.transform_point2d(point)?;
+            let in_root = outer
+                .to_transform()
+                .cast::<f64>()
+                .inverse()?
+                .transform_point2d(point)?;
+            if !local.is_finite() || !in_root.is_finite() {
+                return None;
+            }
+            // usvg narrows each length before tiny-skia adds the far edges.
+            // A translation can bring that rounding error into the viewport.
+            let painted = shape.cast::<f32>().to_box2d();
+            let inside = shape.contains(local);
+            if !painted.is_finite() ||
+                painted.is_empty() ||
+                painted.cast::<f64>().contains(local) != inside
+            {
+                return None;
+            }
+            // resvg composes groups from the viewport inward, rounding after
+            // each step. Compare the final edges too, but never substitute an
+            // axis-aligned envelope for a rotated or skewed rectangle.
+            if !paint_steps.is_empty() &&
+                paint_steps
+                    .iter()
+                    .all(|m| m.m12 == 0.0 && m.m21 == 0.0 && m.m11 > 0.0 && m.m22 > 0.0)
+            {
+                let viewport = Transform2D::<f32, LayoutPixel, LayoutPixel>::from_array(
+                    view.as_coeffs().map(|v| v as f32),
+                );
+                let raster = paint_steps
+                    .iter()
+                    .rev()
+                    .fold(viewport, |parent, step| step.then(&parent));
+                let edges = raster.outer_transformed_box(&painted).cast::<f64>();
+                let canvas = Point2D::new(
+                    in_root.x - content.origin.x.to_f64_px(),
+                    in_root.y - content.origin.y.to_f64_px(),
+                );
+                if !edges.is_finite() || edges.is_empty() || edges.contains(canvas) != inside {
+                    return None;
+                }
+            }
+            inside && content.contains(in_root.map(Au::from_f64_px).cast_unit())
+        } else {
+            false
+        };
         let bounds = matrix.outer_transformed_rect(&shape)?;
         let [x, y] = bounds.origin.to_array();
         let [w, h] = bounds.size.to_array();
@@ -136,10 +500,11 @@ pub(crate) fn client_rect(
         {
             return None;
         }
-        Some(Rect::new(
+        let bounds = Rect::new(
             Point2D::new(Au::from_f64_px(x), Au::from_f64_px(y)),
             Size2D::new(Au::from_f64_px(w), Au::from_f64_px(h)),
-        ))
+        );
+        Some((bounds, covered))
     })
 }
 
