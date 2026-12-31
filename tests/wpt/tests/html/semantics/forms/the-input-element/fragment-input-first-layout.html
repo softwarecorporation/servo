@@ -1,0 +1,66 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Parsed inputs are ready when a custom element first sees them</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-parsing-algorithm">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setrangetext">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  .edit { width: 60px; font: 16px monospace; }
+</style>
+<body>
+<script>
+const value = 'a long label that extends past the visible part of the editor';
+
+function read(editor, checkbox) {
+  return [editor.value, editor.offsetHeight, editor.scrollWidth, checkbox.offsetWidth,
+          checkbox.checked, checkbox.matches(':checked')];
+}
+
+customElements.define('first-input-layout', class extends HTMLElement {
+  connectedCallback() {
+    this.initial = read(...this.querySelectorAll('input'));
+  }
+});
+
+for (const source of ['innerHTML', 'template', 'inactive document']) {
+  test(t => {
+    const root = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => root.remove());
+    const markup = `<first-input-layout><input class="edit" value="${value}">` +
+                   '<input type="checkbox" checked></first-input-layout>';
+    if (source === 'innerHTML') {
+      root.innerHTML = markup;
+    } else if (source === 'template') {
+      root.innerHTML = `<template>${markup}</template>`;
+      root.replaceChildren(root.firstChild.content);
+    } else {
+      const other = document.implementation.createHTMLDocument();
+      other.body.innerHTML = markup;
+      root.append(other.body.firstChild);
+    }
+
+    const host = root.firstChild;
+    const [editor, checkbox] = host.querySelectorAll('input');
+    const fresh = root.appendChild(document.createElement('input'));
+    fresh.className = 'edit';
+    fresh.value = value;
+    const toggle = root.appendChild(document.createElement('input'));
+    toggle.type = 'checkbox';
+    toggle.checked = true;
+    assert_greater_than(fresh.offsetHeight, 0);
+    assert_greater_than(toggle.offsetWidth, 0);
+    assert_array_equals(host.initial, read(fresh, toggle), 'First layout in connectedCallback');
+    editor.setRangeText('new', 2, 6, 'select');
+    assert_equals(editor.value, 'a new' + value.slice(6));
+    assert_array_equals([editor.selectionStart, editor.selectionEnd], [2, 5]);
+    const events = [];
+    for (const name of ['click', 'input', 'change']) {
+      checkbox.addEventListener(name, () => events.push(name));
+    }
+    checkbox.click();
+    assert_array_equals(events, ['click', 'input', 'change']);
+    assert_false(checkbox.checked);
+  }, source + ' preserves the initial editor, selection and checkbox activation');
+}
+</script>
