@@ -2632,9 +2632,17 @@ impl FlexItemBox {
                 style,
             };
             let context = &self.independent_formatting_context;
+            // Flow and flex measure against the item alone. An outer flex pass can
+            // change the parent's height without changing this indefinite constraint.
+            let measurement_block =
+                if context.is_table() || context.is_grid() || context.is_replaced() {
+                    flex_context.containing_block
+                } else {
+                    &item_as_containing_block
+                };
             context
                 .base
-                .intrinsic_block_size(inline_size, flex_context.containing_block, || {
+                .intrinsic_block_size(inline_size, measurement_block, || {
                     context
                         .layout(
                             flex_context.layout_context,

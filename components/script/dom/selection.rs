@@ -548,7 +548,9 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
             let to = range.end_offset();
             let may_be_inert = self.document.may_have_inert_subtrees();
             let shadow = self.document.has_shadow_roots();
-            let selectable = |node: &Node| (!shadow || node.is_in_flat_tree()) && !node.is_inert();
+            let selectable = |node: &Node| {
+                (!shadow || node.is_in_flat_tree()) && (!may_be_inert || !node.is_inert())
+            };
             // Only a fully selected HTML container can use the rendered-text
             // query without reading beyond the selection's UTF-16 boundaries.
             if start == end && from == 0 && to == start.children_count() && start.is::<HTMLElement>()
@@ -562,9 +564,9 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
                 // A shadow dialog can receive selected light children through
                 // slots even though their host is outside the active modal.
                 if modal.as_ref().is_some_and(|m| m.upcast::<Node>().is_in_a_shadow_tree()) {
-                    return range.text_for_nodes(selectable);
+                    return range.text_for_nodes::<true>(selectable);
                 }
-                if !selectable(root) {
+                if root.outermost_input().is_some() || !selectable(root) {
                     return DOMString::new();
                 }
                 let window = root.owner_window();
@@ -593,10 +595,7 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
                     .query_element_inner_outer_text(root.to_trusted_node_address(), excluded.as_ref())
                     .into();
             }
-            if !may_be_inert && !shadow {
-                return range.Stringifier();
-            }
-            return range.text_for_nodes(selectable);
+            return range.text_for_nodes::<true>(selectable);
         }
         // Text controls keep their selection outside the document range.
         if let Some(element) = self.document.focus_handler().focused_area().element() {

@@ -2662,6 +2662,12 @@ impl FloatBox {
             layout.placement_state.containing_block,
         ));
 
+        // If this Fragment's layout depends on the block size of the containing block,
+        // then the entire layout of the inline formatting context does as well.
+        layout.depends_on_block_constraints |= fragment.base.flags.contains(
+            FragmentFlags::SIZE_DEPENDS_ON_BLOCK_CONSTRAINTS_AND_CAN_BE_CHILD_OF_FLEX_ITEM,
+        );
+
         self.contents
             .base
             .set_fragment(Fragment::Box(fragment.clone()));

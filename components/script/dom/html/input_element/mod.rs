@@ -47,7 +47,7 @@ use crate::dom::compositionevent::CompositionEvent;
 use crate::dom::document::Document;
 use crate::dom::document_embedder_controls::ControlElement;
 use crate::dom::element::attributes::storage::AttrRef;
-use crate::dom::element::{AttributeMutation, Element};
+use crate::dom::element::{AttributeMutation, AttributeMutationReason, Element};
 use crate::dom::event::Event;
 use crate::dom::event::event::{EventBubbles, EventCancelable, EventComposed};
 use crate::dom::eventtarget::EventTarget;
@@ -2136,9 +2136,13 @@ impl HTMLInputElement {
         }
     }
 
-    fn value_changed(&self, cx: &mut JSContext) {
+    fn refresh_selection_and_validity(&self, cx: &mut JSContext) {
         self.maybe_update_shared_selection();
         self.update_related_validity_states(cx);
+    }
+
+    fn value_changed(&self, cx: &mut JSContext) {
+        self.refresh_selection_and_validity(cx);
         self.input_type().as_specific().update_shadow_tree(cx, self);
     }
 
@@ -2453,7 +2457,21 @@ impl VirtualMethods for HTMLInputElement {
         if *attr.local_name() == local_name!("name") {
             self.uncheck_radio_peers();
         }
-        self.value_changed(cx);
+        // The HTML parser resets ordinary inputs after all attributes, before
+        // insertion. Wait for the final type before creating a text editor.
+        // Keep existing widgets and type-specific updates (e.g. placeholders).
+        let element = self.upcast::<Element>();
+        if let AttributeMutation::Set(None, reason) = mutation &&
+            reason == AttributeMutationReason::ByParser &&
+            matches!(*self.input_type(), InputType::Text(_)) &&
+            element.html_element_in_html_document() &&
+            element.get_is().is_none() &&
+            !element.is_shadow_host()
+        {
+            self.refresh_selection_and_validity(cx);
+        } else {
+            self.value_changed(cx);
+        }
 
         if could_have_had_embedder_control && !self.may_have_embedder_control() {
             self.owner_document()
@@ -2465,6 +2483,15 @@ impl VirtualMethods for HTMLInputElement {
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         match *attr.local_name() {
             local_name!("width") | local_name!("height") | local_name!("type") => true,
+            local_name!("size") => matches!(
+                *self.input_type(),
+                InputType::Text(_) |
+                    InputType::Search(_) |
+                    InputType::Url(_) |
+                    InputType::Tel(_) |
+                    InputType::Email(_) |
+                    InputType::Password(_)
+            ),
             _ => self.super_type().unwrap().attribute_affects_presentational_hints(attr),
         }
     }

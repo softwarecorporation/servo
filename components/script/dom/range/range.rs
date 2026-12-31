@@ -1217,7 +1217,7 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
 
     /// <https://dom.spec.whatwg.org/#dom-range-stringifier>
     fn Stringifier(&self) -> DOMString {
-        self.text_for_nodes(|_| true)
+        self.text_for_nodes::<false>(|_| true)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-range-createcontextualfragment>
@@ -1295,35 +1295,50 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
 
 impl Range {
     /// DOM Range includes all text; Selection may exclude individual text nodes.
-    pub(crate) fn text_for_nodes(&self, include: impl Fn(&Node) -> bool) -> DOMString {
+    pub(crate) fn text_for_nodes<const FOR_SELECTION: bool>(
+        &self,
+        include: impl Fn(&Node) -> bool,
+    ) -> DOMString {
         if self.collapsed() {
             return DOMString::new();
         }
         let start = self.start_container();
         let end = self.end_container();
+        // Only the endpoints can be inside a subtree the walk skips. Stop
+        // before an excluded end, and resume after an excluded start.
+        let (start, end) = if FOR_SELECTION {
+            let first = start.outermost_input();
+            let last = end.outermost_input();
+            if first.is_some() && first == last {
+                return DOMString::new();
+            }
+            (first.unwrap_or(&start), last.unwrap_or(&end))
+        } else {
+            (&*start, &*end)
+        };
         let mut text = TextBuffer::default();
         if let Some(first) = start.downcast::<Text>() {
             let data = first.upcast::<CharacterData>();
             let from = self.start_offset();
             if start == end {
-                return if include(&start) {
+                return if include(start) {
                     data.SubstringData(from, self.end_offset() - from).unwrap()
                 } else {
                     DOMString::new()
                 };
             }
-            if include(&start) {
+            if include(start) {
                 text.append_substring(data.SubstringData(from, data.Length() - from).unwrap());
             }
         }
-        start.append_contained_text(
+        start.append_contained_text::<FOR_SELECTION>(
             self.start_offset(),
-            &end,
+            end,
             self.end_offset(),
             &include,
             &mut text,
         );
-        if let Some(last) = end.downcast::<Text>() && include(&end) {
+        if let Some(last) = end.downcast::<Text>() && include(end) {
             let data = last.upcast::<CharacterData>();
             text.append_substring(data.SubstringData(0, self.end_offset()).unwrap());
         }

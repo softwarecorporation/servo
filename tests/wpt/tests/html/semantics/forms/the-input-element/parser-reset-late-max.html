@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Range inputs use the final maximum when the parser resets them</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range)">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="parsed">
+  <input value="150" type="range" max="200">
+  <input value="250" type="range" max="200">
+</div>
+<script>
+function checkValues(container) {
+  const [within, above] = container.querySelectorAll("input");
+  assert_equals(within.value, "150", "Discard the initial clamp to the default maximum of 100");
+  assert_equals(above.value, "200", "Sanitize the original value against the final maximum");
+}
+
+test(() => {
+  checkValues(document.getElementById("parsed"));
+}, "The document parser resets range inputs after parsing max");
+
+test(() => {
+  const container = document.createElement("div");
+  container.innerHTML = '<input value="150" type="range" max="200">' +
+                        '<input value="250" type="range" max="200">';
+  checkValues(container);
+}, "The fragment parser resets range inputs before the fragment is connected");
+</script>
