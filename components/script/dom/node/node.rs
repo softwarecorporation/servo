@@ -2405,6 +2405,13 @@ impl Node {
 
     /// <https://drafts.csswg.org/css-scoping/#flat-tree>
     pub(crate) fn is_in_flat_tree(&self) -> bool {
+        self.is_in_flat_tree_including(|_| false)
+    }
+
+    pub(crate) fn is_in_flat_tree_including(
+        &self,
+        include_light_children: impl Fn(&Element) -> bool,
+    ) -> bool {
         if !self.is_connected() {
             return false;
         }
@@ -2430,7 +2437,7 @@ impl Node {
             }
             // A host replaces its unassigned children. A populated slot replaces its fallback.
             if let Some(element) = parent.downcast::<Element>() &&
-                (element.is_shadow_host() ||
+                ((element.is_shadow_host() && !include_light_children(element)) ||
                     element.downcast::<HTMLSlotElement>().is_some_and(|slot| slot.has_assigned_nodes()))
             {
                 return false;

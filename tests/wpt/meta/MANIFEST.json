@@ -1172184,6 +1172184,13 @@
        {}
       ]
      ],
+     "getComputedStyle-select-option.html": [
+      "be3f2875ac8e712888b97d1a117b4d225f490fb8",
+      [
+       null,
+       {}
+      ]
+     ],
      "getComputedStyle-sticky-pos-percent.html": [
       "12ad5e89653564f91006c78baeac353c12865c00",
       [
@@ -1301381,6 +1301388,13 @@
         "167cbdd37fa1d4fe99b099417a8677381a0ae353",
         [
          "html/semantics/selectors/pseudo-classes/checked-indeterminate.window.html",
+         {}
+        ]
+       ],
+       "checked-noncheckable-option.html": [
+        "5e5fed96f954400a61adc2a66f193c641367dcac",
+        [
+         null,
          {}
         ]
        ],

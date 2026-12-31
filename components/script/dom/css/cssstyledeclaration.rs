@@ -34,6 +34,7 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::element::Element;
+use crate::dom::html::htmlselectelement::HTMLSelectElement;
 use crate::dom::node::{Node, NodeFlags, NodeTraits};
 use crate::dom::window::{LayoutValue, Window};
 
@@ -306,7 +307,9 @@ impl CSSStyleDeclaration {
             let window = document.window();
             let mut cached = self.flat_tree_version.borrow_mut();
             if cached.as_ref().and_then(|entry| entry.get_for_window(window)) != Some(&version) {
-                if !node.is_in_flat_tree() {
+                // The native select paints a label instead of slotting its options.
+                // Resolve their styles without boxes, still checking every outer host.
+                if !node.is_in_flat_tree_including(|host| host.is::<HTMLSelectElement>()) {
                     return None;
                 }
                 *cached = Some(window.cache_layout_value(version));
