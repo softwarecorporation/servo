@@ -277,7 +277,8 @@ pub(crate) fn client_rect(
     hit: Option<LayoutPoint>,
 ) -> Option<(Rect<Au, CSSPixel>, bool)> {
     let rect = node.as_element()?;
-    if rect.local_name() != &local_name!("rect") || !node.is_connected() {
+    let line = hit.is_none() && rect.local_name() == &local_name!("line");
+    if (!line && rect.local_name() != &local_name!("rect")) || !node.is_connected() {
         return None;
     }
     // SAFETY: this synchronous CSSOM query runs on the script thread after
@@ -324,7 +325,7 @@ pub(crate) fn client_rect(
                 return None;
             }
         }
-        if !attribute_geometry(context, &style, element == rect) ||
+        if !attribute_geometry(context, &style, !line && element == rect) ||
             element
                 .attribute(&ns!(), &local_name!("transform-origin"))
                 .is_some()
@@ -415,20 +416,29 @@ pub(crate) fn client_rect(
             }
             length(value, axis)
         };
-        let shape = Rect::new(
-            Point2D::new(
-                measure(local_name!("x"), width)?,
-                measure(local_name!("y"), height)?,
-            ),
-            Size2D::new(
-                measure(local_name!("width"), width)?,
-                measure(local_name!("height"), height)?,
-            ),
-        );
+        let shape = if line {
+            // The SVG object bounding box excludes the stroke. A horizontal or
+            // vertical line still has a position even when one extent is zero.
+            Rect::from_points([
+                Point2D::new(measure("x1".into(), width)?, measure("y1".into(), height)?),
+                Point2D::new(measure("x2".into(), width)?, measure("y2".into(), height)?),
+            ])
+        } else {
+            Rect::new(
+                Point2D::new(
+                    measure(local_name!("x"), width)?,
+                    measure(local_name!("y"), height)?,
+                ),
+                Size2D::new(
+                    measure(local_name!("width"), width)?,
+                    measure(local_name!("height"), height)?,
+                ),
+            )
+        };
         let origin =
             Affine::translate((content.origin.x.to_f64_px(), content.origin.y.to_f64_px()));
         let svg = origin * view * transform;
-        if shape.is_empty() || !shape.max().is_finite() || !svg.is_finite() {
+        if (!line && shape.is_empty()) || !shape.max().is_finite() || !svg.is_finite() {
             return None;
         }
         // Only take an axis-aligned envelope *after* applying every transform.

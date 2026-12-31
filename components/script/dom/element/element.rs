@@ -5616,8 +5616,10 @@ impl Element {
     // Both CSSOM getters have already flushed layout. Do not expose this live DOM
     // fallback to observers or other callers asking for the last layout only.
     fn svg_client_rect(&self) -> Option<Rect<Au, CSSPixel>> {
-        if self.local_name() != &local_name!("rect") ||
-            self.namespace() != &ns!(svg) ||
+        if !matches!(
+            *self.local_name(),
+            local_name!("rect") | local_name!("line")
+        ) || self.namespace() != &ns!(svg) ||
             !self.node.is_in_flat_tree()
         {
             return None;

@@ -1,0 +1,93 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSS client rectangles of transformed SVG lines</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-element-getclientrects">
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-element-getboundingclientrect">
+<link rel="help" href="https://svgwg.org/svg2-draft/coords.html#BoundingBoxes">
+<link rel="help" href="https://svgwg.org/svg2-draft/shapes.html#LineElement">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  svg { position: absolute; left: 11px; top: 17px; display: block }
+</style>
+<svg width="400" height="200" viewBox="0 0 200 100" stroke="black" stroke-width="4">
+  <g transform="translate(40 10)">
+    <line id="horizontal" x1="10" y1="20" x2="50" y2="20"/>
+    <line id="vertical" x1="10" y1="20" x2="10" y2="60"/>
+    <line id="point" x1="10" y1="20" x2="10" y2="20"/>
+    <g transform="rotate(90)">
+      <line id="reversed" x1="50" y1="12" x2="10" y2="12"/>
+    </g>
+    <g transform="skewX(45)">
+      <line id="diagonal" x1="10" y1="30" x2="30" y2="10"/>
+      <rect id="reference" x="10" y="10" width="20" height="20" stroke="none" fill="none"/>
+    </g>
+    <g id="moving" transform="scale(2 1)">
+      <line id="dynamic" x1="5" y1="8" x2="15" y2="8"/>
+    </g>
+  </g>
+</svg>
+<script>
+// CSSOM View applies the transforms to the SVG bounding box. Use explicit
+// local object bounds, independent of getBBox(), getScreenCTM() and stroke.
+// After the inner transform, (x, y) maps to (91 + 2*x, 37 + 2*y).
+function checkRect(rect, expected, label) {
+  for (const [i, key] of ['left', 'top', 'width', 'height'].entries()) {
+    assert_approx_equals(rect[key], expected[i], 0.01, `${label} ${key}`);
+  }
+}
+
+function check(element, expected) {
+  const bounds = element.getBoundingClientRect();
+  const list = element.getClientRects();
+  checkRect(bounds, expected, `${element.id} getBoundingClientRect()`);
+  assert_equals(list.length, 1, `${element.id} getClientRects().length`);
+  checkRect(list[0], expected, `${element.id} getClientRects()[0]`);
+  return {bounds, list};
+}
+
+test(() => {
+  check(document.getElementById('horizontal'), [111, 77, 80, 0]);
+}, 'A horizontal line retains its position and zero height');
+
+test(() => {
+  check(document.getElementById('vertical'), [111, 77, 0, 80]);
+}, 'A vertical line retains its position and zero width');
+
+test(() => {
+  check(document.getElementById('point'), [111, 77, 0, 0]);
+}, 'A zero-length line has a single client rectangle at the transformed point');
+
+test(() => {
+  // Rotation maps (x, 12) to (-12, x), with x decreasing from 50 to 10.
+  check(document.getElementById('reversed'), [67, 57, 0, 80]);
+}, 'Reversed endpoints and a nested quarter turn produce a vertical box');
+
+test(() => {
+  // skewX(45) maps x to x+y. Both endpoints map to x=40, but the
+  // local bounding square spans x=20..60 after the skew.
+  const expected = [131, 57, 80, 40];
+  check(document.getElementById('diagonal'), expected);
+  check(document.getElementById('reference'), expected);
+}, 'A skewed diagonal uses the same local bounding box as its enclosing rectangle');
+
+test(t => {
+  const line = document.getElementById('dynamic');
+  const group = document.getElementById('moving');
+  t.add_cleanup(() => {
+    line.setAttribute('x2', '15');
+    line.setAttribute('y2', '8');
+    group.setAttribute('transform', 'scale(2 1)');
+  });
+  const initial = [111, 53, 40, 0];
+  const old = check(line, initial);
+  line.setAttribute('x2', '5');
+  line.setAttribute('y2', '28');
+  check(line, [111, 53, 0, 40]);
+  group.setAttribute('transform', 'rotate(90)');
+  check(line, [35, 47, 40, 0]);
+  checkRect(old.bounds, initial, 'Original bounding rect');
+  assert_equals(old.list.length, 1);
+  checkRect(old.list[0], initial, 'Original client rect');
+}, 'Endpoint and ancestor transform changes affect new reads only');
+</script>
