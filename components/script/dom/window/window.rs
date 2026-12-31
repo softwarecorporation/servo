@@ -736,6 +736,16 @@ impl Window {
         }
     }
 
+    pub(crate) fn evict_inline_svg(&self, svg_id: &str, image_id: PendingImageId) {
+        // Eviction drops the listeners. Do not leave the node waiting on a key
+        // that will never arrive, even if layout requested several sizes.
+        self.pending_images_for_rasterization
+            .borrow_mut()
+            .0
+            .retain(|(id, _), _| *id != image_id);
+        self.image_cache().evict_rasterized_image(svg_id);
+    }
+
     pub(crate) fn handle_image_rasterization_complete_notification(
         &self,
         response: RasterizationCompleteResponse,
@@ -3838,8 +3848,10 @@ impl Window {
         for node in pending_svg_element_for_serialization.into_iter() {
             let node = unsafe { from_untrusted_node_address(node) };
             let svg = node.downcast::<SVGSVGElement>().unwrap();
-            svg.serialize_and_cache_subtree(cx);
-            node.dirty(NodeDamage::Other);
+            if node.is_connected() {
+                svg.serialize_and_cache_subtree(cx);
+                node.dirty(NodeDamage::Other);
+            }
         }
     }
 

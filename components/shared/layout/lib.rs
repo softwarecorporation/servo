@@ -157,11 +157,10 @@ pub struct HTMLCanvasData {
 }
 
 pub struct SVGElementData<'dom> {
-    /// The SVG's XML source represented as a base64 encoded `data:` url.
-    pub source: Option<Result<ServoUrl, ()>>,
+    /// The current inline subtree, parsed once per mutation batch.
+    pub source: Option<Result<net_traits::image_cache::VectorImage, ()>>,
     pub width: Option<&'dom AttrValue>,
     pub height: Option<&'dom AttrValue>,
-    pub svg_id: String,
     pub view_box: Option<&'dom AttrValue>,
 }
 

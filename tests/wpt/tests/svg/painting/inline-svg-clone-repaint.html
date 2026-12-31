@@ -1,0 +1,21 @@
+<!doctype html>
+<html class="reftest-wait">
+<meta charset="utf-8">
+<title>Changing one inline SVG does not erase its identical clone</title>
+<link rel="help" href="https://svgwg.org/svg2-draft/render.html#RenderingTree">
+<link rel="match" href="inline-svg-clone-repaint-ref.html">
+<script src="/common/rendering-utils.js"></script>
+<script src="/common/reftest-wait.js"></script>
+<style>svg { float: left }</style>
+<body>
+<svg width="50" height="100"><rect width="50" height="100" fill="green"/></svg>
+<script>
+const original = document.querySelector('svg');
+original.after(original.cloneNode(true));
+window.onload = async () => {
+  await waitForAtLeastOneFrame();
+  original.firstElementChild.setAttribute('fill', 'blue');
+  await waitForAtLeastOneFrame();
+  takeScreenshot();
+};
+</script>

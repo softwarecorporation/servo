@@ -207,8 +207,11 @@ pub trait ImageCache: Sync + Send {
         cors_setting: Option<CorsSettings>,
     ) -> ImageCacheResult;
 
-    /// Returns `Some` if the given `image_id` has already been rasterized at the given `size`.
-    /// Otherwise, triggers a new job to perform the rasterization. If a notification
+    /// Parse a serialized inline subtree without making an image request.
+    fn register_inline_svg(&self, svg_id: &str, xml: &[u8]) -> Option<VectorImage>;
+
+/// Rasterize inline SVG during layout. External images use a background job.
+    /// If an image key is pending or a job is in progress and a notification
     /// is needed after rasterization is completed, the `add_rasterization_complete_listener`
     /// API below can be used to add a listener.
     fn rasterize_vector_image(

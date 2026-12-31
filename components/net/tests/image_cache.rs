@@ -638,6 +638,92 @@ fn test_rasterization_listener() {
 }
 
 #[test]
+fn inline_svg_replacement_evicts_every_size_but_not_an_identical_clone() {
+    let (cache, _keys) = create_test_image_cache();
+    let xml = svg_image_bytes();
+    let original = cache.register_inline_svg("root", &xml).unwrap();
+    let twin = cache.register_inline_svg("twin", &xml).unwrap();
+    assert_ne!(original.id, twin.id);
+    let small = webrender_api::units::DeviceIntSize::new(12, 18);
+    let large = webrender_api::units::DeviceIntSize::new(31, 24);
+    // Withhold the first batch of keys to exercise eviction during upload.
+    for size in [small, large] {
+        assert!(
+            cache
+                .rasterize_vector_image(original.id, size, original.svg_id.clone())
+                .is_none()
+        );
+    }
+    assert!(
+        cache
+            .rasterize_vector_image(twin.id, small, twin.svg_id.clone())
+            .is_none()
+    );
+    assert_eq!(cache.number_of_rasterize_tasks(), 3);
+    let replacement = cache.register_inline_svg("root", &xml).unwrap();
+    assert_ne!(original.id, replacement.id);
+    assert_eq!(cache.number_of_rasterize_tasks(), 1);
+    for size in [small, large] {
+        assert!(
+            cache
+                .rasterize_vector_image(original.id, size, original.svg_id.clone())
+                .is_none()
+        );
+    }
+    assert_eq!(cache.number_of_rasterize_tasks(), 1);
+    assert!(
+        cache
+            .rasterize_vector_image(replacement.id, large, replacement.svg_id.clone())
+            .is_none()
+    );
+    assert_eq!(cache.number_of_rasterize_tasks(), 2);
+    cache.evict_rasterized_image("root");
+    cache.evict_rasterized_image("root");
+    assert_eq!(cache.number_of_rasterize_tasks(), 1);
+    cache.evict_rasterized_image("twin");
+    assert_eq!(cache.number_of_rasterize_tasks(), 0);
+}
+
+#[test]
+fn clearing_svg_cache_cancels_pending_sizes_and_retires_old_ids() {
+    let (cache, _keys) = create_test_image_cache();
+    let xml = svg_image_bytes();
+    let root = cache.register_inline_svg("root", &xml).unwrap();
+    let twin = cache.register_inline_svg("twin", &xml).unwrap();
+    let size = webrender_api::units::DeviceIntSize::new;
+    // Withhold compositor keys so every distinct raster stays queued.
+    for image in [&root, &twin] {
+        for bounds in [size(12, 18), size(12, 18), size(31, 24)] {
+            assert!(
+                cache
+                    .rasterize_vector_image(image.id, bounds, image.svg_id.clone())
+                    .is_none()
+            );
+        }
+    }
+    assert_eq!(cache.number_of_rasterize_tasks(), 4);
+    cache.clear();
+    cache.clear();
+    assert_eq!(cache.number_of_rasterize_tasks(), 0);
+    for image in [&root, &twin] {
+        assert!(
+            cache
+                .rasterize_vector_image(image.id, size(17, 25), image.svg_id.clone())
+                .is_none()
+        );
+    }
+    assert_eq!(cache.number_of_rasterize_tasks(), 0);
+    let fresh = cache.register_inline_svg("root", &xml).unwrap();
+    assert_ne!(fresh.id, root.id);
+    assert!(
+        cache
+            .rasterize_vector_image(fresh.id, size(12, 18), fresh.svg_id)
+            .is_none()
+    );
+    assert_eq!(cache.number_of_rasterize_tasks(), 1);
+}
+
+#[test]
 /// Test if multiple rasterization requests rasterize the svg only once.
 fn test_svg_rasterization_do_not_double_rasterize() {
     let (cache, _key_receiver) = create_test_image_cache();

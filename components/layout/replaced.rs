@@ -20,6 +20,7 @@ use style::Zero;
 use style::attr::AttrValue;
 use style::computed_values::object_fit::T as ObjectFit;
 use style::logical_geometry::{Direction, WritingMode};
+use style::properties::longhands::visibility::computed_value::T as Visibility;
 use style::properties::{ComputedValues, StyleBuilder};
 use style::rule_cache::RuleCacheConditions;
 use style::rule_tree::RuleCascadeFlags;
@@ -148,6 +149,7 @@ pub(crate) enum ReplacedContentKind {
     Video(VideoInfo),
     SVGElement {
         vector_image: Option<VectorImage>,
+        needs_serialization: bool,
         has_viewbox: bool,
     },
     Audio,
@@ -273,43 +275,10 @@ impl ReplacedContents {
             ratio,
         };
 
-        let svg_source = match svg_data.source {
-            None => {
-                // The SVGSVGElement is not yet serialized, so we add it to a list
-                // and hand it over to script to peform the serialization.
-                context
-                    .image_resolver
-                    .queue_svg_element_for_serialization(node);
-                None
-            },
-            // If `svg_source_result` is `Err()`, it means that the previous attempt
-            // had errored, then don't attempt to serialize again.
-            Some(svg_source_result) => svg_source_result.ok(),
-        };
-
-        let cached_image = svg_source.and_then(|svg_source| {
-            context
-                .image_resolver
-                .get_cached_image_for_url(
-                    node.opaque(),
-                    svg_source,
-                    LayoutImageDestination::BoxTreeConstruction,
-                    InternalRequest::Yes,
-                )
-                .ok()
-        });
-
-        let vector_image = cached_image.map(|image| match image {
-            Image::Vector(mut vector_image) => {
-                vector_image.svg_id = Some(svg_data.svg_id);
-                vector_image
-            },
-            _ => unreachable!("SVG element can't contain a raster image."),
-        });
-
         (
             ReplacedContentKind::SVGElement {
-                vector_image,
+                needs_serialization: svg_data.source.is_none(),
+                vector_image: svg_data.source.and_then(Result::ok),
                 has_viewbox: svg_data.view_box.is_some(),
             },
             natural_size,
@@ -614,8 +583,19 @@ impl ReplacedContents {
             },
             ReplacedContentKind::SVGElement {
                 vector_image,
+                needs_serialization,
                 has_viewbox,
             } => {
+                // Use the laid-out clip, not width/height attributes that CSS can override.
+                if style.get_inherited_box().visibility != Visibility::Visible ||
+                    size.width <= Au::zero() || size.height <= Au::zero()
+                {
+                    return vec![];
+                }
+                let tag = self.base_fragment_info.tag.unwrap();
+                if *needs_serialization {
+                    layout_context.image_resolver.queue_svg_element_for_serialization(tag.node);
+                }
                 let Some(vector_image) = vector_image else {
                     return vec![];
                 };
@@ -644,8 +624,9 @@ impl ReplacedContents {
                     content_size.width.scale_by(scale.0).to_px(),
                     content_size.height.scale_by(scale.0).to_px(),
                 );
-
-                let tag = self.base_fragment_info.tag.unwrap();
+                if raster_size.width <= 0 || raster_size.height <= 0 {
+                    return vec![];
+                }
                 layout_context
                     .image_resolver
                     .rasterize_vector_image(
