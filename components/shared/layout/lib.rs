@@ -373,6 +373,13 @@ pub trait Layout {
         exclude_transform_and_inline: bool,
     ) -> Option<Rect<Au, CSSPixel>>;
     fn query_box_areas(&self, node: TrustedNodeAddress, area: BoxAreaType) -> CSSPixelRectVec;
+    /// CSSOM bounds for an SVG rectangle inside a replaced SVG, after a box query.
+    fn query_svg_rect(
+        &self,
+        node: TrustedNodeAddress,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Option<Rect<Au, CSSPixel>>;
     /// Viewport rectangles for a half-open range of Unicode scalar offsets in one
     /// text node. `None` selects the whole node. Equal endpoints request a caret.
     fn query_text_rects(

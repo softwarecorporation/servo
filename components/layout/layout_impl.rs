@@ -465,6 +465,26 @@ impl Layout for LayoutThread {
         .unwrap_or_default()
     }
 
+    fn query_svg_rect(
+        &self,
+        node: TrustedNodeAddress,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Option<Rect<Au, CSSPixel>> {
+        if self.need_new_stacking_context_tree.get() || self.fragment_tree.borrow().is_none() {
+            return None;
+        }
+        self.with_style_context(
+            node,
+            animations,
+            animation_timeline_value,
+            |context, node| {
+                let tree = self.stacking_context_tree.borrow();
+                crate::query::svg::client_rect(self, tree.as_ref()?, context, node)
+            },
+        )
+    }
+
     #[servo_tracing::instrument(skip_all)]
     fn query_text_rects(
         &self,

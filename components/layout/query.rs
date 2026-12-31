@@ -63,6 +63,8 @@ use crate::layout_impl::LayoutThread;
 use crate::style_ext::ComputedValuesExt;
 use crate::taffy::SpecificTaffyGridInfo;
 
+pub(crate) mod svg;
+
 fn root_transform_for_fragments(
     scroll_tree: &ScrollTree,
     fragments: &[Fragment],
