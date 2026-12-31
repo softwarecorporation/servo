@@ -129,10 +129,14 @@ impl LayoutBoxBase {
         if !self.cached_layout_result_dirty.load(Ordering::Relaxed) &&
             let Some(LayoutResultAndInputs::IndependentFormattingContext(layout)) =
                 &*self.cached_layout_result.borrow() &&
-            let Some(size) = &layout.intrinsic_block_size &&
-            size.inline_size == inline_size &&
-            size.containing_block_size == containing_block.size &&
-            size.writing_mode == containing_block.style.writing_mode
+            let Some(sizes) = &layout.intrinsic_block_sizes &&
+            let Some(size) = std::iter::once(&sizes.latest)
+                .chain(&sizes.previous)
+                .find(|size| {
+                    size.inline_size == inline_size &&
+                        size.containing_block_size == containing_block.size &&
+                        size.writing_mode == containing_block.style.writing_mode
+                })
         {
             return size.block_size;
         }
@@ -142,12 +146,20 @@ impl LayoutBoxBase {
         if let Some(LayoutResultAndInputs::IndependentFormattingContext(layout)) =
             &mut *self.cached_layout_result.borrow_mut()
         {
-            layout.intrinsic_block_size = Some(Box::new(IntrinsicBlockSize {
+            let latest = IntrinsicBlockSize {
                 inline_size,
                 containing_block_size: containing_block.size.clone(),
                 writing_mode: containing_block.style.writing_mode,
                 block_size,
-            }));
+            };
+            if let Some(sizes) = &mut layout.intrinsic_block_sizes {
+                sizes.previous = Some(std::mem::replace(&mut sizes.latest, latest));
+            } else {
+                layout.intrinsic_block_sizes = Some(Box::new(IntrinsicBlockSizes {
+                    latest,
+                    previous: None,
+                }));
+            }
         }
         block_size
     }
@@ -299,9 +311,9 @@ impl LayoutBoxBase {
         let dirty = self
             .cached_layout_result_dirty
             .swap(false, Ordering::Relaxed);
-        let intrinsic_block_size = match &mut *cache {
+        let intrinsic_block_sizes = match &mut *cache {
             Some(LayoutResultAndInputs::IndependentFormattingContext(previous)) if !dirty => {
-                previous.intrinsic_block_size.take()
+                previous.intrinsic_block_sizes.take()
             },
             _ => None,
         };
@@ -312,7 +324,7 @@ impl LayoutBoxBase {
                 containing_block_for_children_size: containing_block_for_children.size.clone(),
                 block_size_was_definite,
                 used_block_size,
-                intrinsic_block_size,
+                intrinsic_block_sizes,
             }),
         ));
     }
@@ -480,7 +492,15 @@ pub(crate) struct IndependentFormattingContextLayoutResultAndInputs {
     /// collected during the layout of this box.
     pub positioning_context: PositioningContext,
 
-    intrinsic_block_size: Option<Box<IntrinsicBlockSize>>,
+    intrinsic_block_sizes: Option<Box<IntrinsicBlockSizes>>,
+}
+
+/// Nested flex passes can alternate between two inline sizes. Keep only their
+/// measurements, in one allocation shared by both passes until layout is dirty.
+#[derive(MallocSizeOf)]
+struct IntrinsicBlockSizes {
+    latest: IntrinsicBlockSize,
+    previous: Option<IntrinsicBlockSize>,
 }
 
 #[derive(MallocSizeOf)]
