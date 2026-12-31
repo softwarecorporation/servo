@@ -949,12 +949,14 @@ impl Element {
             CanGc::from_cx(cx),
         );
 
-        // This is not in the specification, but this is where we ensure that the
-        // non-shadow-tree children of `self` no longer have layout boxes as they are no
-        // longer in the flat tree.
+        // Only the light children leave the flat tree. Keep the host's style so
+        // pending changes can still invalidate selectors on its siblings.
         let node = self.upcast::<Node>();
         if node.is_connected() {
-            node.remove_style_and_layout_data_from_subtree(cx.no_gc());
+            let no_gc = cx.no_gc();
+            for child in node.children_unrooted(no_gc) {
+                child.remove_style_and_layout_data_from_subtree(no_gc);
+            }
         }
         // Step 6. Set shadow's delegates focus to delegatesFocus
         shadow_root.set_delegates_focus(delegates_focus);
@@ -6010,8 +6012,6 @@ impl Element {
     }
 }
 
-// TODO: Remove this as it is no longer required by the media element
-// (which was the only usage)
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum AttributeMutationReason {
     ByCloning,
@@ -6023,10 +6023,7 @@ pub(crate) enum AttributeMutationReason {
 pub(crate) enum AttributeMutation<'a> {
     /// The attribute is set, keep track of old value.
     /// <https://dom.spec.whatwg.org/#attribute-is-set>
-    Set(
-        Option<&'a AttrValue>,
-        #[expect(unused)] AttributeMutationReason,
-    ),
+    Set(Option<&'a AttrValue>, AttributeMutationReason),
 
     /// The attribute is removed.
     /// <https://dom.spec.whatwg.org/#attribute-is-removed>

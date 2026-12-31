@@ -1,0 +1,87 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Selection skips input children while Range includes their text</title>
+<link rel="help" href="https://w3c.github.io/selection-api/#dom-selection-stringifier">
+<link rel="help" href="https://dom.spec.whatwg.org/#dom-range-stringifier">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function setupForm(t, markup) {
+  const form = document.body.appendChild(document.createElement("form"));
+  t.add_cleanup(() => {
+    getSelection().removeAllRanges();
+    form.remove();
+  });
+  form.innerHTML = markup;
+  return form;
+}
+
+function selectText(start, from, end, to, expectedRange) {
+  const range = document.createRange();
+  range.setStart(start, from);
+  range.setEnd(end, to);
+  const selection = getSelection();
+  selection.removeAllRanges();
+  selection.addRange(range);
+  assert_equals(selection.anchorNode, start, "Selection start");
+  assert_equals(selection.focusNode, end, "Selection end");
+  assert_equals(String(range), expectedRange, "Range includes DOM text");
+  return String(selection);
+}
+
+test(t => {
+  const form = setupForm(t, '<input name=x type=hidden><input type=hidden name=x>');
+  for (const input of [form.children[0], form.children[1]]) {
+    const text = input.appendChild(document.createTextNode("abc"));
+    assert_equals(selectText(text, 1, text, 2, "b"), "", input.getAttributeNames()[0] + " first");
+  }
+}, "Text appended to a hidden input is excluded regardless of attribute order");
+
+test(t => {
+  const form = setupForm(t, 'xL<input type=hidden name=x>Rz');
+  const input = form.firstElementChild;
+  const span = input.appendChild(document.createElement("span"));
+  const text = span.appendChild(document.createTextNode("abc"));
+  assert_equals(selectText(form.firstChild, 1, form.lastChild, 2, "LabcRz"), "LRz");
+  form.appendChild(span);
+  assert_equals(selectText(text, 1, text, 2, "b"), "b", "Moved outside");
+  input.appendChild(span);
+  assert_equals(selectText(text, 1, text, 2, "b"), "", "Moved back inside");
+  input.type = "text";
+  assert_equals(selectText(text, 1, text, 2, "b"), "", "Changed to text");
+  input.type = "hidden";
+  form.reset();
+  assert_equals(selectText(text, 1, text, 2, "b"), "", "Hidden again after reset");
+}, "Selection follows the current parent and input type after mutations");
+
+function setupNestedInputs(t) {
+  const form = setupForm(t, 'xL<input type=hidden>Ry');
+  const outer = form.firstElementChild;
+  const inner = document.createElement("input");
+  inner.type = "hidden";
+  outer.appendChild(document.createTextNode("p"));
+  outer.appendChild(inner);
+  const text = inner.appendChild(document.createTextNode("abc"));
+  const tail = outer.appendChild(document.createTextNode("q"));
+  return {form, outer, text, tail};
+}
+
+// Engines disagree about how much visible text survives when only one endpoint is inside.
+test(t => {
+  const {form, text} = setupNestedInputs(t);
+  assert_equals(selectText(form.firstChild, 1, text, 2, "Lpab"), "L");
+}, "Selection preserves the visible prefix when it ends inside a nested input");
+
+test(t => {
+  const {form, text} = setupNestedInputs(t);
+  assert_equals(selectText(text, 1, form.lastChild, 1, "bcqR"), "R");
+}, "Selection preserves the visible suffix when it starts inside a nested input");
+
+test(t => {
+  const {form, outer, text, tail} = setupNestedInputs(t);
+  assert_equals(selectText(text, 1, tail, 1, "bcq"), "", "Within the outer input");
+  assert_equals(selectText(outer, 0, outer, 3, "pabcq"), "", "Whole input");
+  assert_equals(selectText(form, 0, form, 3, "xLpabcqRy"), "xLRy", "Whole form");
+}, "Selection excludes the outer input's subtree across nested input boundaries");
+</script>

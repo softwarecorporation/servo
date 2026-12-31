@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Attaching a shadow root preserves pending sibling invalidations</title>
+<link rel="help" href="https://dom.spec.whatwg.org/#concept-attach-a-shadow-root">
+<link rel="help" href="https://drafts.csswg.org/selectors/#adjacent-sibling-combinators">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  #sibling { color: red; }
+  .active + #sibling { color: green; }
+</style>
+<div id="host"><span>Light child</span></div>
+<div id="sibling"></div>
+<script>
+test(() => {
+  const host = document.getElementById('host');
+  const child = host.firstElementChild;
+  const sibling = document.getElementById('sibling');
+  assert_equals(getComputedStyle(sibling).color, 'rgb(255, 0, 0)');
+  assert_greater_than(child.getClientRects().length, 0);
+
+  host.className = 'active';
+  const root = host.attachShadow({mode: 'open'});
+  assert_equals(getComputedStyle(sibling).color, 'rgb(0, 128, 0)');
+  assert_equals(child.getClientRects().length, 0, 'An unslotted child has no box');
+
+  root.append(document.createElement('slot'));
+  assert_greater_than(child.getClientRects().length, 0, 'The slot restores the child');
+}, 'A host class change still restyles the adjacent sibling when attaching a shadow root');
+</script>
