@@ -2465,6 +2465,15 @@ impl VirtualMethods for HTMLInputElement {
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         match *attr.local_name() {
             local_name!("width") | local_name!("height") | local_name!("type") => true,
+            local_name!("size") => matches!(
+                *self.input_type(),
+                InputType::Text(_) |
+                    InputType::Search(_) |
+                    InputType::Url(_) |
+                    InputType::Tel(_) |
+                    InputType::Email(_) |
+                    InputType::Password(_)
+            ),
             _ => self.super_type().unwrap().attribute_affects_presentational_hints(attr),
         }
     }

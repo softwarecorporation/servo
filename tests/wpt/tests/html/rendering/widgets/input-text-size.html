@@ -31,6 +31,31 @@ test(() => {
   assert_less_than(size20.offsetWidth, size21.offsetWidth, '20 < 21');
 }, 'The width depends on a size attribute');
 
+test(t => {
+  const input = document.createElement('input');
+  document.body.appendChild(input);
+  t.add_cleanup(() => input.remove());
+  assert_equals(input.offsetWidth, size20.offsetWidth, 'initial width');
+  input.size = 10;
+  assert_equals(input.offsetWidth, size10.offsetWidth, 'after setting size');
+  input.setAttribute('size', '21');
+  assert_equals(input.offsetWidth, size21.offsetWidth, 'after changing size');
+  input.removeAttribute('size');
+  assert_equals(input.offsetWidth, size20.offsetWidth, 'after removing size');
+}, 'The width updates when the size attribute is added, changed or removed');
+
+test(t => {
+  const input = document.createElement('input');
+  input.type = 'BUTTON';
+  document.body.appendChild(input);
+  t.add_cleanup(() => input.remove());
+  const buttonWidth = input.offsetWidth;
+  input.size = 10;
+  assert_equals(input.offsetWidth, buttonWidth, 'button ignores size');
+  input.type = 'text';
+  assert_equals(input.offsetWidth, size10.offsetWidth, 'text uses the current size');
+}, 'Changing the type to text applies a size set while the input was a button');
+
 test(() => {
   const computedString = getComputedStyle(computed).width;
   assert_equals(computed.offsetWidth,
