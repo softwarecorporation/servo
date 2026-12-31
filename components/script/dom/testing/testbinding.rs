@@ -238,9 +238,8 @@ impl TestBindingMethods<crate::DomTypeHolder> for TestBinding {
     }
     fn AnyAttribute(&self, _: SafeJSContext, _: MutableHandleValue) {}
     fn SetAnyAttribute(&self, _: SafeJSContext, _: HandleValue) {}
-    #[expect(unsafe_code)]
     fn ObjectAttribute(&self, cx: SafeJSContext, mut return_value: MutableHandleObject) {
-        return_value.set(unsafe { JS_NewPlainObject(*cx) });
+        return_value.set(JS_NewPlainObject(&cx));
     }
     fn SetObjectAttribute(&self, _: SafeJSContext, _: *mut JSObject) {}
 
@@ -565,13 +564,12 @@ impl TestBindingMethods<crate::DomTypeHolder> for TestBinding {
     fn ReceiveNullableSequence(&self) -> Option<Vec<i32>> {
         Some(vec![1])
     }
-    #[expect(unsafe_code)]
     fn ReceiveObjectSequence(
         &self,
         cx: SafeJSContext,
         return_value: &mut RootedVec<'_, Box<Heap<*mut JSObject>>>,
     ) {
-        return_value.push(Heap::boxed(unsafe { JS_NewPlainObject(*cx) }));
+        return_value.push(Heap::boxed(JS_NewPlainObject(&cx)));
     }
     fn GetDictionaryWithTypedArray(
         &self,
@@ -704,7 +702,7 @@ impl TestBindingMethods<crate::DomTypeHolder> for TestBinding {
         seq: CustomAutoRooterGuard<Vec<JSVal>>,
         return_value: &mut RootedVec<'_, Box<Heap<JSVal>>>,
     ) {
-        return_value.extend(seq.handle().iter().map(|value| Heap::boxed(*value)));
+        return_value.extend(seq.iter().map(|value| Heap::boxed(*value)));
     }
     fn PassObjectSequence(&self, _: SafeJSContext, _: CustomAutoRooterGuard<Vec<*mut JSObject>>) {}
     fn PassStringSequence(&self, _: Vec<DOMString>) {}
