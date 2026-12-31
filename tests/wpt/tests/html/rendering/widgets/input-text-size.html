@@ -46,12 +46,16 @@ test(t => {
 
 test(t => {
   const input = document.createElement('input');
-  input.type = 'BUTTON';
+  input.type = 'button';
   document.body.appendChild(input);
   t.add_cleanup(() => input.remove());
   const buttonWidth = input.offsetWidth;
   input.size = 10;
-  assert_equals(input.offsetWidth, buttonWidth, 'button ignores size');
+  const fresh = input.cloneNode();
+  document.body.appendChild(fresh);
+  t.add_cleanup(() => fresh.remove());
+  assert_equals(fresh.offsetWidth, buttonWidth, 'a button ignores its initial size');
+  assert_equals(input.offsetWidth, fresh.offsetWidth, 'changing size matches a fresh button');
   input.type = 'text';
   assert_equals(input.offsetWidth, size10.offsetWidth, 'text uses the current size');
 }, 'Changing the type to text applies a size set while the input was a button');
