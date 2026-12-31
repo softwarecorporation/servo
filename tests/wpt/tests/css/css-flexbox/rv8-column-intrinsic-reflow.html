@@ -97,4 +97,40 @@ for (const direction of ['column', 'row']) {
     }
   }, `A float after inline content uses the final height of a ${direction} flex item`);
 }
+
+test(t => {
+  const column = document.createElement('div');
+  column.style.cssText = 'position:fixed; top:0; left:0; display:flex; flex-direction:column; height:300px';
+  column.innerHTML = `
+    <div style="display:flex; flex-direction:column; flex:1 1 auto; min-height:0; position:relative">
+      <div style="flex:none; font-size:0; line-height:0"></div>
+      <a href="#" style="position:absolute; bottom:0; right:0; width:12px; height:12px"></a>
+    </div>
+    <div style="flex:1 1 0"></div>`;
+  const [item, sibling] = column.children;
+  const [lines, link] = item.children;
+  const tile = document.createElement('span');
+  tile.style.cssText = 'display:inline-block; vertical-align:top; width:58px; height:18px';
+  lines.append(...Array.from({length: 5}, () => tile.cloneNode()));
+  document.body.appendChild(column);
+  t.add_cleanup(() => column.remove());
+
+  function check(width, rows) {
+    column.style.width = `${width}px`;
+    const label = `${lines.childElementCount} tiles at ${width}px`;
+    const boundary = (300 + rows * 18) / 2;
+    assert_equals(lines.getBoundingClientRect().height, rows * 18, label);
+    assert_equals(sibling.getBoundingClientRect().top, boundary, label);
+    assert_equals(link.getBoundingClientRect().bottom, boundary, label);
+    assert_equals(document.elementFromPoint(width - 6, boundary - 6), link, label);
+  }
+
+  check(130, 3);
+  check(190, 2);
+  check(130, 3);
+  lines.append(tile, tile.cloneNode());
+  check(190, 3);
+  check(130, 4);
+  check(190, 3);
+}, 'Wrapping and link hit testing update at both previous widths after adding children');
 </script>
