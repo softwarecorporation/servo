@@ -412017,6 +412017,19 @@
        {}
       ]
      ],
+     "inline-svg-clone-repaint.html": [
+      "99e2d65344ca777c1e6881dbed79cf2ee23fc2a2",
+      [
+       null,
+       [
+        [
+         "/svg/painting/inline-svg-clone-repaint-ref.html",
+         "=="
+        ]
+       ],
+       {}
+      ]
+     ],
      "inner-outer-svg-overflow-auto.html": [
       "24b50a8106e491da28a61803bd728202f6f6fe0d",
       [
@@ -564512,6 +564525,10 @@
      ],
      "foreignObject-overflow-ref.html": [
       "2de1a2fe26011ffc50f20e0c4b4af42497106937",
+      []
+     ],
+     "inline-svg-clone-repaint-ref.html": [
+      "674d80e22ad96f3b6f5b9eb0fbcacb858d7e795c",
       []
      ],
      "inner-outer-svg-overflow-auto-ref.html": [
@@ -1173367,6 +1173384,22 @@
        {}
       ]
      ],
+     "rv8-svg-overlay-barriers.html": [
+      "fe59bbfc86faf3cbf131b890030376dd04313329",
+      [
+       null,
+       {
+        "testdriver": true
+       }
+      ]
+     ],
+     "rv8-svg-rounded-edges.html": [
+      "b781889ec4872cc74f38f4238916a5dc0e900934",
+      [
+       null,
+       {}
+      ]
+     ],
      "screen-detached-frame.html": [
       "1d566d10f13e1055df6e6ef68017dbdd224ef422",
       [
@@ -1173886,6 +1173919,38 @@
       [
        null,
        {}
+      ]
+     ],
+     "svg-line-client-rects.html": [
+      "dd3c25089ad6d8d051cc8b353035c810dc08955a",
+      [
+       null,
+       {}
+      ]
+     ],
+     "svg-rect-event-target.html": [
+      "a2f00a8c1fbafe8404ce485a2679bcc9c7a038c2",
+      [
+       null,
+       {
+        "testdriver": true
+       }
+      ]
+     ],
+     "svg-rect-live-client-geometry.html": [
+      "7338a26b86b3d181c29d9f462231300f1b4a5b96",
+      [
+       null,
+       {}
+      ]
+     ],
+     "svg-styled-capture.html": [
+      "4099e059be0624b69de35ee0f013662adb2b42a2",
+      [
+       null,
+       {
+        "testdriver": true
+       }
       ]
      ],
      "table-border-collapse-client-width-height.html": [
