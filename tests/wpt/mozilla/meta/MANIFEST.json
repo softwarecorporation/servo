@@ -14886,6 +14886,31 @@
       {}
      ]
     ],
+    "rsa-public-import.https.any.js": [
+     "1c6430114d4f5185713aab34687c491f60b543ec",
+     [
+      "mozilla/rsa-public-import.https.any.html",
+      {
+       "script_metadata": [
+        [
+         "title",
+         "Servo's RSA public-key import policy"
+        ]
+       ]
+      }
+     ],
+     [
+      "mozilla/rsa-public-import.https.any.worker.html",
+      {
+       "script_metadata": [
+        [
+         "title",
+         "Servo's RSA public-key import policy"
+        ]
+       ]
+      }
+     ]
+    ],
     "script-type.html": [
      "e05202e737148e8aad2287fd10ac18bc781cd526",
      [

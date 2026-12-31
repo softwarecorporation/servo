@@ -168,6 +168,13 @@
         return result;
     }
 
+function assertClonedRsaMetadata(copy, key) {
+    assert_array_equals(copy.usages, key.usages, "Cloned key usages");
+    assert_equals(copy.algorithm.hash.name, key.algorithm.hash.name, "Cloned hash name");
+    assert_equals(copy.algorithm.modulusLength, key.algorithm.modulusLength, "Cloned modulus length");
+    assert_array_equals(copy.algorithm.publicExponent, key.algorithm.publicExponent, "Cloned public exponent");
+}
+
 // Disposable 2096-bit fixture with 1056/1040-bit factors: the larger factor
 // exceeds ceil(bit_length(n)/2). Import/export must not require balanced factors.
 const unbalancedPrivateKey = {
@@ -193,6 +200,7 @@ for (const format of ["jwk", "pkcs8"]) {
         const key = await subtle.importKey(format, unbalancedPrivateKey[format], algorithm, true, ["decrypt"]);
         const copy = structuredClone(key);
         assert_goodCryptoKey(copy, algorithm, true, ["decrypt"], "private");
+        assertClonedRsaMetadata(copy, key);
         assert_true(equalBuffers(await subtle.exportKey("pkcs8", copy), unbalancedPrivateKey.pkcs8));
     }, `structuredClone preserves the unbalanced RSA private key imported as ${format}`);
 }
@@ -202,6 +210,7 @@ promise_test(async () => {
     const key = await subtle.importKey("spki", keyData[1024].spki, algorithm, true, ["encrypt"]);
     const copy = structuredClone(key);
     assert_goodCryptoKey(copy, algorithm, true, ["encrypt"], "public");
+    assertClonedRsaMetadata(copy, key);
     assert_true(equalBuffers(await subtle.exportKey("spki", copy), keyData[1024].spki));
 }, "structuredClone preserves a 1024-bit RSA public key");
 
