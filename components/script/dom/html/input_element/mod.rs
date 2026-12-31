@@ -2143,7 +2143,18 @@ impl HTMLInputElement {
 
     fn value_changed(&self, cx: &mut JSContext) {
         self.refresh_selection_and_validity(cx);
-        self.input_type().as_specific().update_shadow_tree(cx, self);
+        let input_type = self.input_type();
+        let element = self.upcast::<Element>();
+        // The destination fragment binds controls before returning them to script.
+        // Build these widgets there instead of adopting their private subtrees.
+        if self.owner_document().is_fragment_parser_document()
+            && matches!(*input_type, InputType::Text(_) | InputType::Checkbox(_))
+            && !element.is_shadow_host()
+            && element.get_is().is_none()
+        {
+            return;
+        }
+        input_type.as_specific().update_shadow_tree(cx, self);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#show-the-picker,-if-applicable>

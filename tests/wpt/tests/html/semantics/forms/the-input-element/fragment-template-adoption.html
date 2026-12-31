@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Editors survive deep copies and adoption of nested template contents</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/scripting.html#the-template-element">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/input.html#the-input-element">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>input[type=text], input:not([type]) { width: 64px; font: 16px monospace; }</style>
+<body>
+<script>
+const note = 'Meet at the station at seventeen thirty';
+
+for (const path of ['original', 'deep clone', 'import', 'adopt']) {
+  test(t => {
+    const dest = document.body.appendChild(document.createElement('div'));
+    t.add_cleanup(() => dest.remove());
+    const other = document.implementation.createHTMLDocument();
+    const source = document.createElement('div');
+    source.innerHTML = `<template><template><div><input value="${note}"><input type="checkbox" checked></div></template></template>`;
+    let template = source.firstChild;
+    if (path === 'deep clone') template = template.cloneNode(true);
+    if (path === 'import') template = other.importNode(template, true);
+    if (path === 'adopt') template = other.adoptNode(template);
+    const inner = template.content.firstChild;
+    const [field, toggle] = inner.content.querySelectorAll('input');
+    assert_equals(field.value, note, 'Text before connection');
+    assert_true(toggle.checked, 'Checked before connection');
+    dest.appendChild(inner.content);
+    assert_equals(field.ownerDocument, document);
+    assert_equals(toggle.ownerDocument, document);
+    const fresh = dest.appendChild(document.createElement('input'));
+    fresh.value = note;
+    const box = dest.appendChild(document.createElement('input'));
+    box.type = 'checkbox';
+    box.checked = true;
+    assert_greater_than(fresh.offsetHeight, 0);
+    assert_greater_than(box.offsetWidth, 0);
+    assert_array_equals([field.offsetHeight, field.scrollWidth, toggle.offsetWidth],
+                        [fresh.offsetHeight, fresh.scrollWidth, box.offsetWidth], 'First layout');
+    field.focus();
+    assert_equals(document.activeElement, field);
+    field.setRangeText('Wait', 0, 4, 'select');
+    assert_equals(field.value, 'Wait at the station at seventeen thirty');
+    assert_array_equals([field.selectionStart, field.selectionEnd], [0, 4]);
+    const changes = [];
+    toggle.addEventListener('change', () => changes.push(toggle.checked));
+    toggle.click();
+    assert_array_equals(changes, [false]);
+    assert_true(box.checked);
+  }, path + ' of nested template contents preserves editing and activation');
+}
+</script>
