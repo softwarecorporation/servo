@@ -1,6 +1,7 @@
 <!doctype html>
-<title>Column flex items use their current content height when distributing free space</title>
+<title>Flex items update their content and descendant sizes when the available height changes</title>
 <link rel="help" href="https://drafts.csswg.org/css-flexbox/#algo-main-item">
+<link rel="help" href="https://drafts.csswg.org/css-flexbox/#definite-sizes">
 <script src="/resources/testharness.js"></script>
 <script src="/resources/testharnessreport.js"></script>
 <style>
@@ -42,6 +43,22 @@ test(() => {
   check(100);
 }, 'A nested column uses its intrinsic height again after growing, resizing and hiding content');
 
+test(t => {
+  const column = document.createElement('div');
+  column.style.cssText = 'display:flex; flex-direction:column; width:160px; min-height:300px';
+  column.innerHTML = `
+    <div style="display:flex; flex-direction:column; flex:1 1 auto; min-height:0; justify-content:flex-end">
+      <div style="flex:none; height:20px"></div>
+    </div>`;
+  document.body.appendChild(column);
+  t.add_cleanup(() => column.remove());
+  const item = column.firstElementChild;
+  assert_equals(item.getBoundingClientRect().height, 300, 'Grows to fill the minimum height');
+  column.style.minHeight = '0px';
+  assert_equals(item.getBoundingClientRect().height, 20, 'Shrinks to the height of the child');
+  assert_equals(item.firstElementChild.getBoundingClientRect().top, column.getBoundingClientRect().top);
+}, 'A column flex item stops using its forced height when the parent minimum is removed');
+
 for (const height of ['auto', '300px']) {
   test(t => {
     const column = document.createElement('div');
@@ -62,5 +79,22 @@ for (const height of ['auto', '300px']) {
       assert_equals(pin.getBoundingClientRect().bottom, boundary, `end alignment beside ${size}px sibling`);
     }
   }, `A flex item repositions its child when its sibling resizes (height: ${height})`);
+}
+
+for (const direction of ['column', 'row']) {
+  test(t => {
+    const container = document.createElement('div');
+    container.style.cssText = `display:flex; flex-direction:${direction}; width:160px`;
+    container.innerHTML = '<div style="flex:auto; min-height:0; line-height:0">' +
+      '<span style="display:inline-block; width:1px; height:1px"></span>' +
+      '<div style="float:left; width:25%; height:50%; min-height:12px"></div></div>';
+    document.body.appendChild(container);
+    t.add_cleanup(() => container.remove());
+    const box = container.firstElementChild.lastElementChild;
+    for (const height of [240, 152, 240]) {
+      container.style.height = `${height}px`;
+      assert_equals(box.getBoundingClientRect().height, height / 2, `float inside ${height}px item`);
+    }
+  }, `A float after inline content uses the final height of a ${direction} flex item`);
 }
 </script>
