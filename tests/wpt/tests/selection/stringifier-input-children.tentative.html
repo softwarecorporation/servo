@@ -55,7 +55,7 @@ test(t => {
   assert_equals(selectText(text, 1, text, 2, "b"), "", "Hidden again after reset");
 }, "Selection follows the current parent and input type after mutations");
 
-test(t => {
+function setupNestedInputs(t) {
   const form = setupForm(t, 'xL<input type=hidden>Ry');
   const outer = form.firstElementChild;
   const inner = document.createElement("input");
@@ -64,9 +64,22 @@ test(t => {
   outer.appendChild(inner);
   const text = inner.appendChild(document.createTextNode("abc"));
   const tail = outer.appendChild(document.createTextNode("q"));
-  // With one endpoint inside, only test exclusion of the input's text.
-  assert_false(/[pabcq]/.test(selectText(form.firstChild, 1, text, 2, "Lpab")));
-  assert_false(/[pabcq]/.test(selectText(text, 1, form.lastChild, 1, "bcqR")));
+  return {form, outer, text, tail};
+}
+
+// Engines disagree about how much visible text survives when only one endpoint is inside.
+test(t => {
+  const {form, text} = setupNestedInputs(t);
+  assert_equals(selectText(form.firstChild, 1, text, 2, "Lpab"), "L");
+}, "Selection preserves the visible prefix when it ends inside a nested input");
+
+test(t => {
+  const {form, text} = setupNestedInputs(t);
+  assert_equals(selectText(text, 1, form.lastChild, 1, "bcqR"), "R");
+}, "Selection preserves the visible suffix when it starts inside a nested input");
+
+test(t => {
+  const {form, outer, text, tail} = setupNestedInputs(t);
   assert_equals(selectText(text, 1, tail, 1, "bcq"), "", "Within the outer input");
   assert_equals(selectText(outer, 0, outer, 3, "pabcq"), "", "Whole input");
   assert_equals(selectText(form, 0, form, 3, "xLpabcqRy"), "xLRy", "Whole form");
