@@ -504,7 +504,26 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
         // TODO: Implement this.
 
         // 2. Run the focusing steps for this.
-        if !self.upcast::<Node>().run_the_focusing_steps(cx, None) {
+        let node = self.upcast::<Node>();
+        if self.element.focus_state() &&
+            self.downcast::<HTMLInputElement>()
+                .is_some_and(HTMLInputElement::is_textual_or_password) &&
+            node.is_in_a_document_tree() &&
+            node.is_connected() &&
+            self.element.explicitly_set_tab_index().is_none() &&
+            !self.element.is_actually_disabled() &&
+            !node.is_inert() &&
+            !self
+                .element
+                .shadow_root()
+                .is_some_and(|root| root.DelegatesFocus()) &&
+            self.owner_document()
+                .focus_handler()
+                .refocus_editor(cx, &self.element)
+        {
+            return;
+        }
+        if !node.run_the_focusing_steps(cx, None) {
             // Don't scroll a non-focusable target or undo a user's scroll on repeated focus.
             // See https://github.com/whatwg/html/issues/12231.
             return;
