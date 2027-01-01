@@ -1847,9 +1847,18 @@ impl FlexItem<'_> {
             let cross_size = used_cross_size_override.unwrap_or_else(|| {
                 let stretch_size =
                     Au::zero().max(containing_block.size.inline - self.pbm_auto_is_zero.cross);
+                // A single column line already spans the container's inline size. Use
+                // its final width now so stretched children need only one layout.
+                let automatic_cross_size = if flex_axis == FlexAxis::Column &&
+                    flex_context.config.container_is_single_line && !is_table
+                {
+                    self.automatic_cross_size
+                } else {
+                    Size::FitContent
+                };
                 self.content_cross_sizes.resolve(
                     Direction::Inline,
-                    Size::FitContent,
+                    automatic_cross_size,
                     Au::zero,
                     Some(stretch_size),
                     || self.inline_content_sizes(flex_context, used_main_size),
