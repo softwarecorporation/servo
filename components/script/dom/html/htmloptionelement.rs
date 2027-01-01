@@ -87,10 +87,13 @@ impl HTMLOptionElement {
     }
 
     pub(crate) fn set_selectedness(&self, selected: bool) {
-        if self.selectedness.replace(selected) != selected &&
-            let Some(select) = self.owner_select_element()
-        {
-            select.invalidate_selected_options();
+        if self.selectedness.replace(selected) != selected {
+            // `:checked` follows the selectedness of an option.
+            self.upcast::<Element>()
+                .set_state(ElementState::CHECKED, selected);
+            if let Some(select) = self.owner_select_element() {
+                select.invalidate_selected_options();
+            }
         }
     }
 
@@ -440,13 +443,15 @@ impl VirtualMethods for HTMLOptionElement {
             local_name!("selected") => {
                 let mut selectedness_changed = false;
                 match mutation {
-                    AttributeMutation::Set(..) => {
+                    AttributeMutation::Set(None, _) => {
                         // https://html.spec.whatwg.org/multipage/#concept-option-selectedness
                         if !self.dirtiness.get() && !self.selectedness.get() {
                             self.set_selectedness(true);
                             selectedness_changed = true;
                         }
                     },
+                    // Rewriting an existing boolean attribute must not undo a peer's selection.
+                    AttributeMutation::Set(Some(_), _) => {},
                     AttributeMutation::Removed => {
                         // https://html.spec.whatwg.org/multipage/#concept-option-selectedness
                         if !self.dirtiness.get() && self.selectedness.get() {

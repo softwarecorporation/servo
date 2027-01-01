@@ -883,34 +883,18 @@ impl Document {
             },
         };
 
-        if let Some(parent_element) = parent.downcast::<Element>() {
-            if !parent_element.is_styled() {
-                return;
-            }
-            if parent_element.is_display_none() {
-                return;
-            }
+        let parent_element = parent.downcast::<Element>();
+        if parent_element.is_some_and(|p| !p.is_styled() || p.is_display_none()) {
+            return;
         }
 
-        let element_parent: DomRoot<Element>;
-        let element = match node.downcast::<Element>() {
-            Some(element) => element,
-            None => {
-                // Current node is not an element, it's probably a text node,
-                // we try to get its element parent.
-                match DomRoot::downcast::<Element>(parent) {
-                    Some(parent) => {
-                        element_parent = parent;
-                        &element_parent
-                    },
-                    None => {
-                        // Parent is not an element so it must be a document,
-                        // and this is not an element either, so there is
-                        // nothing to do.
-                        return;
-                    },
-                }
-            },
+        let element = match (node.downcast::<Element>(), parent_element) {
+            // Starting traversal at an unassigned light child would store a style
+            // that later traversals through its shadow host never visit again.
+            (_, Some(host)) if host.is_shadow_host() && parent.is_parent_of(node) => host,
+            (Some(element), _) => element,
+            (None, Some(parent)) => parent,
+            (None, None) => return,
         };
 
         let dirty_root = match self.dirty_root.get() {

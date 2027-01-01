@@ -1,0 +1,69 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Computed styles of options follow their select and its surrounding tree</title>
+<link rel="help" href="https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  .choices option { color: rgb(1, 2, 3) }
+  .choices option:checked { color: rgb(4, 5, 6) }
+</style>
+<body>
+<script>
+test(t => {
+  const select = document.body.appendChild(document.createElement('select'));
+  t.add_cleanup(() => select.remove());
+  select.className = 'choices';
+  select.innerHTML = '<option selected>A</option><option>B</option>';
+  const [a, b] = select.options;
+  const check = (step) => {
+    for (const option of [a, b]) {
+      const color = option.selected ? 'rgb(4, 5, 6)' : 'rgb(1, 2, 3)';
+      assert_equals(getComputedStyle(option).color, color, `${step}: ${option.text}`);
+    }
+  };
+  check('initial');
+  b.selected = true;
+  check('script selects B');
+  a.removeAttribute('selected');
+  check('remove default');
+  a.setAttribute('selected', '');
+  check('restore default');
+  b.selected = true;
+  check('script selects B again');
+}, 'Option colors follow selectedness after changing the default selection');
+
+test(t => {
+  const select = document.body.appendChild(document.createElement('select'));
+  t.add_cleanup(() => select.remove());
+  select.style.color = 'rgb(12, 34, 56)';
+  select.innerHTML = '<optgroup label="Group"><option>First</option></optgroup>';
+  const group = select.firstChild;
+  group.style.color = 'rgb(65, 43, 21)';
+  const option = group.firstChild;
+  const style = getComputedStyle(option);
+  assert_equals(style.color, 'rgb(65, 43, 21)', 'inherited from optgroup');
+  select.appendChild(option);
+  assert_equals(style.color, 'rgb(12, 34, 56)', 'inherited from select');
+  option.remove();
+  assert_equals(style.color, '', 'detached');
+  group.appendChild(option);
+  assert_equals(style.color, 'rgb(65, 43, 21)', 'back in optgroup');
+}, 'A retained option style follows changes of parent');
+
+test(t => {
+  const host = document.body.appendChild(document.createElement('div'));
+  t.add_cleanup(() => host.remove());
+  const slot = host.attachShadow({mode: 'open'}).appendChild(document.createElement('slot'));
+  const select = host.appendChild(document.createElement('select'));
+  select.style.color = 'rgb(12, 34, 56)';
+  const option = select.appendChild(new Option('Choice'));
+  const style = getComputedStyle(option);
+  assert_equals(style.color, 'rgb(12, 34, 56)', 'assigned');
+  slot.name = 'choices';
+  assert_equals(style.color, '', 'outside the flat tree');
+  assert_equals(getComputedStyle(option).length, 0, 'fresh declaration');
+  select.slot = 'choices';
+  assert_equals(style.color, 'rgb(12, 34, 56)', 'assigned again');
+}, 'An option is excluded when its select is outside an outer shadow tree slot');
+</script>

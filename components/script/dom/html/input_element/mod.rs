@@ -136,6 +136,9 @@ pub(crate) struct HTMLInputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-input-checked-dirty-flag>
     checked_changed: Cell<bool>,
+    /// The checkedness of the element. It survives a change of type, while the `:checked`
+    /// style state follows the type.
+    checkedness: Cell<bool>,
     /// The IDL flag survives type changes and is independent of radio group state.
     indeterminate: Cell<bool>,
     placeholder: DomRefCell<DOMString>,
@@ -229,6 +232,7 @@ impl HTMLInputElement {
             is_textual_or_password: Cell::new(true),
             placeholder: DomRefCell::new(DOMString::new()),
             checked_changed: Cell::new(false),
+            checkedness: Cell::new(false),
             indeterminate: Cell::new(false),
             maxlength: Cell::new(DEFAULT_MAX_LENGTH),
             minlength: Cell::new(DEFAULT_MIN_LENGTH),
@@ -1341,9 +1345,7 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-checked>
     fn Checked(&self) -> bool {
-        self.upcast::<Element>()
-            .state()
-            .contains(ElementState::CHECKED)
+        self.checkedness.get()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-checked>
@@ -1960,9 +1962,23 @@ impl HTMLInputElement {
             .filter(|name| !name.is_empty())
     }
 
+    fn is_checkable(&self) -> bool {
+        matches!(
+            *self.input_type(),
+            InputType::Radio(_) | InputType::Checkbox(_)
+        )
+    }
+
+    fn update_checked_style_state(&self) {
+        self.upcast::<Element>().set_state(
+            ElementState::CHECKED,
+            self.checkedness.get() && self.is_checkable(),
+        );
+    }
+
     fn update_checked_state(&self, checked: bool, dirty: bool) {
-        self.upcast::<Element>()
-            .set_state(ElementState::CHECKED, checked);
+        self.checkedness.set(checked);
+        self.update_checked_style_state();
 
         if dirty {
             self.checked_changed.set(true);
@@ -2007,12 +2023,15 @@ impl HTMLInputElement {
         }
         drop(textinput);
 
-        let input_type = &*self.input_type();
-        if matches!(input_type, InputType::Radio(_) | InputType::Checkbox(_)) {
+        self.checked_changed.set(false);
+        if self.is_checkable() {
             self.update_checked_state(self.DefaultChecked(), false);
-            self.checked_changed.set(false);
+        } else {
+            // Other types expose checkedness without affecting style or radio peers.
+            self.checkedness.set(self.DefaultChecked());
         }
 
+        let input_type = &*self.input_type();
         if matches!(input_type, InputType::File(_)) {
             input_type.as_specific().set_files(&FileList::new(
                 &self.owner_window(),
@@ -2395,6 +2414,7 @@ impl VirtualMethods for HTMLInputElement {
                             && self.Indeterminate(),
                     );
                 }
+                self.update_checked_style_state();
                 self.update_placeholder_shown_state();
                 self.input_type()
                     .as_specific()
@@ -2695,8 +2715,8 @@ impl VirtualMethods for HTMLInputElement {
         let elem = copy.downcast::<HTMLInputElement>().unwrap();
         elem.value_dirty.set(self.value_dirty.get());
         elem.checked_changed.set(self.checked_changed.get());
-        elem.upcast::<Element>()
-            .set_state(ElementState::CHECKED, self.Checked());
+        elem.checkedness.set(self.checkedness.get());
+        elem.update_checked_style_state();
         // The spec does not mention cloning the indeterminate state, but other browsers
         // do it and there are WPT tests expecting cloned nodes to preserve this attribute.
         elem.SetIndeterminate(cx, self.Indeterminate());

@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Selector: pseudo-classes (:checked) on non-checkable inputs and selected options</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/#pseudo-classes">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/#attr-option-selected">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  input:checked { color: rgb(5, 6, 7) }
+  option:checked { color: rgb(2, 3, 4) }
+</style>
+<body>
+<script>
+const host = document.createElement('div');
+document.body.appendChild(host);
+const INPUT = 'rgb(5, 6, 7)';
+const OPTION = 'rgb(2, 3, 4)';
+const add = (tag, attributes, parent = host) => {
+  const element = document.createElement(tag);
+  for (const name in attributes) element.setAttribute(name, attributes[name]);
+  parent.appendChild(element);
+  return element;
+};
+const painted = element => getComputedStyle(element).color === (element.tagName === 'OPTION' ? OPTION : INPUT);
+
+test(() => {
+  const plain = add('input', {type: 'text'});
+  const byAttribute = add('input', {type: 'text', checked: ''});
+  const byScript = add('input', {type: 'text'});
+  assert_true(byAttribute.checked, 'the checked property reflects the initial attribute');
+  assert_false(byAttribute.matches(':checked'), 'a text input with a checked attribute does not match');
+  assert_not_equals(getComputedStyle(byAttribute).color, INPUT, 'and does not take the color');
+  assert_equals(getComputedStyle(byAttribute).color, getComputedStyle(plain).color, 'it has the color of a text input without the attribute');
+  byScript.checked = true;
+  assert_true(byScript.checked, 'a text input keeps the checked property set by script');
+  assert_false(byScript.matches(':checked'), 'a text input whose checkedness was set by script does not match');
+  assert_not_equals(getComputedStyle(byScript).color, INPUT, 'and does not take the color');
+}, 'a text input never matches :checked');
+
+test(() => {
+  const box = add('input', {type: 'checkbox', checked: ''});
+  assert_true(box.matches(':checked'), 'a checked checkbox matches');
+  assert_equals(getComputedStyle(box).color, INPUT, 'and takes the color');
+  box.type = 'text';
+  assert_false(box.matches(':checked'), 'a checkbox does not match once its type is text');
+  assert_not_equals(getComputedStyle(box).color, INPUT, 'and loses the color');
+  box.type = 'checkbox';
+  assert_true(box.matches(':checked'), 'it matches again when it is a checkbox');
+  assert_equals(getComputedStyle(box).color, INPUT, 'and takes the color again');
+  box.click();
+  box.click();
+  box.type = 'text';
+  assert_false(box.matches(':checked'), 'checkedness set by a click does not match once the type is text');
+  assert_not_equals(getComputedStyle(box).color, INPUT, 'and loses the color');
+  box.type = 'checkbox';
+  assert_true(box.matches(':checked'), 'it matches again after a click and a type change');
+  assert_equals(getComputedStyle(box).color, INPUT, 'and takes the color again');
+}, ':checked follows the type of an input');
+
+test(() => {
+  const select = add('select');
+  const first = add('option', {selected: '', value: 'A'}, select);
+  const second = add('option', {value: 'B'}, select);
+  assert_true(first.matches(':checked'), 'the option with the selected attribute matches');
+  assert_false(second.matches(':checked'), 'the other option does not match');
+  assert_true(painted(first), 'the selected option takes the color');
+  assert_false(painted(second), 'the other option does not');
+  second.selected = true;
+  assert_true(painted(second), 'the option chosen by script takes the color');
+  assert_false(painted(first), 'the option that lost selectedness loses the color');
+  select.selectedIndex = 0;
+  assert_true(painted(first), 'selectedIndex moves the color to the first option');
+  assert_false(painted(second), 'and takes it from the second');
+}, 'option:checked styles the selected option');
+
+test(() => {
+  const select = add('select');
+  const first = add('option', {selected: '', value: 'A'}, select);
+  const second = add('option', {value: 'B'}, select);
+  second.selected = true;
+  const chosen = () => [select.selectedIndex, select.value, ...select.selectedOptions];
+  assert_array_equals(chosen(), [1, 'B', second], 'script chose the second option');
+  first.setAttribute('selected', '');
+  assert_array_equals(chosen(), [1, 'B', second], 'writing the same value again keeps the second');
+  second.selected = true;
+  first.setAttribute('selected', 'selected');
+  assert_array_equals(chosen(), [1, 'B', second], 'writing another value keeps the second');
+  assert_false(painted(first), 'the first option does not take the color');
+  assert_true(painted(second), 'the second option keeps the color');
+}, 'rewriting an existing selected attribute keeps the option chosen by script');
+
+test(() => {
+  const select = add('select');
+  const first = add('option', {selected: '', value: 'A'}, select);
+  const second = add('option', {value: 'B'}, select);
+  second.selected = true;
+  first.removeAttribute('selected');
+  assert_equals(select.selectedIndex, 1, 'removing the attribute keeps the index');
+  assert_equals(select.value, 'B', 'and the value');
+  assert_array_equals(Array.from(select.selectedOptions, option => option.value), ['B'], 'and the selected options');
+  assert_false(first.selected, 'the first option stays unselected');
+  assert_true(second.selected, 'and the second stays selected');
+}, 'removing the selected attribute keeps the option chosen by script');
+</script>
