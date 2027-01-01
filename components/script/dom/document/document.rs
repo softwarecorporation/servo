@@ -788,7 +788,7 @@ impl Document {
         &self.timers
     }
 
-    pub fn pipeline_id(&self) -> PipelineId {
+    pub(crate) fn pipeline_id(&self) -> PipelineId {
         self.pipeline_id
     }
 
@@ -4009,6 +4009,11 @@ impl<'dom> LayoutDom<'dom, Document> {
     #[inline]
     pub(crate) fn shared_style_locks(self) -> &'dom SharedRwLocks {
         self.unsafe_get().shared_style_locks()
+    }
+
+    #[inline]
+    pub(crate) fn pipeline_id(self) -> PipelineId {
+        self.unsafe_get().pipeline_id()
     }
 
     #[inline]
