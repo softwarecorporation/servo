@@ -26,6 +26,7 @@
       <line id="dynamic" x1="5" y1="8" x2="15" y2="8"/>
     </g>
   </g>
+  <line id="direct" x1="120" y1="20" x2="180" y2="20"/>
 </svg>
 <script>
 // CSSOM View applies the transforms to the SVG bounding box. Use explicit
@@ -49,6 +50,10 @@ function check(element, expected) {
 test(() => {
   check(document.getElementById('horizontal'), [111, 77, 80, 0]);
 }, 'A horizontal line retains its position and zero height');
+
+test(() => {
+  check(document.getElementById('direct'), [251, 57, 120, 0]);
+}, 'A line directly inside the SVG root keeps its position and zero height');
 
 test(() => {
   check(document.getElementById('vertical'), [111, 77, 0, 80]);
