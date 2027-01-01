@@ -438,7 +438,7 @@ svg > * {
 /* The replaced SVG root already prevents HTML box construction for its
  * contents. Keep geometry-bearing subtrees in the normal style cascade so
  * CSSOM can distinguish them from groups hidden by the author. */
-svg|svg > :where(svg|g, svg|a, svg|rect) {
+svg|svg > :where(svg|g, svg|a, svg|rect, svg|line) {
   display: inline;
 }
 
