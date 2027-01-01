@@ -268,13 +268,63 @@ impl DocumentFocusHandler {
         self.focused_area().focus_chain()
     }
 
+    /// Visit the uninterrupted local part of the focus chain. Only a chain
+    /// reaching the active top-level document can establish a repeated focus.
+    fn visit_focused_ancestors(&self, mut visit: impl FnMut(&Document)) -> bool {
+        let mut child = self.window.Document();
+        let mut current = child.is_fully_active();
+        while let Some(proxy) = child.window().undiscarded_window_proxy() &&
+            let Some(frame) = proxy.frame_element() &&
+            let Some(iframe) = frame.downcast::<HTMLIFrameElement>() &&
+            iframe.GetContentDocument().as_deref() == Some(&*child)
+        {
+            let parent = frame.owner_document();
+            let handler = parent.focus_handler();
+            if !handler.has_focus() || handler.focused_area().element() != Some(frame) {
+                break;
+            }
+            current = current &&
+                parent.is_fully_active() &&
+                frame.upcast::<Node>().is_connected() &&
+                matches!(
+                    *handler.focused_area(),
+                    FocusableArea::IFrameViewport { .. }
+                );
+            visit(&parent);
+            child = parent;
+        }
+        current &&
+            child.window().is_top_level() &&
+            child.window().undiscarded_window_proxy().is_some()
+    }
+
+    /// A repeat on the active editor need not commit pending style changes.
+    /// Rendering still runs focus fixup if the editor becomes hidden.
+    pub(crate) fn refocus_editor(&self, cx: &mut JSContext, editor: &Element) -> bool {
+        if !self.has_focus() ||
+            self.focused_area().element() != Some(editor) ||
+            editor.owner_document() != self.window.Document() ||
+            !self
+                .focused_area()
+                .kind()
+                .contains(FocusableAreaKind::Sequential) ||
+            !self.visit_focused_ancestors(|_| {})
+        {
+            return false;
+        }
+        // Keep advertising the focus sequence even though no events fire.
+        let area = self.focused_area().clone();
+        self.focus(cx, area);
+        true
+    }
+
     /// Reassign the focus context to the element that last requested focus during this
     /// transaction, or the document if no elements requested it.
     /// Return false only for a node that already had focus all the way to the top level.
     pub(crate) fn focus(&self, cx: &mut JSContext, new_focus_target: FocusableArea) -> bool {
         // Identical chains fire no events. Still advertise the sequence below so that
         // an older focus notification cannot overwrite this request.
-        let mut repeated = self.has_focus() &&
+        let repeated = self.has_focus() &&
             *self.focused_area() == new_focus_target &&
             matches!(&new_focus_target, FocusableArea::Node { node, .. }
                 if node.is_connected() && node.owner_doc() == self.window.Document());
@@ -324,28 +374,12 @@ impl DocumentFocusHandler {
         // A local parent that already focused this frame is also an initiator.
         // Advance only the uninterrupted, still-current part of the local chain.
         let mut local_ancestors = Vec::new();
-        let mut child = self.window.Document();
-        repeated = repeated && child.is_fully_active();
-        while let Some(proxy) = child.window().undiscarded_window_proxy() &&
-            let Some(frame) = proxy.frame_element() &&
-            let Some(iframe) = frame.downcast::<HTMLIFrameElement>() &&
-            iframe.GetContentDocument().as_deref() == Some(&*child)
-        {
-            let parent = frame.owner_document();
-            let handler = parent.focus_handler();
-            if !handler.has_focus() || handler.focused_area().element() != Some(frame) {
-                break;
-            }
-            repeated = repeated &&
-                parent.is_fully_active() &&
-                frame.upcast::<Node>().is_connected() &&
-                matches!(
-                    *handler.focused_area(),
-                    FocusableArea::IFrameViewport { .. }
-                );
-            local_ancestors.push((parent.pipeline_id(), handler.increment_fetch_focus_sequence()));
-            child = parent;
-        }
+        let current = self.visit_focused_ancestors(|parent| {
+            local_ancestors.push((
+                parent.pipeline_id(),
+                parent.focus_handler().increment_fetch_focus_sequence(),
+            ));
+        });
 
         debug!(
             "Advertising the focus request to the constellation \
@@ -360,10 +394,7 @@ impl DocumentFocusHandler {
             ),
         );
 
-        // A remote or interrupted chain cannot establish top-level focus.
-        !repeated ||
-            !child.window().is_top_level() ||
-            child.window().undiscarded_window_proxy().is_none()
+        !repeated || !current
     }
 
     /// <https://html.spec.whatwg.org/multipage/#focus-update-steps>
