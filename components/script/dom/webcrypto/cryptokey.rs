@@ -24,7 +24,7 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::serializable::Serializable;
 use crate::dom::bindings::structuredclone::StructuredData;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::subtlecrypto::KeyAlgorithmAndDerivatives;
+use crate::dom::subtlecrypto::{KeyAlgorithmAndDerivatives, import_pkcs8_private_key};
 use crate::script_runtime::JSContext;
 
 pub(crate) enum CryptoKeyOrCryptoKeyPair {
@@ -38,8 +38,8 @@ pub(crate) enum CryptoKeyOrCryptoKeyPair {
 /// trait, which signifies that the type will call `Zeroize::zeroize` on `Drop` to securely erase
 /// the secret from memory.
 pub(crate) enum Handle {
-    RsaPrivateKey(rsa::RsaPrivateKey),
-    RsaPublicKey(rsa::RsaPublicKey),
+    RsaPrivateKey(rsa::PrivateKey),
+    RsaPublicKey(rsa::PublicKey),
     P256PrivateKey(p256::SecretKey),
     P384PrivateKey(p384::SecretKey),
     P521PrivateKey(p521::SecretKey),
@@ -342,7 +342,7 @@ impl TryFrom<SerializableCryptoKeyHandle> for Handle {
     fn try_from(value: SerializableCryptoKeyHandle) -> Result<Self, Self::Error> {
         match &value {
             SerializableCryptoKeyHandle::RsaPrivateKey(private_key) => Ok(Handle::RsaPrivateKey(
-                rsa::pkcs8::DecodePrivateKey::from_pkcs8_der(private_key).map_err(|_| ())?,
+                import_pkcs8_private_key(private_key).map_err(|_| ())?,
             )),
             SerializableCryptoKeyHandle::RsaPublicKey(public_key) => Ok(Handle::RsaPublicKey(
                 rsa::pkcs8::spki::DecodePublicKey::from_public_key_der(public_key)
