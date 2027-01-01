@@ -132,6 +132,7 @@ impl LayoutBoxBase {
             let Some(sizes) = &layout.intrinsic_block_sizes &&
             let Some(size) = std::iter::once(&sizes.latest)
                 .chain(&sizes.previous)
+                .chain(&sizes.older)
                 .find(|size| {
                     size.inline_size == inline_size &&
                         size.containing_block_size == containing_block.size &&
@@ -153,11 +154,13 @@ impl LayoutBoxBase {
                 block_size,
             };
             if let Some(sizes) = &mut layout.intrinsic_block_sizes {
+                sizes.older = sizes.previous.take();
                 sizes.previous = Some(std::mem::replace(&mut sizes.latest, latest));
             } else {
                 layout.intrinsic_block_sizes = Some(Box::new(IntrinsicBlockSizes {
                     latest,
                     previous: None,
+                    older: None,
                 }));
             }
         }
@@ -495,12 +498,13 @@ pub(crate) struct IndependentFormattingContextLayoutResultAndInputs {
     intrinsic_block_sizes: Option<Box<IntrinsicBlockSizes>>,
 }
 
-/// Nested flex passes can alternate between two inline sizes. Keep only their
-/// measurements, in one allocation shared by both passes until layout is dirty.
+/// Nested flex passes can cycle through three constraints. Keep only their
+/// measurements, in one allocation until layout is dirty.
 #[derive(MallocSizeOf)]
 struct IntrinsicBlockSizes {
     latest: IntrinsicBlockSize,
     previous: Option<IntrinsicBlockSize>,
+    older: Option<IntrinsicBlockSize>,
 }
 
 #[derive(MallocSizeOf)]

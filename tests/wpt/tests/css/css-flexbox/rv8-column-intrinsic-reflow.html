@@ -127,10 +127,12 @@ test(t => {
 
   check(130, 3);
   check(190, 2);
+  check(80, 5);
   check(130, 3);
   lines.append(tile, tile.cloneNode());
   check(190, 3);
+  check(80, 7);
   check(130, 4);
   check(190, 3);
-}, 'Wrapping and link hit testing update at both previous widths after adding children');
+}, 'Wrapping and link hit testing update at all three previous widths after adding children');
 </script>
