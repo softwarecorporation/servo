@@ -406,11 +406,14 @@ impl Node {
 
     /// Clean up flags and runs steps 11-14 of remove a node.
     /// <https://dom.spec.whatwg.org/#concept-node-remove>
+    ///
+    /// Returns whether the removed node has an inclusive descendant that is a
+    /// slot, which step 10 asks about once the subtree is unbound.
     pub(crate) fn complete_remove_subtree(
         cx: &mut JSContext,
         root: &Node,
         context: &UnbindContext,
-    ) {
+    ) -> bool {
         if root.get_flag(NodeFlags::EDITABLE_SUBTREE) {
             root.refresh_editability();
         }
@@ -422,8 +425,12 @@ impl Node {
             .union(NodeFlags::HAS_SNAPSHOT)
             .union(NodeFlags::HANDLED_SNAPSHOT);
 
+        // Unbinding changes no children, so the same walk that resets the
+        // flags can answer step 10 for the light tree of the removed node.
+        let mut has_slot_descendant = false;
         for node in root.traverse_preorder_non_rooting(cx.no_gc(), ShadowIncluding::No) {
             node.set_flag(RESET_FLAGS | NodeFlags::IS_IN_SHADOW_TREE, false);
+            has_slot_descendant |= node.is::<HTMLSlotElement>();
 
             // If the element has a shadow root attached to it then we traverse that as well,
             // but without touching the IS_IN_SHADOW_TREE flags of the children
@@ -486,6 +493,7 @@ impl Node {
                 }
             }
         }
+        has_slot_descendant
     }
 
     pub(crate) fn complete_move_subtree(cx: &mut JSContext, root: &Node) {
@@ -532,8 +540,14 @@ impl Node {
 
     /// Removes the given child from this node's list of children.
     ///
-    /// Fails unless `child` is a child of this node.
-    fn remove_child(&self, cx: &mut JSContext, child: &Node, cached_index: Option<u32>) {
+    /// Fails unless `child` is a child of this node. Returns whether the child
+    /// has a slot among its inclusive descendants.
+    fn remove_child(
+        &self,
+        cx: &mut JSContext,
+        child: &Node,
+        cached_index: Option<u32>,
+    ) -> bool {
         assert!(child.parent_node.get().as_deref() == Some(self));
         self.note_dirty_descendants();
 
@@ -573,7 +587,7 @@ impl Node {
         self.children_count.set(self.children_count.get() - 1);
         self.update_child_caches(child, -1, next_sibling.is_none());
 
-        Self::complete_remove_subtree(cx, child, &context);
+        Self::complete_remove_subtree(cx, child, &context)
     }
 
     fn move_child(&self, cx: &mut JSContext, child: &Node) {
@@ -3367,7 +3381,10 @@ impl Node {
 
         // Step 7. Remove node from its parent's children.
         // Step 11-14. Run removing steps and enqueue disconnected custom element reactions for the subtree.
-        parent.remove_child(cx, node, cached_index);
+        // Step 10 asks below whether node has an inclusive descendant that is a
+        // slot. Unbinding changes no children, so the walk that reset the
+        // flags of the subtree has already answered it.
+        let has_slot_descendant = parent.remove_child(cx, node, cached_index);
 
         // Step 8. If node is assigned, then run assign slottables for node’s assigned slot.
         if let Some(slot) = node.assigned_slot() {
@@ -3384,9 +3401,6 @@ impl Node {
         }
 
         // Step 10. If node has an inclusive descendant that is a slot:
-        let has_slot_descendant = node
-            .traverse_preorder_non_rooting(cx.no_gc(), ShadowIncluding::No)
-            .any(|elem| elem.is::<HTMLSlotElement>());
         if has_slot_descendant {
             // Step 10.1 Run assign slottables for a tree with parent’s root.
             let root = parent.GetRootNode(&GetRootNodeOptions::empty());

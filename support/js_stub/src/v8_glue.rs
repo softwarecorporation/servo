@@ -287,7 +287,37 @@ fn matches_object(handle: *mut jsapi::JSObject, obj: v8::Local<v8::Object>) -> b
     })
 }
 
-pub(crate) fn object_handle(obj: v8::Local<v8::Object>) -> Option<*mut jsapi::JSObject> {
+/// The shim handle a wrapper keeps in its first internal field. A field that
+/// holds anything else is left alone.
+fn field_handle(
+    scope: &v8::PinScope,
+    obj: v8::Local<v8::Object>,
+) -> Option<*mut jsapi::JSObject> {
+    let data = obj.get_internal_field(scope, 0)?;
+    v8::Local::<v8::External>::try_from(data).ok().map(|data| data.value().cast())
+}
+
+/// A wrapper made from a canonical template keeps its shim handle in its own
+/// first internal field. Finding it again costs neither an identity hash nor a
+/// place in a table that only grows.
+fn keep_handle_in_field(
+    scope: &v8::PinScope,
+    obj: v8::Local<v8::Object>,
+    handle: *mut jsapi::JSObject,
+) {
+    let data = v8::External::new(scope, handle.cast());
+    assert!(obj.set_internal_field(0, data.into()));
+}
+
+/// A wrapper with a handle in an internal field is found through that field
+/// alone. The table is read only for objects without one.
+pub(crate) fn object_handle(
+    scope: &v8::PinScope,
+    obj: v8::Local<v8::Object>,
+) -> Option<*mut jsapi::JSObject> {
+    if let Some(handle) = field_handle(scope, obj) {
+        return Some(handle);
+    }
     let hash = obj.get_identity_hash().get();
     HANDLE_BY_V8_OBJECT.with_borrow(|handles| {
         let mut index = 0;
@@ -302,8 +332,20 @@ pub(crate) fn object_handle(obj: v8::Local<v8::Object>) -> Option<*mut jsapi::JS
 }
 
 /// Property tables use the lowest registered address for duplicate handles.
-fn remember_object(obj: v8::Local<v8::Object>, handle: *mut jsapi::JSObject) {
+/// An object that keeps its handle in an internal field never enters the table.
+fn remember_object(
+    scope: &v8::PinScope,
+    obj: v8::Local<v8::Object>,
+    handle: *mut jsapi::JSObject,
+) {
     use std::collections::hash_map::Entry;
+    if let Some(known) = field_handle(scope, obj) {
+        if handle < known {
+            HOT_RECEIVERS.set([None, None]);
+            keep_handle_in_field(scope, obj, handle);
+        }
+        return;
+    }
     let hash = obj.get_identity_hash().get();
     HANDLE_BY_V8_OBJECT.with_borrow_mut(|handles| {
         let mut index = 0;
@@ -558,18 +600,25 @@ pub(crate) fn store_object(
     scope: &v8::PinScope,
     obj: v8::Local<v8::Object>,
 ) -> *mut jsapi::JSObject {
-    root_object(scope, obj, ptr::null_mut(), ptr::null(), Default::default())
+    root_object(scope, obj, ptr::null_mut(), ptr::null(), Default::default(), false)
 }
 
+/// `field` is set only for an object that `canonical_object` made, which is the
+/// only kind that has an internal field for its handle.
 fn root_object(
     scope: &v8::PinScope,
     obj: v8::Local<v8::Object>,
     prototype: *mut jsapi::JSObject,
     class: *const jsapi::JSClass,
     slots: [jsapi::JSVal; INLINE_SLOT_COUNT],
+    field: bool,
 ) -> *mut jsapi::JSObject {
     let handle = new_record(Some(v8::Global::new(scope, obj)), prototype, class, slots);
-    remember_object(obj, handle);
+    if field {
+        keep_handle_in_field(scope, obj, handle);
+    } else {
+        remember_object(scope, obj, handle);
+    }
     handle
 }
 
@@ -590,7 +639,8 @@ fn new_record(
     })
 }
 
-/// Only for ordinary DOM nodes with the binding's own canonical prototype.
+/// A DOM object with the binding's own canonical prototype and no V8 object yet.
+/// The object is made the first time a scope looks the handle up.
 pub fn new_native_node(
     class: &'static jsapi::JSClass,
     prototype: *mut jsapi::JSObject,
@@ -618,8 +668,8 @@ pub(crate) fn object_local<'s>(
     // Never hold a borrow of the object table while allocating in V8. A node
     // may first become visible after adoption into another document. Allocate
     // it in its original realm, without consulting page-modifiable globals.
-    let object = if let Some(object) = canonical_object(scope, prototype) {
-        object
+    let (mut object, canonical) = if let Some(object) = canonical_object(scope, prototype) {
+        (object, true)
     } else {
         let parent = object_local(scope, prototype)?;
         let object = if parent.get_creation_context(scope)? == scope.get_current_context() {
@@ -633,16 +683,20 @@ pub(crate) fn object_local<'s>(
         if object.set_prototype(scope, parent.into()) != Some(true) {
             return None;
         }
-        object
+        (object, false)
     };
     // A call into V8 can drain microtasks before returning. Keep the wrapper
     // a nested lookup already exposed instead of replacing its identity.
     let root = v8::Global::new(scope, object);
-    let object = OBJECT_MAP.with_borrow_mut(|map| {
+    object = OBJECT_MAP.with_borrow_mut(|map| {
         let slot = &mut map.get_mut(&key)?.object;
         Some(v8::Local::new(scope, &*slot.get_or_insert(root)))
     })?;
-    remember_object(object, handle);
+    if canonical {
+        keep_handle_in_field(scope, object, handle);
+    } else {
+        remember_object(scope, object, handle);
+    }
     Some(object)
 }
 
@@ -693,7 +747,7 @@ pub fn caller_global(has_settings: bool) -> Option<*mut jsapi::JSObject> {
     if has_settings && !context.get_microtask_queue()?.is_running_microtasks() {
         return None;
     }
-    object_handle(context.global(scope))
+    object_handle(scope, context.global(scope))
 }
 
 /// Releases one `with_scope` level, also when the closure panics.
@@ -768,7 +822,7 @@ pub(crate) fn store_object_in_context(
     let handle = store_object(scope, obj);
     if let Some(context) = obj.get_creation_context(scope) {
         if context != scope.get_current_context() {
-            if let Some(global) = object_handle(context.global(scope)) {
+            if let Some(global) = object_handle(scope, context.global(scope)) {
                 OBJECT_MAP.with_borrow_mut(|map| {
                     map.get_mut(&(handle as usize)).unwrap().realm = global;
                 });
@@ -1132,6 +1186,8 @@ fn canonical_object<'s>(
     }
     let factory = v8::FunctionTemplate::new_without_callback(scope);
     let template = factory.instance_template(scope);
+    // The wrapper keeps its shim handle here.
+    assert!(template.set_internal_field_count(1));
     let constructor = factory.get_function(scope)?;
     let name = v8::String::new(scope, "prototype")?;
     use v8::PropertyAttribute as Attr;
@@ -1155,7 +1211,7 @@ pub fn new_canonical_wrapper(
 ) -> *mut jsapi::JSObject {
     with_scope(|scope| {
         let object = canonical_object(scope, proto)?;
-        Some(root_object(scope, object, proto, class, slots))
+        Some(root_object(scope, object, proto, class, slots, true))
     }).unwrap_or_else(|| new_dom_wrapper(class, proto, None, slots))
 }
 
@@ -1182,7 +1238,7 @@ pub fn new_dom_wrapper(
         if let Some(parent) = object_local(scope, proto) {
             let _ = object.set_prototype(scope, parent.into());
         }
-        root_object(scope, object, proto, class, slots)
+        root_object(scope, object, proto, class, slots, false)
     })
 }
 
@@ -1673,7 +1729,7 @@ pub fn function_global(function: *mut jsapi::JSObject) -> *mut jsapi::JSObject {
             target = proxy.get_target(scope).try_cast::<v8::Object>().ok()?;
         }
         let context = target.get_creation_context(scope)?;
-        object_handle(context.global(scope))
+        object_handle(scope, context.global(scope))
     }).unwrap_or(ptr::null_mut())
 }
 
@@ -4518,6 +4574,65 @@ mod tests {
     }
 
     #[test]
+    fn canonical_wrappers_keep_their_handle_in_their_own_field() {
+        static NODE: jsapi::JSClass = jsapi::JSClass {
+            flags: jsapi::JSCLASS_IS_DOMJSCLASS,
+            ..GLOBAL_CLASS
+        };
+        let page = create_dom_global(ptr::null_mut(), &GLOBAL_CLASS, ptr::null_mut());
+        let prototype = js_new_object();
+        define_interface(page, c"example", prototype);
+        with_scope(|scope| object_local(scope, prototype).unwrap());
+        let entries = || HANDLE_BY_V8_OBJECT.with_borrow(|handles| handles.len());
+        let slots = || [jsapi::JSVal::undefined(); INLINE_SLOT_COUNT];
+        let before = entries();
+        let handle = new_canonical_wrapper(&NODE, prototype, slots());
+        let later = new_canonical_wrapper(&NODE, prototype, slots());
+        // Neither wrapper takes a place in the table of identities.
+        assert_eq!(entries(), before);
+        define_interface(page, c"first", handle);
+        define_interface(page, c"second", later);
+        assert_eq!(
+            evaluate_to_string(
+                "if (first === second || Object.getPrototypeOf(first) !== example) throw 1; first.own = 1; 'ok'"
+            )
+            .as_deref(),
+            Some("ok")
+        );
+        with_scope(|scope| {
+            assert_eq!(object_handle(scope, object_local(scope, handle).unwrap()), Some(handle));
+            let second = object_local(scope, later).unwrap();
+            assert_eq!(object_handle(scope, second), Some(later));
+            // A wrapper stored again keeps the lower of its two handles, and
+            // still takes no place in the table.
+            let table = entries();
+            let again = store_object(scope, second);
+            assert_ne!(again, later);
+            assert_eq!(object_handle(scope, second), Some(later.min(again)));
+            assert_eq!(entries(), table);
+            // An object that uses its internal fields for something else is
+            // stored in the table, and keeps what they hold.
+            let template = v8::ObjectTemplate::new(scope);
+            assert!(template.set_internal_field_count(2));
+            let other = template.new_instance(scope).unwrap();
+            let stored = store_object(scope, other);
+            assert_eq!(entries(), table + 1);
+            assert_eq!(field_handle(scope, other), None);
+            assert_eq!(object_handle(scope, other), Some(stored));
+        });
+        assert_eq!(
+            evaluate_to_string("if (second.own) throw 1; second.own = 2; String(first.own + second.own)")
+                .as_deref(),
+            Some("3")
+        );
+        collect_garbage();
+        with_scope(|scope| {
+            assert_eq!(object_handle(scope, object_local(scope, handle).unwrap()), Some(handle));
+        });
+        assert_eq!(evaluate_to_string("String(first.own + second.own)").as_deref(), Some("3"));
+    }
+
+    #[test]
     fn native_nodes_keep_identity_when_first_seen_from_another_realm() {
         static NODE_CLASS: jsapi::JSClass = jsapi::JSClass {
             name: ptr::null(), flags: jsapi::JSCLASS_IS_DOMJSCLASS,
@@ -4561,7 +4676,7 @@ mod tests {
             let queued = early.or_else(|| QUEUED_READ.take()).expect("queued lookup did not run");
             let seen = v8::Local::new(scope, &queued);
             assert_eq!(
-                (seen == object, object_handle(seen) == Some(node)),
+                (seen == object, object_handle(scope, seen) == Some(node)),
                 (true, true),
                 "identity and reverse lookup after queued read; reentered={reentered}",
             );
@@ -4569,7 +4684,7 @@ mod tests {
             assert_ne!(object.get_creation_context(scope).unwrap(), scope.get_current_context());
             assert_eq!(object.get_creation_context(scope), parent.get_creation_context(scope));
             assert_eq!(object.get_prototype(scope).unwrap(), parent);
-            assert_eq!(object_handle(object), Some(node));
+            assert_eq!(object_handle(scope, object), Some(node));
             let value = v8::Integer::new(scope, 23);
             assert_eq!(object.set_index(scope, 0, value.into()), Some(true));
         });
@@ -4578,7 +4693,7 @@ mod tests {
         with_scope(|scope| {
             let object = object_local(scope, node).unwrap();
             assert_eq!(object.get_index(scope, 0).unwrap().int32_value(scope), Some(23));
-            assert_eq!(object_handle(object), Some(node));
+            assert_eq!(object_handle(scope, object), Some(node));
         });
         assert_eq!(get_reserved_slot(node, 0), jsapi::JSVal::from_uint32(37));
     }
@@ -4868,7 +4983,7 @@ mod tests {
             collect_garbage();
             with_scope(|scope| {
                 let row = object_local(scope, outer.get().to_object()).unwrap();
-                assert!(object_handle(row).is_none());
+                assert!(object_handle(scope, row).is_none());
                 v8::Weak::new(scope, row)
             })
         });

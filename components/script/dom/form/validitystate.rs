@@ -178,7 +178,9 @@ impl ValidityState {
                 ValidationFlags::RANGE_UNDERFLOW | ValidationFlags::RANGE_OVERFLOW,
             ) && self.element.is::<HTMLInputElement>();
             self.element.set_state(ElementState::OUTOFRANGE, out_of_range);
-        } else {
+        } else if !self.element.is::<HTMLFieldSetElement>() {
+            // A fieldset's descendants determine its pseudo-classes, even when
+            // setCustomValidity changes the fieldset's own validity flags.
             self.element.set_state(ElementState::VALID, false);
             self.element.set_state(ElementState::INVALID, false);
             self.element.set_state(ElementState::OUTOFRANGE, false);

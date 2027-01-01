@@ -55,7 +55,7 @@ bitflags! {
 }
 
 /// <https://html.spec.whatwg.org/multipage/#focusable-area>
-#[derive(Clone, Default, JSTraceable, MallocSizeOf, PartialEq)]
+#[derive(Clone, Default, JSTraceable, MallocSizeOf)]
 pub(crate) enum FocusableArea {
     Node {
         node: DomRoot<Node>,
@@ -69,6 +69,28 @@ pub(crate) enum FocusableArea {
     },
     #[default]
     Viewport,
+}
+
+impl PartialEq for FocusableArea {
+    /// Two areas are the same when they designate the same node, frame or
+    /// viewport. How an area can be focused can change while it stays focused,
+    /// as when its tabindex becomes negative, and the focusing steps then still
+    /// find the currently focused area.
+    /// <https://html.spec.whatwg.org/multipage/#focusing-steps>
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Node { node, .. }, Self::Node { node: other_node }) => node == other_node,
+            (
+                Self::IFrameViewport { iframe_element, .. },
+                Self::IFrameViewport {
+                    iframe_element: other_iframe,
+                    ..
+                },
+            ) => iframe_element == other_iframe,
+            (Self::Viewport, Self::Viewport) => true,
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Debug for FocusableArea {
@@ -504,6 +526,12 @@ impl DocumentFocusHandler {
                     related_blur_target,
                 );
             }
+        }
+
+        // A blur listener can focus another element or another frame. The steps
+        // below would otherwise replace that choice with the requested target.
+        if !matches!(&*self.focused_area(), FocusableArea::Viewport) {
+            return;
         }
 
         // Step 3: Apply any relevant platform-specific conventions for focusing new focus

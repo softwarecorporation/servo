@@ -300,6 +300,11 @@ impl Animations {
 
     /// Cancel animations for the given node, if any exist.
     pub(crate) fn cancel_animations_for_node(&self, node: &Node) {
+        // Removal asks for every node of a removed subtree. An empty table
+        // holds nothing to cancel, and reading it takes no write lock.
+        if self.sets.sets.read().is_empty() {
+            return;
+        }
         let mut animations = self.sets.sets.write();
         let mut cancel_animations_for = |key| {
             if let Some(set) = animations.get_mut(&key) {

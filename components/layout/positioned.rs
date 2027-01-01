@@ -57,6 +57,8 @@ pub(crate) struct HoistedAbsolutelyPositionedBox {
     ///
     /// See <https://drafts.csswg.org/css-position-3/#staticpos-rect>
     pub adjusted_static_position_rect: Option<PhysicalRect<Au>>,
+    /// A direct child placed by its owning grid uses the same rectangle for sizing.
+    pub grid_area_is_containing_block: bool,
     /// The resolved alignment values used for aligning this absolutely positioned element
     /// if the "static-position rect" ends up being the "inset-modified containing block".
     /// These values are dependent on the layout mode (currently only interesting for
@@ -103,6 +105,7 @@ impl AbsolutelyPositionedBox {
         HoistedAbsolutelyPositionedBox {
             fragment: ArcRefCell::new(HoistedSharedFragment::new(static_position_rect)),
             adjusted_static_position_rect: None,
+            grid_area_is_containing_block: false,
             resolved_alignment,
             original_parent_writing_mode,
             absolutely_positioned_box,
@@ -468,6 +471,21 @@ impl HoistedAbsolutelyPositionedBox {
             containing_block_padding.top,
         ));
         static_position_rect.size = static_position_rect.size.max(PhysicalSize::zero());
+        let area;
+        let mut origin = PhysicalPoint::origin();
+        let containing_block = if self.grid_area_is_containing_block {
+            origin = static_position_rect.origin;
+            static_position_rect.origin = PhysicalPoint::origin();
+            area = DefiniteContainingBlock {
+                size: static_position_rect
+                    .size
+                    .to_logical(containing_block.style.writing_mode),
+                style: containing_block.style,
+            };
+            &area
+        } else {
+            containing_block
+        };
         let fully_adjusted_static_position_rect =
             static_position_rect.to_logical(&containing_block.into());
 
@@ -478,6 +496,7 @@ impl HoistedAbsolutelyPositionedBox {
                 layout_context,
                 &fully_adjusted_static_position_rect,
                 containing_block,
+                origin,
                 self.resolved_alignment,
                 self.original_parent_writing_mode,
             );
@@ -486,7 +505,8 @@ impl HoistedAbsolutelyPositionedBox {
         // fixed positioned boxes out of it. This condition ensures isolation from parent
         // layout meaning that laying out the absolutely positioned box again, will not
         // affect ancestor layout.
-        let is_layout_root = positioning_context.is_empty();
+        // An independent relayout cannot recover a changed grid line or area origin.
+        let is_layout_root = positioning_context.is_empty() && !self.grid_area_is_containing_block;
 
         // Any hoisted boxes that remain in this positioning context are going to be hoisted
         // up above this absolutely positioned box. These will necessarily be fixed position
@@ -544,6 +564,7 @@ impl IndependentFormattingContext {
         layout_context: &LayoutContext,
         static_position_rect: &LogicalRect<Au>,
         containing_block: &DefiniteContainingBlock,
+        containing_block_origin: PhysicalPoint<Au>,
         resolved_alignment: LogicalVec2<AlignFlags>,
         original_parent_writing_mode: WritingMode,
     ) -> (Arc<BoxFragment>, PositioningContext) {
@@ -729,7 +750,8 @@ impl IndependentFormattingContext {
             },
             size: content_size,
         }
-        .as_physical(Some(containing_block));
+        .as_physical(Some(containing_block))
+        .translate(containing_block_origin.to_vector());
 
         if is_cached &&
             let Some(old_fragment) = self.base.fragments().first() &&
@@ -1091,6 +1113,7 @@ impl LayoutRootLayoutInputs {
             layout_context,
             &self.fully_adjusted_static_position_rect,
             &containing_block,
+            PhysicalPoint::origin(),
             self.resolved_alignment,
             self.original_parent_writing_mode,
         );

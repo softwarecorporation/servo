@@ -1018,7 +1018,13 @@ impl HTMLScriptElement {
 
         let type_attr = element.get_attribute_string_value(&local_name!("type"));
         let language_attr = element.get_attribute_string_value(&local_name!("language"));
+        Self::script_type_from_attributes(type_attr.as_deref(), language_attr.as_deref())
+    }
 
+    pub(crate) fn script_type_from_attributes(
+        type_attr: Option<&str>,
+        language_attr: Option<&str>,
+    ) -> Option<ScriptType> {
         match (type_attr, language_attr) {
             (Some(ty), _) if ty.is_empty() => {
                 debug!("script type empty, inferring js");

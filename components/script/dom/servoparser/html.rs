@@ -10,6 +10,7 @@ use std::io;
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::serialize::TraversalScope::IncludeNode;
 use html5ever::serialize::{AttrRef, Serialize, Serializer, TraversalScope};
+use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::{
     TagKind, Token, TokenSink, TokenSinkResult, Tokenizer as HtmlTokenizer, TokenizerOpts,
 };
@@ -131,6 +132,87 @@ impl<S: SvgScriptSink> TokenSink for SvgScriptAdapter<S> {
     }
 }
 
+/// A line feed and the indentation after it always end up in one text node.
+/// html5ever emits the line feed as a character token of its own, so the sink
+/// would otherwise append the indentation to the new node in a second step.
+/// Only a fragment is joined: it is built in an inert document that no observer
+/// can reach, and every insertion mode treats whitespace tokens alike.
+struct FragmentText<S> {
+    enabled: bool,
+    line_feed: Cell<Option<(u64, StrTendril)>>,
+    inner: S,
+}
+
+impl<S: TokenSink> FragmentText<S> {
+    fn joined(inner: S) -> Self {
+        Self {
+            enabled: true,
+            line_feed: Cell::new(None),
+            inner,
+        }
+    }
+
+    fn separate(inner: S) -> Self {
+        Self {
+            enabled: false,
+            line_feed: Cell::new(None),
+            inner,
+        }
+    }
+
+    fn flush(&self) {
+        if let Some((line, feed)) = self.line_feed.take() {
+            let _ = self.inner.process_token(Token::CharacterTokens(feed), line);
+        }
+    }
+}
+
+#[expect(unsafe_code)]
+unsafe impl CustomTraceable for FragmentText<SvgScriptAdapter<Sink>> {
+    unsafe fn trace(&self, trc: *mut JSTracer) {
+        // A held line feed is plain text; the adapter traces the builder and its sink.
+        unsafe { CustomTraceable::trace(&self.inner, trc) }
+    }
+}
+
+impl<S: TokenSink> TokenSink for FragmentText<S> {
+    type Handle = S::Handle;
+
+    fn process_token(&self, token: Token, line: u64) -> TokenSinkResult<Self::Handle> {
+        if self.enabled {
+            if let Token::CharacterTokens(text) = &token {
+                if let Some((held_line, mut feed)) = self.line_feed.take() {
+                    if held_line == line && text.bytes().all(|b| b == b' ' || b == b'\t') {
+                        feed.push_tendril(text);
+                        return self
+                            .inner
+                            .process_token(Token::CharacterTokens(feed), held_line);
+                    }
+                    let held = Token::CharacterTokens(feed);
+                    let _ = self.inner.process_token(held, held_line);
+                }
+                if &**text == "\n" {
+                    self.line_feed.set(Some((line, text.clone())));
+                    return TokenSinkResult::Continue;
+                }
+            } else {
+                self.flush();
+            }
+        }
+        self.inner.process_token(token, line)
+    }
+
+    fn end(&self) {
+        self.flush();
+        self.inner.end();
+    }
+
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+        self.flush();
+        self.inner.adjusted_current_node_present_but_not_in_html_namespace()
+    }
+}
+
 // html5ever truncates the stack for foreign end tags without calling TreeSink::pop,
 // and never pushes self-closing tags. Of the handles retained by the builder, only
 // the open stack can contain an SVG style created by this parser. Check it once
@@ -172,7 +254,7 @@ pub(super) fn take_closed_svg_styles<H: Clone, S: TreeSink<Handle = H>>(
 pub(crate) struct Tokenizer {
     #[ignore_malloc_size_of = "Defined in html5ever"]
     #[custom_trace]
-    inner: HtmlTokenizer<SvgScriptAdapter<Sink>>,
+    inner: HtmlTokenizer<FragmentText<SvgScriptAdapter<Sink>>>,
 }
 
 impl Tokenizer {
@@ -224,10 +306,13 @@ impl Tokenizer {
                 ..Default::default()
             };
 
-            HtmlTokenizer::new(SvgScriptAdapter(tree_builder), tokenizer_options)
+            HtmlTokenizer::new(
+                FragmentText::joined(SvgScriptAdapter(tree_builder)),
+                tokenizer_options,
+            )
         } else {
             HtmlTokenizer::new(
-                SvgScriptAdapter(TreeBuilder::new(sink, options)),
+                FragmentText::separate(SvgScriptAdapter(TreeBuilder::new(sink, options))),
                 Default::default(),
             )
         };
@@ -255,7 +340,7 @@ impl Tokenizer {
     }
 
     fn finish_svg_styles(&self) {
-        let tree = &self.inner.sink.0;
+        let tree = &self.inner.sink.inner.0;
         let Some(pending) = &tree.sink.pending_svg_styles else {
             return;
         };
@@ -271,7 +356,7 @@ impl Tokenizer {
     }
 
     pub(crate) fn url(&self) -> &ServoUrl {
-        &self.inner.sink.0.sink.base_url
+        &self.inner.sink.inner.0.sink.base_url
     }
 
     pub(crate) fn set_plaintext_state(&self) {
@@ -279,7 +364,7 @@ impl Tokenizer {
     }
 
     pub(crate) fn get_current_line(&self) -> u32 {
-        self.inner.sink.0.sink.current_line.get() as u32
+        self.inner.sink.inner.0.sink.current_line.get() as u32
     }
 }
 

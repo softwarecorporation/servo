@@ -117,19 +117,12 @@ pub(crate) unsafe fn wrap<T: MutDomObject, D: DomTypes>(
             }
             obj.set(if given_proto.is_none() &&
                 config.exception_message.is_none() &&
-                matches!(
-                    config.prototype_id,
-                    PrototypeList::ID::Text | PrototypeList::ID::Attr | PrototypeList::ID::Comment
-                )
-            {
-                js::v8_glue::new_native_node(class, proto.get(), slots)
-            } else if given_proto.is_none() &&
-                config.exception_message.is_none() &&
                 !config.is_global &&
                 !config.is_maybe_cross_origin_object &&
                 !config.has_legacy_unforgeable_members
             {
-                js::v8_glue::new_canonical_wrapper(class, proto.get(), slots)
+                // The V8 object is made the first time script needs this handle.
+                js::v8_glue::new_native_node(class, proto.get(), slots)
             } else {
                 js::v8_glue::new_dom_wrapper(
                     class,

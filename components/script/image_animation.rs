@@ -153,6 +153,10 @@ impl ImageAnimationManager {
     }
 
     pub(crate) fn cancel_animations_for_node(&mut self, node: &Node) {
+        // Nothing is rooted or animating, so there is nothing to remove.
+        if self.rooted_nodes.is_empty() && self.animating_images.read().is_empty() {
+            return;
+        }
         let opaque_node = node.to_opaque();
         self.animating_images().write().remove(opaque_node);
         self.rooted_nodes.remove(&NoTrace(opaque_node));

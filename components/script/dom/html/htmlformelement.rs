@@ -1258,7 +1258,9 @@ impl HTMLFormElement {
             .iter()
             .filter_map(|field| {
                 if let Some(element) = field.downcast::<Element>() {
-                    if element.is_invalid(cx, true) {
+                    // A fieldset can match :invalid through a descendant owned by another form.
+                    // Only the control itself participates in constraint validation.
+                    if !element.is::<HTMLFieldSetElement>() && element.is_invalid(cx, true) {
                         Some(DomRoot::from_ref(element))
                     } else {
                         None

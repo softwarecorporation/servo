@@ -31,7 +31,7 @@ use crate::dom::document::Document;
 use crate::dom::html::htmlimageelement::{
     create_source_set, is_supported_image_mime_type, parse_a_srcset_attribute, select_best_source,
 };
-use crate::dom::html::htmlscriptelement::script_fetch_request;
+use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptType, script_fetch_request};
 use crate::dom::medialist::MediaList;
 use crate::dom::processingoptions::determine_cors_settings_for_token;
 use crate::fetch::create_a_potential_cors_request;
@@ -79,10 +79,11 @@ impl Tokenizer {
             referrer: global.get_referrer(),
             referrer_policy: document.get_referrer_policy(),
             resource_threads: document.loader().resource_threads().clone(),
-            // Initially we set prefetching to false, and only set it
-            // true after the first script tag, since that is what will
-            // block the main parser.
             prefetching: Cell::new(false),
+            nonblocking_script_start: Cell::new(false),
+            stock_would_enable: Cell::new(false),
+            stock_activation: Cell::new(false),
+            noscript_depth: Cell::new(0),
             inert_template_depth: Cell::new(0),
             picture_depth: Cell::new(0),
             picture_sources: RefCell::new(None),
@@ -121,6 +122,12 @@ struct PrefetchSink {
     #[no_trace]
     resource_threads: ResourceThreads,
     prefetching: Cell<bool>,
+    nonblocking_script_start: Cell<bool>,
+    // Stock activation starts at every script end outside a template. Keep whether it
+    // would have started by now, and whether this scanner has gone back to it.
+    stock_would_enable: Cell<bool>,
+    stock_activation: Cell<bool>,
+    noscript_depth: Cell<usize>,
     inert_template_depth: Cell<usize>,
     picture_depth: Cell<usize>,
     #[no_trace]
@@ -153,11 +160,51 @@ struct PrefetchHandle;
 impl TokenSink for PrefetchSink {
     type Handle = PrefetchHandle;
     fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<PrefetchHandle> {
+        // A chunk boundary is not a token. Script text, including a start tag
+        // hidden by a difference in HTML and SVG parsing, breaks adjacency.
+        let nonblocking_start = self.nonblocking_script_start.take();
         let tag = match token {
             Token::TagToken(ref tag) => tag,
             _ => return TokenSinkResult::Continue,
         };
+        // The parser can read what follows these tags differently from this scanner, so a
+        // script end that the scanner never sees may still block the parser. From here on
+        // speculate as the stock scanner does, including each earlier script end.
+        // A noscript is raw text for the parser and markup for this scanner.
+        if tag.kind == TagKind::StartTag
+            && self.inert_template_depth.get() == 0
+            && (matches!(
+                &tag.name,
+                &local_name!("svg")
+                    | &local_name!("math")
+                    | &local_name!("iframe")
+                    | &local_name!("noembed")
+                    | &local_name!("noframes")
+                    | &local_name!("xmp")
+                    | &local_name!("plaintext")
+            ) || (self.noscript_depth.get() > 0
+                && matches!(
+                    &tag.name,
+                    &local_name!("script")
+                        | &local_name!("style")
+                        | &local_name!("title")
+                        | &local_name!("textarea")
+                )))
+        {
+            self.stock_activation.set(true);
+            if self.stock_would_enable.get() {
+                self.prefetching.set(true);
+            }
+        }
         match (tag.kind, &tag.name) {
+            (TagKind::StartTag, &local_name!("noscript")) => {
+                self.noscript_depth.set(self.noscript_depth.get() + 1);
+                TokenSinkResult::Continue
+            },
+            (TagKind::EndTag, &local_name!("noscript")) => {
+                self.noscript_depth.set(self.noscript_depth.get().saturating_sub(1));
+                TokenSinkResult::Continue
+            },
             // A template's contents are not siblings of the surrounding picture's img.
             (TagKind::StartTag, &local_name!("template")) => {
                 if self.inert_template_depth.get() > 0 ||
@@ -221,8 +268,38 @@ impl TokenSink for PrefetchSink {
                 }
                 TokenSinkResult::Continue
             },
-            (TagKind::StartTag, &local_name!("script")) if self.prefetching.get() => {
-                if let Some(url) = self.get_url(tag, local_name!("src")) {
+            (TagKind::StartTag, &local_name!("script")) => {
+                let kind = HTMLScriptElement::script_type_from_attributes(
+                    self.get_attr(tag, local_name!("type")).map(|a| &*a.value),
+                    self.get_attr(tag, local_name!("language"))
+                        .map(|a| &*a.value),
+                );
+                let src = self.get_attr(tag, local_name!("src"));
+                let runnable = matches!(kind, Some(ScriptType::Classic | ScriptType::Module))
+                    && (kind != Some(ScriptType::Classic)
+                        || self.get_attr(tag, local_name!("nomodule")).is_none())
+                    && src.is_none_or(|a| !a.value.is_empty());
+
+                if !self.prefetching.get() {
+                    // Don't race the parser through a run of deferred external scripts.
+                    // The scanner has no namespace stack: href can load an SVG script,
+                    // and ambiguous attributes can hide the end of a raw-text element.
+                    self.nonblocking_script_start.set(
+                        src.is_some()
+                            && (!runnable
+                                || kind == Some(ScriptType::Module)
+                                || self.get_attr(tag, local_name!("async")).is_some()
+                                || self.get_attr(tag, local_name!("defer")).is_some())
+                            && !tag.self_closing
+                            && !tag.had_duplicate_attributes
+                            && self.get_attr(tag, local_name!("href")).is_none()
+                            && self.get_attr(tag, local_name!("xlink:href")).is_none()
+                            && !tag
+                                .attrs
+                                .iter()
+                                .any(|a| a.name.local.contains('<') || a.value.contains('<')),
+                    );
+                } else if runnable && let Some(url) = src.and_then(|a| self.resolve_url(&a.value)) {
                     debug!("Prefetch script {}", url);
                     let cors_setting = self.get_cors_settings(tag, local_name!("crossorigin"));
                     let integrity_metadata = self
@@ -342,12 +419,15 @@ impl TokenSink for PrefetchSink {
                 }
                 TokenSinkResult::Continue
             },
-            (TagKind::StartTag, &local_name!("script")) => {
-                TokenSinkResult::RawData(RawKind::ScriptData)
-            },
             (TagKind::EndTag, &local_name!("script")) => {
-                // After the first script tag, the main parser is blocked, so it's worth prefetching.
-                self.prefetching.set(true);
+                self.stock_would_enable.set(true);
+                if self.stock_activation.get()
+                    || !nonblocking_start
+                    || tag.self_closing
+                    || !tag.attrs.is_empty()
+                {
+                    self.prefetching.set(true);
+                }
                 TokenSinkResult::Script(PrefetchHandle)
             },
             (TagKind::StartTag, &local_name!("base")) => {

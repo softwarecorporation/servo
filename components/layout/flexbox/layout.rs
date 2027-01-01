@@ -1637,9 +1637,15 @@ impl InitialFlexLineLayout<'_> {
                     cross_axis = ?cross_axis,
                     depends_on_block_constraints = layout.depends_on_block_constraints,
                 );
-                *layout =
+                // The first pass of this item is dropped when the restyle ends.
+                let replaced = std::mem::replace(
+                    layout,
                     item.item
-                        .layout(item.used_main_size, flex_context, Some(used_cross_size));
+                        .layout(item.used_main_size, flex_context, Some(used_cross_size)),
+                );
+                flex_context
+                    .layout_context
+                    .defer_drop(move || drop(replaced));
             }
             layout.cross_size = used_cross_size;
 

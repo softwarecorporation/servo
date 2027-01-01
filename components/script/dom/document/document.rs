@@ -788,7 +788,7 @@ impl Document {
         &self.timers
     }
 
-    pub(crate) fn pipeline_id(&self) -> PipelineId {
+    pub fn pipeline_id(&self) -> PipelineId {
         self.pipeline_id
     }
 

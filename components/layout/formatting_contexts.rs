@@ -527,13 +527,16 @@ impl IndependentFormattingContext {
             preferred_aspect_ratio,
             lazy_block_size,
         );
-        self.base.cache_independent_formatting_context_layout(
+        // The entry that this layout replaces is dropped when the restyle ends.
+        if let Some(replaced) = self.base.cache_independent_formatting_context_layout(
             containing_block_for_children,
             resolved_block_size.is_some(),
             lazy_block_size.resolved(),
             &child_positioning_context,
             &result,
-        );
+        ) {
+            layout_context.defer_drop(move || drop(replaced));
+        }
         positioning_context.append(child_positioning_context);
         (result, false)
     }

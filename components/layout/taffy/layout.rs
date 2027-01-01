@@ -6,11 +6,12 @@ use app_units::Au;
 use atomic_refcell::{AtomicRef, AtomicRefCell};
 use style::computed_values::position::T as Position;
 use style::properties::ComputedValues;
-use style::values::computed::CSSPixelLength;
 use style::values::computed::length_percentage::CalcLengthPercentage;
+use style::values::computed::{CSSPixelLength, GridLine};
 use style::values::specified::align::AlignFlags;
 use style::values::specified::box_::DisplayInside;
 use style::{Atom, Zero};
+use stylo_atoms::atom;
 use taffy::style_helpers::{TaffyMaxContent, TaffyMinContent};
 use taffy::{AvailableSpace, MaybeMath, RequestedAxis, RunMode};
 
@@ -68,7 +69,7 @@ struct TaffyContainerContext<'a> {
     positioning_context: &'a mut PositioningContext,
     content_box_size_override: &'a ContainingBlock<'a>,
     style: &'a ComputedValues,
-    specific_layout_info: Option<SpecificLayoutInfo>,
+    grid_info: Option<taffy::DetailedGridInfo>,
 
     /// Temporary location for children specific info, which will be moved into child fragments
     child_specific_layout_infos: Vec<Option<SpecificLayoutInfo>>,
@@ -288,9 +289,106 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
         _node_id: taffy::NodeId,
         specific_layout_info: taffy::DetailedGridInfo,
     ) {
-        self.specific_layout_info = Some(SpecificLayoutInfo::Grid(Box::new(
-            SpecificTaffyGridInfo::from_detailed_grid_layout(specific_layout_info),
-        )));
+        self.grid_info = Some(specific_layout_info);
+    }
+}
+
+/// Grid §9.1: a start lies after its gutter, an end before it. Taffy 0.11
+/// reports used track and gutter sizes but omits the distribution offsets.
+struct AreaAxis {
+    tracks: Vec<(Au, Au)>,
+    padding_edges: (Au, Au),
+}
+
+impl AreaAxis {
+    fn new(
+        axis: &taffy::DetailedGridTracksInfo,
+        size: Au,
+        padding: (Au, Au),
+        alignment: AlignFlags,
+    ) -> Option<Self> {
+        let n = axis.sizes.len();
+        // Implicit placement and collapsed auto-fit tracks need the actual
+        // line mapping, which isn't available in the size-only callback.
+        if n == 0
+            || n != usize::from(axis.explicit_tracks)
+            || axis.gutters.len() != n + 1
+            || axis.sizes.contains(&0.0)
+        {
+            return None;
+        }
+        let free = size.to_f32_px() - axis.sizes.iter().chain(&axis.gutters).sum::<f32>();
+        let count = n as f32;
+        let (mut offset, between) = match alignment.value() {
+            AlignFlags::NORMAL
+            | AlignFlags::START
+            | AlignFlags::FLEX_START
+            | AlignFlags::STRETCH => (0.0, 0.0),
+            _ if free < 0.0 => return None,
+            AlignFlags::END | AlignFlags::FLEX_END => (free, 0.0),
+            AlignFlags::CENTER => (free / 2.0, 0.0),
+            AlignFlags::SPACE_BETWEEN if n > 1 => (0.0, free / (count - 1.0)),
+            AlignFlags::SPACE_BETWEEN => (0.0, 0.0),
+            AlignFlags::SPACE_AROUND => (free / (2.0 * count), free / count),
+            AlignFlags::SPACE_EVENLY => (free / (count + 1.0), free / (count + 1.0)),
+            _ => return None,
+        };
+        let tracks = axis
+            .sizes
+            .iter()
+            .zip(&axis.gutters)
+            .map(|(&length, &gap)| {
+                offset += gap;
+                let start = Au::from_f32_px(offset);
+                offset += length;
+                let end = Au::from_f32_px(offset);
+                offset += between;
+                (start, end)
+            })
+            .collect();
+        Some(Self {
+            tracks,
+            padding_edges: (-padding.0, size + padding.1),
+        })
+    }
+
+    fn extent(&self, start: &GridLine, end: &GridLine) -> Option<(Au, Au)> {
+        let n = self.tracks.len();
+        let index = |line: &GridLine| {
+            if line.is_auto() {
+                return Some(None);
+            }
+            if line.is_span || line.ident.0 != atom!("") {
+                return None;
+            }
+            let number = i64::from(line.line_num);
+            let line = if number > 0 {
+                number - 1
+            } else {
+                n as i64 + 1 + number
+            };
+            let line = usize::try_from(line).ok()?;
+            (line <= n).then_some(Some(line))
+        };
+        let (mut a, mut b) = (index(start)?, index(end)?);
+        if let (Some(first), Some(last)) = (a, b) {
+            if first > last {
+                std::mem::swap(&mut a, &mut b);
+            } else if first == last {
+                b = None;
+            }
+        }
+        let left = match a {
+            None => self.padding_edges.0,
+            Some(i) if i == n => self.tracks[n - 1].1,
+            Some(i) => self.tracks[i].0,
+        };
+        let right = match b {
+            None => self.padding_edges.1,
+            Some(0) => self.tracks[0].0,
+            Some(i) => self.tracks[i - 1].1,
+        };
+        Some((left, (right - left).max(Au::zero())))
     }
 }
 
@@ -332,7 +430,7 @@ impl ComputeInlineContentSizes for TaffyContainer {
             content_box_size_override: containing_block,
             style,
             source_child_nodes: &self.children,
-            specific_layout_info: None,
+            grid_info: None,
             child_specific_layout_infos: vec![None; self.children.len()],
         };
 
@@ -389,7 +487,7 @@ impl TaffyContainer {
             content_box_size_override,
             style: content_box_size_override.style,
             source_child_nodes: &self.children,
-            specific_layout_info: None,
+            grid_info: None,
             child_specific_layout_infos: vec![None; self.children.len()],
         };
 
@@ -436,6 +534,25 @@ impl TaffyContainer {
 
         let content_block_size =
             Au::from_f32_px(output.size.height) - pbm.padding_border_sums.block;
+
+        let grid_info = container_ctx.grid_info.take();
+        let axes = std::cell::LazyCell::new(|| {
+            let grid = grid_info.as_ref()?;
+            let pos = container_style.get_position();
+            let columns = AreaAxis::new(
+                &grid.columns,
+                content_box_size_override.size.inline,
+                (pbm.padding.inline_start, pbm.padding.inline_end),
+                pos.justify_content.primary(),
+            )?;
+            let rows = AreaAxis::new(
+                &grid.rows,
+                content_block_size,
+                (pbm.padding.block_start, pbm.padding.block_end),
+                pos.align_content.primary(),
+            )?;
+            Some((columns, rows))
+        });
 
         // Convert `taffy::Layout` into Servo `Fragment`s
         // with container_ctx.child_specific_layout_infos will also moved to the corresponding `Fragment`s
@@ -548,9 +665,8 @@ impl TaffyContainer {
                         // If an ancestor establishes the containing block, grid placement
                         // does not apply. The static-position rectangle is the grid's
                         // content box, in content-relative coordinates (CSS Grid §9.2).
-                        let grid_is_containing_block = if child.style.clone_position() ==
-                            Position::Fixed
-                        {
+                        let position = child.style.clone_position();
+                        let grid_is_containing_block = if position == Position::Fixed {
                             container_style
                                 .establishes_containing_block_for_all_descendants(fragment_flags)
                         } else {
@@ -558,8 +674,34 @@ impl TaffyContainer {
                                 fragment_flags,
                             )
                         };
+                        let wm = container_style.writing_mode;
+                        let item = child.style.get_position();
+                        let placed = !item.grid_column_start.is_auto()
+                            || !item.grid_column_end.is_auto()
+                            || !item.grid_row_start.is_auto()
+                            || !item.grid_row_end.is_auto();
+                        let area = if grid_is_containing_block
+                            && placed
+                            && position == Position::Absolute
+                            && wm.is_horizontal()
+                            && wm.is_bidi_ltr()
+                            && !abs_pos_box.borrow().context.is_replaced()
+                        {
+                            axes.as_ref().and_then(|(columns, rows)| {
+                                let (x, width) = columns
+                                    .extent(&item.grid_column_start, &item.grid_column_end)?;
+                                let (y, height) =
+                                    rows.extent(&item.grid_row_start, &item.grid_row_end)?;
+                                Some(PhysicalRect::new(
+                                    PhysicalPoint::new(x, y),
+                                    PhysicalSize::new(width, height),
+                                ))
+                            })
+                        } else {
+                            None
+                        };
                         let static_position_rect = if grid_is_containing_block {
-                            content_size
+                            area.unwrap_or(content_size)
                         } else {
                             let size = LogicalVec2 {
                                 inline: content_box_size_override.size.inline,
@@ -570,7 +712,7 @@ impl TaffyContainer {
                                 size.to_physical_size(container_style.writing_mode),
                             )
                         };
-                        let hoisted_box = AbsolutelyPositionedBox::to_hoisted(
+                        let mut hoisted_box = AbsolutelyPositionedBox::to_hoisted(
                             abs_pos_box,
                             static_position_rect,
                             LogicalVec2 {
@@ -585,6 +727,7 @@ impl TaffyContainer {
                             },
                             container_ctx.style.writing_mode,
                         );
+                        hoisted_box.grid_area_is_containing_block = area.is_some();
                         let hoisted_fragment = hoisted_box.fragment.clone();
                         container_ctx.positioning_context.push(hoisted_box);
                         Fragment::AbsoluteOrFixedPositionedPlaceholder(hoisted_fragment)
@@ -601,6 +744,7 @@ impl TaffyContainer {
                 fragment
             })
             .collect();
+        drop(axes);
 
         IndependentFormattingContextLayoutResult {
             fragments,
@@ -613,7 +757,11 @@ impl TaffyContainer {
             // "true" is a safe default as it will prevent Servo from performing optimizations based
             // on the assumption that the node's size does not depend on block constraints.
             depends_on_block_constraints: true,
-            specific_layout_info: container_ctx.specific_layout_info,
+            specific_layout_info: grid_info.map(|info| {
+                SpecificLayoutInfo::Grid(Box::new(
+                    SpecificTaffyGridInfo::from_detailed_grid_layout(info),
+                ))
+            }),
             collapsible_margins_in_children: CollapsedBlockMargins::zero(),
         }
     }

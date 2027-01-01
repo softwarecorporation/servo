@@ -312,11 +312,11 @@ impl Node {
             return false;
         }
         // As for Window.focus(), expose a local child's focus chain before
-        // returning to script. Parent focus handlers can remove or navigate it.
-        if !document.window().is_top_level() &&
-            document.is_fully_active() &&
-            !document.focus_handler().has_focus()
-        {
+        // returning to script. An ancestor can have moved its focus elsewhere
+        // while this document still holds focus, because a document only learns
+        // that from the constellation later. Parent focus handlers can remove or
+        // navigate the frame.
+        if !document.window().is_top_level() && document.is_fully_active() {
             if !document.focus_local_ancestors(cx) {
                 return false;
             }

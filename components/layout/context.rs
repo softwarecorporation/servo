@@ -39,6 +39,10 @@ pub(crate) struct LayoutContext<'a> {
     /// A collection of `<iframe>` sizes to send back to script.
     pub iframe_sizes: Mutex<IFrameSizes>,
 
+    /// Drops of layout results that a new layout replaced. They run when the
+    /// restyle that replaced them ends.
+    pub deferred_drops: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+
     /// An [`ImageResolver`] used for resolving images during box and fragment
     /// tree construction. Later passed to display list construction.
     pub image_resolver: Arc<ImageResolver>,
@@ -62,6 +66,12 @@ pub(crate) struct LayoutContext<'a> {
 }
 
 impl LayoutContext<'_> {
+    /// Defer the drop of a layout result that a new one replaced, so that the
+    /// thread of the layout does not pay for the free.
+    pub(crate) fn defer_drop(&self, drop: impl FnOnce() + Send + 'static) {
+        self.deferred_drops.lock().push(Box::new(drop));
+    }
+
     pub(crate) fn should_parallelize(&self, number_of_jobs: usize) -> bool {
         self.allow_parallel_layout && number_of_jobs >= self.parallelism_job_count_minimum
     }
@@ -349,6 +359,40 @@ impl ImageResolver {
                     })
             },
             Image::LightDark(..) => unreachable!("light-dark() should be disabled"),
+        }
+    }
+}
+
+/// Runs the drops of layout results that a restyle replaced. One is made
+/// after the [`LayoutContext`] of a restyle, so that every exit of the
+/// restyle runs them.
+pub(crate) struct DeferredDrops<'a> {
+    context: &'a LayoutContext<'a>,
+    pool: Option<&'a rayon::ThreadPool>,
+}
+
+impl DeferredDrops<'_> {
+    pub(crate) fn new<'a>(
+        context: &'a LayoutContext<'a>,
+        pool: Option<&'a rayon::ThreadPool>,
+    ) -> Self {
+        Self { context, pool }
+    }
+}
+
+impl Drop for DeferredDrops<'_> {
+    fn drop(&mut self) {
+        let drops = std::mem::take(&mut *self.context.deferred_drops.lock());
+        if drops.is_empty() {
+            return;
+        }
+
+        // The style threads are idle once the layout has returned. Without a pool
+        // the thread of the layout runs the drops itself, as it does today.
+        if let Some(pool) = self.pool {
+            pool.spawn(move || drops.into_iter().for_each(|drop| drop()));
+        } else {
+            drops.into_iter().for_each(|drop| drop());
         }
     }
 }

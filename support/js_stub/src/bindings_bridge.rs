@@ -80,7 +80,7 @@ pub(crate) fn handle_for_object<'a, 'b>(
     scope: &v8::PinScope<'a, '_>,
     obj: v8::Local<'b, v8::Object>,
 ) -> Option<*mut jsapi::JSObject> {
-    if let Some(found) = v8_glue::object_handle(obj) {
+    if let Some(found) = v8_glue::object_handle(scope, obj) {
         return Some(found);
     }
     Some(v8_glue::store_object_in_context(scope, obj))
@@ -381,7 +381,7 @@ fn binding_callback(
         let callees = context.get_slot::<BindingCallees>().unwrap_or_else(|| {
             let callees = std::rc::Rc::new(BindingCallees {
                 context: v8::Weak::new(scope, context),
-                global: v8_glue::object_handle(context.global(scope)),
+                global: v8_glue::object_handle(scope, context.global(scope)),
                 handles: RefCell::default(),
             });
             context.set_slot(callees.clone());
@@ -1097,7 +1097,7 @@ fn capped_argument_preserves_numbers_and_the_enclosing_constructor() {
             let value = window.get(scope, key.into()).unwrap();
             let object = v8::Local::<v8::Object>::try_from(value).unwrap();
             assert_eq!(
-                v8_glue::object_handle(object).is_some(),
+                v8_glue::object_handle(scope, object).is_some(),
                 registered,
                 "{name}"
             );

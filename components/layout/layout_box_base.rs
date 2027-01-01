@@ -309,7 +309,7 @@ impl LayoutBoxBase {
         used_block_size: Option<Au>,
         child_positioning_context: &PositioningContext,
         result: &IndependentFormattingContextLayoutResult,
-    ) {
+    ) -> Option<LayoutResultAndInputs> {
         let mut cache = self.cached_layout_result.borrow_mut();
         let dirty = self
             .cached_layout_result_dirty
@@ -320,16 +320,19 @@ impl LayoutBoxBase {
             },
             _ => None,
         };
-        *cache = Some(LayoutResultAndInputs::IndependentFormattingContext(
-            Box::new(IndependentFormattingContextLayoutResultAndInputs {
-                result: result.clone(),
-                positioning_context: child_positioning_context.clone(),
-                containing_block_for_children_size: containing_block_for_children.size.clone(),
-                block_size_was_definite,
-                used_block_size,
-                intrinsic_block_sizes,
-            }),
-        ));
+        std::mem::replace(
+            &mut *cache,
+            Some(LayoutResultAndInputs::IndependentFormattingContext(
+                Box::new(IndependentFormattingContextLayoutResultAndInputs {
+                    result: result.clone(),
+                    positioning_context: child_positioning_context.clone(),
+                    containing_block_for_children_size: containing_block_for_children.size.clone(),
+                    block_size_was_definite,
+                    used_block_size,
+                    intrinsic_block_sizes,
+                }),
+            )),
+        )
     }
 
     pub(crate) fn cached_same_formatting_context_block_if_applicable(

@@ -4,7 +4,7 @@
 
 //! Element nodes.
 
-use std::cell::{Cell, LazyCell};
+use std::cell::{Cell, LazyCell, RefCell};
 use std::default::Default;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -34,6 +34,7 @@ use selectors::attr::CaseSensitivity;
 use selectors::matching::ElementSelectorFlags;
 use selectors::sink::Push;
 use servo_arc::Arc as ServoArc;
+use servo_base::id::PipelineId;
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::attr::{AttrIdentifier, AttrValue, LengthOrPercentageOrAuto};
 use style::computed_values::visibility::T as Visibility;
@@ -1362,6 +1363,19 @@ pub(crate) fn get_attr_for_layout<'dom>(
         .map(|e: &AttributeEntry| e.value_for_layout())
 }
 
+thread_local! {
+    /// The last presentational-hint block made on this thread, and the document it was
+    /// made for.
+    ///
+    /// Style sharing compares hint blocks by pointer, and a rule node is keyed by the
+    /// same pointers. A block of its own for every element would keep every element that
+    /// has a hint from sharing a style or a rule node, so equal hints made for one
+    /// document on one thread share one block.
+    static LAST_PRESENTATIONAL_HINT: RefCell<
+        Option<(PipelineId, ServoArc<Locked<PropertyDeclarationBlock>>)>,
+    > = RefCell::new(None);
+}
+
 impl<'dom> LayoutDom<'dom, Element> {
     #[inline]
     pub(crate) fn is_root(&self) -> bool {
@@ -1795,8 +1809,22 @@ impl<'dom> LayoutDom<'dom, Element> {
         };
 
         let shared_lock = &document.shared_style_locks().author;
+        let declarations = shared_lock.wrap(property_declaration_block);
+        let guard = shared_lock.read();
+        let block = LAST_PRESENTATIONAL_HINT.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some((pipeline_id, cached)) = cache.as_ref()
+                && *pipeline_id == document.pipeline_id()
+                && *cached.read_with(&guard) == *declarations.read_with(&guard)
+            {
+                return cached.clone();
+            }
+            let block = ServoArc::new(declarations);
+            *cache = Some((document.pipeline_id(), block.clone()));
+            block
+        });
         hints.push(ApplicableDeclarationBlock::from_declarations(
-            ServoArc::new(shared_lock.wrap(property_declaration_block)),
+            block,
             CascadeLevel::new(CascadeOrigin::PresHints),
             LayerOrder::root(),
         ));
