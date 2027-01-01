@@ -40,8 +40,10 @@ use style::shared_lock::SharedRwLock;
 use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::stylist::RuleInclusion;
 use style::traversal::resolve_style;
+use style::values::computed::basic_shape::{BasicShape, ClipPath};
 use style::values::computed::transform::Matrix3D;
 use style::values::computed::{Float, Size};
+use style::values::generics::basic_shape::{ShapeBox, ShapeGeometryBox};
 use style::values::generics::font::LineHeight;
 use style::values::generics::position::AspectRatio;
 use style::values::specified::GenericGridTemplateComponent;
@@ -51,7 +53,7 @@ use style_traits::{CSSPixel, ParsingMode, ToCss};
 use web_atoms::{local_name, ns};
 
 use crate::cell::RefOrAtomicRef;
-use crate::display_list::{StackingContextTree, au_rect_to_length_rect};
+use crate::display_list::{StackingContextTree, au_rect_to_length_rect, inset_shape_rect};
 use crate::dom::{LayoutBox, NodeExt};
 use crate::flow::inline::construct::{TextTransformation, WhitespaceCollapse, capitalize_string};
 use crate::flow::inline::text_run::TextRunItem;
@@ -144,6 +146,52 @@ pub(crate) fn process_box_area_request(
         };
 
         transform_au_rectangle(rect_union, transform)
+    })
+}
+
+/// The rectangle of the `inset()` clip path of a node, in the space of the boxes that
+/// [`process_box_area_request`] gives. `None` when the node has no such clip: no clip
+/// path, a shape that is not an inset, or the margin box as the reference box.
+///
+/// It is the rectangle that painting clips to, from [`inset_shape_rect`], for the reference
+/// box that painting uses. The IntersectionObserver clips a target to it.
+pub(crate) fn process_inset_clip_query(
+    layout_thread: &LayoutThread,
+    stacking_context_tree: &StackingContextTree,
+    node: ServoLayoutNode<'_>,
+) -> Option<Rect<Au, CSSPixel>> {
+    let fragment = first_fragment(node)?;
+    let box_fragment = fragment.retrieve_box_fragment()?;
+    let style = box_fragment.style();
+    let ClipPath::Shape(ref shape, ref geometry_box) = style.get_svg().clip_path else {
+        return None;
+    };
+    let BasicShape::Rect(inset) = &**shape else {
+        return None;
+    };
+    let area = match geometry_box {
+        // For an HTML element, the reference box is the border box when none is named.
+        ShapeGeometryBox::ElementDependent | ShapeGeometryBox::ShapeBox(ShapeBox::BorderBox) => {
+            BoxAreaType::Border
+        },
+        ShapeGeometryBox::ShapeBox(ShapeBox::PaddingBox) => BoxAreaType::Padding,
+        ShapeGeometryBox::ShapeBox(ShapeBox::ContentBox) => BoxAreaType::Content,
+        // The margin box is not a box area of a fragment.
+        _ => return None,
+    };
+    node.query_fragments(None, |fragments| {
+        let box_rect = fragments
+            .iter()
+            .filter_map(|fragment| fragment.cumulative_box_area_rect(area, layout_thread.into()))
+            .reduce(|unioned, rect| unioned.union(&rect))?;
+        let shape_rect = inset_shape_rect(inset, au_rect_to_f32_rect(box_rect).cast_unit().to_box2d());
+        let clip = f32_rect_to_au_rect(shape_rect.to_rect().cast_unit());
+        let Some(transform) =
+            root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, fragments)
+        else {
+            return Some(clip);
+        };
+        transform_au_rectangle(clip, transform)
     })
 }
 

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use app_units::{AU_PER_PX, Au};
 use clip::Clip;
-pub(crate) use clip::ClipId;
+pub(crate) use clip::{ClipId, inset_shape_rect};
 use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Vector2D};
 use fonts::ShapedTextSlice;
 use gradient::WebRenderGradient;

@@ -464,6 +464,18 @@ pub trait Layout {
         hit: CaretHit,
     ) -> Option<(OpaqueNode, u32)>;
     fn query_effective_overflow(&self, node: TrustedNodeAddress) -> Option<AxesOverflow>;
+
+    /// The rectangle of the `inset()` clip path of a node, in the space of the boxes that
+    /// [`Layout::query_box_area`] gives. `None` when the node has no such clip.
+    ///
+    /// No reflow is forced. An implementation that does not answer gives `None`, which
+    /// leaves a target unclipped, as it was before.
+    fn query_inset_clip_without_reflow(
+        &self,
+        _node: TrustedNodeAddress,
+    ) -> Option<Rect<Au, CSSPixel>> {
+        None
+    }
     fn stylist_mut(&mut self) -> &mut Stylist;
 
     /// Set whether the accessibility tree should be constructed for this Layout.

@@ -16,16 +16,18 @@ use js::rust::{HandleObject, MutableHandleValue, get_object_class, is_dom_class}
 use script_bindings::interfaces::{DomHelpers, Interface};
 use script_bindings::reflector::{DomObject, DomObjectWrap, reflect_dom_object_with_cx};
 use script_bindings::settings_stack::StackEntry;
+use servo_config::pref;
 
 use crate::DomTypes;
 use crate::dom::bindings::codegen::{InterfaceObjectMap, PrototypeList};
 use crate::dom::bindings::constructor::call_html_constructor;
-use crate::dom::bindings::conversions::DerivedFrom;
+use crate::dom::bindings::conversions::{DerivedFrom, root_from_object_static};
 use crate::dom::bindings::error::{Error, report_pending_exception, throw_dom_exception};
 use crate::dom::bindings::principals::PRINCIPALS_CALLBACKS;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::settings_stack;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::window::Window;
 use crate::dom::windowproxy::WindowProxyHandler;
 use crate::script_thread::ScriptThread;
 
@@ -187,6 +189,16 @@ impl DomHelpers<crate::DomTypeHolder> for crate::DomTypeHolder {
 
     fn interface_map() -> &'static phf::Map<&'static [u8], Interface> {
         &InterfaceObjectMap::MAP
+    }
+
+    fn intersection_observer_enabled(_: &mut JSContext, global: HandleObject) -> bool {
+        if pref!(dom_intersection_observer_same_document_only) {
+            // Interfaces are installed once the document of the window and its proxy
+            // exist, so the scope of the window can be read here.
+            return root_from_object_static::<Window>(global.get())
+                .is_ok_and(|window| window.in_restricted_observer_scope());
+        }
+        pref!(dom_intersection_observer_enabled)
     }
 
     fn push_new_element_queue() {
