@@ -94,7 +94,7 @@ use crate::query::{
     find_character_offset_in_fragment_descendants, get_the_text_steps, process_box_area_request,
     process_box_areas_request, process_client_rect_request,
     process_containing_block_descendant_query, process_containing_block_query,
-    process_current_css_zoom_query, process_effective_overflow_query,
+    process_current_css_zoom_query, process_effective_overflow_query, process_inset_clip_query,
     process_node_scroll_area_request, process_offset_parent_query, process_padding_request,
     process_resolved_font_style_query, process_resolved_style_request,
     process_scroll_container_query,
@@ -799,6 +799,18 @@ impl Layout for LayoutThread {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };
             process_effective_overflow_query(node)
+        })
+    }
+
+    fn query_inset_clip_without_reflow(
+        &self,
+        node: TrustedNodeAddress,
+    ) -> Option<Rect<Au, CSSPixel>> {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            let stacking_context_tree = self.stacking_context_tree.borrow();
+            let stacking_context_tree = stacking_context_tree.as_ref()?;
+            process_inset_clip_query(self, stacking_context_tree, node)
         })
     }
 

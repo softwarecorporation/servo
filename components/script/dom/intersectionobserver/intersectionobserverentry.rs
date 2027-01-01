@@ -8,15 +8,19 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::rust::HandleObject;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx};
+use servo_config::pref;
 
 use crate::dom::bindings::codegen::Bindings::DOMRectReadOnlyBinding::DOMRectInit;
 use crate::dom::bindings::codegen::Bindings::IntersectionObserverEntryBinding::{
     IntersectionObserverEntryInit, IntersectionObserverEntryMethods,
 };
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::domrectreadonly::DOMRectReadOnly;
 use crate::dom::element::Element;
+use crate::dom::node::NodeTraits;
 use crate::dom::window::Window;
 /// An individual IntersectionObserver entry.
 ///
@@ -195,7 +199,13 @@ impl IntersectionObserverEntryMethods<crate::DomTypeHolder> for IntersectionObse
         window: &Window,
         proto: Option<HandleObject>,
         init: &IntersectionObserverEntryInit,
-    ) -> DomRoot<IntersectionObserverEntry> {
-        Self::new_from_dictionary(cx, window, proto, init)
+    ) -> Fallible<DomRoot<IntersectionObserverEntry>> {
+        if pref!(dom_intersection_observer_same_document_only)
+            && (!window.in_restricted_observer_scope()
+                || init.target.owner_document() != window.Document())
+        {
+            return Err(Error::Security(None));
+        }
+        Ok(Self::new_from_dictionary(cx, window, proto, init))
     }
 }

@@ -4,9 +4,9 @@
 
 // https://w3c.github.io/IntersectionObserver/#intersection-observer-entry
 
-[Pref="dom_intersection_observer_enabled", Exposed=(Window)]
+[Func="intersection_observer_enabled", Exposed=(Window)]
 interface IntersectionObserverEntry {
-  constructor(IntersectionObserverEntryInit intersectionObserverEntryInit);
+  [Throws] constructor(IntersectionObserverEntryInit intersectionObserverEntryInit);
   readonly attribute DOMHighResTimeStamp time;
   readonly attribute DOMRectReadOnly? rootBounds;
   readonly attribute DOMRectReadOnly boundingClientRect;

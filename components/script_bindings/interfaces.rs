@@ -50,6 +50,8 @@ pub trait DomHelpers<D: DomTypes> {
 
     fn interface_map() -> &'static phf::Map<&'static [u8], Interface>;
 
+    fn intersection_observer_enabled(cx: &mut JSContext, global: HandleObject) -> bool;
+
     // The numeric subset on Window must not enable worklet APIs or vice versa.
     fn css_style_value_enabled(_: &mut JSContext, global: HandleObject) -> bool {
         if crate::interface::is_exposed_in(global, crate::codegen::Globals::Globals::WINDOW) {

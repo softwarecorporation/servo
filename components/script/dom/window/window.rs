@@ -3382,6 +3382,16 @@ impl Window {
             .query_effective_overflow(node.to_trusted_node_address())
     }
 
+    /// The rectangle of the `inset()` clip path of a node, without a reflow.
+    pub(crate) fn query_inset_clip_without_reflow(
+        &self,
+        node: &Node,
+    ) -> Option<Rect<Au, CSSPixel>> {
+        let layout = self.layout.borrow();
+        layout.ensure_stacking_context_tree(self.viewport_details.get());
+        layout.query_inset_clip_without_reflow(node.to_trusted_node_address())
+    }
+
     pub(crate) fn hit_test_from_input_event(
         &self,
         input_event: &ConstellationInputEvent,
@@ -3634,6 +3644,32 @@ impl Window {
     // https://html.spec.whatwg.org/multipage/#top-level-browsing-context
     pub(crate) fn is_top_level(&self) -> bool {
         self.parent_info.is_none()
+    }
+
+    /// Whether the restricted observer policy lets this window hold a script observer:
+    /// in the top-level window, or in a child whose origin is the origin of every
+    /// document above it up to the top-level one, all of them in this thread. A
+    /// document of another origin above the child ends the chain, as does one that
+    /// lies in another thread.
+    pub(crate) fn in_restricted_observer_scope(&self) -> bool {
+        let document = self.Document();
+        let origin = document.origin();
+        let mut parent = match self.parent_info {
+            None => return true,
+            Some(parent_info) => parent_info,
+        };
+        loop {
+            let Some(ancestor) = ScriptThread::find_document(parent) else {
+                return false;
+            };
+            if ancestor.origin().immutable() != origin.immutable() {
+                return false;
+            }
+            match ancestor.window().parent_info {
+                None => return true,
+                Some(grandparent) => parent = grandparent,
+            }
+        }
     }
 
     fn apply_layout_viewport_size(&self, new_size: ViewportDetails) -> bool {

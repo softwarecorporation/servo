@@ -1455,6 +1455,11 @@ impl Node {
             .query_effective_overflow_without_reflow(self)
     }
 
+    /// The rectangle of the `inset()` clip path of this node, or `None` when it has none.
+    pub(crate) fn inset_clip_rect_without_reflow(&self) -> Option<Rect<Au, CSSPixel>> {
+        self.owner_window().query_inset_clip_without_reflow(self)
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-childnode-before>
     pub(crate) fn before(&self, cx: &mut JSContext, nodes: Vec<NodeOrString>) -> ErrorResult {
         // Step 1.

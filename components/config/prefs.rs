@@ -169,6 +169,9 @@ pub struct Preferences {
     pub dom_indexeddb_enabled: bool,
     // feature: IntersectionObserver | #35767 | Web/API/Intersection_Observer_API
     pub dom_intersection_observer_enabled: bool,
+    // Restrict script observers to their own document, including inside same-origin frames.
+    // When both preferences are set, the restriction takes precedence.
+    pub dom_intersection_observer_same_document_only: bool,
     pub dom_microdata_testing_enabled: bool,
     pub dom_uievent_which_enabled: bool,
     // feature: MutationObserver | #6633 | Web/API/MutationObserver
@@ -427,6 +430,7 @@ impl Preferences {
             dom_wakelock_enabled: false,
             dom_indexeddb_enabled: false,
             dom_intersection_observer_enabled: false,
+            dom_intersection_observer_same_document_only: false,
             dom_microdata_testing_enabled: false,
             dom_uievent_which_enabled: true,
             dom_mutation_observer_enabled: true,

@@ -7,7 +7,7 @@ use std::cell::LazyCell;
 use app_units::Au;
 use malloc_size_of_derive::MallocSizeOf;
 use servo_base::id::ScrollTreeNodeId;
-use style::values::computed::basic_shape::{BasicShape, ClipPath};
+use style::values::computed::basic_shape::{BasicShape, ClipPath, InsetRect};
 use style::values::computed::position::Position;
 use style::values::computed::{Length, LengthPercentage};
 use style::values::generics::basic_shape::{GenericShapeRadius, ShapeBox, ShapeGeometryBox};
@@ -32,6 +32,36 @@ impl ClipId {
 impl Default for ClipId {
     fn default() -> Self {
         Self::INVALID
+    }
+}
+
+/// The rectangle that an `inset()` shape leaves of its reference box, which is
+/// <https://drafts.csswg.org/css-shapes/#funcdef-inset>. The top and the bottom are
+/// resolved against the height of the box, and the left and the right against its width.
+/// A negative inset grows the rectangle. An inset that leaves nothing of the box gives a
+/// rectangle of zero size at the corner of the box.
+///
+/// The rounding of the corners is not part of the rectangle. Painting uses it apart, for
+/// the radii. The IntersectionObserver leaves it out, as it leaves out the rounded corners
+/// of an overflow clip. Painting and the IntersectionObserver share this one definition.
+pub(crate) fn inset_shape_rect(rect: &InsetRect, layout_box: LayoutRect) -> LayoutRect {
+    let box_height = Length::new(layout_box.height());
+    let box_width = Length::new(layout_box.width());
+    let insets = LayoutSideOffsets::new(
+        rect.rect.0.resolve(box_height).px(),
+        rect.rect.1.resolve(box_width).px(),
+        rect.rect.2.resolve(box_height).px(),
+        rect.rect.3.resolve(box_width).px(),
+    );
+
+    // `inner_rect()` will cause an assertion failure if the insets are larger than the
+    // rectangle dimension.
+    if insets.left + insets.right >= layout_box.width() ||
+        insets.top + insets.bottom > layout_box.height()
+    {
+        LayoutRect::from_origin_and_size(layout_box.min, LayoutSize::zero())
+    } else {
+        layout_box.to_rect().inner_rect(insets).to_box2d()
     }
 }
 
@@ -138,22 +168,7 @@ impl StackingContextTreeClipStore {
             BasicShape::Rect(rect) => {
                 let box_height = Length::new(layout_box.height());
                 let box_width = Length::new(layout_box.width());
-                let insets = LayoutSideOffsets::new(
-                    rect.rect.0.resolve(box_height).px(),
-                    rect.rect.1.resolve(box_width).px(),
-                    rect.rect.2.resolve(box_height).px(),
-                    rect.rect.3.resolve(box_width).px(),
-                );
-
-                // `inner_rect()` will cause an assertion failure if the insets are larger than the
-                // rectangle dimension.
-                let shape_rect = if insets.left + insets.right >= layout_box.width() ||
-                    insets.top + insets.bottom > layout_box.height()
-                {
-                    LayoutRect::from_origin_and_size(layout_box.min, LayoutSize::zero())
-                } else {
-                    layout_box.to_rect().inner_rect(insets).to_box2d()
-                };
+                let shape_rect = inset_shape_rect(rect, layout_box);
 
                 let corner = |corner: &style::values::computed::BorderCornerRadius| {
                     LayoutSize::new(

@@ -16,6 +16,7 @@ use layout_api::AxesOverflow;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx};
 use servo_base::cross_process_instant::CrossProcessInstant;
+use servo_config::pref;
 use servo_geometry::f32_rect_to_au_rect;
 use style::parser::Parse;
 use style::stylesheets::CssRuleType;
@@ -76,6 +77,9 @@ pub(crate) struct IntersectionObserver {
     /// <https://github.com/w3c/IntersectionObserver/issues/525>
     owner_doc: Dom<Document>,
 
+    /// Capture the restriction so a preference change cannot widen an existing observer.
+    same_document_only: bool,
+
     /// > The root provided to the IntersectionObserver constructor, or null if none was provided.
     /// <https://w3c.github.io/IntersectionObserver/#dom-intersectionobserver-root>
     root: IntersectionRoot,
@@ -126,6 +130,8 @@ impl IntersectionObserver {
         Self {
             reflector_: Reflector::new(),
             owner_doc: window.Document().as_traced(),
+            same_document_only: matches!(callback, IntersectionObserverCallbackKind::Script(_))
+                && pref!(dom_intersection_observer_same_document_only),
             root,
             callback,
             queued_entries: Default::default(),
@@ -270,8 +276,29 @@ impl IntersectionObserver {
         Ok(())
     }
 
+    fn local_root(root: &IntersectionRoot, document: &Document) -> bool {
+        match root {
+            None => true,
+            Some(ElementOrDocument::Document(root)) => &**root == document,
+            Some(ElementOrDocument::Element(root)) => &*root.owner_document() == document,
+        }
+    }
+
+    // Roots and targets can be adopted between registration, layout and delivery.
+    fn allows_root(&self) -> bool {
+        !self.same_document_only
+            || (self.owner_doc.is_fully_active() && Self::local_root(&self.root, &self.owner_doc))
+    }
+
+    fn allows_target(&self, target: &Element) -> bool {
+        !self.same_document_only || &*target.owner_document() == &*self.owner_doc
+    }
+
     /// <https://w3c.github.io/IntersectionObserver/#observe-target-element>
     fn observe_target_element(&self, target: &Element) {
+        if !self.allows_root() || !self.allows_target(target) {
+            return;
+        }
         // Step 1
         // > If target is in observer’s internal [[ObservationTargets]] slot, return.
         let is_present = self
@@ -389,20 +416,11 @@ impl IntersectionObserver {
 
     /// Step 3.1-3.5 of <https://w3c.github.io/IntersectionObserver/#notify-intersection-observers-algo>
     pub(crate) fn invoke_callback_if_necessary(&self, cx: &mut js::context::JSContext) {
-        // Step 1
-        // > If observer’s internal [[QueuedEntries]] slot is empty, continue.
-        if self.queued_entries.borrow().is_empty() {
+        // An earlier observer's callback can adopt nodes from this batch.
+        let queued_entries = self.TakeRecords();
+        if queued_entries.is_empty() {
             return;
         }
-
-        // Step 2-3
-        // We trivially moved the entries and root them.
-        let queued_entries = self
-            .queued_entries
-            .take()
-            .iter_mut()
-            .map(|entry| entry.as_rooted())
-            .collect();
 
         // Step 4-5
         match &self.callback {
@@ -513,6 +531,9 @@ impl IntersectionObserver {
     /// <https://w3c.github.io/IntersectionObserver/#intersectionobserver-intersection-root>
     // TODO: Currently we are unable to get the cross `ScriptThread` document.
     fn concrete_root(&self) -> Option<ElementOrDocument> {
+        if !self.allows_root() {
+            return None;
+        }
         match &self.root {
             Some(root) => Some(root.clone()),
             None => self
@@ -667,7 +688,13 @@ impl IntersectionObserver {
         time: CrossProcessInstant,
         root_bounds: Option<Rect<Au, CSSPixel>>,
     ) {
+        if !self.allows_root() {
+            return;
+        }
         for target in &*self.observation_targets.borrow() {
+            if !self.allows_target(target) {
+                continue;
+            }
             // Step 1
             // > Let registration be the IntersectionObserverRegistration record in target’s internal
             // > [[RegisteredIntersectionObservers]] slot whose observer property is equal to observer.
@@ -835,10 +862,14 @@ impl IntersectionObserverMethods<crate::DomTypeHolder> for IntersectionObserver 
 
     /// <https://w3c.github.io/IntersectionObserver/#dom-intersectionobserver-takerecords>
     fn TakeRecords(&self) -> Vec<DomRoot<IntersectionObserverEntry>> {
-        // Step 1-3.
+        if !self.allows_root() {
+            self.queued_entries.borrow_mut().clear();
+            return Vec::new();
+        }
         self.queued_entries
             .take()
             .iter()
+            .filter(|entry| !self.same_document_only || self.allows_target(&entry.Target()))
             .map(|entry| entry.as_rooted())
             .collect()
     }
@@ -851,6 +882,12 @@ impl IntersectionObserverMethods<crate::DomTypeHolder> for IntersectionObserver 
         callback: Rc<IntersectionObserverCallback>,
         init: &IntersectionObserverInit,
     ) -> Fallible<DomRoot<IntersectionObserver>> {
+        if pref!(dom_intersection_observer_same_document_only)
+            && (!window.in_restricted_observer_scope()
+                || !Self::local_root(&init.root, &window.Document()))
+        {
+            return Err(Error::Security(None));
+        }
         Self::new(
             cx,
             window,
@@ -981,8 +1018,7 @@ fn compute_the_intersection(
 
                     let current_offset = frame_container
                         .upcast::<Node>()
-                        .padding_box()
-                        .unwrap()
+                        .padding_box()?
                         .origin
                         .to_vector();
                     intersection_rect.origin += current_offset;
@@ -1009,7 +1045,6 @@ fn compute_the_intersection(
         // > 3.4. If container has a content clip or a css clip-path property, update intersectionRect
         // >      by applying container’s clip.
         // TODO(#35767): handle `overflow: clip` and resolve clipping for x-axis and y-axis independently.
-        // Additionally, handle css `clip-path` as well.
         if let Some(overflow) = IntersectionObserver::clipping_overflow(&containing_element) &&
             let Some(container_padding_box) = containing_element
                 .upcast::<Node>()
@@ -1031,6 +1066,15 @@ fn compute_the_intersection(
             } else {
                 return None;
             }
+        }
+
+        // Step 3.4 also applies to clip paths. Keep edge contact even for an empty inset.
+        // TODO(#35767): support other shapes, margin-box and rounded corners.
+        if let Some(clip) = containing_element
+            .upcast::<Node>()
+            .inset_clip_rect_without_reflow()
+        {
+            intersection_rect = intersect_rectangle(&intersection_rect, &clip)?;
         }
 
         // > 3.5. If container is the root element of a browsing context, update container to be the

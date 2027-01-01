@@ -16,7 +16,7 @@ dictionary IntersectionObserverInit {
   boolean trackVisibility = false;
 };
 
-[Pref="dom_intersection_observer_enabled", Exposed=(Window)]
+[Func="intersection_observer_enabled", Exposed=(Window)]
 interface IntersectionObserver {
   [Throws] constructor(IntersectionObserverCallback callback, optional IntersectionObserverInit options = {});
   readonly attribute (Element or Document)? root;
