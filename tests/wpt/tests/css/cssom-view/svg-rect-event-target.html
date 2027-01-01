@@ -1,0 +1,84 @@
+<!doctype html>
+<title>Inline SVG rectangle targeting and event offsets</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/resources/testdriver.js"></script>
+<script src="/resources/testdriver-vendor.js"></script>
+<style>svg { position:absolute; left:37px; top:71px; border:3px solid }</style>
+<svg width="200" height="120" viewBox="0 0 100 60">
+  <rect x="30" y="10" width="40" height="40" fill="blue"/>
+  <g transform="translate(30 10)">
+    <rect width="40" height="40" fill="green" transform="rotate(45 20 20)"/>
+    <rect width="40" height="40" style="pointer-events:none"/>
+  </g>
+</svg>
+<script>
+const root = document.querySelector('svg');
+const [back, front] = root.querySelectorAll('rect');
+test(() => {
+  const r = front.getBoundingClientRect();
+  assert_approx_equals(r.left + r.width / 2, 140, 0.05);
+  assert_approx_equals(r.top + r.height / 2, 134, 0.05);
+}, 'Geometry: transformed rectangle center');
+test(() => {
+  assert_equals(document.elementFromPoint(140,134), front);
+  assert_array_equals(document.elementsFromPoint(140,134).slice(0,3), [front,back,root]);
+  assert_equals(document.elementFromPoint(104,98), back, 'inside envelope but outside diamond');
+  front.setAttribute('transform','translate(60 0)');
+  try {
+    assert_equals(document.elementFromPoint(140,134), back, 'no stale transformed hit');
+  } finally {
+    front.setAttribute('transform','rotate(45 20 20)');
+  }
+}, 'Hit: paint order, inverse transform, pointer-events and mutation');
+test(() => {
+  const e = new MouseEvent('mousedown', {clientX:147,clientY:131,bubbles:true});
+  let offsets;
+  root.addEventListener('mousedown', ev => offsets = [ev.offsetX,ev.offsetY], {once:true});
+  front.dispatchEvent(e);
+  assert_array_equals(offsets, [107,57]);
+  assert_array_equals([e.offsetX,e.offsetY], [147,131]);
+}, 'Synthetic: offsets use SVG padding edge only during dispatch');
+promise_test(async t => {
+  const clicks = [];
+  const record = e => clicks.push([e.isTrusted,e.target,e.clientX,e.clientY,e.offsetX,e.offsetY]);
+  document.addEventListener('click',record,true);
+  t.add_cleanup(() => document.removeEventListener('click',record,true));
+  // The root passes driver preflight even when only the root can be hit.
+  await test_driver.click(root);
+  assert_equals(clicks.length,1);
+  assert_array_equals(clicks[0],[true,front,140,134,100,60]);
+}, 'Native: trusted center click on the viewport targets its painted descendant');
+promise_test(async () => {
+  const clicks = [];
+  front.addEventListener('click',e => clicks.push(e.isTrusted),{once:true});
+  await test_driver.click(front);
+  assert_array_equals(clicks,[true]);
+}, 'Driver: descendant passes preflight and receives trusted click');
+promise_test(async t => {
+  const cover = document.createElementNS(root.namespaceURI, 'circle');
+  cover.setAttribute('cx', '50');
+  cover.setAttribute('cy', '30');
+  cover.setAttribute('r', '15');
+  root.append(cover);
+  t.add_cleanup(() => cover.remove());
+  const clicks = [];
+  const record = e => clicks.push(e);
+  root.addEventListener('click', record);
+  t.add_cleanup(() => root.removeEventListener('click', record));
+  const hit = document.elementFromPoint(140, 134);
+  assert_not_equals(hit, front);
+  assert_not_equals(hit, back);
+  await test_driver.click(root);
+  assert_equals(clicks.length, 1);
+  assert_true(clicks[0].isTrusted);
+  assert_equals(clicks[0].target, hit);
+  root.append(front.parentNode);
+  assert_equals(document.elementFromPoint(140, 134), front);
+  await test_driver.click(root);
+  assert_equals(clicks.length, 2);
+  assert_true(clicks[1].isTrusted);
+  assert_equals(clicks[1].target, front);
+}, 'A covered rectangle cannot receive a click until its group moves above the circle');
+</script>

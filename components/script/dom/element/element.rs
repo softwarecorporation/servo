@@ -3802,14 +3802,21 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     /// <https://drafts.csswg.org/cssom-view/#dom-element-getclientrects>
     fn GetClientRects(&self, cx: &mut JSContext) -> DomRoot<DOMRectList> {
         let win = self.owner_window();
-        let raw_rects = self.upcast::<Node>().border_boxes();
+        let mut raw_rects = self.upcast::<Node>().border_boxes();
+        if raw_rects.is_empty() {
+            raw_rects.extend(self.svg_client_rect());
+        }
         DOMRectList::new(cx, &win, raw_rects.into_iter())
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-getboundingclientrect>
     fn GetBoundingClientRect(&self, cx: &mut JSContext) -> DomRoot<DOMRect> {
         let win = self.owner_window();
-        let rect = self.upcast::<Node>().border_box().unwrap_or_default();
+        let rect = self
+            .upcast::<Node>()
+            .border_box()
+            .or_else(|| self.svg_client_rect())
+            .unwrap_or_default();
         debug_assert!(rect.size.width.to_f64_px() >= 0.0 && rect.size.height.to_f64_px() >= 0.0);
         DOMRect::from_layout(cx, win.upcast(), rect)
     }
@@ -5608,6 +5615,28 @@ impl VirtualMethods for Element {
     }
 }
 impl Element {
+    // Both CSSOM getters have already flushed layout. Do not expose this live DOM
+    // fallback to observers or other callers asking for the last layout only.
+    fn svg_client_rect(&self) -> Option<Rect<Au, CSSPixel>> {
+        if !matches!(
+            *self.local_name(),
+            local_name!("rect") | local_name!("line")
+        ) || self.namespace() != &ns!(svg) ||
+            !self.node.is_in_flat_tree()
+        {
+            return None;
+        }
+        let doc = self.node.owner_doc();
+        if !doc.is_fully_active() {
+            return None;
+        }
+        doc.window().layout().query_svg_rect(
+            self.node.to_trusted_node_address(),
+            doc.animations().sets.clone(),
+            doc.current_animation_timeline_value(),
+        )
+    }
+
     pub(crate) fn client_rect(&self) -> Rect<i32, CSSPixel> {
         let doc = self.node.owner_doc();
 

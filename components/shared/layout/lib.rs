@@ -157,11 +157,10 @@ pub struct HTMLCanvasData {
 }
 
 pub struct SVGElementData<'dom> {
-    /// The SVG's XML source represented as a base64 encoded `data:` url.
-    pub source: Option<Result<ServoUrl, ()>>,
+    /// The current inline subtree, parsed once per mutation batch.
+    pub source: Option<Result<net_traits::image_cache::VectorImage, ()>>,
     pub width: Option<&'dom AttrValue>,
     pub height: Option<&'dom AttrValue>,
-    pub svg_id: String,
     pub view_box: Option<&'dom AttrValue>,
 }
 
@@ -373,6 +372,21 @@ pub trait Layout {
         exclude_transform_and_inline: bool,
     ) -> Option<Rect<Au, CSSPixel>>;
     fn query_box_areas(&self, node: TrustedNodeAddress, area: BoxAreaType) -> CSSPixelRectVec;
+    /// CSSOM bounds for an SVG rectangle inside a replaced SVG, after a box query.
+    fn query_svg_rect(
+        &self,
+        node: TrustedNodeAddress,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Option<Rect<Au, CSSPixel>>;
+    /// Rectangles painted above a hit replaced SVG box, front to back.
+    fn query_svg_hits(
+        &self,
+        root: TrustedNodeAddress,
+        point: LayoutPoint,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Vec<OpaqueNode>;
     /// Viewport rectangles for a half-open range of Unicode scalar offsets in one
     /// text node. `None` selects the whole node. Equal endpoints request a caret.
     fn query_text_rects(

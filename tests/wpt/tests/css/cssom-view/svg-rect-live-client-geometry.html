@@ -1,0 +1,126 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Live client geometry of rectangles in a replaced inline SVG</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-element-getclientrects">
+<link rel="help" href="https://drafts.csswg.org/css-display-3/#valdef-display-none">
+<link rel="help" href="https://svgwg.org/svg2-draft/styling.html#UAStyleSheet">
+<link rel="help" href="https://svgwg.org/svg2-draft/coords.html#Units">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  body { margin: 0 }
+  svg { display: block; position: absolute; left: 10px; top: 17px; border: 2px solid }
+  .off { display: none }
+</style>
+<svg width="240" height="120">
+  <defs><rect id="definition" width="15" height="15"/></defs>
+  <g id="scene" transform="translate(13.5, 6.25)">
+    <rect id="surface" width="200" height="100" style="opacity:0"/>
+    <g transform="scale(2, 3)"><rect id="mark" x="3" y="4" width="7" height="9"/></g>
+  </g>
+  <rect id="direct" x="8" y="9" width="11" height="12"/>
+</svg>
+<script>
+const scene = document.getElementById('scene');
+const mark = document.getElementById('mark');
+const surface = document.getElementById('surface');
+const tuple = r => [r.left, r.top, r.width, r.height];
+function check(node, expected) {
+  const list = node.getClientRects();
+  assert_equals(list.length, expected ? 1 : 0);
+  if (expected) assert_array_equals(tuple(list[0]), expected);
+  assert_array_equals(tuple(node.getBoundingClientRect()), expected || [0, 0, 0, 0]);
+}
+test(() => {
+  assert_equals(getComputedStyle(scene).display, 'inline');
+  check(surface, [25.5, 25.25, 200, 100]);
+  check(mark, [31.5, 37.25, 14, 27]);
+  check(document.getElementById('direct'), [20, 28, 11, 12]);
+}, 'Transparent targets and nested rectangles use the content origin, not the border');
+test(() => {
+  const definition = document.getElementById('definition');
+  assert_equals(getComputedStyle(definition.parentElement).display, 'none');
+  check(definition, null);
+}, 'A definition has no associated client box even though SVG defines a local bounding box');
+test(t => {
+  t.add_cleanup(() => scene.removeAttribute('class'));
+  scene.setAttribute('class', 'off');
+  assert_equals(getComputedStyle(scene).display, 'none');
+  check(mark, null);
+}, 'A display:none ancestor removes descendant client boxes');
+test(t => {
+  t.add_cleanup(() => scene.removeAttribute('class'));
+  scene.setAttribute('class', 'off');
+  assert_equals(getComputedStyle(scene).display, 'none');
+  scene.removeAttribute('class');
+  check(mark, [31.5, 37.25, 14, 27]);
+}, 'Removing display:none restores geometry');
+test(t => {
+  const old = mark.getClientRects();
+  const root = scene.ownerSVGElement;
+  t.add_cleanup(() => {
+    root.removeAttribute('viewBox');
+    scene.setAttribute('transform', 'translate(13.5, 6.25)');
+  });
+  scene.setAttribute('transform', 'translate(21, 8)');
+  root.setAttribute('viewBox', '0 0 120 60');
+  check(mark, [66, 59, 28, 54]);
+  assert_array_equals(tuple(old[0]), [31.5, 37.25, 14, 27]);
+}, 'New reads use the current viewBox and transforms; old lists retain their values');
+test(t => {
+  const root = scene.ownerSVGElement;
+  const shape = document.createElementNS(root.namespaceURI, 'rect');
+  t.add_cleanup(() => { shape.remove(); root.removeAttribute('viewBox'); });
+  for (const [key, value] of Object.entries({x:'10%', y:'25%', width:'20%', height:'50%'}))
+    shape.setAttribute(key, value);
+  root.appendChild(shape);
+  check(shape, [36, 49, 48, 60]);
+  root.setAttribute('viewBox', '-5 -10 120 80');
+  check(shape, [67.5, 64, 36, 60]);
+}, 'Percentages resolve against the viewBox before uniform scaling and centering');
+test(t => {
+  const original = surface.getAttribute('style');
+  t.add_cleanup(() => surface.setAttribute('style', original));
+  surface.style.pointerEvents = 'auto';
+  assert_equals(getComputedStyle(surface).pointerEvents, 'auto');
+  check(surface, [25.5, 25.25, 200, 100]);
+  surface.style.pointerEvents = 'none';
+  surface.style.visibility = 'hidden';
+  assert_equals(getComputedStyle(surface).pointerEvents, 'none');
+  assert_equals(getComputedStyle(surface).visibility, 'hidden');
+  check(surface, [25.5, 25.25, 200, 100]);
+}, 'Pointer eligibility and visibility do not determine the existence of a client box');
+test(t => {
+  const host = document.createElement('div');
+  host.style.cssText = 'position:absolute;left:30px;top:40px;width:120px;height:90px;overflow:scroll';
+  host.innerHTML = `<div style="position:relative;width:1600px;height:900px">
+    <div style="position:absolute;left:1000px;top:700px;width:204px;height:104px;transform-origin:0 0;transform:scale(2,1.5)">
+      <svg width="200" height="100" style="left:0;top:0">
+        <g transform="translate(30,10) rotate(90)"></g>
+      </svg>
+    </div></div>`;
+  document.body.appendChild(host);
+  const parent = mark.parentNode;
+  t.add_cleanup(() => { parent.appendChild(mark); host.remove(); });
+  host.querySelector('g').appendChild(mark);
+  // (x,y) maps to (30-y,10+x), then border, CSS scale and placement.
+  check(mark, [1068, 762.5, 18, 10.5]);
+  host.scrollLeft = 1010;
+  host.scrollTop = 710;
+  assert_equals(host.scrollLeft, 1010);
+  assert_equals(host.scrollTop, 710);
+  check(mark, [58, 52.5, 18, 10.5]);
+  mark.remove();
+  check(mark, null);
+  parent.appendChild(mark);
+  check(mark, [31.5, 37.25, 14, 27]);
+}, 'Reparenting to a distant SVG uses its own transform, scroll offset and viewport');
+test(() => {
+  const other = document.implementation.createHTMLDocument('inactive');
+  other.body.innerHTML = '<svg width="80" height="40"><rect width="10" height="20"/></svg>';
+  const rect = other.querySelector('rect');
+  assert_true(rect.isConnected);
+  assert_equals(other.defaultView, null);
+  check(rect, null);
+}, 'An inactive document cannot borrow a live viewport from its creator');
+</script>

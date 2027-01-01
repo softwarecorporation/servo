@@ -465,6 +465,48 @@ impl Layout for LayoutThread {
         .unwrap_or_default()
     }
 
+    fn query_svg_rect(
+        &self,
+        node: TrustedNodeAddress,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Option<Rect<Au, CSSPixel>> {
+        if self.need_new_stacking_context_tree.get() || self.fragment_tree.borrow().is_none() {
+            return None;
+        }
+        self.with_style_context(
+            node,
+            animations,
+            animation_timeline_value,
+            |context, node| {
+                let tree = self.stacking_context_tree.borrow();
+                crate::query::svg::client_rect(self, tree.as_ref()?, context, node, None)
+                    .map(|(bounds, _)| bounds)
+            },
+        )
+    }
+
+    fn query_svg_hits(
+        &self,
+        root: TrustedNodeAddress,
+        point: webrender_api::units::LayoutPoint,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Vec<OpaqueNode> {
+        self.with_style_context(
+            root,
+            animations,
+            animation_timeline_value,
+            |context, root| {
+                let tree = self.stacking_context_tree.borrow();
+                let Some(tree) = tree.as_ref() else {
+                    return Vec::new();
+                };
+                crate::query::svg::hits(self, tree, context, root, point, self.image_cache.as_ref())
+            },
+        )
+    }
+
     #[servo_tracing::instrument(skip_all)]
     fn query_text_rects(
         &self,

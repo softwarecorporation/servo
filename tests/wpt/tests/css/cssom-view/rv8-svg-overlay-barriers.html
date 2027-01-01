@@ -1,0 +1,72 @@
+<!doctype html>
+<title>RV8 private fallback: uncertain overlays stop lower actions</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-document-elementsfrompoint">
+<link rel="help" href="https://svgwg.org/svg2-draft/interact.html#PointerEventsProperty">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/resources/testdriver.js"></script>
+<script src="/resources/testdriver-vendor.js"></script>
+<style>svg {position:absolute; left:20px; top:20px}</style>
+<svg width="200" height="100">
+  <style>.art {pointer-events:none}</style>
+  <defs><filter id="cover" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="100">
+    <feFlood flood-color="blue"/>
+  </filter></defs>
+  <rect id="lower" width="200" height="100" fill="red"/>
+  <g class="art"><g id="group"><rect x="60" y="20" width="80" height="60" fill="blue"/></g></g>
+  <text x="4" y="16" font-size="12">M</text>
+</svg>
+<script>
+const svg = document.querySelector('svg');
+const lower = svg.querySelector('#lower');
+const group = svg.querySelector('#group');
+const label = svg.querySelector('text');
+label.remove(); // Keep the group controls independent of font availability.
+const wait = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+function check(blocked) {
+  const top = document.elementFromPoint(120,70);
+  const hits = document.elementsFromPoint(120,70);
+  assert_true(svg.contains(top));
+  assert_equals(hits[0], top);
+  assert_equals(top === lower, !blocked);
+  assert_equals(hits.includes(lower), !blocked);
+}
+async function click(t) {
+  const clicks = [];
+  const record = e => clicks.push(e);
+  svg.addEventListener('click', record, true);
+  t.add_cleanup(() => { svg.removeEventListener('click', record, true); });
+  await test_driver.click(svg);
+  assert_equals(clicks.length, 1);
+  assert_true(clicks[0].isTrusted);
+  assert_equals(clicks[0].target, document.elementFromPoint(120,70));
+  assert_not_equals(clicks[0].target, lower);
+}
+for (const value of ['auto','visiblePainted']) promise_test(async t => {
+  t.add_cleanup(() => { group.removeAttribute('pointer-events'); });
+  await wait();
+  check(false);
+  group.setAttribute('pointer-events',value);
+  await wait();
+  check(true);
+  assert_equals(document.elementFromPoint(190,70),lower,'definite miss remains actionable');
+  await click(t);
+  group.removeAttribute('pointer-events');
+  await wait();
+  check(false);
+}, `Group presentation attribute ${value} can override inherited none`);
+promise_test(async t => {
+  const art = group.parentNode;
+  art.replaceWith(label);
+  t.add_cleanup(() => { label.replaceWith(art); label.removeAttribute('filter'); });
+  await wait();
+  check(false);
+  label.setAttribute('filter','url(#cover)');
+  await wait();
+  check(true);
+  await click(t);
+  label.removeAttribute('filter');
+  await wait();
+  check(false);
+}, 'Filtered label paint cannot be bounded by its original glyphs');
+</script>

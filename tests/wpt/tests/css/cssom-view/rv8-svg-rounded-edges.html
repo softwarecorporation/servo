@@ -1,0 +1,73 @@
+<!doctype html>
+<title>RV8: uncertain SVG rectangle edges stop hit traversal</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint">
+<link rel="help" href="https://drafts.csswg.org/cssom-view/#dom-element-getboundingclientrect">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>svg { position:absolute; left:0; top:0 }</style>
+<svg width="100" height="50">
+  <rect id="back" width="100" height="50" fill="red"/>
+  <rect id="front" x="100000004" width="32" height="50" fill="green"
+        transform="translate(-100000000 0)"/>
+</svg>
+<script>
+// Private fallback contract: CSSOM sees [4,36), the f32 path covers [0,32).
+const svg = document.querySelector('svg');
+const front = document.getElementById('front');
+const back = document.getElementById('back');
+test(() => {
+  assert_equals(front.getBoundingClientRect().left, 4);
+  assert_equals(front.getBoundingClientRect().right, 36);
+  assert_equals(document.elementFromPoint(16, 25), front);
+  assert_equals(document.elementFromPoint(48, 25), back);
+}, 'Agreement preserves CSSOM, a definite front hit and a definite miss');
+for (const x of [2, 34]) test(() => {
+  assert_equals(document.elementFromPoint(x, 25), svg);
+  const stack = document.elementsFromPoint(x, 25);
+  assert_equals(stack[0], svg);
+  assert_false(stack.includes(front));
+  assert_false(stack.includes(back));
+}, `Ambiguous edge at ${x} promotes neither rectangle`);
+test(() => {
+  front.setAttribute('x', '100000000');
+  front.setAttribute('width', '37');
+  assert_equals(front.getBoundingClientRect().right, 37);
+  assert_equals(document.elementFromPoint(38, 25), svg);
+  assert_equals(document.elementFromPoint(42, 25), back);
+}, 'Even exact lengths can round when the painter adds the far edge');
+test(() => {
+  // Both local edges are exactly representable. Scaling rounds [12,60) to [16,64).
+  front.setAttribute('x', '100000008');
+  front.setAttribute('width', '32');
+  front.setAttribute('transform', 'matrix(1.5 0 0 1 -150000000 0)');
+  assert_equals(front.getBoundingClientRect().left, 12);
+  assert_equals(front.getBoundingClientRect().right, 60);
+  for (const x of [14, 62]) {
+    assert_equals(document.elementFromPoint(x, 25), svg);
+    assert_false(document.elementsFromPoint(x, 25).includes(back));
+  }
+  assert_equals(document.elementFromPoint(24, 25), front);
+  assert_equals(document.elementFromPoint(68, 25), back);
+}, 'Scale and translation can round the transformed edges alone');
+test(() => {
+  const outer = document.createElementNS(svg.namespaceURI, 'g');
+  const inner = document.createElementNS(svg.namespaceURI, 'g');
+  outer.setAttribute('transform', 'translate(-100000000 0)');
+  inner.setAttribute('transform', 'translate(4 0)');
+  front.setAttribute('x', '0');
+  front.setAttribute('width', '32');
+  front.setAttribute('transform', 'translate(100000000 0)');
+  svg.append(outer);
+  outer.append(inner);
+  inner.append(front);
+  assert_equals(front.getBoundingClientRect().left, 4);
+  assert_equals(document.elementFromPoint(2, 25), svg);
+  assert_equals(document.elementFromPoint(34, 25), svg);
+  assert_equals(document.elementFromPoint(16, 25), front);
+  // Same CSSOM bounds, but the opposing translations now cancel first.
+  inner.setAttribute('transform', 'translate(100000000 0)');
+  front.setAttribute('transform', 'translate(4 0)');
+  assert_equals(document.elementFromPoint(2, 25), back);
+  assert_equals(document.elementFromPoint(34, 25), front);
+}, 'Nested translations round in parent-first paint order');
+</script>

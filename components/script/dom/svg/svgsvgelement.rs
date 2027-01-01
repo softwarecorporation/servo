@@ -2,15 +2,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use base64::Engine as _;
 use cssparser::{Parser, ParserInput};
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::JSContext;
 use js::rust::HandleObject;
 use layout_api::SVGElementData;
+use net_traits::image_cache::VectorImage;
 use script_bindings::cell::DomRefCell;
-use servo_url::ServoUrl;
 use style::attr::AttrValue;
 use style::parser::ParserContext;
 use style::stylesheets::Origin;
@@ -38,11 +37,9 @@ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 pub(crate) struct SVGSVGElement {
     svggraphicselement: SVGGraphicsElement,
     uuid: String,
-    // The XML source of subtree rooted at this SVG element, serialized into
-    // a base64 encoded `data:` url. This is cached to avoid recomputation
-    // on each layout and must be invalidated when the subtree changes.
+    // Separate roots must be independently evictable even when their XML is identical.
     #[no_trace]
-    cached_serialized_data_url: DomRefCell<Option<Result<ServoUrl, ()>>>,
+    cached_vector: DomRefCell<Option<Result<VectorImage, ()>>>,
 }
 
 impl SVGSVGElement {
@@ -54,7 +51,7 @@ impl SVGSVGElement {
         SVGSVGElement {
             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
             uuid: Uuid::new_v4().to_string(),
-            cached_serialized_data_url: Default::default(),
+            cached_vector: Default::default(),
         }
     }
 
@@ -75,6 +72,9 @@ impl SVGSVGElement {
     }
 
     pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) {
+        if self.cached_vector.borrow().is_some() {
+            return;
+        }
         let cloned_nodes = self.process_use_elements(cx);
 
         let serialize_result = self
@@ -83,18 +83,12 @@ impl SVGSVGElement {
 
         self.cleanup_cloned_nodes(cx, &cloned_nodes);
 
-        let Ok(xml_source) = serialize_result else {
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
-        };
-
-        let xml_source: String = xml_source.into();
-        let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
-        let data_url = format!("data:image/svg+xml;base64,{}", base64_encoded_source);
-        match ServoUrl::parse(&data_url) {
-            Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
-            Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
-        };
+        let vector = serialize_result.ok().and_then(|xml| {
+            self.owner_window()
+                .image_cache()
+                .register_inline_svg(&self.uuid, &xml.as_bytes())
+        });
+        *self.cached_vector.borrow_mut() = Some(vector.ok_or(()));
     }
 
     fn process_use_elements(&self, cx: &mut JSContext) -> Vec<DomRoot<Node>> {
@@ -170,27 +164,16 @@ impl SVGSVGElement {
             let Some(svg) = ancestor.downcast::<Self>() else {
                 continue;
             };
-            if svg.cached_serialized_data_url.borrow().is_some() {
+            if svg.cached_vector.borrow().is_some() {
                 svg.invalidate_cached_serialized_subtree_and_rasterization_result();
             }
         }
     }
 
     fn invalidate_cached_serialized_subtree_and_rasterization_result(&self) {
-        let owner_window = self.owner_window();
-        owner_window
-            .image_cache()
-            .evict_rasterized_image(&self.uuid);
-        if let Some(Ok(url)) = &*self.cached_serialized_data_url.borrow() {
-            owner_window.layout_mut().remove_cached_image(url);
-            owner_window.image_cache().evict_completed_image(
-                url,
-                owner_window.origin().immutable(),
-                &None,
-            );
+        if let Some(Ok(vector)) = self.cached_vector.borrow_mut().take() {
+            self.owner_window().evict_inline_svg(&self.uuid, vector.id);
         }
-
-        *self.cached_serialized_data_url.borrow_mut() = None;
         self.upcast::<Node>().dirty(NodeDamage::Other);
     }
 }
@@ -198,22 +181,15 @@ impl SVGSVGElement {
 impl<'dom> LayoutDom<'dom, SVGSVGElement> {
     #[expect(unsafe_code)]
     pub(crate) fn data(self) -> SVGElementData<'dom> {
-        let svg_id = self.unsafe_get().uuid.clone();
         let element = self.upcast::<Element>();
         let width = element.get_attr_for_layout(&ns!(), &local_name!("width"));
         let height = element.get_attr_for_layout(&ns!(), &local_name!("height"));
         let view_box = element.get_attr_for_layout(&ns!(), &local_name!("viewBox"));
         SVGElementData {
-            source: unsafe {
-                self.unsafe_get()
-                    .cached_serialized_data_url
-                    .borrow_for_layout()
-                    .clone()
-            },
+            source: unsafe { self.unsafe_get().cached_vector.borrow_for_layout().clone() },
             width,
             height,
             view_box,
-            svg_id,
         }
     }
 }
